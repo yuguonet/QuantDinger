@@ -21,7 +21,7 @@ metadata:
 - 方向（bullish/neutral/bearish）
 - 置信度
 - 仓位建议分档表
-- 四维度拆解（技术/资金/情绪/估值）
+- 五维度拆解（技术/资金/情绪/估值/新闻刺激）
 - 模型健康度（漂移预警/信号衰减）
 
 **供其他技能复用**：`market-screener`、`stock-analyzer` 等通过 `run_skill("market-prediction")` 调用，拿到标准化 `SkillReport` 做下游决策。
@@ -42,7 +42,7 @@ metadata:
 ```
 market-prediction (Skill)
 ├── run.py              # 入口：predict_market() → SkillReport
-├── _factors.py         # 纯计算：四维因子（技术/资金/情绪/估值）
+├── _factors.py         # 纯计算：五维因子（技术/资金/情绪/估值/新闻刺激）
 ├── _model.py           # 模型推理：复用 watchlist.predict + 大盘专用逻辑
 ├── _report.py          # 报告生成：formal/brief 双模板
 └── references/
@@ -62,11 +62,12 @@ market-prediction (Skill)
     "confidence_raw": 0.95,         # 原始一致性置信度（追溯用）
     "health_validated": false,      # 模型健康度是否已实测接入
     "direction": "bullish",         # bullish/neutral/bearish
-    "factors": {                    # 四维度拆分（各 0-100 + 权重）
-        "technical": {"score": 72, "weight": 0.30, "details": {...}},
-        "fund_flow": {"score": 65, "weight": 0.25, "details": {...}},
-        "sentiment": {"score": 58, "weight": 0.20, "details": {...}},
-        "valuation": {"score": 75, "weight": 0.25, "details": {...}},
+    "factors": {                    # 五维度拆分（各 0-100 + 权重）
+        "technical": {"score": 72, "weight": 0.20, "details": {...}},
+        "fund_flow": {"score": 65, "weight": 0.15, "details": {...}},
+        "sentiment": {"score": 58, "weight": 0.15, "details": {...}},
+        "valuation": {"score": 75, "weight": 0.15, "details": {...}},
+        "news_stimulus": {"score": 68, "weight": 0.35, "details": {...}},
     },
     "position_sizing": {            # 仓位建议分档表
         "max_position_pct": 80,
@@ -125,11 +126,14 @@ position_advice = report["position_sizing"]["current_tier"]
 
 ## 评分方法论
 
-参考 **FinClaw a-share-market-timing** 四维加权：
-- **技术面 (30%)**：均线系统、MACD、布林带、趋势强度、关键位突破
-- **资金面 (25%)**：主力净流入强度、资金持续性（direction_seq）、成交量趋势（北向/两融已剔除）
-- **情绪面 (20%)**：涨跌停、炸板率、贪恐指数、市场宽度（上涨家数占比）
-- **估值面 (25%)**：上证短周期 + 沪深300长周期 PE/PB 分位融合（长 0.6 / 短 0.4）、股债利差、估值中枢偏离
+五维加权（2026-11-28 用户拍板，新闻刺激为最高权重）：
+- **新闻刺激 (35%)**：政策 35% / 国内财经 30% / 国际新闻 17.5% / 国际财经 17.5%，
+  各路走 `fetch_financial_news` + `news_analysis.composite_score`（∈[-5,5] → 0-100），
+  缓存未命中时允许实时搜索；一票否决记 0 分并列入风险
+- **技术面 (20%)**：均线系统、MACD、布林带、趋势强度、关键位突破
+- **资金面 (15%)**：主力净流入强度、资金持续性（direction_seq）、成交量趋势（北向/两融已剔除）
+- **情绪面 (15%)**：涨跌停、炸板率、贪恐指数、市场宽度（上涨家数占比）
+- **估值面 (15%)**：上证短周期 + 沪深300长周期 PE/PB 分位融合（长 0.6 / 短 0.4）、股债利差、估值中枢偏离
 
 **模型层**：复用 `app.watchlist.predict.market_score_from_features()`（已标定 Logistic；旧文档写的 `market_p_up()` 不存在），输出 `p_up`、`logit`、`breakdown`。降级维度不混入因子分，置信度按可用维度数打折；当模型健康度未实测（`data_status != "available"`）时，最终 `confidence` 上限 0.75，原始一致性保留在 `confidence_raw`，报告中标注“已折减”。
 
@@ -152,10 +156,13 @@ position_advice = report["position_sizing"]["current_tier"]
 
 ## 依赖说明
 
-- **零外部依赖**：完全基于 `app.market_cn.*` + `app.watchlist.predict` 本地模块
-- **无 akshare/tushare/东财 fallback**：用户本地 data_source 已覆盖
+- **本地模块**：`app.market_cn.*` + `app.watchlist.predict`
+- **估值**：技能内直连 akshare（用户拍板，不动数据层），30 分钟进程内缓存
+- **新闻**：`app.services.news_search` + `app.services.news_analysis`，缓存未命中允许实时搜索，10 分钟进程内缓存
 - **缓存复用**：`market_cn.china_market` 文件缓存 + 内存缓存双层
 
 ## 版本历史
 
 - v1.0.0 (2026-11-27): 初始版本，四维因子 + watchlist.predict 集成 + 仓位分档
+- v1.1.0 (2026-11-28): 修数据源（北向剔除、估值 akshare 长短融合）、置信度折减
+- v1.2.0 (2026-11-28): 新增新闻刺激维度（35%，四类新闻融合），四维缩为 20/15/15/15

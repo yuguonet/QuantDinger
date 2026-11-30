@@ -74,6 +74,7 @@ def build_skill_report(
             "fund_flow": factors.get("fund_flow", {}),
             "sentiment": factors.get("sentiment", {}),
             "valuation": factors.get("valuation", {}),
+            "news_stimulus": factors.get("news_stimulus", {}),
         },
         "position_sizing": position_sizing,
         "horizons": horizons,
@@ -211,8 +212,9 @@ def _build_risk_flags(
     fund = factors.get("fund_flow", {}).get("score", 50)
     sent = factors.get("sentiment", {}).get("score", 50)
     val = factors.get("valuation", {}).get("score", 50)
+    news = factors.get("news_stimulus", {}).get("score", 50)
     
-    scores = {"技术": tech, "资金": fund, "情绪": sent, "估值": val}
+    scores = {"技术": tech, "资金": fund, "情绪": sent, "估值": val, "新闻": news}
     max_s = max(scores.values())
     min_s = min(scores.values())
     
@@ -236,6 +238,12 @@ def _build_risk_flags(
     if sent_det.get("broken_rate", 50) < 30:
         flags.append("炸板率过高")
     
+    news_det = factors.get("news_stimulus", {}).get("details", {})
+    if news_det.get("veto_categories"):
+        flags.append("新闻一票否决：" + "、".join(news_det["veto_categories"]))
+    if news_det.get("errors"):
+        flags.append(f"新闻刺激部分数据源失败（{len(news_det['errors'])}类）")
+
     val_det = factors.get("valuation", {}).get("details", {})
     if val_det.get("pe_percentile", 50) < 20:
         flags.append("PE处于历史极低分位")
@@ -260,6 +268,7 @@ def _build_analysis(
     fund_s = factors.get("fund_flow", {}).get("score", 50)
     sent_s = factors.get("sentiment", {}).get("score", 50)
     val_s = factors.get("valuation", {}).get("score", 50)
+    news_s = factors.get("news_stimulus", {}).get("score", 50)
     confidence_raw = float(prediction.get("confidence_raw", confidence))
     health_validated = str(health.get("data_status", "")) == "available"
     confidence_note = (
@@ -273,7 +282,7 @@ def _build_analysis(
     if style == "brief":
         return (
             f"大盘择时分 {score}，{dir_cn}（{confidence_note}）。"
-            f"四维：技术{tech_s:.0f}/资金{fund_s:.0f}/情绪{sent_s:.0f}/估值{val_s:.0f}。"
+            f"五维：技术{tech_s:.0f}/资金{fund_s:.0f}/情绪{sent_s:.0f}/估值{val_s:.0f}/新闻{news_s:.0f}。"
             f"建议仓位：{_position_tier_cn(score)}。"
         )
     
@@ -282,11 +291,12 @@ def _build_analysis(
         f"【大盘择时分析】{datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"综合得分：{score} 分 | 方向：{dir_cn} | {confidence_note}",
         "",
-        "【四维因子拆解】",
-        f"  技术面（30%）：{tech_s:.1f} 分 — {_factor_desc('technical', tech_s, factors.get('technical', {}).get('details', {}))}",
-        f"  资金面（25%）：{fund_s:.1f} 分 — {_factor_desc('fund_flow', fund_s, factors.get('fund_flow', {}).get('details', {}))}",
-        f"  情绪面（20%）：{sent_s:.1f} 分 — {_factor_desc('sentiment', sent_s, factors.get('sentiment', {}).get('details', {}))}",
-        f"  估值面（25%）：{val_s:.1f} 分 — {_factor_desc('valuation', val_s, factors.get('valuation', {}).get('details', {}))}",
+        "【五维因子拆解】",
+        f"  技术面（20%）：{tech_s:.1f} 分 — {_factor_desc('technical', tech_s, factors.get('technical', {}).get('details', {}))}",
+        f"  资金面（15%）：{fund_s:.1f} 分 — {_factor_desc('fund_flow', fund_s, factors.get('fund_flow', {}).get('details', {}))}",
+        f"  情绪面（15%）：{sent_s:.1f} 分 — {_factor_desc('sentiment', sent_s, factors.get('sentiment', {}).get('details', {}))}",
+        f"  估值面（15%）：{val_s:.1f} 分 — {_factor_desc('valuation', val_s, factors.get('valuation', {}).get('details', {}))}",
+        f"  新闻刺激（35%）：{news_s:.1f} 分 — {_factor_desc('news_stimulus', news_s, factors.get('news_stimulus', {}).get('details', {}))}",
         "",
         "【模型预测】",
         f"  P(次日上涨) = {prediction.get('p_up', 0.5):.1%}",
@@ -367,6 +377,26 @@ def _factor_desc(dim: str, score: float, details: Dict) -> str:
             return "估值偏高，需警惕回调"
         else:
             return "估值中性"
+    elif dim == "news_stimulus":
+        if details.get("veto_categories"):
+            return "存在重大利空新闻（一票否决），需高度警惕"
+        cats = details.get("categories", {})
+        policy = cats.get("policy", {}).get("composite", 0)
+        domestic = cats.get("domestic", {}).get("composite", 0)
+        # 新闻总分是四类（政策35/国内30/国际新闻17.5/国际财经17.5）加权结果，
+        # 方向描述必须以总分为准：单类偏空（如政策 -1.9）不能覆盖整体偏暖的结论，
+        # 只能在修饰语里提示，避免"72分却写承压"的自相矛盾。
+        if score >= 70:
+            if policy >= 1 and domestic >= 1:
+                return "政策与国内财经齐利好，新闻面明显偏强"
+            return "新闻面明显偏暖" + ("（政策面偏谨慎）" if policy <= -1 else "")
+        if score > 55:
+            return "新闻面整体偏暖"
+        if score >= 45:
+            return "新闻面中性"
+        if score >= 30:
+            return "新闻面整体偏弱"
+        return "新闻面整体偏冷"
     return ""
 
 

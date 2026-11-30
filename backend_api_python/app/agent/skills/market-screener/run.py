@@ -181,6 +181,14 @@ _REPORT_GUIDE = {
         "无目标不进表，「兑现」留给持仓处置。\n"
         "★ 仓位档写在「仓位」列：空仓 / 试仓（≤1成） / 标准（2~3成） / 重仓（3~5成，仅 A+："
         "三类强信号齐 + 无证据冲突）；不写小仓试错。\n"
+        "★ **进表前空间/强度硬闸（读满卡 `position_assess`，缺键按最不利档）**："
+        "`space_ok=false`（操作空间过小，默认 <5%，如现价3.94/卖4.08/跌3.82 仅3~4%）→ "
+        "只给试仓或不推，**禁止标准/重仓**；`intensity_ok=false`（支撑/压力位强度弱）→ "
+        "禁止直接给突破买点，须先确认承接/强度；位强度/空间按 `support_strength`、"
+        "`resistance_strength`、`operating_space_pct` 读。\n"
+        "★ **龙头优先硬闸（`board_rank` 已随满卡交付）**：`board_rank==1` 且承接证据在位才优先给标准档；"
+        "`board_rank>=2` 或弱板块领涨的非龙头**只给试仓/条件单，禁止标准档**；"
+        "买点按上文三种形态（现价/突破买优先、盘后开盘条件单次之、等回踩仅作弱市无强信号兜底）。"
         "T+N 填 看多/中性/看空/未知；中性须有充分证据支持，"
         "证据不足、无法相互验证或存在未解决的矛盾时填未知，并简述缺口或冲突；"
         "三个周期全中性不得进表；市场及其他综合判断也须区分中性和未知。\n"
@@ -1082,23 +1090,6 @@ def deep_analyze(codes: str, limit: int = 8, with_flow: bool = True,
             _bits.append("不可买（封板）")
         if r.get("stale_bar"):
             _bits.append("⚠日线滞后，收盘/涨跌停以实时为准")
-        _mtf = r.get("mtf") or {}
-        if _mtf.get("weak_to_strong") and not _mtf.get("weak_to_strong_vol_confirm"):
-            _bits.append("⚠疑似弱转强（量能未确认，量比未达门槛）")
-        # 信号强度分档（客观速记，非评分）：资金净占比 × 操作空间，供裁决层横向区分。
-        # 满卡 confidence 都是证据完整度（无区分度），此处补一个强度维度，不碰 confidence 语义。
-        # 分档口径：净占比≥20% 且空间≥5%→强；≥10% 或 ≥3%→中；否则弱。
-        _flow = r.get("flow") or {}
-        _net_pct = _flow.get("net_pct_of_amount")
-        _space = (r.get("position_assess") or {}).get("operating_space_pct")
-        if (_net_pct is not None and _net_pct >= 20.0
-                and _space is not None and _space >= 5.0):
-            _bits.append("｜强度:强")
-        elif ((_net_pct is not None and _net_pct >= 10.0)
-              or (_space is not None and _space >= 3.0)):
-            _bits.append("｜强度:中")
-        else:
-            _bits.append("｜强度:弱")
         r["signal"] = "；".join(_bits) or "无形态与技术信号"
 
     report = build_report(raw, selected_codes=code_list)
@@ -1375,8 +1366,7 @@ def _compact_delivery(out: dict, min_cards: int = 0) -> dict:
         while len(cards) > min_cards:
             cards.pop()
             removed = original_count - len(cards)
-            notes[-1] = (f"省略{removed}张满卡"
-                         "（按交付序 _delivery_key 末位裁剪：非涨停优先→距MA20贴近度→距35分位距离→5日涨幅）")
+            notes[-1] = f"省略{removed}张满卡"
             out["analyzed_note"] = f"交付预算只容纳{len(cards)}张满卡；缺失证据不得猜测。"
             out["delivery_note"] = "；".join(notes) + "。缺失的证据和解释不得猜测。"
             if _delivery_fits(out):

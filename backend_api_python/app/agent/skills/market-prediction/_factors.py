@@ -1,21 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-market-prediction/_factors.py — 四维因子计算层
+market-prediction/_factors.py — 五维因子计算层
 
 设计原则：
 1. 计算层集中在此文件，数据取数均在做失败降级，绝不伪造"有效数据"
 2. technical / fund_flow / sentiment 走 app.market_cn.* 本地协调器
 3. valuation 按用户拍板（2026-11-28）在技能内直连 akshare，不动数据层
-4. 北向资金已彻底剔除（2024-08-16 起停更 551+ 交易日）；两融余额全市场无源，同样剔除
-5. 所有分数归一到 0-100；error 一律显式写入 details，供上游降置信度
+4. news_stimulus 按用户拍板（2026-11-28）走 app.services.news_search + news_analysis，
+   允许缓存未命中时实时搜索；不动数据层
+5. 北向资金已彻底剔除（2024-08-16 起停更 551+ 交易日）；两融余额全市场无源，同样剔除
+6. 所有分数归一到 0-100；error 一律显式写入 details，供上游降置信度
 
-维度：
-- technical (30%)：均线、MACD、布林带、趋势、关键位
-- fund_flow (25%)：主力净流入、资金持续性、成交量趋势
-- sentiment (20%)：涨跌停、炸板率、贪恐指数、市场宽度
-- valuation (25%)：上证/沪深300 长短周期 PE/PB 分位融合、股债利差、估值中枢
+维度（2026-11-28 用户拍板，新闻为最高权重）：
+- technical (20%)：均线、MACD、布林带、趋势、关键位
+- fund_flow (15%)：主力净流入、资金持续性、成交量趋势
+- sentiment (15%)：涨跌停、炸板率、贪恐指数、市场宽度
+- valuation (15%)：上证/沪深300 长短周期 PE/PB 分位融合、股债利差、估值中枢
+- news_stimulus (35%)：政策35 / 国内财经30 / 国际新闻17.5 / 国际财经17.5
 
-2026-11-27 v1.0 初始版本；2026-11-28 v1.1 修数据源与分位融合。
+2026-11-27 v1.0 初始版本；2026-11-28 v1.1 修数据源与分位融合；v1.2 新增新闻刺激维度。
 """
 
 import logging
@@ -759,24 +762,173 @@ def compute_valuation_factors() -> Dict[str, Any]:
 
 
 # ================================================================
+# 新闻刺激维度（2026-11-28 用户拍板 v1.2）
+# ================================================================
+
+# 四类新闻源：key / 中文名 / fetch_financial_news 的 market / symbol / 内部权重
+# 政策用 symbol="POLICY" 走政策/宏观路由；国内用市场新闻；国际通用走 market="all"；
+# 国际财经用 MacroIntl（内部规范化为 POLICY + USStock）。
+_NEWS_SOURCES = (
+    ("policy", "政策", "CNStock", "POLICY", 0.35),
+    ("domestic", "国内财经", "CNStock", "", 0.30),
+    ("intl_news", "国际新闻", "all", "", 0.175),
+    ("intl_finance", "国际财经", "MacroIntl", "", 0.175),
+)
+
+
+def _news_score_to_value(score: float, veto: bool = False) -> float:
+    """news_analysis.composite_score∈[-5,5] 线性映射 0-100；一票否决记 0。"""
+    if veto:
+        return 0.0
+    return clamp((float(score) + 5.0) * 10.0, 0.0, 100.0)
+
+
+def _fetch_news_signal(market: str, symbol: str, label: str) -> Dict[str, Any]:
+    """取一路新闻信号：fetch_financial_news → composite_score → 0-100 分值。
+
+    缓存未命中会触发实时搜索（用户拍板允许），进程内缓存 10 分钟避免同一次预测
+    重复搜索；失败结果不缓存，便于下次重试。任一异常降级为 {"error": ...}，
+    由 compute_news_stimulus_factors 剔除后重新归一，绝不用 50 冒充有效数据。
+    """
+    key = f"news:{market}:{symbol or 'GENERAL'}"
+
+    def loader() -> Dict[str, Any]:
+        from app.services.news_analysis import composite_score, keyword_score_article
+        from app.services.news_search import fetch_financial_news
+
+        resp = fetch_financial_news(lang="all", market=market, symbol=symbol)
+        # 新闻类型决定规则引擎的关键词表：政策/市场/通用
+        news_type = "policy" if symbol == "POLICY" else ("general" if market == "all" else "market")
+        raw_items: List[Dict[str, Any]] = []
+        for lang_key in ("cn", "en"):
+            raw_items.extend(resp.get(lang_key) or [])
+        if not raw_items:
+            return {"value": 50.0, "composite": 0.0, "direction": "中性",
+                    "veto": False, "count": 0, "no_data": True}
+
+        # 统一按标题+摘要现算，不信任 DB 缓存里的 sentiment_score：
+        # 缓存评分是 news_type="stock" 且用粗糙子串规则写入的，会把
+        # 「香港黄金中央清算系统」里的「清算」持久化成 -999 veto，污染大盘信号。
+        # 金融基础设施语境的「清算」不是破产清算：规则引擎用 r"破产|清算|资不抵债"
+        # 子串匹配，会把「香港黄金中央清算系统」「清算所」「支付清算网络」等误判为
+        # 一票否决。大盘政策维度权重最高(35%)，必须剔除这类语境假阳性。
+        _infra_clearing = ("清算系统", "清算所", "中央清算", "清算机构", "清算中心",
+                           "结算系统", "支付清算", "清算网络", "清算银行")
+        _real_bankruptcy = ("破产清算", "资不抵债", "清算组", "进入清算", "破产重整")
+        scored = []
+        for it in raw_items:
+            title = it.get("title") or ""
+            snippet = it.get("snippet") or ""
+            kw = keyword_score_article(title, snippet, news_type=news_type)
+            score = float(kw.get("score") or 0)
+            if score <= -999:
+                text = title + snippet
+                # 命中「清算」但处于金融基础设施语境、且无真实破产信号 → 降级中性
+                if any(w in text for w in _infra_clearing) and not any(
+                    w in text for w in _real_bankruptcy
+                ):
+                    score = 0.0
+            scored.append({
+                "score": score,
+                "published_date": it.get("published") or it.get("published_date") or "",
+            })
+        veto_hits = [s for s in scored if s["score"] <= -999]
+        # 一票否决需 >=2 篇独立新闻命中：composite_score 用四次方加权，
+        # 单条子串假阳性不应把整组打成极端利空；真正的重大利空
+        # （财务造假/退市/破产）通常多篇同时命中，仍会触发 veto。
+        if len(veto_hits) < 2:
+            for s in veto_hits:
+                s["score"] = 0.0
+
+        info = composite_score(scored)
+        veto = bool(info.get("veto", False))
+        comp = float(info.get("composite_score", 0) or 0)
+        return {
+            "value": round(_news_score_to_value(comp, veto), 1),
+            "composite": round(comp, 3),
+            "direction": info.get("direction", "中性"),
+            "veto": veto,
+            "count": len(scored),
+        }
+
+    try:
+        return _cached(key, loader, ttl=600)
+    except Exception as e:
+        logger.warning("[market-prediction] news signal %s failed: %s", label, e)
+        return {"error": str(e)}
+
+
+def compute_news_stimulus_factors() -> Dict[str, Any]:
+    """新闻刺激维度：政策35% / 国内财经30% / 国际新闻17.5% / 国际财经17.5%。
+
+    每路 composite_score∈[-5,5] → 0-100（+5→100 / 0→50 / -5→0）；一票否决记 0。
+    失败的类别显式写入 details.errors 并从加权中剔除（用其余类别重新归一），
+    不把 error 当成中性 50 混入。全部失败时降级为 50 并标 error。
+    """
+    details: Dict[str, Any] = {"source": "news_search+news_analysis", "categories": {}}
+    errors: List[str] = []
+    veto_flags: List[str] = []
+    total_weight = 0.0
+    weighted = 0.0
+    try:
+        for key, label, market, symbol, weight in _NEWS_SOURCES:
+            sig = _fetch_news_signal(market, symbol, label)
+            details["categories"][key] = {"label": label, "weight": weight, **sig}
+            if "error" in sig:
+                errors.append(f"{label}: {sig['error']}")
+                continue
+            if sig.get("veto"):
+                veto_flags.append(label)
+            weighted += float(sig.get("value", 50.0)) * weight
+            total_weight += weight
+
+        if total_weight <= 0:
+            raise RuntimeError("四类新闻源全部取数失败")
+
+        score = weighted / total_weight
+        details["errors"] = errors
+        details["veto_categories"] = veto_flags
+        details["available_categories"] = [
+            k for k, v in details["categories"].items() if "error" not in v
+        ]
+        warnings = []
+        if errors:
+            warnings.append(f"{len(errors)} 类新闻源取数失败，已按其权重重新归一")
+        if veto_flags:
+            warnings.append("一票否决新闻：" + "、".join(veto_flags))
+        if warnings:
+            details["warnings"] = warnings
+        return {"score": round(clamp(score, 0.0, 100.0), 1), "details": details}
+    except Exception as e:
+        logger.warning("[market-prediction] news stimulus factors failed: %s", e)
+        return {"score": 50, "details": {"error": str(e)}}
+
+
+# ================================================================
 # 统一入口
 # ================================================================
 
 def compute_all_factors() -> Dict[str, Any]:
-    """四维因子统一入口，附数据完整度供 _model 降置信度。"""
+    """五维因子统一入口，附数据完整度供 _model 降置信度。
+
+    2026-11-28 用户拍板新增 news_stimulus（35%）；四维原有维度等比缩小：
+    technical 20 / fund_flow 15 / sentiment 15 / valuation 15 / news_stimulus 35。
+    """
     tech = compute_technical_factors()
     fund = compute_fund_flow_factors()
     sent = compute_sentiment_factors()
     val = compute_valuation_factors()
+    news = compute_news_stimulus_factors()
 
-    weights = {"technical": 0.30, "fund_flow": 0.25, "sentiment": 0.20, "valuation": 0.25}
-    composite = (
-        tech["score"] * weights["technical"]
-        + fund["score"] * weights["fund_flow"]
-        + sent["score"] * weights["sentiment"]
-        + val["score"] * weights["valuation"]
-    )
-    dims = {"technical": tech, "fund_flow": fund, "sentiment": sent, "valuation": val}
+    weights = {
+        "technical": 0.20, "fund_flow": 0.15, "sentiment": 0.15,
+        "valuation": 0.15, "news_stimulus": 0.35,
+    }
+    dims = {
+        "technical": tech, "fund_flow": fund, "sentiment": sent,
+        "valuation": val, "news_stimulus": news,
+    }
+    composite = sum(dims[k]["score"] * weights[k] for k in dims)
     available = [k for k, v in dims.items() if "error" not in v.get("details", {})]
     degraded = [k for k in dims if k not in available]
     return {

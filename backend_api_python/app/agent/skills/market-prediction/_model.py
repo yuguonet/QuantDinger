@@ -3,9 +3,10 @@
 market-prediction/_model.py — 模型推理层
 
 复用 watchlist.predict 的大盘预测逻辑，输出 P(T+1↑) 概率与 logit 分解。
-结合四维因子做综合判断。
+结合五维因子做综合判断（2026-11-28 v1.2 加入 news_stimulus，权重 35%）。
 
 2026-11-27 v1.0: 初始版本
+2026-11-28 v1.2: 五维因子完整度按实际维度数计算，兼容旧四维调用
 """
 
 import logging
@@ -14,12 +15,23 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+# 已知维度顺序（2026-11-28 v1.2 加入 news_stimulus，共五维）。
+# 兼容旧调用：factors 里没有 news_stimulus 时按实际出现的维度计算，不强行算作降级。
+_KNOWN_DIMENSIONS = (
+    "technical", "fund_flow", "sentiment", "valuation", "news_stimulus",
+)
+
+
+def _dimensions_in(factors: Dict[str, Any]) -> List[str]:
+    return [d for d in _KNOWN_DIMENSIONS if d in factors]
+
+
 def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
     """
-    大盘方向预测：融合四维因子 + watchlist.predict 市场模型。
-    
+    大盘方向预测：融合五维因子 + watchlist.predict 市场模型。
+
     Args:
-        factors: compute_all_factors() 返回的四维因子字典
+        factors: compute_all_factors() 返回的五维因子字典
         
     Returns:
         dict: {
@@ -35,18 +47,19 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
         # 1. 获取 watchlist.predict 的大盘基础分
         market_pred = _get_watchlist_market_prediction()
         
-        # 2. 四维因子加权融合
+        # 2. 五维因子加权融合
         # 2026-11-28 修正：降级维度（error）不再混入"有效因子分"，避免 error→50
         # 造成假一致性与虚高置信度。只用可用维度重新归一加权。
+        all_dims = _dimensions_in(factors)
         available = factors.get("available_dimensions")
         if available is None:
-            # 兼容旧调用：按 details.error 推断
+            # 兼容旧调用：按 details.error 推断；只统计实际出现的维度
             available = [
-                d for d in ("technical", "fund_flow", "sentiment", "valuation")
+                d for d in all_dims
                 if "error" not in factors.get(d, {}).get("details", {})
             ]
         degraded = factors.get("degraded_dimensions") or [
-            d for d in ("technical", "fund_flow", "sentiment", "valuation") if d not in available
+            d for d in all_dims if d not in available
         ]
         if available:
             renorm = sum(float(factors.get(d, {}).get("weight", 0)) for d in available)
@@ -58,7 +71,7 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
             factor_score = 50.0
         factor_p_up = factor_score / 100.0
 
-        # 3. 融合权重：watchlist 模型 60% + 四维因子 40%
+        # 3. 融合权重：watchlist 模型 60% + 五维因子 40%
         # watchlist 模型是标定过的 Logistic，优先级更高；
         # 因子维度全降级时，模型权重升到 100%，不让空因子稀释信号。
         w_model = 0.6
@@ -82,7 +95,9 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
 
         # 5. 置信度：一致性 + 因子完整度，且对降级维度直接惩罚
         consistency = 1.0 - abs(model_p_up - factor_p_up)
-        factor_completeness = len(available) / 4.0
+        # 2026-11-28 v1.2：完整度按实际出现的维度数计算，兼容旧四维调用
+        total_dims = len(all_dims) or len(_KNOWN_DIMENSIONS)
+        factor_completeness = len(available) / float(total_dims)
         if degraded:
             # 每降级一个维度，一致性按可用比例折扣（不再把 error→50 当成"一致"）
             consistency *= factor_completeness
@@ -104,10 +119,7 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
             "degraded_dimensions": degraded,
             "weights": {"model": w_model, "factor": w_factor},
             "factor_details": {
-                "technical": factors.get("technical", {}).get("score"),
-                "fund_flow": factors.get("fund_flow", {}).get("score"),
-                "sentiment": factors.get("sentiment", {}).get("score"),
-                "valuation": factors.get("valuation", {}).get("score"),
+                d: factors.get(d, {}).get("score") for d in all_dims
             },
         }
         

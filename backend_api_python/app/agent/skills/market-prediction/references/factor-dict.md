@@ -1,7 +1,7 @@
 # market-prediction 因子字典
 
 > 所有因子的定义、计算口径、数据源、更新频率、取值范围。
-> 2026-11-28 v1.1：北向/两融彻底剔除；估值改为技能内直连 akshare 长短周期融合。
+> 2026-11-28 v1.2：北向/两融彻底剔除；估值改为技能内直连 akshare 长短周期融合；新增新闻刺激维度（35%，四类新闻）。
 
 ---
 
@@ -108,13 +108,15 @@
 |------|----------|
 | 模型特征漂移预警 | `health.drift_alert == true` |
 | 信号衰减预警 | `health.signal_decay == true` |
-| 多维度分歧大 | max(四维分) - min(四维分) > 40 |
+| 多维度分歧大 | max(五维分) - min(五维分) > 40 |
 | 布林带上轨压力 | `technical.details.bollinger > 85` |
 | 布林带下轨支撑 | `technical.details.bollinger < 15` |
 | 主力资金持续性偏弱 | `fund_flow.details.persistence < 30` |
 | 资金流数据滞后 | `fund_flow.details.freshness == "stale"` |
 | 炸板率过高 | `sentiment.details.broken_rate < 30` |
 | PE历史极低/极高分位 | `valuation.details.pe_percentile < 20 / > 90` |
+| 新闻一票否决 | `news_stimulus.details.veto_categories` 非空 |
+| 新闻刺激部分数据源失败 | `news_stimulus.details.errors` 非空 |
 
 ---
 
@@ -129,7 +131,22 @@
 | `app.market_cn.fear_greed_index` | `fear_greed_index` | 贪恐指数（顶层 composite_score） | 无 |
 | akshare（技能内直连） | `stock_market_{pe,pb}_lg / stock_index_{pe,pb}_lg / stock_zh_index_value_csindex / bond_zh_us_rate` | 估值分位/股债利差 | 失败则该维度降级 |
 | `app.watchlist.predict` | `load_market_klines/market_raw_features/market_score_from_features` | 大盘预测模型 | 无 |
+| `app.services.news_search` | `fetch_financial_news` | 政策/国内/国际新闻取数（缓存未命中允许实时搜索） | 失败则该类降级 |
+| `app.services.news_analysis` | `composite_score` | 新闻情绪聚合（∈[-5,5] → 0-100，一票否决） | 无 |
 
 ---
 
-*文档版本：v1.1 | 更新：2026-11-28 | 维护：market-prediction 技能组*
+## 11. 新闻刺激因子（2026-11-28 用户拍板新增，总权重 35%）
+
+| 子因子 | 定义 | 计算口径 | 数据源 | 内部权重 |
+|--------|------|----------|--------|----------|
+| policy | 政策新闻 | composite_score 线性映射 (s+5)*10；veto 记 0 | `fetch_financial_news(market="CNStock", symbol="POLICY")` | 35% |
+| domestic | 国内财经 | 同上 | `fetch_financial_news(market="CNStock", symbol="")` | 30% |
+| intl_news | 国际新闻 | 同上 | `fetch_financial_news(market="all", symbol="")` | 17.5% |
+| intl_finance | 国际财经 | 同上 | `fetch_financial_news(market="MacroIntl", symbol="")` | 17.5% |
+
+> 四类 news_analysis.composite_score ∈ [-5,5] 线性映射到 0-100（+5→100 / 0→50 / -5→0）；任一类 veto 则该类记 0 分并列入 `details.veto_categories`。失败类别从加权中剔除、按其权重重新归一，全部失败才降级为 50 并标 error。进程内缓存 10 分钟。
+
+---
+
+*文档版本：v1.2 | 更新：2026-11-28 | 维护：market-prediction 技能组*

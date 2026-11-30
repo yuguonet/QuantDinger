@@ -297,6 +297,18 @@ def main() -> int:
         from app.agent.modpath import import_module
         fn = getattr(import_module(mod_path), fn_name)
         sig = inspect.signature(fn)
+        # 2026-11-29：参数必须放在 kwargs 里。历史上顶层参数被静默忽略
+        # （只读 spec["kwargs"]），导致 run(codes=...) 实际重跑无参第一轮，
+        # 模型还会误以为第二轮失败而反复重试 —— 这里直接显式报错并给正确写法。
+        stray = sorted((set(spec) - {"fn", "kwargs"}) & set(sig.parameters))
+        if stray:
+            print(json.dumps({
+                "ok": False,
+                "error": f"参数必须放在 kwargs 里: {stray}",
+                "hint": ("正确写法: arguments='{\"kwargs\": {\"codes\": \"600000,000001\"}}'；"
+                         "顶层参数会被忽略，别把 codes/fn 平铺在 arguments 第一层"),
+            }, ensure_ascii=False))
+            return 2
         unknown = set(kwargs) - set(sig.parameters)
         if unknown:
             # 2026-10-15：模型编造 kwargs（strategy/market_cap/with_mtf…）被拒后

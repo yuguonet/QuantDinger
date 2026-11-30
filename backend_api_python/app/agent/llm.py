@@ -241,6 +241,35 @@ def _freeze(obj: Any) -> Any:
     return obj
 
 
+# ── 思考（reasoning）开关：QD_LLM_THINKING ────────────────────────────
+# 2026-11-29 实测：deepseek-flash 是推理模型，一个只需一句话的问题也要
+# reasoning 116~139 / completion 161~163 tokens（约 75% 花在思考）。盘后选股
+# 报告因此把 max_tokens 打满、正文被截断（completion=8192、正文仅 301 字）。
+# 同一个问题发 `thinking={"type":"disabled"}`：completion 161→43、reasoning=0，
+# 正文长度不变 ⇒ 思考对「按已给规则写结论」无增益，纯耗时耗 token。
+#
+# 只认显式配置，代码默认**不注入**（避免换 provider 时把未知字段打进请求体）：
+#   QD_LLM_THINKING=off → 注入 thinking={"type":"disabled"}（mimo 经 extra_body 透传）
+#   其他/缺省          → 不注入，走服务端默认
+_THINKING_ENV = "QD_LLM_THINKING"
+
+
+def _with_thinking_default(extra: dict) -> dict:
+    """按 `QD_LLM_THINKING` 决定是否在 model_kwargs 注入思考开关。
+
+    调用方已显式给了 `thinking`（自定义开关）时不覆盖。
+    """
+    mode = (os.getenv(_THINKING_ENV) or "").strip().lower()
+    if mode not in ("off", "0", "false", "disabled", "disable"):
+        return extra
+    out = dict(extra)
+    mk = dict(out.get("model_kwargs") or {})
+    if "thinking" not in mk:
+        mk["thinking"] = {"type": "disabled"}
+    out["model_kwargs"] = mk
+    return out
+
+
 def get_model(
     *,
     provider: Optional[str] = None,
@@ -260,6 +289,7 @@ def get_model(
     """
     spec = resolve_provider(provider, model, base_url=base_url, api_key=api_key)
     tmo = timeout if timeout is not None else _default_timeout()
+    extra = _with_thinking_default(extra)
     key = (spec.name, spec.base_url, spec.model, tmo,
            hash(spec.api_key), _freeze(extra))
     with _CACHE_LOCK:
