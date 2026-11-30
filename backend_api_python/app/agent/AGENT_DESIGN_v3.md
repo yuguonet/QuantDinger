@@ -186,7 +186,8 @@ backend_api_python/app/agent/
 │                         #   缺失=None/False+WARNING(探测+记痕+问责,非兜底)
 ├── constants.py          # 全局常量单一事实源(AGENT_MAX_STEPS 等)
 ├── domain_registry.py    # 跨层分类学注册表（2026-10-14 精简：只留有消费方的 4 字段/4 API；
-│                         #   数据域词典**单源**在 preselect/tool_preselect.py::DATA_DOMAINS）
+│                         #   数据域词典**单源**在 preselect/domain_state.py::DATA_DOMAINS
+│                         #   ——2026-11-28 P7 后 tool_preselect 仅兼容 re-export）
 ├── log.py
 │
 ├── tools/        [37 py]  工具层:顶层 13(含 __init__) + finance 21 + knowledge 3
@@ -197,7 +198,10 @@ backend_api_python/app/agent/
 │   ├── format_utils.py       # 元工具 format_result(_MUST_HAVE,不进注册表)
 │   ├── web_search_tools.py   # 元工具 web_search(博查/Tavily/baidusearch/SearXNG 四引擎降级)
 │   ├── _base.py              # Tool ABC + ToolResult(含 metadata 槽,F16) + re-export(下划线=非工具)
-│   ├── _provider.py          # ToolProvider 注册表(扫描/注册/查询/元数据)
+│   ├── _provider.py          # ToolProvider 注册表(扫描/注册/查询/元数据；2026-11-28 P1 起
+│   │                         #   注册期收集各模块 PRESELECT_META——预选元数据随工具声明)
+│   ├── _preselect_meta.py    # PreselectMeta dataclass+校验(工具自声明的预选元数据:
+│   │                         #   domains/序位/index_only/index_route/stock_only, P1)
 │   ├── _schema_gen.py        # OpenAI schema + 「什么是工具函数」判据
 │   ├── _serialize.py         # 结果序列化(TSV/紧凑 JSON/空值剥离)
 │   ├── _fn_adapter.py        # FnToolAdapter:裸函数工具零改动适配 mimo BaseTool(F16:from_raw+metadata 合并)
@@ -246,7 +250,9 @@ backend_api_python/app/agent/
 │   ├── evaluator.py          # 盘后 worker(旧评估 + 追责判定 + weight_feed + 日采集)
 │   ├── label_spec.py         # ★ 持有期/bar_freq 口径单一真源(SCHEMA_VER=ls2)
 │   ├── context_frame.py      # ★ C 类情境档案每日一帧(as_of/regime/vol_bucket/theme_heat)
+│   │                         #   （2026-11-30 起生产源按名经 ToolProvider 取工具，不绑模块路径）
 │   ├── sampler.py            # ★ 分层配额选股 pick_daily_universe(活跃60/中热25/低热+随机15)
+│   │                         #   （2026-11-30 起同上；源缺失仍走既有 missing 通道，不炸链）
 │   ├── collector.py          # ★ 日采集编排 run_daily_collection
 │   ├── evidence.py           # ★ EV-1 证据向量构建 + 条件键 + R1 拦截
 │   ├── aggregator.py         # ★ 定量聚合器 aggregate() + record_pair()(无 LLM)
@@ -258,8 +264,10 @@ backend_api_python/app/agent/
 │   └── skill_registry.py / skill_events.py  # ★ skill 治理改造(2026-10-19)：稳定身份+生命周期注册 / 反馈事件链(附录 AM 前置,见 §14 skill 改造系列)
 │
 ├── skills/       [7 目录]  market-screener / strategy-debug / auto-backtest(**含 run.py,可执行**)
-│                           + auto-stock-analyze / auto-finance-analysis-stock
+│                           + market-prediction / stock-analyzer
 │                           / auto-finance-query-stock / auto-agent
+│                           （目录名 2026-11-30 按现状订正；P6 起 frontmatter `tools:`
+│                             加载期对注册表合同校验，幽灵名 ⇒ 技能 unavailable）
 ├── exec/        [2 py]  ★ 子进程作业执行器（F26-D1，2026-10-18）：job_runner
 │                         #   kill_tree(杀进程树)/run_job(墙钟+停滞看门狗)/touch_progress；
 │                         #   bridge _kill_tree 已移交（留委托 seam），skill_run 经此出口
@@ -276,8 +284,10 @@ backend_api_python/app/agent/
 │       事实:`RedisMemory` 在 `__init__.py` 的 `__all__` 里 —— 是包的**公开导出**,
 │       不算死代码(工厂虽从不创建它,但导出契约存在)。要删须先改 `__init__` 并确认
 │       仓外无人 import,属"降能力"操作,不在死代码清理范围。
-├── utils/        [11 py, 2658 行] 共用件:budget / calibration / case_memory / grounding / json_parser /
-│                                 logger / mask / md_format / prescan / tracing
+├── utils/        [12 py, 2686 行] 共用件:budget / calibration / case_memory / grounding / json_parser /
+│                                 logger / mask / md_format / prescan / tracing / text_match
+│     ※ text_match.py（28 行，2026-11-28 R3 清账）：names_in_text 统一单源
+│       （词边界判据，preselect 两侧 re-export 原名）
 │     消费方 28(**全包最大枢纽**):chain×4、qd_*×4、scripts×3、tools/finance×11、
 │                                 tools/knowledge、trace_collector、tests×3
 ├── resolvers/    [6 py,  968 行] 实体/时间/复合解析 + 澄清优先(bridge 挂取数前,clarify 非空短路反问)
@@ -290,8 +300,19 @@ backend_api_python/app/agent/
 │       （新增 cron/guards.py 守卫 + cron_worker 增补）
 ├── audit/        [2 py,  106 行] TraceAdapter 执行留痕(root/skill/tool 三层)
 │     消费方 1:qd_agent.py:53 顶层导入,按 `trace_enabled` 实例化
-└── preselect/    [5 py, 2380 行] 预选管线(P9 从 tools/ 迁出):tool_preselect / preselect_stats /
-      │                           preselect_cooc(共现权重 K) / tool_groups(T7 组注册表,2026-10-17) / __init__
+└── preselect/    [12 py, 3679 行] 预选管线(P9 从 tools/ 迁出;2026-11-28 P7 按变更轴拆分):
+      │   ├── tool_preselect.py   # 门禁?否→ 快路由/兜底/lint(**预选策略轴**) + 兼容 re-export 面
+      │   │                       #   (552 行;1853 行拆分后外部调用面零变化,v9 基线逐键对拍即契约)
+      │   ├── domain_state.py     # 域三表/装配/域识别/锚点/闸门(**文本识别轴**,387 行)
+      │   ├── tool_index.py       # 倒排索引(纯叶子,94 行)
+      │   ├── plan_io.py          # 提示词/plan 解析/消息装配(**提示词调优轴**,261 行)
+      │   ├── catalog.py          # 目录呈现/缩目录/技能目录/分级(**token 治理轴**,635 行)
+      │   ├── domain_builder.py   # PRESELECT_META → 域三表纯派生(69 行,P1)
+      │   ├── domain_lexicon.py   # 域词典(93 行,P1)
+      │   ├── candidate_index.py / preselect_cooc.py(共现权重 K) / preselect_stats.py
+      │   ├── tool_groups.py      # T7 组注册表,2026-10-17(data 组成员从 DATA_DOMAIN_TOOLS 派生)
+      │   └── __init__.py         # ★ 装配单点 _assemble_domain_tables(注册表就绪后派生域表,
+      │                           #   fail-open:装配失败退回词典兜底,绝不补出未注册名)
       └─ 消费方 8:qd_preselect.py、qd_tool_face.py、qd_aftercare.py、scripts/qd_smoke.py、
                    tests/{_p9_preselect_baseline,test_preselect_cooc,test_v14_preselect_capability_catalog,
                    test_v9_preselect_pipeline,test_v17i_tool_groups,test_v17j_skill_preselect}.py
@@ -339,8 +360,9 @@ backend_api_python/app/agent/
 | `qd_agent.py` | 执行核（**P6 已拆**） | `execute_action` 分层 fail-open 留在本文件；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2） |
 | `qd_tool_face.py` | 工具面 | ★ override `get_model_query_kwargs` **每轮现算**工具面 —— 整套分层的前提；工具面启动期预加载 |
 | `qd_aftercare.py` | 收尾三件 | `_finish_collector` → `_intake_accountability`（追责入库）→ `_record_case`（经验留痕） |
-| `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过（**P10 起**）。⚠️ 早期版本的 `_NOT_TOOLS` / `_SKIP_FILES` / `_ENTRY_NAME_DENY` 三套名单**均已删除**，不要再按旧文档把它们加回来 |
-| `preselect/tool_preselect.py` | 预选 + lint | 加法先于减法；有补位则不得作废。★ 2026-10-17：新增 `build_skill_catalog`（技能目录）/ `parse_skill_field`（skill 字段解析），`parse_plan` 加**关键字** `valid_skills`（不传则不含 skill 键 ⇒ v9 基线形态不变）（P9 已从 `tools/` 迁出） |
+| `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过（**P10 起**）。⚠️ 早期版本的 `_NOT_TOOLS` / `_SKIP_FILES` / `_ENTRY_NAME_DENY` 三套名单**均已删除**，不要再按旧文档把它们加回来。★ 2026-11-28 P1：注册期收集各模块 `PRESELECT_META`（陈旧声明告警丢弃，不静默） |
+| `preselect/tool_preselect.py` | 预选策略轴 + 兼容面 | 加法先于减法；有补位则不得作废。★ 2026-10-17：新增 `build_skill_catalog` / `parse_skill_field`，`parse_plan` 加**关键字** `valid_skills`。★ **2026-11-28 P7 拆分**：1853 行 → 552 行（快路由/兜底/lint），域表/索引/plan 解析/目录分住 `domain_state` / `tool_index` / `plan_io` / `catalog`；本文件保留**兼容 re-export 面**（外部调用面零变化，v9 基线逐键对拍即契约） |
+| `tools/_preselect_meta.py` + `preselect/domain_builder.py` | 预选元数据 → 域表派生 | ★ **2026-11-28 P1**：工具自声明 `PRESELECT_META`（domains/序位/index_only/index_route/stock_only），`ToolProvider` 注册期收集，`domain_builder` 纯函数派生域三表与指数治理名单；装配单点 `preselect/__init__`（fail-open，绝不补出未注册名）。**新增/改名工具不再碰中央大表** |
 | `preselect/tool_groups.py` | T7 组注册表 | ★ 2026-10-17 新增：data 组成员**从 `DATA_DOMAIN_TOOLS` 派生**（单一事实源）；展开规则 = 单项优先、组间冲突 `disabled` 最严格胜出 |
 | `tools/skill_tools.py` | 技能读写 + 执行分发 | `read_skill` 读方法论；`run_skill` 跑流水线（子进程） |
 | `scripts/skill_run.py` | 执行型技能子进程入口 | 白名单注册表 + fn 白名单 + 参数校验 + 超时击杀 + 产物落盘 |
@@ -466,6 +488,12 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 
 ### 3.3 工具预选：外置 plan + 确定性 lint
 
+> ✅ **2026-11-30 对齐代码（工具面预选解耦 P1~P7 落地，方案与实施记录见《工具面预选解耦方案_20261128.md》§一~§十二）**：
+> ① **工具名只住工具自己的文件**——各工具模块以 `PRESELECT_META` 自声明 domains/序位/指数治理标记，注册期收集（新增/改名工具不再碰中央大表）；
+> ② **域三表/指数治理名单/首选序全部派生**（`domain_builder` 纯函数 + 装配单点 `preselect/__init__`，fail-open；`check_domain_dict` 结构性为空——"补出不存在的名字"在机制上不可能）；
+> ③ **P6 技能依赖合同**：SKILL.md frontmatter `tools:` 加载期对注册表强校验（§3.4）；
+> ④ **P7 拆分**：`tool_preselect` 1853 行 → 552 行策略轴 + 4 个按变更轴拆的模块 + `utils/text_match` 单源，兼容 re-export 面零变化（v9 行为基线逐键对拍即契约，基线已于 2026-11-30 刷新，对拍 0 差异）。
+
 **为什么不是"让 LLM 裸选工具"**：裸选会让天气问题被塞 8 个股票工具、token +136%、净收益≈0。真根因是**预选输入被 prefetch 污染**（用了含历史个股记忆的增强文本）。
 
 ```
@@ -475,7 +503,9 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
                                    合法点名集仍是全量按需层(目录外的名字照样能激活)
 3 build_skill_catalog()          -- ★ 技能目录,**排在工具目录之前**(方法论先行)
 4 build_catalog_grouped()        -- 域内段 + 能力层段(后者已组面折叠)
-5 LLM 产出 plan {goal, deliverables, tools, skill}(带 history_hint / coding_hint)
+5 LLM 产出 plan {goal, deliverables, domains, tools, skill}
+     (★ 2026-11-28 P5 起 domains=数据域数组,只从注册域选,无关空数组;
+       域识别通道一吃 plan.domains 声明、通道二由点名工具反推,缺省退化纯词面)
 6 parse_plan() → 7 lint_selection()(不调 LLM)
      R0 能力层让位(域内已覆盖则裁)
      R1 域词典覆盖补位(加法,高置信)
@@ -520,6 +550,8 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 ### 3.4 技能系统
 
 > 📌 **兼容性契约（对外承诺，变更需评审）**：**Tool 完全兼容 OpenAI Function Calling 标准**（JSON Schema 参数描述）；**Skill 完全兼容 Anthropic SKILL 标准**（`<目录>/SKILL.md` + frontmatter：仅 `name`/`description` 置顶，`version`/`tags`/`tools` 收进 `metadata`）。真源：`app/agent/skills/__init__.py` 头注；酿造提示词 `prompts/skill_brew.txt` + 修订模板 `chain/skill_brewer._REVISE_TEMPLATE`（须与 `skills_adapter._validate_frontmatter` 同口径）。
+
+> ✅ **依赖合同已合同化（P6，2026-11-28）**：frontmatter `tools:` **加载期**逐名对 `ToolProvider` 注册表校验（懒 import，校验本身 fail-open）——幽灵名 ⇒ 技能 `available=False` + `unavailable_reason` + 启动期 ERROR（fail-loud），**unavailable 技能不进模型目录**（等价降级：预选/酿造/评估零回归，`list_skills` 透出 available 供盘点）。另有 `lint_body_tool_refs` 对正文↔声明双向告警（只对注册表在册名报）。存量修复：auto-agent 的 `daily_live`/`get_dividend` 幽灵名已除名。**判死名不再靠人工纪律**（旧坑见 §7.2「声明 ≠ 存在」）。
 
 | 环节 | 机制 |
 |---|---|
@@ -1058,7 +1090,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | **模块导入失败 = 静默降级** | 只 warning 没人看 ⇒ 落 `_TOOL_MODULE_IMPORT_FAILURES`，由 smoke test_30 断言为空 |
 | **聚合摘除 key 要抹顶层前缀** | `_SUPERSEDED_BY_MERGE` 的 key 用「子目录.模块名:函数名」，否则长名/短名周期命中不一致 |
 | **★ 工具描述就是给 LLM 的契约** | docstring 首行承诺了实现不返回的字段 = 教模型承诺拿不到的数据（2026-10-17 实锤两例：`get_realtime_quote` 承诺换手率/量比/PE/PB/总市值、`get_order_book` 承诺换手率/PE/市值，返回里都没有）。**改实现必须同步描述**；撤承诺要**同时给出路**（该口径去哪个工具取），否则模型只能写"未获取"。守卫对着 `func_to_openai_schema(...)["function"]["description"]` 验 |
-| **★ 声明 ≠ 存在：frontmatter 的 `tools:` 要对着"可调全集"核** | 技能声明的是 **agent 工具**；执行型技能的 `run.py` 导出函数（`why_strategy` 等）**不在注册表里**，声明它们等于制造幻觉。判"死名"要用**三来源并集**（agent 注册表 ∪ `ToolProvider.list_tools()` ∪ `capabilities.load_admitted()`）——⚠️ 单用注册表会因能力层挂载时序**单跑绿全量红** |
+| **★ 声明 ≠ 存在：frontmatter 的 `tools:` 要对着"可调全集"核** | 技能声明的是 **agent 工具**；执行型技能的 `run.py` 导出函数（`why_strategy` 等）**不在注册表里**，声明它们等于制造幻觉。判"死名"要用**三来源并集**（agent 注册表 ∪ `ToolProvider.list_tools()` ∪ `capabilities.load_admitted()`）——⚠️ 单用注册表会因能力层挂载时序**单跑绿全量红**。✅ **2026-11-28 P6 已合同化**：加载期逐名强校验 + 正文 lint（§3.4），幽灵名技能直接 unavailable，不再依赖人工核对 |
 | **★ 读上游内部契约会静默失效（F15）** | `getattr(model, "token_stats", None)` / `hasattr(agent, "_do_compact")` 这类访问，上游改名**不报错、只拿默认值** ⇒ cached 落库恒 NULL（F10）、轮界压缩静默不触发（F12），**无人知**。全部改走 `upstream_compat.py`（唯一入口，探测+记痕+问责）；守卫 `test_v36` 用 AST 禁生产码（`app/agent` 除 `scripts/`）出现这 5 个字段名的读取/导入。结构性 import（`MimocodeAgent` 等）会响亮 ImportError，**不在收口范围** |
 | **★ ToolResult 的 `output` 一字段两用（F16）** | 改造前 `output: Any` 同时承载结构化数据与给模型的文本（`to_str()` 同字段转换）⇒ **trace 记的 ≠ 模型拿到的**。现 `ToolResult.metadata` 承载结构化元数据、`to_str()` 不序列化它；`_fn_adapter` 经 `from_raw()` 构造并把 `result.metadata` 合并进 `ToolOutput.metadata`。改执行出口必须守**逐字等价**（v37 用 13 样本 oracle 冻结改造前后文本） |
 
@@ -1099,7 +1131,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | `QD_TOOL_PRESELECT` | 1 | 工具预选总开关 |
 | `QD_PRESELECT_GATE` / `_HINTS` / `_MAX` | 1 / "" / 8 | 域特征闸门与预选上限 |
 | `QD_TOOL_TIER_MODE` | tiered | 分级口径 |
-| `QD_EXTRA_CORE_TOOLS` | "" | 追加必注入工具 |
+| `QD_EXTRA_CORE_TOOLS` | "" | 追加必注入工具。★ **2026-11-28 P3 裁定：保留为 env 逃生门**——默认空、无硬编码名单、无同步义务；换领域失效的病根已由预选派生表结构性免疫，退役反而砍运维手段（强核注入/lint 保护），不矫枉过正 |
 | `QD_ON_DEMAND_TOOLS` | `actor,run_skill,task,edit,read,write,glob,grep`（8 个） | **反向旋钮**：把必注入降级为按需（config 基座） |
 | **`QD_TOOL_CONNECT`** | "" | ★ **T7 覆盖层**（2026-10-17 接线）：`工具=态` 多条覆盖 config 基座，`;`/`,` 分隔；值域 `resident`/`deferred`/`disabled`/`capability`；非法值 **fail-loud**（ERROR + 登记，不静默）。支持**组级**条目（组表见 `preselect/tool_groups.py`）。例：`get_sector_board=disabled` |
 | **`QD_PRESELECT_CATALOG_MAX`** | 24 | 预选**目录呈现**上限（`shrink_catalog`）。⚠️ 只缩"LLM 能看到什么"，**合法点名集仍是全量按需层**——目录外的名字从正文捞到照样能激活 |
@@ -1162,6 +1194,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | 工具面 | 注册表 **93**（窄口径：工具 **53** + 能力层 **40**；宽口径叠加 mimo 原生为 10-17 快照 **101**）；必注入 **8** / 按需 **85**。⚠️ 10-19 的 89 → 95 为附录 AN 无记录恢复事件（2026-10-19 用户裁定：保留恢复、正式登记）；**10-21 的 95 → 96 为附录 AO 用户补丁（新增 `get_price_stats`，有记录）；10-22 的 96 → 98 为 v52 统一发现口新增两个 common 工具（附录 AP2）；10-22 的 98 → 93 为旧 5 发现动词摘除（附录 AP.5）；10-22 的 AP.8 零名单改造不改数字（18 个旧工具函数 `_` 前缀私有化，本就不在注册表）** |
 | 技能 | **7** 个目录，其中可执行 **3** 个（`market-screener`/`strategy-debug`/`auto-backtest`） |
 | `formatters/` | 不在生产包内（已归档 `del/agent_formatters_20261001/`） |
+| **解耦包验收（2026-11-30）** | P1~P7 落地核验：验收批 **105 passed**（基线 78 + 新增 27），失败/ERROR 清单与改造前逐字一致（全为 `mimoagent`/`apscheduler`/`psycopg2`/`lightgbm` 缺失的环境存量）；派生表实测 16 域候选全 ⊆ 注册表、`check_domain_dict` 空；p9 行为基线已 `--save` 刷新（对拍 **0 差异**；裸对拍曾有 27 处差异 = 18 messages 前缀豁免 + 9 `parse_plan.*.domains` 登记，零超范围漂移）。⚠️ 本机 dev 环境缺上述模块 ⇒ 全量套件 13 文件收集 ERROR + 188 failed 均为环境类，非回归；market-screener 技能相关失败属 entry_check 独立工作线（用户裁定不在解耦线评估） |
 
 ⚠️ smoke 输出里的 Traceback 多来自 `chain/store.py save_tree` 在无 `DATABASE_URL` 时的 fail-open ERROR（smoke 不加载 `.env`）—— 已知、非故障，别误判。
 

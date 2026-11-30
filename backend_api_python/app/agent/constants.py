@@ -23,6 +23,23 @@ step_budget 硬上限派生自同一值；引擎 max_steps 由预算覆盖（nod
 
 import os
 
+# ── 原生编码工具标签（2026-11-28 解耦方案 P3）──────────────────────
+# coding 组两个消费方的**单一事实源**：
+#   · `preselect/tool_groups.CODING_NATIVE_TOOLS`（组展开用名字集，由本表派生）
+#   · `qd_tool_face.ToolFaceMixin._DEFERRED_NATIVE_LABELS`（系统提示地图用名字→文案）
+# 此前两份分头维护、靠 v17i 测试锁键集漂移——合并后无同步义务。
+# 改名/增删原生工具只改本表（及其自身注册处），两消费方自动跟上。
+CODING_NATIVE_TOOL_LABELS = {
+    "task": "派子 agent 执行独立子任务",
+    "bash": "执行 shell 命令（装包/跑脚本/调试/批量处理）",
+    "edit": "精确字符串替换修改文件",
+    "write": "整文件写入/覆盖",
+    "read": "读取文件内容",
+    "glob": "按文件名模式查找",
+    "grep": "按内容正则检索",
+    "compact": "压缩上下文",
+}
+
 _DEFAULT_AGENT_MAX_STEPS = 5
 
 

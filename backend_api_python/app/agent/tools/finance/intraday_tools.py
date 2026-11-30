@@ -51,6 +51,17 @@ _DEFAULT_MA_WINDOWS = (5, 20, 60)
 #  取数：单日 1m（kline_1m 优先，snapshot 兜底当日）
 # ═══════════════════════════════════════════════════════════════
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "get_intraday_structure": PreselectMeta(domains=(("kline", 3), ("trend", 3),)),
+}
+
 def _strip_prefix(code: str) -> str:
     """剥掉 sh./sz./.SH 等前后缀，只留 6 位裸码。"""
     s = str(code or "").strip()

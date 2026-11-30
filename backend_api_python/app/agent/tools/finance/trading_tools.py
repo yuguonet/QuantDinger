@@ -24,6 +24,21 @@ except ImportError as _e:
 
 # ── Tool functions ────────────────────────────────────────────
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "get_strategy_detail": PreselectMeta(domains=(("strategy", 1),)),
+    "get_strategy_trades": PreselectMeta(domains=(("strategy", 2),)),
+    "list_strategies": PreselectMeta(domains=(("strategy", 0),)),
+    "start_strategy": PreselectMeta(domains=(("strategy", 3),)),
+    "stop_strategy": PreselectMeta(domains=(("strategy", 4),)),
+}
+
 def list_strategies(user_id: int = 1) -> dict:
     """策略列表：返回用户所有策略的ID、名称、类型、运行状态、市场。
 

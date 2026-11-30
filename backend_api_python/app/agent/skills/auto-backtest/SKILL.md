@@ -4,6 +4,9 @@ description: 全盘量级回测技能：把策略假设（proposal 改参/加门
 metadata:
   version: 1.0.0
   tags: auto, backtest, strategy, proposal, a_share
+  # tools: = LLM 面向依赖合同（P6 2026-11-28）。本技能经 run_skill 派活执行，
+  # 个股/小集合验证另引用工具 agent_backtest_strategy。
+  tools: run_skill, agent_backtest_strategy
 ---
 
 # auto-backtest（agent × auto 回测桥 · 全盘档）

@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import logging
-from typing import List
+from typing import List, Optional
 
 from .preselect import build_catalog_grouped, build_preselect_messages, parse_plan, lint_selection, apply_lint, get_tool_index, has_domain_hint, capability_domain, fallback_domain_tools, fast_route_tools, detect_domains, shrink_catalog, _preselect_catalog_limit, single_target_default_tools
 # 2026-10-17 skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
@@ -449,7 +449,7 @@ class PreselectMixin:
         selected = selected + [t for t in declared_added if t not in selected]
         if not selected:
             report["reason"] = "模型未点名(可能是纯问答)"
-            return self._finish_preselect(report, query, valid)
+            return self._finish_preselect(report, query, valid, plan=plan)
 
         # ── 确定性校正（不调 LLM）：LLM 选得对不对由这一层判 ──────────
         # 旧系统 plan_linter 的立身之本：能被词典/索引查出来的不劳 LLM，
@@ -470,6 +470,9 @@ class PreselectMixin:
                 parsed=bool(plan.get("parsed")),
                 capability_names=cap_names,
                 domain_names=dom_names,
+                # P5（2026-11-28）：plan 声明/派生域喂 R1 加法路径（R4 只认
+                # 证据，见 lint_selection 头注）。
+                plan=plan,
             )
             report["lint"] = lint.to_trace()
             selected = apply_lint(selected, lint, capability_names=cap_names)
@@ -483,12 +486,12 @@ class PreselectMixin:
 
         if not selected:
             report["reason"] = "lint 判定整体误判，已作废(回退 search_tools)"
-            return self._finish_preselect(report, query, valid)
+            return self._finish_preselect(report, query, valid, plan=plan)
         act = self.activate_tools(selected, source="preselect")
         report["selected"] = list(act.get("activated", [])) + list(act.get("already", []))
         report["unknown"] = list(act.get("unknown", []))
         report["reason"] = "ok"
-        return self._finish_preselect(report, query, valid)
+        return self._finish_preselect(report, query, valid, plan=plan)
 
     @staticmethod
     def _empty_route(report: dict) -> str:
@@ -511,7 +514,8 @@ class PreselectMixin:
             return "skipped"
         return "unknown"
 
-    def _finish_preselect(self, report: dict, query: str, names: List[str]) -> dict:
+    def _finish_preselect(self, report: dict, query: str, names: List[str],
+                          plan: Optional[dict] = None) -> dict:
         """预选收口：**空手而归时不许落回裸必选层**，按域词典补核心子集。
 
         Args:
@@ -547,7 +551,7 @@ class PreselectMixin:
             # 可用候选本身就是空的 ⇒ 不是预选的锅，不计入分子也不计入分母
             return report
         try:
-            fb, doms = fallback_domain_tools(query, names)
+            fb, doms = fallback_domain_tools(query, names, plan=plan)
         except Exception as e:
             logger.warning("[preselect] 域兜底异常(fail-open): %s", e)
             try:

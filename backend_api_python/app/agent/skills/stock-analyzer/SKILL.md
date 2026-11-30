@@ -4,7 +4,10 @@ description: 对单只 A 股做 T+1~T+20 全周期多维诊断——分周期方
 metadata:
   version: 2.0.0
   tags: stock, analysis, single-stock, multi-horizon, a_share
-  tools: run_skill, agent_get_kline, get_realtime_quote, technical_analysis, get_fund_flow, get_chip_distribution, get_dragon_tiger, get_stock_sector_info, get_limit_pool, search_stocks, search_intel
+  # tools: = LLM 面向依赖合同（P6 2026-11-28）。本技能经 run_skill 派活执行；
+  # 正文明确禁止 LLM 直调数据工具（防止绕过方向纪律），故只声明 run_skill；
+  # run.py 内部数据依赖由 Python import 自文档化，不进本字段。
+  tools: run_skill
 ---
 
 # 单只个股全周期多维诊断（stock-analyzer）
@@ -22,7 +25,7 @@ metadata:
 本技能**只诊断被点名的那一只**，不产出候选池、不做横向比较。用户一口气报多只时逐只调用。
 判断口诀：只要问题里有**被点名的单只个股 + 走势/操作/止损/资金流/去留意图**，就用本技能；
 只有纯报价、或多只横向选股时才让位给别的技能。不要在主流里对单只票逐个调
-`get_realtime_quote`/`technical_analysis`/`get_fund_flow` 拼答案——那会绕过方向纪律并让
+行情/技术分析/资金流工具拼答案——那会绕过方向纪律并让
 同一票不同时点结论漂移。
 
 ## 调用方式

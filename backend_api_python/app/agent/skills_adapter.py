@@ -18,6 +18,13 @@ QuantDinger 技能桥接层 — 不依赖 smolagents。
 `llm/` 包整体退役，但本文件**不是 LLM 轮子**（它不碰任何大模型调用，只做
 SKILL.md / Python 技能类的发现与加载），跟着 `llm/` 一起埋掉是误伤，所以
 提到 `app/agent/` 根下。技能目录的锚点随之从"上两级"改成"上一级"。
+
+P6（2026-11-28）技能依赖合同化（解耦方案 §7.3）：frontmatter `tools:` 升级为
+**唯一依赖事实源**——加载期逐名对工具注册表强校验（缺失 ⇒ 技能标 unavailable
++ 启动期告警，fail-loudly 不再静默）、正文工具引用 lint（`lint_body_tool_refs`）、
+Python 技能加载期破损登记（`SKILL_LOAD_FAILURES`，与 tools/_provider.py 的
+`_TOOL_MODULE_IMPORT_FAILURES` 同族口径）。校验本身 fail-open（注册表装配失败
+只跳过校验，不阻断包导入/技能装载），注册表经**懒 import provider** 获取。
 """
 from __future__ import annotations
 
@@ -29,7 +36,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +59,9 @@ class SkillInfo:
     dir_path: str = ""
     skill_type: str = "python"   # "python" 或 "markdown"
     skill_cls: Any = None        # Python 技能的类引用
+    # P6（2026-11-28）依赖合同状态：frontmatter `tools:` 有缺名 ⇒ False + 原因。
+    available: bool = True
+    unavailable_reason: str = ""
 
 
 @dataclass
@@ -157,6 +167,83 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
+# ── P6（2026-11-28）技能依赖合同化（解耦方案 §7.3 修法 1~3）─────────────
+#
+# 合同口径（修法 4）："工具名必须逐字来自注册表"，从预选层扩展到技能面。
+# frontmatter `tools:` 是技能工具依赖的**唯一事实源**；正文引用必须 ⊆ 声明清单。
+
+# 技能模块加载期破损登记表（修法 3，与 tools/_provider.py 的
+# `_TOOL_MODULE_IMPORT_FAILURES` 同族口径）：Python 技能模块 import 失败/加载
+# 异常**不得静默吞成 missing**——登记在案 + 启动期告警，供运行时自检/测试读出。
+# ★ 模块级可变共享状态：读口 `get_skill_load_failures()` 返回副本，登记只能
+#   经 `_register_skill_load_failure`，避免调用方误改/误清真表。
+SKILL_LOAD_FAILURES: Dict[str, str] = {}
+
+
+def get_skill_load_failures() -> Dict[str, str]:
+    """技能模块加载期破损表的只读口（副本）。"""
+    return dict(SKILL_LOAD_FAILURES)
+
+
+def _register_skill_load_failure(name: str, err: BaseException) -> None:
+    """登记一次技能模块加载失败（同一技能多处失败时串接保留，不覆盖）。"""
+    entry = f"{type(err).__name__}: {err}"
+    prev = SKILL_LOAD_FAILURES.get(name)
+    SKILL_LOAD_FAILURES[name] = f"{prev} | {entry}" if prev else entry
+    # fail-loudly：warning 不阻断流程，但必须在启动期可见（2026-10-02 工具面同款教训）
+    logger.warning("[QDSkills] 技能模块加载失败 %s: %s（已登记 SKILL_LOAD_FAILURES）",
+                   name, entry)
+
+
+def _registry_tool_names(quiet: bool = False) -> Optional[set]:
+    """工具注册表在册名集合（合同校验的唯一对照源）。
+
+    【懒 import】provider 在函数内 import（与 preselect_cooc._core_names 同款）——
+    模块层 import provider 会造成装配时序耦合，包导入被 provider 拖下水。
+    【fail-open 边界】注册表装配失败 ⇒ 返回 None（校验整体跳过），
+    只对**加载器自身** fail-open，不阻断包导入/技能装载。
+    【quiet】C2 重验挂在出口热路径（get_catalog_text 每轮调用）——
+    provider 异常态下 quiet=True 不重复告警，避免每轮刷屏；首次校验仍告警。
+    """
+    try:
+        from .tools._provider import ToolProvider
+        return set(ToolProvider.get_or_build().get_tool_names())
+    except Exception as e:
+        if not quiet:
+            logger.warning("[QDSkills] P6 合同校验跳过：工具注册表不可用（%s: %s）",
+                           type(e).__name__, e)
+        return None
+
+
+# R3（2026-11-29 P7）：词边界判据统一到 utils/text_match（与 preselect 面同源），
+# 消除双实现；保留 `_names_in_text` 局部名，调用点零变化。
+from .utils.text_match import names_in_text as _names_in_text  # noqa: E402
+
+
+def lint_body_tool_refs(body: str, declared: Iterable[str],
+                        registry: Iterable[str]) -> List[str]:
+    """P6 修法 2：SKILL.md 正文工具引用 lint（只告警不抛错）。
+
+    合同：正文引用 ⊆ frontmatter 声明清单（唯一依赖事实源）。两个方向都登记：
+      ① 正文引用了**未声明**的注册工具名（改名后模型照着调幽灵工具白烧轮次）；
+      ② 声明了正文没提到的注册工具名（声明与任务书对不上）。
+    【不追新造词】只对注册表**在册**的工具名报警——正文里像工具名的生造词
+    不可能被调用，追它们只会制造噪声；声明里的幽灵名由修法 1 的合同校验负责
+    （更重：标 unavailable）。
+    """
+    reg = set(registry or ())
+    decl = {str(t).strip() for t in (declared or []) if str(t).strip()}
+    issues: List[str] = []
+    mentioned = set(_names_in_text(body or "", reg))
+    undeclared = sorted(mentioned - decl)
+    if undeclared:
+        issues.append(f"正文引用了未声明的注册工具: {undeclared}")
+    unmentioned = sorted({t for t in decl if t in reg} - mentioned)
+    if unmentioned:
+        issues.append(f"声明了正文未引用的注册工具: {unmentioned}")
+    return issues
+
+
 def _validate_frontmatter(meta: dict, dir_name: str) -> List[str]:
     """SKILL.md frontmatter 的轻量规范校验（S4）。fail-open：返回告警列表，不抛错。
 
@@ -227,12 +314,18 @@ class QDSkillAdapter:
         self._display_to_name: Dict[str, str] = {}
         self._docs: Dict[str, SkillDocument] = {}  # SkillDocument 缓存
         self._skill_issues: Dict[str, List[str]] = {}  # SKILL.md 规范校验告警（S4）
+        # P6：依赖合同告警（修法 1 缺名 / 修法 2 正文引用 lint），供运行时自检读出
+        self._contract_issues: Dict[str, List[str]] = {}
+        # C2（2026-11-29）：合同校验时的注册表快照（能力层后段注册 ⇒ 出口幂等重验）
+        self._contract_registry_seen: Optional[set] = None
         dirs = skills_dirs or self._default_dirs()
         for d in dirs:
             self._scan_python(d)
         n_py = len(self._skills)
         for d in dirs:
             self._scan_markdown(d)  # SKILL.md 最终覆盖
+        # P6：frontmatter `tools:` 合同校验（修法 1+2，加载期 fail-loudly）
+        self._enforce_tool_contract()
         # ★ 2026-10-14：总数**必须等两阶段都扫完**再打印。
         #   原实现只在 `_scan_python` 末尾打一句"已发现 N 个 Skill"（Python 阶段
         #   的数）⇒ 启动日志显示 1，而 `--list-skills` 显示 6 —— 同一进程两个
@@ -289,6 +382,80 @@ class QDSkillAdapter:
             if issues:
                 self._skill_issues[info.name] = issues
 
+    def _enforce_tool_contract(self) -> None:
+        """P6（2026-11-28）依赖合同校验：frontmatter `tools:` 逐名对注册表。
+
+        【合同口径（2026-11-29 复查定案）】`tools:` = **agent 工具依赖合同**，
+        只写注册表工具名；脚本内部函数 / market_cn hub 函数 / 能力层名**不写**
+        （它们不是本技能对 agent 工具面的依赖）。实测教训：auto-agent 把
+        daily_live / get_dividend 两个脚本内部函数写进 tools: ⇒ 整技能被误伤
+        unavailable（主力分析链路受累），已按 B 方案修声明。
+
+        修法 1：声明缺名 ⇒ 技能标 `available=False` + 原因 + 启动期告警
+        （fail-loudly——工具改名后声明腐烂必须在加载期可见，不再静默过滤）；
+        修法 2：正文引用 lint（`lint_body_tool_refs`，只告警）。
+        【fail-open 边界】注册表拿不到 ⇒ 整体跳过（只对加载器自身 fail-open，
+        不阻断包导入/技能装载）；技能级合同违规一律 fail-loudly。
+        【幂等】本方法**先复位**再重算（C2，2026-11-29）：能力层在启动后段才
+        注册进 provider，出口处重跑时必须从干净态重算，否则旧 verdict 粘连。
+        """
+        registry = _registry_tool_names()
+        if registry is None:
+            return
+        self._contract_registry_seen = registry
+        # 先算后写（F3，2026-11-29）：复位-重算两步改“先算完再一次性落状态”，
+        # 消灭多线程下“幽灵技能短暂可用”的瞬态窗口（GIL 下单属性写原子，
+        # 但逐个 reset 再逐个 apply 的窗口仍可被读到中间态）。
+        verdicts: Dict[str, tuple] = {}
+        issues_map: Dict[str, List[str]] = {}
+        for name, info in sorted(self._skills.items()):
+            issues: List[str] = []
+            missing = sorted({t for t in (info.tools or []) if t not in registry})
+            available = True
+            reason = ""
+            if missing:
+                available = False
+                reason = f"声明工具未在注册表: {missing}"
+                issues.append(reason)
+            if info.body:
+                issues.extend(lint_body_tool_refs(info.body, info.tools, registry))
+            verdicts[name] = (available, reason)
+            if issues:
+                issues_map[name] = issues
+        # 落状态（短窗口，逐技能原子）
+        for name, (available, reason) in verdicts.items():
+            info = self._skills[name]
+            info.available = available
+            info.unavailable_reason = reason
+        self._contract_issues.clear()
+        self._contract_issues.update(issues_map)
+        for name, issues in issues_map.items():
+            if not self._skills[name].available:
+                logger.error("[QDSkills] P6 依赖合同违规 %s: %s（技能标 unavailable）",
+                             name, "; ".join(issues))
+            else:
+                logger.warning("[QDSkills] P6 依赖合同告警 %s: %s",
+                               name, "; ".join(issues))
+
+    def get_contract_issues(self) -> Dict[str, List[str]]:
+        """P6 依赖合同告警的只读口（副本）：{技能名: [告警…]}。"""
+        return {k: list(v) for k, v in self._contract_issues.items()}
+
+    def _refresh_contract_if_registry_changed(self) -> None:
+        """C2（2026-11-29）：注册表变了就幂等重验依赖合同。
+
+        【为什么需要】能力层在 `qd_tool_face._maybe_register_capabilities`（启动后段）
+        才注册进 provider，而本适配器在服务装配期就建好了——技能若声明能力层
+        工具，首次校验会误判幽灵名。凡目录/清单**出口**（get_catalog_text /
+        list_skills）都先看一眼注册表指纹，变了才重跑（成本一次 set 比较）。
+        """
+        try:
+            reg = _registry_tool_names(quiet=True)   # 热路径，不刷屏（见该函数）
+            if reg is not None and reg != self._contract_registry_seen:
+                self._enforce_tool_contract()
+        except Exception:   # noqa: BLE001 —— 重验失败不影响出口（fail-open）
+            pass
+
     def _build_executable_skills_map(self) -> dict:
         """
         基于已发现的 SKILL.md 技能，自动生成 EXECUTABLE_SKILLS 映射。
@@ -335,7 +502,9 @@ class QDSkillAdapter:
                         default_fn
                     )
             except Exception as e:
-                logger.debug("[QDSkills] 自动构建 EXECUTABLE_SKILLS 失败 %s: %s", name, e)
+                # P6（2026-11-28）：debug→登记+告警——技能模块加载期失败不得
+                # 静默吞成 missing（修法 3，与 _scan_python 同族口径）
+                _register_skill_load_failure(name, e)
         return executable
 
     def _scan_python(self, skills_dir: str):
@@ -358,7 +527,9 @@ class QDSkillAdapter:
             try:
                 # 用完整包路径导入
                 mod = import_module(f"skills.{module_name}")
-            except Exception:
+            except Exception as e:
+                # P6（2026-11-28）：不再静默吞掉——登记 + 告警（修法 3）
+                _register_skill_load_failure(module_name, e)
                 continue
 
             for attr_name in dir(mod):
@@ -392,7 +563,9 @@ class QDSkillAdapter:
                 continue
             try:
                 mod = import_module(f"skills.{sub_dir.name}.run")
-            except Exception:
+            except Exception as e:
+                # P6（2026-11-28）：同上，加载期失败登记（修法 3）
+                _register_skill_load_failure(sub_dir.name, e)
                 continue
 
             # 检查是否有 run() 函数或 Skill 类
@@ -450,11 +623,16 @@ class QDSkillAdapter:
         return info.body if info else None
 
     def get_catalog_text(self) -> str:
+        self._refresh_contract_if_registry_changed()
         """生成技能目录 XML，注入 system prompt。"""
         if not self._skills:
             return ""
         lines = ["<available_skills>"]
         for info in sorted(self._skills.values(), key=lambda x: x.priority, reverse=True):
+            # P6（2026-11-28）：合同不可用的技能不再进模型目录——任务书残废还
+            # 广而告之，等于教模型走死路；加载期已 fail-loudly 告警过。
+            if not info.available:
+                continue
             stype = f" [{info.skill_type}]" if info.skill_type == "python" else ""
             lines.append(f'  <skill name="{info.display_name}">')
             lines.append(f'    <description>{info.description}{stype}</description>')
@@ -465,6 +643,7 @@ class QDSkillAdapter:
         return "\n".join(lines)
 
     def list_skills(self) -> List[Dict[str, Any]]:
+        self._refresh_contract_if_registry_changed()
         """技能清单（按 priority 降序）。
 
         ★ `tools`（2026-10-17 补暴露）：frontmatter 声明的工具**早已加载进
@@ -483,6 +662,11 @@ class QDSkillAdapter:
                 "tags": info.tags,
                 "type": info.skill_type,
                 "tools": list(info.tools or []),
+                # P6（2026-11-28）：依赖合同状态透出（加键不删键，消费方零回归）。
+                # 不在此处过滤 unavailable——过滤会让预选/酿造/评估各处悄然丢技能，
+                # 违背 fail-loudly；要不要淘汰由消费方读键决定。
+                "available": info.available,
+                "unavailable_reason": info.unavailable_reason,
             }
             for info in sorted(self._skills.values(), key=lambda x: x.priority, reverse=True)
         ]

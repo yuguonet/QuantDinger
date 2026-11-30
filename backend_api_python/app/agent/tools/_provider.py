@@ -28,7 +28,7 @@ import inspect
 import logging
 import threading
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ._schema_gen import _is_tool_function, func_to_openai_schema
 
@@ -140,6 +140,9 @@ class ToolProvider:
     def __init__(self):
         self._tools: Dict[str, Callable] = {}
         self._domains: Dict[str, str] = {}       # name → domain
+        # 预选元数据（解耦方案 P1，2026-11-28）：name → PreselectMeta，
+        # 由 _register_module_functions 从工具模块的 PRESELECT_META 收集。
+        self._preselect_meta: Dict[str, Any] = {}
         # 元工具（_MUST_HAVE 模块的公开函数）：**不进注册表**、不进 planner schema，
         # 仅供 task_agent 的包装层按工具名取实现。见 _load_meta_tools 的说明。
         self._meta_tools: Dict[str, Callable] = {}
@@ -265,6 +268,17 @@ class ToolProvider:
                 continue
             self._tools[attr_name] = obj
             self._domains[attr_name] = domain
+        # 预选元数据收集（解耦方案 P1，2026-11-28）：工具声明与工具函数同文件，
+        # 注册期顺带收集。本方法只搬运不解读；只收**本模块注册**的工具名，
+        # 陈旧声明（引用非本模块/未注册名）告警丢弃，不再静默。
+        pre_meta = getattr(module, "PRESELECT_META", None) or {}
+        for _m_name, _m_meta in pre_meta.items():
+            _fn = self._tools.get(_m_name)
+            if _fn is not None and getattr(_fn, "__module__", None) == module.__name__:
+                self._preselect_meta[_m_name] = _m_meta
+            else:
+                logger.warning("[ToolProvider] %s.PRESELECT_META 引用了非本模块工具名 %r，已忽略",
+                               module.__name__, _m_name)
         self._schema_cache = None
 
     # ── 输出 ──────────────────────────────────────────────────
@@ -290,6 +304,14 @@ class ToolProvider:
         装配工具面时必须是 get_functions() + get_meta_functions() 两表并集。
         """
         return dict(self._meta_tools)
+
+    # ── 预选元数据（解耦方案 P1）───────────────────────────────────
+    # （2026-11-29 复查：单名读口 get_preselect_meta 因零消费方删除，
+    #   只留全量读口——派生表构建是唯一消费场景。）
+
+    def all_preselect_meta(self) -> Dict[str, Any]:
+        """全部预选元数据 {name: PreselectMeta}（派生域候选表的唯一输入）。"""
+        return dict(self._preselect_meta)
 
     def get_schemas(self) -> List[dict]:
         """planning 用：OpenAI Function Calling schema 列表（带缓存）。"""

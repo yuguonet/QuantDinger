@@ -58,6 +58,17 @@ _LONG_WIN = 20
 #  1m → 5m/15m 按交易分钟桶聚合（纯函数）
 # ═══════════════════════════════════════════════════════════════
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "get_multiframe_direction": PreselectMeta(domains=(("kline", 4), ("trend", 4),)),
+}
+
 def _trading_minute_index(ts: int) -> int:
     """unix 时间戳 → 0..239（09:30 起，午休归 11:30 槽）。非法 -1。
 

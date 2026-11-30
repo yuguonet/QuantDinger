@@ -15,6 +15,17 @@ from ...utils.md_format import _batch_execute, _to_md
 # 工具层短时缓存: 同一 symbol 60s 内直接返回
 _search_cache: Dict[str, tuple] = {}  # key → (timestamp, result)
 _CACHE_TTL = 60
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "search_intel": PreselectMeta(domains=(("intel", 0),)),
+}
+
 def _get_policy_from_cache() -> List[Dict[str, Any]]:
     """政策新闻: 只读 DB 缓存 (scheduler 每日写入)"""
     try:

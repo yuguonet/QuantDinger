@@ -107,3 +107,23 @@ __all__ = [
     # F23（2026-10-17）：观测快照落盘 + 跨重启聚合（O-7）
     "stats_path", "snapshot", "load_snapshots", "aggregate_snapshots",
 ]
+
+
+# ── 装配（唯一装配点，解耦方案 P1，2026-11-28）──────────────────────────
+# 域→候选表从工具注册表派生：输入 = 各工具模块的 PRESELECT_META（provider
+# 注册期收集）。工具名只住工具自己的文件；本函数是**唯一**把"工具面"接到
+# "预选管线"的地方（方案 §八 装配单点）。
+# fail-open：装配失败只告警，表为空 ⇒ 预选整体退化为 search_tools 老路，
+# 绝不因预选装配阻断包导入/丢工具。
+def _assemble_domain_tables() -> None:
+    try:
+        from . import tool_preselect as _tp
+        from ..tools._provider import ToolProvider as _TP
+        _tp.init_domain_tables(_TP.get_or_build().all_preselect_meta())
+    except Exception:  # noqa: BLE001 —— fail-open 是合同，不是疏漏
+        import logging as _logging
+        _logging.getLogger(__name__).exception(
+            "[preselect] 域候选表装配失败（fail-open：空表，预选退化为 search_tools 老路）")
+
+
+_assemble_domain_tables()

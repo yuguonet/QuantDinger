@@ -37,6 +37,8 @@ metadata:
 
 ## 执行流程
 
+> 经 `run_skill` 派活执行本技能，入口 `fn` 为 `analyze`，kwargs 传 `strategy` / `code` / `date` 等参数。
+
 ### 0. 上下文
 
 从用户话里抽：`strategy`（策略 key）、`code`（股票）、`date`（日期）、想干什么。

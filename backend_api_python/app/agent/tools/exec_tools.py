@@ -31,6 +31,16 @@ from ..log import logger
 #  activate_tools（原 tool_discovery.py）
 # ═══════════════════════════════════════════════════════════
 
+# ── 预选元数据（解耦方案 P2，2026-11-28）──────────────────────────
+# run_skill 不属任何数据域，但参与指数语境路由（index_route，尾插组）。
+# 详见《工具面预选解耦方案_20261128.md》§3.6。
+from ._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "run_skill": PreselectMeta(index_route=4),
+}
+
+
 def _agent_of(_context: Any):
     return (_context or {}).get("agent") if isinstance(_context, dict) else None
 

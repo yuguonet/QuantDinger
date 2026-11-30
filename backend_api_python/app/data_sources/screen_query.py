@@ -1248,13 +1248,21 @@ SELECT "trade_date"::text, "main_net", "turnover"
 """
 
 _SQL_TICKS = """
-SELECT symbol, "time", last, volume, "previousClose"
-  FROM realtime_snapshot
+SELECT symbol, "time", close AS last, volume, NULL::double precision AS "previousClose"
+  FROM "{table}"
  WHERE symbol = ANY(%s) AND "time" >= %s::timestamp
    AND "time" < %s::timestamp + interval '1 day'
    AND "time"::time >= %s::time AND "time"::time <= %s::time
-   AND last > 0 AND volume > 0
+   AND close > 0 AND volume > 0
  ORDER BY symbol, "time"
+"""
+
+# 前收：前一交易日最后一根 1m K 的 close（kline_1m 无 previousClose 字段，需单独取）
+_SQL_TICKS_PREV = """
+SELECT DISTINCT ON (symbol) symbol, close AS prev_close
+  FROM "{table}"
+ WHERE symbol = ANY(%s) AND "time" >= %s::timestamp AND "time" < %s::timestamp
+ ORDER BY symbol, "time" DESC
 """
 
 _SQL_LIMIT_TOUCH = """
@@ -1557,16 +1565,26 @@ def ticks(codes: Iterable[str], day: Optional[str] = None,
     out: Dict[str, Dict[str, Any]] = {}
     try:
         with _pool().cursor() as c:
-            c.execute(_SQL_TICKS, (uni, d, d, str(t_from)[:5], t_end))
-            for sym, ts, last, vol, pc in c.fetchall():
+            table = _year_table("kline_1m", d)
+            c.execute(_SQL_TICKS.replace("{table}", table),
+                      (uni, d, d, str(t_from)[:5], t_end))
+            for sym, ts, last, vol, _pc in c.fetchall():
                 code = str(sym).split(".")[0]
                 b = out.setdefault(code, {"ticks": [], "prev_close": None,
                                           "rows": 0, "last_ts": None})
                 b["ticks"].append((ts.strftime("%H:%M"), float(last), float(vol)))
                 b["rows"] += 1
                 b["last_ts"] = str(ts)[:19]
-                if b["prev_close"] is None and pc:
-                    b["prev_close"] = float(pc)
+            # kline_1m 无 previousClose：单独取前一交易日最后一根 1m K 的 close
+            if out:
+                from datetime import timedelta as _td
+                prev_start = (datetime.strptime(d, "%Y-%m-%d") - _td(days=10)).strftime("%Y-%m-%d")
+                c.execute(_SQL_TICKS_PREV.replace("{table}", table),
+                          (uni, prev_start, d + " 00:00:00"))
+                for sym, pc in c.fetchall():
+                    code = str(sym).split(".")[0]
+                    if code in out and pc:
+                        out[code]["prev_close"] = float(pc)
     except Exception as e:
         logger.warning("[screen_query] ticks 失败: %s", e)
         return {}

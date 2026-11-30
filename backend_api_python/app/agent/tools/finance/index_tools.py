@@ -15,6 +15,22 @@ from typing import Any, Dict, List, Optional, Union
 from .._base import as_code_envelope
 
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "get_index_kline": PreselectMeta(domains=(("kline", 1), ("market", 3),),
+                                     index_only=True, index_route=1,
+                                     index_route_front=True),
+    "get_index_quote": PreselectMeta(domains=(("quote", 1), ("market", 1),),
+                                     index_only=True, index_route=0,
+                                     index_route_front=True),
+}
+
 def _norm_codes(codes: Union[str, List[str], None]) -> List[str]:
     if codes is None:
         return []

@@ -1,10 +1,15 @@
 ---
-name: position-cost-analysis
+name: auto-agent
 description: 针对已持仓的某只股票，结合用户给定的持仓成本价，拉取实时行情、日线、资金流、筹码分布与技术面评分，客观定位"成本 vs 现价 vs 市场平均成本"的差距并给出持有/减仓/止损/补仓的条件化处置选项；当用户问"我在 X 价买入/成本 X 元该怎么办""这只票被套了怎么处理""要不要割"这类持仓诊断问题时使用。
 metadata:
   version: 0.1.0
   tags: 持仓诊断,成本分析,处置决策,技术面,筹码分布,资金流,风险控制
-  tools: agent_get_kline, get_fund_flow, get_chip_distribution, get_capital_summary, bull_bear_research, analyze_pattern, daily_live, get_dividend, get_realtime_quote, technical_analysis, activate_tools
+  # tools: 口径（2026-11-29 复查定案）= **agent 工具依赖合同**，只写注册表工具；
+  # 脚本内部函数（market_cn hub / 私有实现）不是 agent 工具面依赖，不写进本行。
+  # 2026-11-30 对齐 P6 合同：正文引用必须 ⊆ 本清单；排除性名单（"避开低胜率
+  # 工具"）与脚本内部函数不在本清单内，正文已改写为非字面量表述，避免误教
+  # 模型把排除项当依赖调。
+  tools: agent_get_kline, get_fund_flow, get_chip_distribution, get_capital_summary, bull_bear_research, analyze_pattern, analyze_chart_patterns, get_realtime_quote, technical_analysis, activate_tools
 ---
 <!-- auto-brewed 2026-11-26 from root_id=5364 chain=agent | human-edited 后请去除 auto- 前缀接管 -->
 # 持仓成本诊断与处置选项生成
@@ -28,8 +33,8 @@ metadata:
 
 ### 1. 归一化输入
 - 从用户话术里解析出：目标实体（名称或代码）、成本价 C（数值，单位元）、可选的持仓方向/比例、可选的持有天数。
-- 若用户只给名称，用全市场代码表（`all_codes()`）或行情接口回填目标代码；解析不唯一时先向用户确认再继续。
-- **成本价可能是除权前的名义价**：若目标股票近期有分红送转（`get_dividend(code)`），需说明名义成本与后复权成本的差异，后续一律用 `adj='qfq'` 口径的 K 线做对比，避免"假亏损"。
+- 若用户只给名称，用全市场代码表回填目标代码；解析不唯一时先向用户确认再继续。
+- **成本价可能是除权前的名义价**：若目标股票近期有分红送转（脚本内部函数可查分红除权记录），需说明名义成本与后复权成本的差异，后续一律用 `adj='qfq'` 口径的 K 线做对比，避免"假亏损"。
 
 ### 2. 拉实时快照，算浮盈浮亏
 - 工具：实时行情接口（`get_realtime_quote`，按需层工具，若当前工具清单里没有就先 `activate_tools(names)` 点名激活）。
@@ -42,7 +47,7 @@ metadata:
 
 ### 3. 取日线与趋势结构
 - 工具：`agent_get_kline(codes=<目标代码>, timeframe='1D', days=60~120, adj='qfq')`。
-- 若当日 bar 尚未回填，改用 `daily_live(code, days=200)` 合成当日 bar。
+- 若当日 bar 尚未回填，改用脚本内部当日行情合成（非 agent 工具）补当日 bar。
 - 输出是文本表格（列：`t o h l c v`，日期形如 `MM-DD`），需自行解析成序列。
 - 从序列计算客观量：近 5/20/60 日均价与均线、区间最高/最低、成本价 C 在近 N 日成交区间中的分位、当前价相对各均线的位置、近 5 日与近 20 日量能比。
 - 目的只有一个：回答"成本价 C 落在历史筹码区的哪个位置、现价离它多远"。
@@ -88,9 +93,9 @@ metadata:
 - **禁止编造工具**：本技能只使用签名清单内工具；`get_realtime_quote`、`technical_analysis` 属按需层，若当前请求的工具清单中没有，先调 `activate_tools(names='get_realtime_quote,technical_analysis')` 激活再用，不要臆造接口名。
 - **成本口径**：用户口头成本常是名义价，遇到近 60 日内除权除息必须换算到 `qfq` 口径再比较，否则会得出错误的亏损幅度。
 - **资金流是近似值**：`get_fund_flow` 返回 `approx: true` + `source: realtime_snapshot` 时只有方向近似意义；`note` 字段会明确写"非真实主力分类"。不要把 `recent_5d_main_net` / `recent_20d_main_net` 当成主力净买额讲。
-- **K 线是文本表格**：`agent_get_kline` 返回 `count/adj` 头 + 制表符分隔行，列序为 `t o h l c v`，日期为 `MM-DD` 无年份，跨年区间需自行补年份；解析失败时降级用 `daily_live`。
+- **K 线是文本表格**：`agent_get_kline` 返回 `count/adj` 头 + 制表符分隔行，列序为 `t o h l c v`，日期为 `MM-DD` 无年份，跨年区间需自行补年份；解析失败时降级用脚本内部当日行情合成（非 agent 工具）。
 - **快照有时效**：实时行情带 `time` 字段，盘前/盘后可能停在上一交易日；结论里必须带时间戳，且明确浮亏是按快照价而非收盘价算的。
 - **技术面评分非指令**：`score` 在 40–60 区间常为 neutral，`calibrated: false` 表示未校准；只陈述分数与信号原文，不要改写成"建议买入/卖出"。
-- **避开低胜率工具**：`batch_valuation_compare`、`create_alert_job`、`get_fund_flow_daily`、`get_index_quote`、`get_market_flow_state`、`get_market_overview`、`search_resources` 近期链路胜率偏低，本流程不依赖它们；确需大盘背景时优先 `fetch_overview()` / `fetch_sentiment()` / `fear_greed_index()`。
+- **避开低胜率工具**：凡非本签名清单内的工具（如批量估值对比、告警任务、日级资金流、指数报价、市场状态类工具）近期链路胜率偏低，本流程不依赖它们；确需大盘背景时优先使用大盘概览类工具。
 - **不要写死取舍规则**：什么点位该止损、亏损多少必须砍、补仓比例上限，属于用户/上层策略的规则，技能只提供客观事实与条件表达式，绝不内置阈值。
 - **缺数据时的降级顺序**：实时行情缺失 → 用 `agent_get_kline` 最后一根收盘价并标注"非实时"；筹码缺失 → 用 K 线成交密集区近似并标注为近似；技术面工具不可用 → 仅输出价格与均线事实，不给方向判断。

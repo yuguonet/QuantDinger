@@ -20,6 +20,18 @@ from ._analysis_utils import (
 # 批量执行包装器（2026-10-22 冗余收敛：8 处同型循环 → 单一契约）
 # ═══════════════════════════════════════════════════════════════
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "analyze_chart_patterns": PreselectMeta(domains=(("trend", 2),)),
+    "analyze_pattern": PreselectMeta(domains=(("trend", 1),)),
+}
+
 def _batch_run(code_list: List[str], one: Callable[[str], Dict[str, Any]],
                supplement: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
                ) -> Dict[str, Any]:

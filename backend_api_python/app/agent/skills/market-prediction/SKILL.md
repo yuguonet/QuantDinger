@@ -4,7 +4,9 @@ description: A股大盘择时预测。当用户问"大盘怎么走""现在能不
 metadata:
   version: 1.0.0
   tags: market, prediction, timing, a_share, index
-  tools: []
+  # tools: = LLM 面向依赖合同（P6 2026-11-28）。本技能经 run_skill 派活执行；
+  # 本地 market_cn 数据源（含情绪指标）由 Python import 自文档化，不进本字段。
+  tools: run_skill
 ---
 
 # A股大盘择时预测 (market-prediction)
@@ -32,7 +34,7 @@ metadata:
 |------|----------|------|
 | 指数日线（上证/深证/创业板/沪深300） | `app.market_cn.index.get_index_daily_kline` | 本地缓存，含实时行情 |
 | 大盘资金流向 | `app.market_cn.fund_flow_api.market_flow_summary` | DB 分钟资金聚合（本地），北向/两融已彻底剔除 |
-| 情绪指标（涨跌停/炸板/贪恐/市场宽度） | `app.market_cn.dragon_limit` + `emotion.fetch_emotion_cycle` + `fear_greed_index` | 本地协调器/缓存 |
+| 情绪指标（涨跌停/炸板/贪恐/市场宽度） | `app.market_cn.dragon_limit` + `emotion.fetch_emotion_cycle`（贪恐指数） | 本地协调器/缓存 |
 | 板块轮动/热度 | `app.market_cn.hot_sectors` / `sector_history` | 本地 DB 计算 |
 | 预测模型（P(T+1↑)） | `app.watchlist.predict` | 已标定 Logistic；实际入口为 `market_score_from_features()` |
 | 估值分位（PE/PB/股债利差） | 技能内直连 akshare：上证 `stock_market_{pe,pb}_lg`（短周期）+ 沪深300 `stock_index_{pe,pb}_lg`（长周期）+ `bond_zh_us_rate` | 用户 2026-11-28 拍板：技能内直连，不动数据层；30 分钟进程内缓存 |

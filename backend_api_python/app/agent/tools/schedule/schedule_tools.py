@@ -36,6 +36,21 @@ from __future__ import annotations
 from typing import Any, Dict
 
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META: Dict[str, PreselectMeta] = {
+    "create_alert_job": PreselectMeta(domains=(("schedule", 1),)),
+    "create_cron_job": PreselectMeta(domains=(("schedule", 0),)),
+    "list_cron_jobs": PreselectMeta(domains=(("schedule", 2),)),
+    "remove_cron_job": PreselectMeta(domains=(("schedule", 3),)),
+    "toggle_cron_job": PreselectMeta(domains=(("schedule", 4),)),
+}
+
 def _impl():
     """延迟导入 cron 实现（工具扫描期不触发 cron_worker 加载）。
 

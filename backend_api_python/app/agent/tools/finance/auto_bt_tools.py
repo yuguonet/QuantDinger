@@ -38,6 +38,18 @@ from app.agent.chain.backtest_bridge import (
 )
 
 
+
+# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
+# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
+# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
+# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
+from .._preselect_meta import PreselectMeta  # noqa: E402
+
+PRESELECT_META = {
+    "agent_backtest_strategy": PreselectMeta(domains=(("strategy", 5),)),
+    "agent_backtest_svc": PreselectMeta(domains=(("strategy", 6),)),
+}
+
 def agent_backtest_strategy(
     strategy_key: str = "",
     proposal_json: str = "",

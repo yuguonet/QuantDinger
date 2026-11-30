@@ -122,16 +122,29 @@ def last_closed_trading_day(now: Optional[datetime] = None) -> str:
 # ═══════════════════════════════════════════════════════════════
 def _default_sources() -> Dict[str, Callable[..., Any]]:
     """生产数据源。返回结构已做容错解析（真源有 `data` 包裹层，测试假源没有）。"""
-    # ⚠ 2026-10-13 事故修复：此处原本写 `app.agent.tools.finance`（改名前 app/agent
-    # 就是本包，改名后 app/agent 变成新版骨架且**没有 finance 子包**）⇒ ImportError
-    # 且 `_default_sources()` 没有 try/except ⇒ 整条 context_frame 链路直接抛异常、
-    # 全量测试零覆盖所以无人发现。必须用相对导入锚回本包自己的 tools/finance。
-    from ..tools.finance import (dragon_tools, index_tools,
-                                 sector_analysis_tools)
+    # ★ 内部管道消费工具的唯一接线点（2026-11-30 解耦收尾①，方案遗留项，
+    #   与 chain/sampler.py 同款）：不再 `from ..tools.finance import ...` 绑
+    #   **模块路径**——2026-10-13 改名潮曾把该路径改断（此处原写 app.agent.tools.finance，
+    #   ImportError 且本函数无 try/except ⇒ 整条 context_frame 链路直接抛异常）。
+    #   改为按名经 ToolProvider 取实现：管道只耦合工具名字串，注册函数与工具
+    #   定义处是同一对象（调用语义逐字不变）；改名/下架在解析点 ERROR 可见，
+    #   源降级走既有 fail-open（返回 None，绝不因此拒绝落帧）。
+    from ..tools._provider import ToolProvider
+
+    def _tool(name: str) -> Optional[Callable[..., Any]]:
+        fn = ToolProvider.get_or_build().get(name)
+        if fn is None:
+            logger.error("[context_frame] 工具 %r 不在注册表（改名/下架未同步），该源降级为不可用", name)
+        return fn
+
+    _fn_index_quote = _tool("get_index_quote")
+    _fn_index_kline = _tool("get_index_kline")
+    _fn_limit_pool = _tool("get_limit_pool")
+    _fn_hot_sectors = _tool("get_hot_sectors")
 
     def _quote(code: str) -> Optional[dict]:
         try:
-            r = index_tools.get_index_quote(code, scope="single")
+            r = _fn_index_quote(code, scope="single")
         except Exception as e:
             logger.debug("[context_frame] 指数行情失败: %s", e)
             return None
@@ -139,7 +152,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
 
     def _kline(code: str, days: int) -> Optional[dict]:
         try:
-            r = index_tools.get_index_kline(code, days)
+            r = _fn_index_kline(code, days)
         except Exception as e:
             logger.debug("[context_frame] 指数K线失败: %s", e)
             return None
@@ -149,7 +162,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
 
     def _limit(d: str) -> Optional[dict]:
         try:
-            r = dragon_tools.get_limit_pool(date=d, pool_type="zt")
+            r = _fn_limit_pool(date=d, pool_type="zt")
         except Exception as e:
             logger.debug("[context_frame] 涨停池失败: %s", e)
             return None
@@ -162,7 +175,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
 
     def _hot() -> Optional[dict]:
         try:
-            r = sector_analysis_tools.get_hot_sectors()
+            r = _fn_hot_sectors()
         except Exception as e:
             logger.debug("[context_frame] 热门板块失败: %s", e)
             return None

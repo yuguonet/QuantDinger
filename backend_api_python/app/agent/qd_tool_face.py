@@ -34,6 +34,7 @@ from typing import Any, Callable, List, Optional
 
 from mimoagent.tools.mimocode import MimocodeToolRegistry
 from .tools._fn_adapter import FnToolAdapter
+from .constants import CODING_NATIVE_TOOL_LABELS
 from .preselect import capability_domain, expand_overrides, group_members
 from .qd_config import (
     CORE_TOOL_DOMAINS,
@@ -328,16 +329,9 @@ class ToolFaceMixin:
     #  ★ 名单在加载时刻生成，不硬编码任何文件名/命令。
     #  ⚠ 名单长度：原生 coding 组仅 8 个，全列；大域（finance 37 / capability 40）
     #    沿用"例：…"口径省 token，精确检索交给 search_tools。
-    _DEFERRED_NATIVE_LABELS = {
-        "task": "派子 agent 执行独立子任务",
-        "bash": "执行 shell 命令（装包/跑脚本/调试/批量处理）",
-        "edit": "精确字符串替换修改文件",
-        "write": "整文件写入/覆盖",
-        "read": "读取文件内容",
-        "glob": "按文件名模式查找",
-        "grep": "按内容正则检索",
-        "compact": "压缩上下文",
-    }
+    # P3（2026-11-28）：与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
+    # （constants.CODING_NATIVE_TOOL_LABELS）——本属性是**同对象引用**，勿重建。
+    _DEFERRED_NATIVE_LABELS = CODING_NATIVE_TOOL_LABELS
     _DEFERRED_DOMAIN_HINTS = {
         "finance": "A股行情/财务/资金面/板块等取数与分析",
         "knowledge": "本地知识库检索",

@@ -51,12 +51,12 @@ GROUP_DESC: Dict[str, str] = {
     "native": "agent 原生工具",
 }
 
-# 编码组（mimo 原生，不在 DATA_DOMAIN_TOOLS 里）——与 qd_tool_face 的
-# `_DEFERRED_NATIVE_LABELS` **键集同源**（那边是名字→标签文案，供系统提示
-# 地图用；本常量是名字集，供组展开用）。漂移由 v17i 守卫测试锁死。
-CODING_NATIVE_TOOLS = (
-    "task", "bash", "edit", "write", "read", "glob", "grep", "compact",
-)
+# 编码组（mimo 原生，不在 DATA_DOMAIN_TOOLS 里）——名字集由
+# `constants.CODING_NATIVE_TOOL_LABELS`（单一事实源）派生；qd_tool_face 的
+# 系统提示地图用同一张表（P3，2026-11-28：两份常量合并，无同步义务）。
+from ..constants import CODING_NATIVE_TOOL_LABELS as _CODING_NATIVE_TOOL_LABELS
+
+CODING_NATIVE_TOOLS = tuple(_CODING_NATIVE_TOOL_LABELS)
 
 # 状态严格度（组间冲突裁决）：disabled 最严格胜出
 _STATE_RANK = {"resident": 0, "deferred": 1, "capability": 1, "disabled": 2}

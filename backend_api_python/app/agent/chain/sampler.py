@@ -107,35 +107,50 @@ def _codes(rows: Any, key: str = "code") -> List[str]:
 #  生产数据源
 # ═══════════════════════════════════════════════════════════════
 def _default_sources() -> Dict[str, Callable[..., Any]]:
-    # ⚠ 2026-10-13 事故修复：原本写 `app.agent.tools.finance`（改名后该路径指向新版
-    # app/agent，其中没有 finance 子包）⇒ ImportError 直接炸掉 `_default_sources()`。
-    # 相对导入锚回本包自己的 tools/finance。与 chain/context_frame.py 同款病。
-    from ..tools.finance import dragon_tools, sector_analysis_tools
+    # ★ 内部管道消费工具的唯一接线点（2026-11-30 解耦收尾①，方案遗留项）：
+    #   不再 `from ..tools.finance import dragon_tools` 绑**模块路径**——
+    #   2026-10-13 改名潮曾把该路径改断（ImportError 直接炸掉 _default_sources）。
+    #   改为按名经 ToolProvider 取实现：管道只耦合工具名字串，注册函数与工具
+    #   定义处是同一对象（调用语义逐字不变）；改名/下架在解析点 ERROR 可见，
+    #   源降级走本模块既有 missing 通道（缺额不重新分配，不炸链）。
+    from ..tools._provider import ToolProvider
+
+    def _tool(name: str) -> Optional[Callable[..., Any]]:
+        fn = ToolProvider.get_or_build().get(name)
+        if fn is None:
+            logger.error("[sampler] 工具 %r 不在注册表（改名/下架未同步），该源降级为不可用", name)
+        return fn
+
+    _fn_limit_pool = _tool("get_limit_pool")
+    _fn_dragon_tiger = _tool("get_dragon_tiger")
+    _fn_hot_rank = _tool("get_hot_rank")
+    _fn_hot_sectors = _tool("get_hot_sectors")
+    _fn_sector_stocks = _tool("get_sector_stocks")
 
     def _limit(d: str, t: str) -> Optional[dict]:
         try:
-            return dragon_tools.get_limit_pool(date=d, pool_type=t)
+            return _fn_limit_pool(date=d, pool_type=t)
         except Exception as e:
             logger.debug("[sampler] 涨停/炸板池失败(%s): %s", t, e)
             return None
 
     def _dragon(d: str) -> Optional[dict]:
         try:
-            return dragon_tools.get_dragon_tiger(date=d, days=1)
+            return _fn_dragon_tiger(date=d, days=1)
         except Exception as e:
             logger.debug("[sampler] 龙虎榜失败: %s", e)
             return None
 
     def _hot(n: int) -> Optional[dict]:
         try:
-            return dragon_tools.get_hot_rank(top_n=n)
+            return _fn_hot_rank(top_n=n)
         except Exception as e:
             logger.debug("[sampler] 热榜失败: %s", e)
             return None
 
     def _sectors() -> Optional[dict]:
         try:
-            return sector_analysis_tools.get_hot_sectors()
+            return _fn_hot_sectors()
         except Exception as e:
             logger.debug("[sampler] 热门板块失败: %s", e)
             return None
@@ -144,9 +159,9 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
         # ★ 必须用 **board_name** 而不是 board_code：get_hot_sectors 返回的 code
         #   形如 "new_cmyl"，而 get_sector_stocks 会判它「非法板块代码」（实测
         #   2026-10-13：5 个板块全部报 {code:0, msg:'非法板块代码'}）。
-        #   sector_analysis_tools 内部有 _resolve_board_code(name) 做名字→代码映射。
+        #   get_sector_stocks 内部有 _resolve_board_code(name) 做名字→代码映射。
         try:
-            return sector_analysis_tools.get_sector_stocks(board_name=name)
+            return _fn_sector_stocks(board_name=name)
         except Exception as e:
             logger.debug("[sampler] 板块成分股失败(%s): %s", name, e)
             return None

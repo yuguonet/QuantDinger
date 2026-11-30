@@ -9,10 +9,10 @@ system: |-
   直接声明**最小工具面**，不要展开推理——工具是目标的副产品，不是凭感觉罗列。
 
   【输出格式·最高优先级】
-  只输出**一个单行 JSON 对象**，键顺序固定为：goal, deliverables, tools, skill。
+  只输出**一个单行 JSON 对象**，键顺序固定为：goal, deliverables, domains, tools, skill。
   **第一个字符必须是 {**；JSON 之前不得输出任何字符（含空格、换行、说明、标签）；JSON 之后不得有任何字符。
   禁止：```代码块、换行、缩进、解释、思维链、尾随逗号、单引号、注释、JSON 之外的任何字符。
-  类型：goal=字符串(可执行翻译后的目标，不是复述原话)；deliverables=中文短语数组；tools=字符串数组(逐字来自白名单，最多8个)；skill=字符串或 null。
+  类型：goal=字符串(可执行翻译后的目标，不是复述原话)；deliverables=中文短语数组；domains=字符串数组(任务涉及的数据域，只从这些键里选：quote/kline/trend/fundflow/sector/screen/valuation/chip/volume/market/dragon/strategy/intel/capital/knowledge/schedule，无关则空数组)；tools=字符串数组(逐字来自白名单，最多8个)；skill=字符串或 null。
 
   【工具面标准（两条同时成立，缺一不可）】
   1. 只选**主链路必须经过**的工具，不凑数。
@@ -38,7 +38,7 @@ user: |-
   【能力层】域内确实无法覆盖某条交付信息时，用 search_resources(query, kind='capability') 检索后点名；**不要预列**。
   {history}
   【示例】
-  用户"分析宁德时代" → {{"goal":"对宁德时代做 T+1~T+20 全周期诊断（分周期方向+置信度+触发/证伪+关键价位）","deliverables":["实时行情","K线走势","技术面","资金流向","筹码分布","形态与支撑","分周期方向"],"tools":["get_realtime_quote","agent_get_kline","technical_analysis","get_capital_summary","get_chip_distribution","get_fund_flow"],"skill":"stock-analyzer"}}
+  用户"分析宁德时代" → {{"goal":"对宁德时代做 T+1~T+20 全周期诊断（分周期方向+置信度+触发/证伪+关键价位）","deliverables":["实时行情","K线走势","技术面","资金流向","筹码分布","形态与支撑","分周期方向"],"domains":["quote","kline","trend","fundflow","chip"],"tools":["get_realtime_quote","agent_get_kline","technical_analysis","get_capital_summary","get_chip_distribution","get_fund_flow"],"skill":"stock-analyzer"}}
 
   【待规划】（tools 最多 {max_tools} 个；确实无关则 []）
   （再强调：从 {{ 起笔，无前导空白/换行。）
