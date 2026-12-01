@@ -31,7 +31,7 @@ from ...log import logger
 from ._helpers import (select_strategy, build_report, resolve_names,
                        tech_summary, predict_one, _mood_regime,
                        prewarm_market_klines, cross_verdict, _num_or_none,
-                       accum_sig,
+                       accum_sig, assess_position_space, _key_levels,
                        _CROSS_STRONG_SHAPES, _CROSS_WEAK_SHAPES,
                        ERROR_CATEGORIES, _format_error)
 from .monitor_tags import attach_monitor   # 重点监控格（软提示，2026-11-07）
@@ -39,7 +39,7 @@ from ._facts import (market_state as _market_state,
                      multitimeframe as _multitimeframe,
                      detect_patterns as _detect_patterns,
                      _PATTERN_PARAMS_DEFAULT)
-from .common import SkillResult, fetch_kline, warm_market_pool
+from .common import SkillResult, fetch_kline, warm_market_pool, get_limit_pct
 from . import _measurement
 
 
@@ -146,340 +146,190 @@ def detect_patterns(codes: str, days: int = 60, params: str = None) -> dict:
 
 _REPORT_GUIDE = {
     "OUTPUT_FORM": (
-        "★ **报告长度预算：全文 ≤1000 汉字**（必须以完整段落收尾——生成到一半被截断="
-        "本次交付失败）；先结论卡、再风险与证伪，不写排除举例、不写长篇分析"
-        "（LLM completion 上限实测会被长报告打满，2026-11-26 实锤）。\n"
-        "★ **简单直观方便识别**：结论用加粗短句，数字带口径；证据细节在快照里，"
-        "报告不搬运候选明细（交付载荷 analyzed_rank 已完整，追责走快照 diff）。\n"
-        "正文精简，表头逐字保留，N=实际符合条件数，可为 0：\n"
-        "## 买什么（N 只）\n"
+        "★ 全文 ≤800 汉字，一次写完（写不完=交付失败）；只写结论，不复述规则、不罗列指标、不解释过程。\n"
+        "## 买什么（N 只，N=A+ 实际只数）\n"
         "| 代码 | 现价 | 买点价位 | 止损价(触发口径) | 目标价/止盈条件 | 仓位 | T+1/T+3/T+5 | 一句话理由 |\n"
-        "每只一行；保留 6 位代码 + 股票名称；"
-        "★ 进表资格：主线龙头 / 弱转强确认 / 放量突破 三类强信号至少一类，且加分项 ≥2；"
-        "推荐重心为当日涨幅 <5% 的弱转强/回踩企稳/放量突破早段；>8% 追击档保留但非主力；"
-        "早段 amp≥8% 仅放量突破确认可进；"
-        "**资金是资格级证据**，两档处理：①**否决**——资金连续方向为负（3~5 日窗口逐日净流出）或单日脉冲后回吐"
-        "= 资格线过了也不进表；②**降权**——3~5 日累计为负（**归一后显著才算数**：噪声带内的小负不降权，按 "
-        "net_pct_of_amount/fund_circ_ratio 判）但当日/近段资金回流（弱转强配套）= 只给试仓/深回踩/条件单，不给追价。"
-        "当日资金看时机、3~5 日看资格、20 日作语境，不因 20 日单独否决或降权；"
-        "资金流入是确认项，不独立构成买入理由；"
-        "无确认超跌反抽（接刀）与 B 级机会无资格进表，没有 A+ 就写空仓卡，禁止矮子里拔将军。\n"
-        "★ 依据原始资金、量能和位置证据判断资格；**缺证据=坏证据**"
-        "（gaps 与报告未引用的关键判据按最不利档读，从满卡 analyzed 补到证据才解除）；"
-        "关键证据缺失或相互矛盾时须说明，不得编造或把未知当作已确认。\n"
-        "★ 买点/止损写关键位置及位置名，不限定均线；禁止用 VWAP/分时均价当买点；"
-        "★ 止损宽度取 **min(amp_avg5, 8%)**，amp≥8% 时封顶 8%、靠仓位控风险；"
-        "② 落点在结构位外侧 + 缓冲，避开当日已被穿过的价位；"
-        "③ 必须写触发口径「盘中触价」或「收盘确认」（动量/接力仓默认盘中触价）。"
-        "无合格止损价不得进表。\n"
-        "★ A股新买入股份买入当日不可卖出，触发止损后最早下一交易日处置；"
-        "跳空或跌停可能无法按触发价成交，不保证最大损失。"
-        "每个分支按实际成交价计算风险，计划中按买价上限计算"
-        "(买入价-止损触发价)/买入价。买点明确「不高于 X」，止损写「跌破 X"
-        "（盘中触价）」或「跌破 X（收盘确认）」，目标写具体价格。\n"
-        "★ 必须有止盈目标或条件，写在「目标价/止盈条件」列，用「卖出/落袋」措辞；"
-        "无目标不进表，「兑现」留给持仓处置。\n"
-        "★ 仓位档写在「仓位」列：空仓 / 试仓（≤1成） / 标准（2~3成） / 重仓（3~5成，仅 A+："
-        "三类强信号齐 + 无证据冲突）；不写小仓试错。\n"
-        "★ **进表前空间/强度硬闸（读满卡 `position_assess`，缺键按最不利档）**："
-        "`space_ok=false`（操作空间过小，默认 <5%，如现价3.94/卖4.08/跌3.82 仅3~4%）→ "
-        "只给试仓或不推，**禁止标准/重仓**；`intensity_ok=false`（支撑/压力位强度弱）→ "
-        "禁止直接给突破买点，须先确认承接/强度；位强度/空间按 `support_strength`、"
-        "`resistance_strength`、`operating_space_pct` 读。\n"
-        "★ **龙头优先硬闸（`board_rank` 已随满卡交付）**：`board_rank==1` 且承接证据在位才优先给标准档；"
-        "`board_rank>=2` 或弱板块领涨的非龙头**只给试仓/条件单，禁止标准档**；"
-        "买点按上文三种形态（现价/突破买优先、盘后开盘条件单次之、等回踩仅作弱市无强信号兜底）。"
-        "T+N 填 看多/中性/看空/未知；中性须有充分证据支持，"
-        "证据不足、无法相互验证或存在未解决的矛盾时填未知，并简述缺口或冲突；"
-        "三个周期全中性不得进表；市场及其他综合判断也须区分中性和未知。\n"
-        "★ **全文用中文白话**，禁止输出 near_support / rank_cut 等字段名。\n"
-        "**不写排除举例/不买/观察栏目**（候选证据全在交付载荷与快照里，追责走快照 diff）；"
-        "N=0 时写「## 空仓卡  今日无符合标的，空仓等待：<一行证据>」+ 环境读数 ≤2 行（只写数字），"
-        "禁止硬凑。\n"
+        "每只一行，保留 6 位代码+名称；`name` 缺失时**只写代码，禁止凭代码猜名称**"
+        "（猜错=事实错误，实测把 688333 猜成「西部超导」，实为铂力特）。N=0 写"
+        "「## 空仓卡  今日无符合标的，空仓等待：<一行证据>」"
+        "＋环境读数 ≤2 行，禁止硬凑。\n"
         "## 风险与证伪（≤3 行）\n"
-        "指标罗列、长篇分析不进正文；尾注固定一行抄模板："
-        "「尾注：market-screener ｜ 漏斗 {pool_raw}→{baseline}→{deep_n}+{zt_ref_n} ｜ "
-        "快照 {selection_snapshot.day} {selection_snapshot.as_of} ｜ 资金=量价方向净额」。"
-        "进表票保留代码+名称+看多看空+跌破 X（喂 claims）。"
+        "尾注固定一行：尾注：market-screener ｜ 漏斗 {funnel_note} ｜ "
+        "快照 {selection_snapshot.day} {selection_snapshot.as_of} ｜ 资金=量价方向净额\n"
+        "★ 进表资格：主线龙头 / 弱转强确认 / 放量突破 至少一类，且加分项 ≥2；重心为当日涨幅 <5% 的早段确认，"
+        ">8% 追击档可留但非主力；早段 amp≥8% 仅放量突破确认可进。资金是资格级证据：连续多日净流出或脉冲后回吐=不进表；"
+        "3~5 日累计为负（归一后显著）但当日回流=只给试仓/条件单。无确认超跌反抽（接刀）与 B 级机会不进表；"
+        "没有 A+ 写空仓卡。缺证据=坏证据，证据缺失或矛盾须写明，不得编造或把未知当已确认。\n"
+        "★ 买点/止损必须落在关键位置，**且买点价必须等于以下关键位之一（±0.3%）："
+        "tech.support.supports[0].px / resists[0].px / rt.high（=当日最高，粗筛 rank 作 hi_today）/ "
+        "tech.support.anchor.primary.px**，"
+        "否则视为自创价位（典型错误：取现价上方一个整数，如 63.99 写成「突破 64.00 追」）不得进表；"
+        "不许用 VWAP/分时均价。止损=位置外侧缓冲，**宽度必须 ≤ stop_max_pct（=min(amp_avg5,8%)）**："
+        "实际止损距买点超过它 = 买点或止损选错，改位置或淘汰，不得越过 -8% 深亏线；写明「盘中触价」或「收盘确认」。"
+        "★ 赔率：`rr`（= up_space_pct ÷ operating_space_pct，即「现价→远端压力」的涨幅 ÷ "
+        "「现价→支撑外侧」的跌幅）；rr<1.5 仅在 space_ok=true 时仍可进表，见 gate_ok；"
+        "无合格止损或 rr 不足只说明追高不划算，写空仓卡。A股 T+1：买入当日不可卖，跳空/跌停可能无法按触发价成交。\n"
+        "★ 必须有止盈（目标价或触发条件），无目标不进表。仓位档只写：空仓 / 试仓(≤1成) / 标准(2~3成) / "
+        "重仓(3~5成，仅 A+：三类强信号齐且无证据冲突)。\n"
+        "★ **进表闸（硬）**：`gate_ok=true` 才可进表——`gate_ok = space_ok（op_pct≥5%）或"
+        "（rr≥1.5 且 op_pct≥2%）`，二者**二选一**（空间与赔率是同一件事的两个侧面，"
+        "同时要求会误杀「贴支撑启动、远端压力很远」的强势股）；两个都没过=淘汰，不降档。"
+        "★ **按 A+ 实际数出票**：满卡（≤10 张）中每只独立判 A+（三类强信号齐且无证据冲突），"
+        "符合条件的 A+ 有几只写几只，不设数量上限、不看「常态只数」；"
+        "零 A+ 才写空仓卡（N=0 是正常输出）。B 级仍是资格闸，不因只数少而放宽。\n"
+        "T+N 列只填 看多/中性/看空/未知：中性须有证据支撑，证据不足、无法相互验证或矛盾填未知；"
+        "三周期全中性不得进表。全文中文白话，禁止出现字段名；不写排除/不买/观察栏目。"
     ),
-    "STEPS": "run_skill 一次即可交付；起手不要 get_hot_sectors / get_market_overview（market 已在本结果）；"
-             "检查 preview_note 和候选行数：若 analyzed_rank 被裁剪或行数少于 funnel.deep_n，"
-             "或 candidate_integrity.ok=false，必须说明候选不完整，不得据此生成买入推荐；"
-             "缺少满卡证据时不得编造。"
-             "禁止 search_tools / read_skill / get_dragon_tiger / 二次 run_skill / 逐只 quote；"
-             "禁止 agent_get_kline / get_index_kline；价位从 analyzed_rank 读取；"
-             "funnel.baseline=本次入选只数（选人层唯一出口，全部入 deep）；"
-             "funnel.streak_surge_tagged/early_accum_tagged=闸门打标保留的票（挂 flags，不放弃）；"
-             "funnel 其余键（pool_raw/deep_n/zt_ref_n/flow_invalid_n/short_of_limit 等）只用于复盘漏斗与取数完整性",
-    "limit_up_ref": "涨停参考清单（**不进 deep 分析**）：每项 {code,name,board,track,t_first,dup_n,reason}。"
-                    "决策时已封板、买不进，满卡的价位/支撑/形态对它当期没有操作意义；"
-                    "它仅作板块情绪旁证，不是可买清单；未进入 deep 的票证据不足，不得给买入单。",
-    "monitor": "回测经验提示（1m全样本2026-04-15~11-02，134个交易日、deep可成交n=1862；"
-               "弱市市值按当日指数分组跌幅<0、80亿元分界；仅作软证据，不是排除令）："
-               "将 analyzed_rank / picked_detail / limit_up_ref 的 `monitor` 内容并入对应的题材、"
-               "量价、位置或可执行性分析，结合当日支撑/资金/市场状态判断；不得把监控格当作单独分析项，"
-               "也不要单独罗列格子名称或提示清单。确实影响结论时，在「一句话理由」或「风险」中自然写出"
-               "具体风险、确认条件和反制动作；可被当日证据否决，不得机械服从。"
-               "解读冲突的优先级：个股当下可执行性、支撑/分时承接和多日资金证据"
-               " > 1m全样本分组关联 > 10/21-10/29七日过滤/确认实验 > 更早5m小样本标签。"
-               "不同口径不得混为同一结论；数据缺失时不推断。"
-               "全样本提示：loc=hot组触板率较高但深亏率也更高；loc=cool深亏较低但触板率不高。"
-               "决策日涨幅2~5%组并非深亏最高；≥5%组深亏更多但触板止盈改善收益，"
-               "不按涨幅单独排除。前5日下跌只是背景，不等于洗盘或买点。"
-               "弱市<80亿组历史深亏/触板均较高，≥80亿组两者均较低；只提高/调整证据门槛，"
-               "不筛盘、不自动优先大盘股。早盘信号触板率低于午盘，但盘中上冲和大回撤比例都更高；"
-               "确认支撑、回踩承接和量价延续，不能仅按时段加分。"
-               "limit_up_ref只作板块情绪旁证，不是可买清单；不得仅凭早封、连板或午后封板推导接力结论。",
-    "buyable": "buyable=unknown 表示行情缺失，不能推断可买；盘中 buyable=false 不得写成可立即成交。"
-               "封板票不进入本次 deep，limit_up_ref 仅作参考；不得把缺少满卡的参考票写成买入单。"
-               "跌停后的接刀机会不进买入表；stale_bar 不代表实时可成交性。",
-    "seal": "封板结构（只描述今天封得怎么样，**不是可买性、不是分数**）：tag=none 未封板 / "
-            "one_word 一字·全天封死 / open0 0开板非一字 / open1_2 开板1~2次回封 / "
-            "open3_5 开板3~5次 / open6p 开板≥6次 / unknown 缺实时或池里无该票；"
-            "seal_tier=thin(封单÷成交额≤5%)/mid(≤15%)/thick(≤40%)/vthick(>40%)；"
-            "配套 open_count、seal_pct、zt_days。tag 与 seal_tier 是**两个正交事实**，要合起来读。"
-            "开板越多越差；封单越厚越强；"
-            "连板 2 板最弱、4+ 板最强。"
-            "**组合要看**：open0 + thin（0 开板但封单极薄，如 000568）与 open6p 同为最可疑，"
-            "别因为「没开板」就当强；one_word/vthick/thick 才是有厚封单支撑的强封。"
-            "盘后以此估次日强弱，不因「买不到」降权；买得到买不到由你按当时段口径处理。",
-    "entry_exit": "★ **顺序不能反，买点不是模板**：\n"
-                  "① 先定姿态（读 market 的**两档情绪**）：大盘档 market_mood 偏强 + fund_flow_days "
-                  "净流入 → 可放宽，允许给突破/追价买点、容忍较高乖离、推荐只数可多；cautious=true "
-                  "或 market_mood 偏弱 → 收紧，只给回踩条件单、买点压到更深的支撑、宁可少给；"
-                  "需突破确认的票须先放量突破再回踩企稳，两项未全部发生不得买入；"
-                  "中性环境按个股自身结构定。**个股档 stock_mood 另算一票**：它衡量当日赚钱效应"
-                  "（涨跌停比/炸板率），stock_mood 偏弱时即使大盘强也不追高——两档背离是大盘强、"
-                  "个股难做，按收紧执行。姿态是**每次按环境算**的，不是固定偏保守。\n"
-                  "② 再挑**关键位置**（不是固定 MA5/MA10/MA20）：候选=MA5/MA10/MA20、hi20/lo20 区间边界、"
-                  "前高前低、近期密集成交区、跳空缺口、涨停板起点；rank 每行已给两侧最近位置："
-                  "**sup=现价下方最近（承接位）**、**res=现价上方最近（突破位）**；"
-                  "选「离现价最近且当日量价确认」的那一个，写具体价 + 位置名。"
-                  "同一个位置在强环境可直接挂、弱环境要打折（往下一档）。\n"
-                  "③ 止损=该位置失效价（跌破 X）。买点必须高于止损；无明确止损价不得进「买什么」。"
-                  "走坏=收盘破止损或量价净额转净流出。\n"
-                  "④ **盘后交付给「条件单」而不是一口价**：弱市回踩企稳确认后买；"
-                  "其他环境的突破条件单次日 09:30-10:00 观察，三条同时成立才买——"
-                  "(a) 突破 D0 最高价（rank 的 hi_today）；(b) 早盘成交明显放大（不是小幅放量）；"
-                  "(c) 强于大盘（同期指数不涨它在涨）。任一条不成立 → 当天放弃，不追不补。"
-                  "只看涨幅无效，须放量突破。"
-                  "买点列写「触发条件 + 触发后成交价上限（不高于 X）」。"
-                  "每个回踩分支或突破分支单独计算风险；观察窗口内条件不成立当天放弃该分支。"
-                  "按条件买价重新判断支撑压力：旧压力低于买价时不再是上方压力，也不自动变成支撑。"
-                  "前一交易日量比不代表次日已确认；次日量能须与历史同刻比较，量比倍数不是涨幅倍数。"
-                  "盘前以 selection_snapshot 为选人时点、run_started_at 为运行时点，明确执行日；"
-                  "选人时点不代表其后获取的所有证据具有相同时刻。\n"
-                  "⑤ **买卖触发=状态转移**（WHERE×WHEN，2026-11-27 用户裁定）：承接位是挂单的**位置**"
-                  "（在哪等），**弱转强=买点触发**（何时进）、**强转分歧=卖点触发**（何时走），"
-                  "一波一波的拉升段=弱转强进→持主升→强转分歧出→等下一个弱转强。"
-                  "弱转强硬信号（任一，且位置合格）：W1 收回均价站稳（rank 的 vwap_hold_bars）；"
-                  "W2 资金由出转进（streak_flip=out2in）；W3 上穿锚且带宽内净额>0"
-                  "（anchor.cross_today=up）；W4 触板（seal_tier 非 thin）。位置合格："
-                  "锚带内=标准买点（承接位挂单）、锚上方>8% 禁追、锚下方远处=未确认不买。"
-                  "强转分歧硬信号（任一）：S1 价升钱出（divergence=价升钱出，持仓一票否决）；"
-                  "S2 破均价且资金转出；S3 上影/开板/封单降档（seal_ratio_pct 走低）；"
-                  "S4 streak_flip=in2out；S5 大盘或板块生态转灰。处置映射既有规则："
-                  "轻仓→冲高即走；重仓→减半+棘轮上移；板块级→出弱留强。"
-                  "建仓日签名（accum_day 且 accum_pm，高换手+滞涨+全天均价上方）"
-                  "=弱转强的潜伏档入口，买点仍是锚位挂单。"
-                  "**无 W 触发不写买点**（只写「挂单等触发」）；**无 S 触发不写卖点**。",
-
-    "strength_rule": "★ 强度是**加减分项，不是准入闸**——在同一份名单里横向比强弱来排序，不是一刀切。"
-                     "**加分**："
-                     "① ret5_pct 高且 zt_streak=1（1 板上攻）；"
-                     "② vol_ratio ≥1.5（D0 放量再启动）；"
-                     "③ zt10 ≤2；④ dist_ma5_pct 温和；"
-                     "⑤ ret5_pct 偏低且 zt_streak=0，仅在弱转强确认后加分；无确认超跌反抽不加分、不进表。"
-                     "ret5_pct 高且 zt_streak ≥2 是高波动档，收紧仓位、触发和止损，不单独减分或排除。"
-                     "**减分**："
-                     "ret5_pct 高且 zt_streak=0（涨了不少却没板，别当强势加分）、"
-                     "zt10 ≥3（高位反复透支）、vol_ratio <1（缩量却给强度结论）。"
-                     "**缩量回踩是减分不是加分**。"
-                     "★ 位置透支看 dist_ma20_pct / pos20 / ret5_pct：三项都高为深亏高发区，"
-                     "三项都低为位置干净但非必反转。"
-                     "位置与资金流入流出同为核心证据，不得用位置或新增提示稀释、替代资金判断；"
-                     "资金优先于量能条件，量能是重要评估条件、不是闸，不得单凭量比否决或覆盖资金判断。"
-                     "rank 已给合成档 **loc**（hot=透支 / cool=位置干净 / normal），见 location 条。"
-                     "加分项不足 2 条的不进「买什么」，不另列未推荐名单；"
-                     "**数量不是考核项**：弱市给 1 只也合规，凑数才是错的；环境转强可多给，但要写明成立的是哪几条。",
-    "stance_rule": "禁止不看环境机械套用「回踩均线」，也禁止**把 rank 的 sup.px 直接当买点**——sup 只是「现价下方"
-                   "最近的位置」，照抄的结果是三只票买点全在现价下方、当天一只也买不到。"
-                   "若所有票都直接照抄 sup.px 或机械写成 MA5/MA10，说明没读个股结构。"
-                   "强环境（market_mood 偏强 + fund_flow_days 净流入）该给的是「突破 res 追」或「不破 sup 持有」；"
-                   "弱环境才把买点压到 sup 下方一档，并且只留能当日成交的。"
-                   "**买点形态要跟着强度走**：强度加分项多的给「突破 hi_today 追」，加分项少的只给回踩；"
-                   "弱市统一要求回踩确认时，允许全部使用回踩条件单，但仍须按个股证据排序。",
-    "horizon": "表内只写 T+1/T+3/T+5（词表：看多/中性/看空/未知）；T+10/T+20 不写。"
-               "每个周期独立判断：中性是有充分证据支持的明确结论，不是缺省值；"
-               "数据不足、无法相互验证或证据矛盾且无法消解时为未知，说明缺口或冲突；"
-               "不得把未知写成中性，也不得以其他周期结论代替。"
-               "zt_streak>=3 只写 T+1。",
+    "STEPS": "run_skill 一次交付；market 已含在结果里，不要再 get_market_overview / get_hot_sectors / 逐只 quote；"
+             "禁止 search_tools / read_skill / get_dragon_tiger / agent_get_kline / 二次 run_skill。"
+             "先查 preview_note 与候选行数：若 analyzed_rank 被裁剪、行数少于 funnel.deep_n 或 "
+             "candidate_integrity.ok=false，须说明候选不完整，不得据此推荐。"
+             "挑 codes 只能取自本次交付的 analyzed_rank，禁止引用会话记忆/参考资料/历史相似案例里的股票代码。",
+    "limit_up_ref": "涨停参考：盘中/尾盘已封板买不进、不进 deep，满卡价位对它无操作意义，"
+                    "只作板块情绪旁证、不是可买清单；每项 {code,name,board,track,t_first,dup_n,reason}。"
+                    "盘后本字段仍作情绪旁证，涨停票已并入候选池统一排序、正常出满卡与买点，"
+                    "按延续候选核对连板高度/封单厚度/开板次数，不用盘中「买不进」口径排除。",
+    "monitor": "monitor 字段是 1m 全样本回测的软提示（134 交易日），并入题材/量价/位置/可执行性判断，"
+               "不单独成分析项、不罗列格子名；可被当日证据否决。冲突时以个股可执行性、支撑/分时承接、多日资金为准。"
+               "loc=hot 触板高但深亏也高，cool 深亏低但触板不高；涨幅 2~5% 不按涨幅排除；"
+               "前5日下跌只是背景，不等于洗盘或买点。",
+    "buyable": "buyable=unknown 是行情缺失，不能推断可买；盘中 buyable=false 不得写成可立即成交；"
+               "盘后封板票的 buyable=false 是当日事实，不否定次日延续候选；"
+               "stale_bar 不代表实时可成交性。跌停后的接刀不进表。",
+    "seal": "封板结构（只描述今天封得如何，不是分数）：tag=none/one_word/open0/open1_2/open3_5/open6p/unknown "
+            "切开板次数；seal_tier=thin(≤5%)/mid(≤15%)/thick(≤40%)/vthick(>40%) 切封单厚薄。"
+            "两个正交事实合读：开板越多越差、封单越厚越强；open0+thin 与 open6p 同为最可疑，"
+            "one_word/vthick/thick 才是真强封。连板 2 板最弱、4+ 板最强。",
+    "entry_exit": "① 先定姿态：market_mood 偏强 + fund_flow_days 净流入 → 可给突破/追价买点、容忍较高乖离；"
+                  "cautious 或 market_mood 偏弱 → 收紧，只给回踩条件单、买点压深一档。"
+                  "个股档 stock_mood 另算：它衡量赚钱效应，偏弱时不追高；两档背离按收紧执行。\n"
+                  "② 再挑关键位置（不固定 MA5）：候选 MA5/10/20、hi20/lo20、前高前低、密集区、缺口、涨停起点；"
+                  "rank 已给两侧：sup=现价下方最近（承接位）、res=上方最近（突破位）；选「最近且当日量价确认」的，"
+                  "写具体价+位置名；强环境可直接挂，弱环境往下一档。\n"
+                  "③ 止损=该位置失效价（跌破 X），买点必须高于止损。走坏=收盘破止损或量价净额转净流出。\n"
+                  "④ 盘后给条件单而非一口价：突破条件单次日 09:30-10:00 三条同时成立才买——"
+                  "(a) 突破 D0 最高价 hi_today；(b) 早盘成交明显放大；(c) 强于大盘。任一不成立当天放弃，不追不补。"
+                  "**盘后涨停票与普通票统一排序**，买点写次日竞价口径：不高于涨停价买入（可加「高开>3% 或一字板放弃」），"
+                  "止损写跌破封板价/涨停起点；连板高度≥3 只写 T+1。\n"
+                  "⑤ 买卖触发=状态转移：承接位是挂单位置（在哪等），弱转强=买点触发（何时进），强转分歧=卖点触发（何时走）。"
+                  "弱转强任一 + 位置合格：W1 收回均价站稳(vwap_hold_bars)；W2 资金由出转进(streak_flip=out2in)；"
+                  "W3 上穿锚且带宽内净额>0(anchor.cross_today=up)；W4 触板(seal_tier 非 thin)。"
+                  "位置合格：锚带内=标准买点；锚上方>8% 禁追；锚下方远处=未确认不买。"
+                  "强转分歧任一：S1 价升钱出(divergence，持仓一票否决)；S2 破均价且资金转出；"
+                  "S3 上影/开板/封单降档；S4 streak_flip=in2out；S5 大盘或板块转灰。"
+                  "处置：轻仓冲高即走；重仓减半+棘轮上移；板块级出弱留强。无 W 不写买点，无 S 不写卖点。",
+    "strength_rule": "★ 强度是加减分项、不是准入闸，用于同名单内排序。加分：ret5_pct 高且 zt_streak=1（1 板上攻）；"
+                     "vol_ratio≥1.5；zt10≤2；dist_ma5_pct 温和；ret5_pct 偏低且 zt_streak=0 仅在弱转强确认后加分。"
+                     "减分：ret5_pct 高且 zt_streak=0；zt10≥3；vol_ratio<1。缩量回踩是减分不是加分。"
+                     "连板/高动能不是减分项，按高波动档收紧仓位/触发/止损。"
+                     "位置透支看 dist_ma20_pct/pos20/ret5_pct 三件套（rank 已合成 loc：hot 透支/cool 干净/normal）。"
+                     "资金流入流出与位置同为核心证据，资金优先于量能；不得用位置或新增提示稀释、替代资金判断。"
+                     "加分项不足 2 条不进「买什么」。凑数才是错的。",
+    "stance_rule": "禁止不看环境机械套「回踩均线」，也禁止把 sup.px 直接当买点（sup 恒在现价下方，照抄则当天一只也买不到）。"
+                   "强环境给「突破 res 追」或「不破 sup 持有」；弱环境把买点压到 sup 下方一档并只留能当日成交的。"
+                   "加分项多的给「突破 hi_today 追」，少的只给回踩。",
+    "horizon": "表内只写 T+1/T+3/T+5（看多/中性/看空/未知）。每个周期独立判断：中性是有充分证据支持的明确结论、"
+               "不是缺省值；数据不足、无法相互验证或证据矛盾且无法消解时为未知，并说明缺口或冲突；"
+               "不得把未知写成中性或用其他周期结论代替。zt_streak≥3 只写 T+1。",
     "priority": "支撑与弱转强/强转弱 ≫ 涨跌幅；禁止按涨跌幅排序",
-    "support_rule": "盘中红绿不决定安全；可怕的是无支撑阴跌。-8%弱转强+有支撑 可以比 +8%转分歧更安全",
-    "fields": "analyzed_rank = **全名单**一行一只（不截断）：price/chg_pct/"
-              "chg_prev_pct（昨日涨跌%）/cpos（收盘位 0~100=贴日高）/"
-              "ma5/ma10/ma20/hi20/lo20（价位绝对值）/**hi_today**（当日最高=次日突破基准；缺键即等于 hi20）"
-              "/**sup**/**res**={k 位置名, px 价位, d 距离%}"
-              "（k∈ma5|ma10|ma20|ma60|lo10|lo20|lo60|hi20|gap 缺口下沿|poc 密集区|zt 涨停起点，"
-              "已按现价分侧：sup=**现价下方最近**的关键位置、res=**现价上方最近**的关键位置）"
-              "/**强度四件套** ret5_pct（前5日涨幅%）/zt10（近10日涨停次数）/zt_streak（当前连板数）"
-              "/vol_ratio（今日量比）/**vr_rel**（**全天口径** 量比÷大盘量比；**重要评估条件、非准入闸**："
-              "≥2=放量强于大盘的确认项，<2 不否决、须结合资金与支撑判读；"
-              "绝对量比≥2 但 vr_rel<2=跟风放量（大盘同放）；<1=放量不及大盘）"
-              "/**vr_rel_st**（**分时口径，仅盘中给**：截至 intraday.t 的量比÷大盘同刻量比；"
-              "盘中量能确认项用它）/**flow_rel**（全天：净占比−大盘净占比，百分点；资金为首要评估维度，见 fund_trend）"
-              "/**flow_rel_st**（分时同口径）/dist_ma5_pct/dist_ma20_pct/amp_avg5（近5日平均振幅%，止损宽度基准）/sr_gap_pct（支撑-压力间距%）"
-              "/**flags**（闸门打标命中原因：连板放量/吸筹不足/已过度拉升——高波动档护栏证据，不是排除令；缺键=无命中）"
-              "/**gaps**（关键资格判据缺列清单：chg_pct/vol_ratio/amp_avg5/sr_gap_pct/pos20/sup/"
-              "net5d_wan/ratio5d_pct/streak_dir/streak_days/sign_5d/flow_data_day；"
-              "缺列=坏证据，缺哪项就按那项判据的最不利档读，从满卡 analyzed 补到证据才解除；缺键=证据齐全）"
-              "/regime（**日线**形态标签，动作映射见 regime 条）"
-              "/shape（**分时**形态标签，见 intraday_shape 条；与 regime 并列、互不覆盖，用来相互印证）"
-              "/rs_d0/rs_5d（相对上证超额%，见 regime 条）"
-              "/loc（**位置透支分档** hot/cool/normal，见 location 条）"
-              "/seal/seal_tier/seal_pct/net5d_wan/net20d_wan/streak_dir/streak_days/sign_5d/"
-              "flow_data_day（最近资金日线数据的对应日期）/flow_last_day_wan（该日净额）/"
-              "flow_today_wan（当日净额：盘中=realtime 量价、盘后=kline_1m 定格，口径见 caliber_note）；"
-              "20 日位置直接读 pos20（0=区间最低、100=最高，无需自算）；"
-              "满卡 tech.support.supports/resists 是全量候选（各 ≤4/≤3 条），要横向比多个位置才看它；"
-              "**缺键即正常**：无 limit_up=未涨停、无 buyable=可买、无 stale_bar=日线未滞后、无 risks=无风险、"
-              "无 sup/res=该侧无关键位置（如已在高位无压力）、无 seal=今日未封板、无 zt_streak=今日没连板、"
-              "无 name=名称未取到（用代码即可）、无 chg_prev_pct/cpos=日线不足（参考字段缺省）、"
-              "无 vr_rel/flow_rel=大盘基准缺失（未校准，按绝对值读）、"
-              "无 vr_rel_st/flow_rel_st=非盘中（收盘后同刻≡全天，直接用全天 vr_rel/flow_rel）、"
-              "无 confidence=证据满维。"
-              "analyzed = 满卡（只含部分票，有 patterns/flow/rt/intraday 明细），看明细用它、比强弱用 rank；"
-              "intraday = {t 截断时刻, day 目标日, vr_same_t 个股同刻量比, vr_rel_st, "
-              "fp_same_t 个股同刻净占比%, flow_rel_st, ret_same_t 昨收→t 涨幅%, "
-              "idx_ret_same_t 上证同期涨跌%, rs_same_t 超额, mkt_vr/mkt_fp_pct 大盘同刻基准, "
-              "mkt_fp_prev_pct 前5日同刻净占比均值}；"
-              "主论据= 强度四件套 / MA 排列 / flow / 位置透支档；rt 看现价/涨跌停",
-    "board_cut": "zt_streak>=3 默认只写 T+1",
-    "words": "方向用 看多/中性/看空/未知/回避；中性与未知不可混用；用户问持仓才写「兑现」",
-    "market": "market_mood/stock_mood/资金/热点已由 run_skill 覆盖；不要再 get_market_overview / get_hot_sectors；"
-              "**环境决定姿态，两个方向都要用**：cautious=true 或 market_mood 偏弱 → 提高门槛、减少只数、"
-              "只做有支撑的票、买点压深一档；market_mood 偏强 + fund_flow_days 净流入 → 放宽（可给突破买点、"
-              "容忍较高乖离、只数可多）。不要只取「收紧」这一半。"
-              "**大盘档与个股档不可互相替代**：market_mood 回答指数与资金强不强，决定整体姿态；"
-              "stock_mood 回答钱好不好赚，决定敢不敢追高；两者背离（大盘强、个股档偏弱）时按收紧执行，"
-              "并把分歧写进风险行。"
-              "大盘本身最多进「风险」一行轻注，不得当筛选主条件",
-    "fund_trend": "资金流入流出是选股、排序和买卖判断的核心证据，且优先于量能条件；"
-                  "量能与资金冲突时以资金为准，量比<2 不构成否决；不因新增位置、形态或回测提示而降权；"
-                  "资金持续净流出或脉冲后回吐是明确的降权/否决依据，资金流入是确认项、不是独立买入信号；"
-                  "按数据口径综合当日流向和近5/20日连续性，持续流出或脉冲后流出应明确影响排序与风险判断，"
-                  "不能仅凭低位、形态或统计提示抵消；资金数据缺失须标明，不能当作零或流入，"
-                  "缺了就当资金未转向读。"
-                  "资金资格看近3~5日连续性，入场时机看当日抢筹和分段吸筹，20日只作语境；"
-                  "flow.recent 包含近5/20日累计、连续方向、逐日符号和剔除最大单日；"
-                  "★**净额口径速查（引用任何净额数字前先对表，2026-11-26 防误读硬护栏）**："
-                  "flow_today_wan=**当日**净额；flow_last_day_wan=最近资金日线**那一日**净额；"
-                  "net5d_wan=**近 5 个交易日**累计；net20d_wan=**近 20 个交易日**累计——"
-                  "实测两次报告分别把 20 日净流出误读成『近 5 日』（方向反了）、把 5 日净额误读成『当日』，"
-                  "**引用净额必须写明 N 日口径且能逐字对应到上述字段，写不出口径的字段不引用**；"
-                  "★**涨幅/乖离类同理（2026-11-26 补）**：ret5_pct=近 5 日**涨幅**、chg_pct=**当日**涨跌、"
-                  "chg_prev_pct=昨日涨跌、dist_ma20_pct=现价**距 MA20 乖离**——乖离≠跌幅！"
-                  "实测有报告把 dist_ma20_pct=-9.48% 写成『跌 -9.48%』（实际当日仅 -0.72%）；"
-                  "引用任何百分比必须写明口径，乖离类要写成『低于 MA20 达 9.5%』这类表述；"
-                  "历史资金日线与当日资金分开读：按 flow_data_day 标注日线数据对应日期，"
-                  "盘中日线可能停在前一交易日，不得把它冒称当日；"
-                  "sign_5d 的 + 包含零，最新日是否流入须核对 flow_last_day_wan；"
-                  "即使与选人快照同日，也不能证明取数同刻；关键数据缺失或冲突时说明不确定性。"
-                  "单日大额流入不等于趋势，连续3日以上同向才算趋势；剔除最大单日后仍为正才是普遍承接。"
-                  "★**跨票比量级必须归一**（2026-11-24）：绝对净额只读方向/连续性；量级影响力用 "
-                  "net_pct_of_amount（净额÷成交额=当日边际压力，**换手率进这个口径**）与 "
-                  "fund_circ_ratio（净额÷流通市值=多日火力）。同样 1000 万：换手 10% 的中盘 ≈成交额 1%（噪音级），"
-                  "换手 1% 的 20 亿小盘 ≈50%（半个盘口单向）；低换手小盘的高净占比是双刃剑——边际强但出口窄"
-                  "（换手<2% 流动性警示），进出速度优势会反转。"
-                  "★止损棘轮：已持仓者的止损以入场计划为准、**只紧不松**——本表止损是新开仓视角，"
-                  "不得拿来放宽旧单止损；★评级纪律：一句话理由须引资格主窗口（5 日）+当日归一值，"
-                  "缺字段标数据缺口——缺证据不评最高档也不降档，评价不跟字段表抖。"
-                  "★**口径**：net_wan / net5d_wan / net20d_wan 都是 `caliber=price_direction` 的"
-                  "**量价方向净额**（按分钟涨跌方向累计成交额派生），**不是东财四档主力净额**，"
-                  "两者量级不同、不可换算 ⇒ 正文只能写「量价净流入/资金净额/净流入 X 亿」，"
-                  "**禁止写「主力净流入」「主力资金」「主力承接」**，也不得拿它推算主力持仓或控盘度",
-    "fund_micro": "资金微观结构 = fund_trend 的细化判读，**全是确认项，非准入闸、非独立买入信号，"
-                  "不设绝对阈值、不互相覆盖、不作加分、不单独判强**："
-                  "① **时间窗（只认开盘后分段）**：仅 10:00 之后分段净额转正/净占比放大"
-                  "（after_net_wan/points）可作偏强确认，独立回测四段方向一致为正但逐日配对不显著"
-                  "（t=1.05）⇒ 只作确认、不加分；开盘窗（09:30~10:00，intraday.open_net_wan）"
-                  "净流入不作偏强解读——近两段翻负、样本外 −0.494，须与「开盘脉冲后撤」风险线索合读。"
-                  "② **位置×资金（须净额为正）**：资金承接落在 sup.px 最近关键位附近"
-                  "（k 决定类型，不写死 MA5、不写死「站上/回踩」）是独立确认项——"
-                  "同样资金为正时贴近明显优于远离（+0.192 vs +0.002，控制涨幅后 +0.149 vs −0.126），"
-                  "弱资金档内增量更大；位置不替代资金方向判断，不因靠近关键位上调买入结论，"
-                  "10~11 月段曾翻负 ⇒ 只作确认、不加分。"
-                  "③ **叠加边界**：仅上述两项，不作命中计数、不加权、禁止写「命中越多越强」；"
-                  "时间外仅 5 天有完整 T+3，不作长期效应估计。",
+    "support_rule": "盘中红绿不决定安全，无支撑阴跌才可怕：-8% 弱转强+有支撑 可以比 +8% 转分歧更安全。",
+    "fields": "满卡（analyzed，细筛交付口径，已去重压缩）一行一只：price/chg_pct；"
+              "tech{ma5/ma10/ma20/hi20/lo20(价位)/pos_in_20d_pct(0~100)/location/"
+              "dist_ma5_pct/dist_ma20_pct/amp_avg5(止损宽度基准)/vol_ratio/vr_rel(全天量比÷大盘)/rsi14/"
+              "ret_5d_pct/ret_20d_pct/zt_streak/zt_10d/regime/rs_d0/rs_5d/"
+              "support{supports/resists 各≤2 档 {k,px,d}、sr_gap_pct、"
+              "anchor{primary{k,px,src},dist_pct,cross_today,"
+              "evidence{touched_today,hold_minutes,band_net_wan,level}}}/"
+              "flow{net_wan(当日)、net_pct_of_amount、flow_rel、"
+              "recent{as_of_day,net_5d_wan,net_20d_wan,ratio_5d_pct,streak_dir,streak_days,sign_5d}、"
+              "intraday{open_net_wan,after_net_wan}}/"
+              "mtf{daily{ma60,ma5_slope_pct,macd_bar}、m15/m5{trend,above_ma5,macd_strength}、volume_pattern}/"
+              "shape{shape,vwap_dist,above_ratio,above_ratio_pm,divergence,vwap_hold_bars}/"
+              "rt{price,change_pct,high(当日最高=次日突破基准),limit_up_price}/"
+              "position_assess{operating_space_pct(=op_pct),space_ok,support_strength,resistance_strength}/"
+              "up_space_pct(上行到远端 resists 的空间%)/stop_max_pct(最大允许止损宽度%=min(amp_avg5,8))/"
+              "rr(赔率=up_space_pct÷operating_space_pct，低于 1.5 视为不足)/"
+              "gate_ok(进表硬闸=space_ok 或 (rr≥1.5 且 op_pct≥2%)，二选一；false=不得进表)/"
+              "patterns/seal/confidence/flags/missing/flow_risks。"
+              "缺键即正常：无 limit_up=未涨停、无 seal=未封板、无 zt_streak=无连板、"
+              "无 name=名称未取到、无 vr_rel_st=非盘中（用全天 vr_rel）。"
+              "★ 粗筛已交付的 board_rank/turn_pct/turn_cov_5d/tier_ctx 不重复；"
+              "资金口径与大盘同刻基准见 card_notes（逐卡相同，只写一次）。"
+              "★ deep_analyze 直调仍给全量 analyzed_rank（满卡超集，另含 gaps/hi_today/seal_tier 等）。",
+    "board_cut": "zt_streak≥3 默认只写 T+1",
+    "words": "方向只写 看多/中性/看空/未知；中性与未知不可混用；用户问持仓才写「兑现」。",
+    "market": "环境决定姿态，两半都用：cautious 或 market_mood 偏弱 → 提高门槛、减少只数、买点压深；"
+              "market_mood 偏强 + fund_flow_days 净流入 → 放宽（可给突破买点、容忍较高乖离、只数可多）。"
+              "market_mood 回答指数与资金强不强、决定整体姿态；stock_mood 回答钱好不好赚、决定敢不敢追高；"
+              "两档背离按收紧执行并写进风险行。大盘本身最多进「风险」一行，不作筛选主条件。",
+    "fund_trend": "资金流入流出是选股、排序、买卖的核心证据，优先于量能；冲突时以资金为准，量比<2 不构成否决；"
+                  "不因新增位置/形态/回测提示而降权。资金持续净流出或脉冲后回吐=降权/否决；资金流入是确认项、"
+                  "不是独立买入信号。资格看近 3~5 日连续性，时机看当日抢筹与 10:00 后分段吸筹，20 日只作语境。"
+                  "★ 净额口径速查（引用前对表）：flow.net_wan=当日；flow.recent.last_day_net_wan=最近资金日线那一日；"
+                  "flow.recent.net_5d_wan=近5个交易日累计；flow.recent.net_20d_wan=近20个交易日累计——必须写明 N 日口径，写不出口径的不引用"
+                  "（实测有把 20 日净流出当「近5日」、把 5 日净额当「当日」）。"
+                  "★ 涨幅/乖离同理：ret5_pct=近5日涨幅、chg_pct=当日涨跌、chg_prev_pct=昨日涨跌、"
+                  "dist_ma20_pct=距 MA20 乖离（乖离≠跌幅，实测有把 -9.48% 乖离写成「跌 -9.48%」）。"
+                  "资金数据缺失须标明，不能当作零或流入。"
+                  "★ 跨票比量级必须归一：绝对净额只读方向/连续性；量级看 net_pct_of_amount（净额÷成交额=当日边际压力，"
+                  "换手率进这个口径）与 fund_circ_ratio（净额÷流通市值=多日火力）；低换手小盘高净占比是双刃剑（出口窄）。"
+                  "★ 口径：caliber=price_direction 是量价方向净额（按分钟涨跌方向累计成交额派生），"
+                  "不是东财四档主力净额，量级不同不可换算 ⇒ 正文只能写「量价净流入/资金净额」，"
+                  "禁止写「主力净流入/主力资金/主力承接」。"
+                  "★ 止损棘轮：已持仓止损以入场计划为准、只紧不松，本表是新开仓视角。",
+    "fund_micro": "资金微观=确认项，非准入闸、非独立买入信号、不加分：① 仅 10:00 之后分段净额转正可作为偏强确认"
+                  "（after_net_wan，t=1.05 不显著）；开盘窗(09:30~10:00)净流入不作偏强解读，须与「开盘脉冲后撤」合读。"
+                  "② 资金承接落在 sup.px 附近是独立确认项，但位置不替代资金方向、不因此上调买入结论。"
+                  "仅此两项，不作命中计数、禁止写「命中越多越强」。",
     "pump_dump": "flow_risks/warnings 含「开盘脉冲」「疑似拉高出货」「趋势背离」→ 拉高出货嫌疑，"
-                 "除非有强反证（如尾盘重新放量收回），否则降权或不买",
-    "funnel": "漏斗数字只允许出现在末行「数据」；禁止写进正文",
-    "regime": "regime=位置标签（缺键=低位蓄势，中性不标注）。**只报位置与跨日方向，不判盘中动作**"
-              "（一鼓作气/再而衰/三而竭属分时概念，日线不评，可买否看盘中形态）："
-              "**高位**(前5日>10% 且当日涨>2%，或跑输大盘大跌——只报位置)/**高位分歧**(高位横盘)"
-              "/**跳水回踩**(高位大跌但 rs_d0≥-1.5=跌主要来自大盘带崩、非个股弱；关键位企稳即可按回踩接，当日反抽不追)/**弱转强**(低位昨跌今涨，真伪看量比与资金："
-              "量比≥2 是重要评估条件、不是准入闸，可给追价；<2 优先给回踩支撑并写明资金与位置理由，"
-              "量比本身不否决；vr_rel≥2=放量强于大盘的确认项"
-              "（绝对量比<2 但 vr_rel≥2=大盘缩量它放量，可上调置信）；"
-              "vr_rel<2 且资金持续流出/脉冲后回吐时才降权（含跟风放量=绝对量比≥2 但 vr_rel<2）；"
-              "★ 独立回测：≥2 组 T+3 超额系统性为负、峰值在 1.5~2.0，故 ≥2 不作加分硬门；"
-              "同一量比档内资金强组明显优于资金弱组，冲突时以资金为准；"
-              "加分（不写死）：再看价效高（涨幅÷量比高=价升量稳/惜售）可上调置信，单看惜售不加分"
-              "/低位启动(低位今涨，昨未跌，看支撑)/低位走弱（按普通档读、量能只作评估条件）。"
-              "rs_d0/rs_5d=个股−上证同期超额(%)（参考数据，rs_d0≥-1.5 拆分见跳水回踩），"
-              "vr_rel/flow_rel=量能/资金流对大盘校准（参考数据）。"
-              "**大盘暴跌、个股横盘（rs_d0 明显为正）=有支撑**（跳水回踩拆分即此义，"
-              "带崩≠个股弱）。"
-              "庄股例外：与大盘恒反向、量能自锁（放量缩量不随大盘）的票按独立行情读。"
-              "盘中用 intraday 的 vr_rel_st/flow_rel_st（同刻口径，比全天直接）。"
-              "**买前量能确认项（重要评估条件、非准入闸）**：有 intraday 块（盘中）"
-              "看 **vr_rel_st**，无 intraday（收盘后）看 **vr_rel**；≥2 为放量确认，"
-              "<2 提示需资金与支撑补证、不得单独否决；"
-              "口径不同（一个截至此刻、一个是全天含昨日），**别混用、别互相印证**。",
-    "location": "loc=位置透支分档（由 dist_ma20_pct/pos20/ret5_pct 三件套合成，任一项缺失=无 loc，"
-                "按单字段读不猜档）。**loc 是风险提示，不是准入闸**："
-                "**hot**=三项全高且非 1 板（位置透支，实测 122 笔 −4.38%、深亏率 39%，D+1 接盘深亏高发，"
-                "提示谨慎/降仓；若 zt_streak=1 则不算 hot——1 板上攻是另一回事，见 strength_rule ①）；"
-                "**cool**=三项全低（回调充分的位置，实测 280 笔 +2.53%、深亏率 0%、触板率 24%，"
-                "提示位置干净、可纳入关注，但低位不必然反转，非优先买入信号）；normal=其余（按单字段正常读）。"
-                "阈值为 zt+dragon 池样本内分位数，换池/上生产须样本外复核；阈值走 QD_LOC_* 环境变量。",
-    "cross": "日线 regime × 分时 shape 的叠加判定（**确认层，不是覆盖层**：cross 是「两侧矛盾时的额外提示」，**不自动高于任一单侧读数**，单侧已明确时以单侧为主）："
-             "fake_strong=位置已高（高位/高位分歧）却走出分时强形态。**★ 本格结论主要由「高位+涨停封死」样本驱动**"
-             "（133 笔里 114 笔是封板，−3.20%、深亏 45 只集中在此子格）——封板这一子格的「不追」有实测支撑；"
-             "非封板的 fake_strong 样本少且方向不一，**不可泛化为「高位偏强即不追」**。"
-             "fake_weak=跨日刚转强（弱转强/低位启动）但当日盘中回踩（51 笔 +1.70%、胜率 65%、深亏仅 1 只）⇒ 洗盘非走坏，别杀；"
-             "double_strong=两边都强（正常，+0.82%）；oversold_rebound=低位走弱后盘中拉强（超跌反弹 +2.50%，不算假强）；"
-             "high_weak=高位且日内也弱（−1.88%）。缺 cross=无叠加结论（两侧不构成冲突或数据缺），按单侧读。"
-             "★ cross 与单侧冲突时**不默认以 cross 覆盖**：先核对是哪一子格、样本是否支撑，再决定权重。",
-    "intraday_shape": "分时形态 shape（**独立维度：只强化、精细化、印证日线 regime，不改写日线判断**）："
-                      "weak_to_strong 先破低→收复均价站稳且翻红 / weak_to_divergence 先破低→收复过但近端没站住 / "
-                      "strong_to_weak 先冲高→跌破均价压不回 / strong_to_divergence 先冲高→回撤卡在均价附近 / "
-                      "sustained_strong·sustained_weak 单边 / limit_up_locked·limit_down_locked 封板 / flat 无转折。"
-                      "配套：first_extreme 先见低还是先见高、vwap_dist 距均价%、above_ratio·above_recent 在均价上方的"
-                      "时间占比、cur_ret·peak_ret·trough_ret、dd_from_peak 距当日高点回撤%、vol_up_down 涨放跌缩(>1)。"
-                      "★**同名不同义、不得互相覆盖**：日线 regime 的「弱转强」看跨日位置，分时 weak_to_strong 看"
-                      "当日盘中换手；两者并列印证——双向都弱转强=最强，日线弱转强+分时 strong_to_weak=日内已走坏（降权），"
-                      "日线强+分时 weak_to_divergence=日内转分歧（等确认再买）。",
+                 "无强反证（如尾盘重新放量收回）则降权或不买。",
+    "funnel": "漏斗数字只出现在末行尾注，禁止写进正文",
+    "regime": "日线 regime 只报位置与跨日方向、不判盘中动作：高位(前5日>10%且当日涨>2%，或跑输大盘大跌)/"
+              "高位分歧/跳水回踩(高位大跌但 rs_d0≥-1.5=大盘带崩，关键位企稳可按回踩接、当日反抽不追)/"
+              "弱转强(前5日≤10% 且昨日跌今日涨>2%，真伪看量比与资金；量比≥2 可给追价，<2 优先给回踩并写明理由，"
+              "量比本身不否决；vr_rel<2 且资金持续流出时才降权)/低位启动(看支撑)/低位走弱(按普通档读)。"
+              "rs_d0/rs_5d=个股−上证超额(%)；大盘暴跌个股横盘(rs_d0 明显为正)=有支撑。"
+              "量能确认项：盘中有 intraday 看 vr_rel_st，收盘后用 vr_rel；≥2 为放量确认，<2 须资金与支撑补证、"
+              "不得单独否决；两个口径别混用。",
+    "location": "loc=位置透支分档（三件套合成，缺项即无 loc，不猜档）：hot=三项全高且非 1 板（透支，深亏高发，降仓/谨慎；"
+                "zt_streak=1 不算 hot）；cool=三项全低（位置干净，但低位不必然反转，须弱转强/放量确认）；"
+                "normal=其余按单字段读。loc 是风险提示，不是准入闸。",
+    "cross": "cross=日线 regime × 分时 shape 叠加，只在两侧矛盾时作额外提示，不覆盖单侧："
+             "fake_strong=位置已高却走出分时强形态（该格 86% 为封板，−3.02%）⇒ 无强确认的次日开盘接力禁止，"
+             "主线龙头+强确认才给接力条件单（仓位上限/宽止损）；非封板子样本不足，不可泛化为「高位偏强即不追」。"
+             "fake_weak=跨日刚转强但盘中回踩 ⇒ 洗盘不是走坏，别杀（+1.70%）；double_strong 两边都强；"
+             "oversold_rebound 低位走弱后盘中拉强（超跌反弹，不算假强）；high_weak 高位且日内弱（−1.88%）。"
+             "缺 cross 按单侧读。",
+    "intraday_shape": "分时 shape 独立维度，只印证/精细化日线 regime，不改写它：weak_to_strong 先破低后收复均价站稳翻红 / "
+                      "weak_to_divergence 收复过但没站住 / strong_to_weak 冲高后跌破均价压不回 / "
+                      "strong_to_divergence 回撤卡在均价附近 / sustained_strong·sustained_weak 单边 / "
+                      "limit_up_locked·limit_down_locked 封板 / flat 无转折。配套 first_extreme、vwap_dist、"
+                      "above_ratio·above_recent、cur_ret·peak_ret·trough_ret、dd_from_peak、vol_up_down(>1 涨放跌缩)。"
+                      "同名不同义：日线「弱转强」看跨日位置，分时 weak_to_strong 看当日换手——双向都强转强=最强；"
+                      "日线弱转强+分时 strong_to_weak=日内已走坏（降权）；日线强+分时 weak_to_divergence=等确认再买。",
 }
 
 
-# 漏斗+多轮循环协议（2026-11-27 重构：防 deep 层上下文爆——选人层候选 1~200 只时，
-# deep 层按 ≤_FINE_CARD_CAP 只/轮分块多轮跑，LLM 载荷与 deep 输入都不随候选数增长而爆）：
-#   漏斗产出 1~200 只候选（选人层上限 _FUNNEL_DEEP_N）；粗筛轮按漏斗排名收窄到
-#   _COARSE_KEEP 只交付紧凑 rank（**不跑 deep**）；细筛轮对 1~200 只跑**多轮 deep**
-#   （单轮 ≤_FINE_CARD_CAP 只，每轮收窄到 ≤_FINE_KEEP 张满卡，全程总满卡≤
-#   _MAX_FINE_CARDS，只交满卡、无紧凑 rank，完整 per-round rank 只落快照 fine_audit），
-#   未交付候选的深度证据只落快照。
-_FUNNEL_DEEP_N = 200           # 漏斗候选上限（选人层候选池，1~200）
-_COARSE_KEEP = 25              # 粗筛轮：漏斗 N → 交付前 25（紧凑 rank，无满卡）
-_FINE_KEEP = 10                # 细筛轮单轮满卡交付上限（每轮再收窄到 10）
-_FINE_CARD_CAP = 25            # 单轮 deep_analyze 输入上限（一轮只吃这么多只）
-_FINE_MAX_N = 200              # 一次 run(codes) 可传入代码上限（选人层候选池，1~200）
-_MAX_FINE_CARDS = 10           # 多轮全程总交付满卡上限（跨轮合计，载荷硬顶）
+# 流程口径（2026-11-29 两轮接线）：
+#   第一轮 run()        三层漏斗（_topdown 截断 150）+ VWAP 准入 + 龙头打标
+#                       → `_deliver_coarse` 交付 ≤150 行压缩 rank（廉价日线赔率
+#                       px/op_pct/rr 同批给出）→ LLM 从中挑 30~50 只。
+#   第二轮 run(codes=)  `_fine_narrow` 规则收窄 30~50 → ≤30（资金→位置→可买性，
+#                       不重跑 L2 板块闸，避免重复粗筛工作）→ ≤25 只/轮多轮 deep
+#                       → 只交满卡（全程 ≤10 张）→ 报告层按 A+ 实际数出票、零 A+ 空仓。
+_FUNNEL_N = 150                # 漏斗候选 / 第一轮粗筛交付上限（对齐 QD_TOPDOWN_L3_LIMIT）
+_COARSE_KEEP = _FUNNEL_N       # 粗筛轮：漏斗候选 → 压缩 rank 交付上限
+_FINE_KEEP = 10                # 细筛轮单轮满卡交付上限
+_FINE_CARD_CAP = 25            # 单轮 deep_analyze 输入上限（多轮分块大小）
+_FINE_MAX_N = 200              # 一次 run(codes) 可传入代码上限
+_FINE_NARROW_MAX = int(os.getenv("QD_SCREENER_FINE_NARROW_MAX", "30") or 30)  # 细筛规则收窄上限
+_MAX_FINE_CARDS = 10           # 多轮全程总交付满卡上限
+_LIMIT_UP_REF_MAX = 12         # 第一轮涨停参考交付上限（完整清单在 coarse_audit 快照）；
+                               # 150 行 rank 已接近观察值上限，只留最强板块的少数代表。
 # 细筛轮不再交付紧凑 rank（只交满卡，见 build_deliverability_note 与 _run_fine_*），
 # 因此无 compact rank 行总数硬顶；完整 per-round rank 只落 fine_audit（快照）。
 _MIN_DELIVERY_CARDS = 5        # 满卡保底下限（细筛交付 10 已高于它，兜底历史调用）
-_DEEP_WORKERS = 16              # deep 并发：25 只名单 ≈2 波
+_DEEP_WORKERS = 16              # deep 并发：25 只/轮 ≈2 波
 _DEEP_BUDGET_CHARS = 44500      # observation 闸 45000 内留 500；超出由 _pack 实测回退减卡
 _DEEP_BUDGET_ENV = "QD_SCREENER_DEEP_BUDGET"
 
@@ -493,11 +343,13 @@ def _deep_budget() -> int:
     return v if v > 0 else _DEEP_BUDGET_CHARS
 
 
-def _delivery_key(card: dict) -> tuple:
+def _delivery_key(card: dict, sealed_last: bool = True) -> tuple:
     """交付序（升序）：**非涨停优先**，再按「位置安全度」排。
 
-    首位 = 涨停沉底：满卡名额尽量给可操作的票 —— 封板票此刻买不进，
-    满卡的长字段（价位/支撑/分时形态）对它当期没有操作意义，简卡足够；
+    `sealed_last`（默认 True）= 涨停沉底：满卡名额尽量给可操作的票 —— 封板票
+    此刻买不进，满卡的长字段对它当期没有操作意义，简卡足够。
+    **盘后（post_market）必须传 False**：A股 T+1，盘后选股=次日竞价买入，
+    涨停票是可买标的，沉底会把它挤出满卡名额（2026-11-29 用户裁定「统一排序」）。
     涨停取 rt.limit_up（实时口径）优先，缺则退 card.limit_up / tech.limit_up
     （日线收盘口径）。三项位置分量都取画像现成字段，零新增计算：
       ① 距 20 日均线偏离度 `dist_ma20_pct` → **落在 [-10%, +5%] 视为贴近均线**，
@@ -527,7 +379,7 @@ def _delivery_key(card: dict) -> tuple:
 
     d20 = _v("dist_ma20_pct", 99.0)
     band = 0.0 if -10.0 <= d20 <= 5.0 else min(abs(d20 + 10.0), abs(d20 - 5.0))
-    return (1 if sealed else 0,
+    return (1 if (sealed and sealed_last) else 0,
             band,
             abs(_v("pos_in_20d_pct", 50.0) - 35.0),
             max(0.0, _v("ret_5d_pct", 99.0)))
@@ -582,6 +434,12 @@ def _rank_row(card: dict) -> dict:
     rec = (card.get("flow") or {}).get("recent") or {}
     sup = tech.get("support") or {}
     seal = card.get("seal") or {}
+    pa = card.get("position_assess") or {}
+    # 赔率三件套由满卡统一计算（deep_analyze 里的 position_assess 同批），这里只复制，
+    # 避免两处公式漂移；旧卡没有这三个键 → None → 不写。
+    _up = card.get("up_space_pct")
+    _stop_max = card.get("stop_max_pct")
+    _rr = card.get("rr")
     row = {
         "code": card.get("code"),
         "name": card.get("name"),
@@ -609,6 +467,16 @@ def _rank_row(card: dict) -> dict:
         "dist_ma20_pct": tech.get("dist_ma20_pct"),
         "amp_avg5": tech.get("amp_avg5"),
         "sr_gap_pct": sup.get("sr_gap_pct"),
+        # 操作空间是否够（进表硬闸，见 _REPORT_GUIDE["OUTPUT_FORM"]）：满卡来自
+        # position_assess.space_ok；只出现于 rank 行时也必须能核验，否则「空间不足
+        # 一律不进表」这条规则会漏网（2026-11-29 用户加固）。缺值=无法评估，不写。
+        "space_ok": pa.get("space_ok"),
+        # 上行空间（到**远端** res.px）% / 最大允许止损宽度% / 赔率（上行÷下行）
+        "up_space_pct": _up,
+        "stop_max_pct": _stop_max,
+        "rr": _rr,
+        # 进表闸：space_ok 或 (rr≥1.5 且 op_pct≥2%)，二选一（满卡统一计算，rank 只复制）
+        "gate_ok": card.get("gate_ok"),
         "loc": tech.get("location"),
         "sup": (sup.get("supports") or [None])[0],
         "res": (sup.get("resists") or [None])[0],
@@ -639,7 +507,8 @@ def _rank_row(card: dict) -> dict:
         if row.get(_k) is None:
             row.pop(_k, None)
     for _k in ("chg_prev_pct", "cpos", "pos20", "loc", "vr_rel", "flow_rel", "vr_rel_st", "flow_rel_st", "shape", "amp_avg5", "sr_gap_pct",
-               "anchor", "above_ratio", "above_ratio_pm", "divergence", "vwap_hold_bars"):
+               "anchor", "above_ratio", "above_ratio_pm", "divergence", "vwap_hold_bars", "space_ok",
+               "up_space_pct", "stop_max_pct", "rr"):
         if row.get(_k) is None:
             row.pop(_k, None)
     if row.get("regime") in (None, "低位蓄势"):
@@ -742,6 +611,191 @@ def _slim_card(card: dict) -> dict:
             continue
         out[k] = v
     return out
+
+
+# ── 满卡交付口径（2026-11-29 用户裁定：粗筛+细筛之后不再重复交付）──
+# 粗筛轮已经交付过板块身份/板块资金/共识/换手/护栏 flags；细筛轮的满卡只需要
+# 「定买点/止损/目标/仓位」的证据，以下三类一律不再交付：
+#   ① 同卡已有字段可推出的：close=rt.price、change_pct=rt.change_pct、
+#      hi_today=rt.high、stop_max_pct=min(amp_avg5,8)、ma_bull_stack、is_20d_high、
+#      ret5_base_close、bars/data_asof、mtf.daily 的 ma5/ma10/ma20/rsi/vol_ratio
+#      （与 tech 同值）；
+#   ② 与粗筛 rank 重复的：board_rank/turn_pct/turn_cov_5d/tier_ctx（细筛不再需要
+#      重新表述排名过程，board/dup_n 保留供「主线龙头」判定）；
+#   ③ 每次运行恒定、却逐卡重复的：flow.caliber/caliber_note、intraday 的大盘同刻
+#      基准（mkt_vr/mkt_fp_pct/mkt_fp_prev_pct/idx_ret_same_t）——提成交付级
+#      `card_notes` 只写一次。
+# 实测单卡 3.6K → ~1.5K（8 张 29K → 12K），预算不再把满卡挤掉。
+# ⚠ 只作用于 run() 的**交付载荷**：deep_analyze 直调与快照 fine_audit 仍是全量证据。
+_CARD_TECH_KEYS = (
+    "ma5", "ma10", "ma20", "hi20", "lo20", "pos_in_20d_pct", "location",
+    "dist_ma5_pct", "dist_ma20_pct", "amp_avg5", "vol_ratio", "vr_rel", "rsi14",
+    "ret_5d_pct", "ret_20d_pct", "zt_streak", "zt_10d", "regime", "rs_d0", "rs_5d",
+)
+_CARD_FLOW_KEYS = ("net_wan", "net_pct_of_amount", "flow_rel")
+_CARD_FLOW_RECENT_KEYS = ("as_of_day", "net_5d_wan", "net_20d_wan", "ratio_5d_pct",
+                          "streak_dir", "streak_days", "sign_5d")
+_CARD_MTF_DAILY_KEYS = ("ma60", "ma5_slope_pct", "macd_bar")
+_CARD_SHAPE_KEYS = ("shape", "vwap_dist", "above_ratio", "above_ratio_pm",
+                    "divergence", "vwap_hold_bars")
+_CARD_RT_KEYS = ("price", "change_pct", "high", "limit_up_price")
+_CARD_PA_KEYS = ("operating_space_pct", "space_ok", "support_strength",
+                 "resistance_strength", "intensity_ok")
+_CARD_KEEP_KEYS = ("code", "name", "patterns", "confidence", "flags", "board", "dup_n",
+                   "is_leader", "vwap_dist_pct",
+                   "limit_up", "up_space_pct", "stop_max_pct", "rr", "gate_ok",
+                   "missing", "rt_risks", "flow_risks", "stale_bar")
+_CARD_EMPTY_OK = ("missing", "rt_risks", "flow_risks")
+
+
+def _pick(d, keys) -> dict:
+    """按白名单取非 None 键（缺键=正常，不补默认值）。"""
+    if not isinstance(d, dict):
+        return {}
+    return {k: d[k] for k in keys if d.get(k) is not None}
+
+
+def _compact_support(sup: dict) -> dict:
+    """支撑/压力只留 2 档 + 锚位与承接证据（其余派生解释删掉）。"""
+    if not isinstance(sup, dict) or not sup:
+        return {}
+    out = _pick(sup, ("sr_gap_pct", "near_support"))
+    for side in ("supports", "resists"):
+        rows = [_pick(r, ("k", "px", "d")) for r in (sup.get(side) or [])[:2]
+                if isinstance(r, dict)]
+        rows = [r for r in rows if r]
+        if rows:
+            out[side] = rows
+    anchor = sup.get("anchor") or {}
+    _a = {}
+    primary = _pick(anchor.get("primary") or {}, ("k", "px", "src"))
+    if primary:
+        _a["primary"] = primary
+    _a.update(_pick(anchor, ("dist_pct", "cross_today")))
+    # ⚠ anchor_evidence 是 support 的兄弟键（不在 anchor 里），这里按 support 读
+    ev = _pick(sup.get("anchor_evidence") or {},
+               ("touched_today", "hold_minutes", "band_net_wan", "level"))
+    if ev:
+        _a["evidence"] = ev
+    if _a:
+        out["anchor"] = _a
+    return out
+
+
+def _compact_intraday(st: dict, notes: dict) -> dict:
+    """分时同刻只留个股侧；大盘同刻基准逐卡相同 → 提成 notes 只写一次。"""
+    if not isinstance(st, dict) or not st:
+        return {}
+    mkt = notes.setdefault("intraday_market", {})
+    for k in ("mkt_vr", "mkt_fp_pct", "mkt_fp_prev_pct", "idx_ret_same_t"):
+        if st.get(k) is not None and k not in mkt:
+            mkt[k] = st[k]
+    return _pick(st, ("t", "vr_rel_st", "flow_rel_st", "rs_same_t", "ret_same_t"))
+
+
+def _compact_card(card: dict, notes: dict) -> dict:
+    """一张满卡 → 交付口径（白名单投影，不做任何新计算）。
+
+    保留：价位/位置/资金/形态/封板/闸门三件套（买点、止损、目标、仓位直接要用）。
+    删除：见常量块 _CARD_TECH_KEYS 上方三类（可推导、与粗筛重复、逐卡恒定）。
+    缺键即正常，不补默认值；`missing`/`flags` 等提示性证据非空才出现。
+    """
+    out = {}
+    for k in _CARD_KEEP_KEYS:
+        v = card.get(k)
+        if v is None or (k in _CARD_EMPTY_OK and not v):
+            continue
+        out[k] = v
+
+    tech = card.get("tech") or {}
+    _t = _pick(tech, _CARD_TECH_KEYS)
+    _sup = _compact_support(tech.get("support") or {})
+    if _sup:
+        _t["support"] = _sup
+    if _t:
+        out["tech"] = _t
+
+    flow = card.get("flow") or {}
+    _f = _pick(flow, _CARD_FLOW_KEYS)
+    _cal = flow.get("caliber_note") or flow.get("caliber")
+    if _cal:
+        notes.setdefault("flow_caliber", _cal)
+    _rec = _pick(flow.get("recent") or {}, _CARD_FLOW_RECENT_KEYS)
+    # last_day_net_wan 与当日 net_wan 同源时（盘后 kline_1m 定格）不再重复；
+    # 浮点尾差（486.3308 vs 486.3）按 1 位小数比较，避免「同值却重复交付」。
+    _last = (flow.get("recent") or {}).get("last_day_net_wan")
+    _today = flow.get("net_wan")
+    try:
+        _same = (_last is not None and _today is not None
+                 and round(float(_last), 1) == round(float(_today), 1))
+    except (TypeError, ValueError):
+        _same = False
+    if _last is not None and not _same:
+        _rec["last_day_net_wan"] = round(float(_last), 1) if isinstance(_last, (int, float)) else _last
+    if _rec:
+        _f["recent"] = _rec
+    _fi = _pick(flow.get("intraday") or {}, ("open_net_wan", "after_net_wan"))
+    if _fi:
+        _f["intraday"] = _fi
+    if _f:
+        out["flow"] = _f
+
+    mtf = card.get("mtf") or {}
+    _m = {}
+    _d = _pick(mtf.get("daily") or {}, _CARD_MTF_DAILY_KEYS)
+    if _d:
+        for _k in ("ma60", "ma5_slope_pct", "macd_bar"):
+            if _d.get(_k) is not None:
+                _d[_k] = round(float(_d[_k]), 3)
+        _m["daily"] = _d
+    for k in ("m15", "m5"):
+        _s = _pick(mtf.get(k) or {}, ("trend", "above_ma5", "macd_strength"))
+        if _s:
+            _m[k] = _s
+    for k in ("volume_pattern", "weak_to_strong", "strong_to_weak"):
+        if mtf.get(k):
+            _m[k] = mtf[k]
+    if _m:
+        out["mtf"] = _m
+
+    _sh = _pick(card.get("shape") or {}, _CARD_SHAPE_KEYS)
+    if _sh:
+        out["shape"] = _sh
+
+    rt = card.get("rt") or {}
+    _r = _pick(rt, _CARD_RT_KEYS)
+    if rt.get("limit_up"):
+        _r["limit_up"] = True
+    if rt.get("limit_down"):
+        _r["limit_down"] = True
+    if rt.get("buyable") is False:
+        _r["buyable"] = False
+    elif rt.get("buyable") is None:
+        _r["buyable"] = "unknown"
+    if rt.get("limit_band") not in (None, "price"):
+        _r["limit_band"] = rt["limit_band"]
+    if _r:
+        out["rt"] = _r
+
+    _pa = _pick(card.get("position_assess") or {}, _CARD_PA_KEYS)
+    if _pa:
+        out["position_assess"] = _pa
+
+    _seal = card.get("seal") or {}
+    if isinstance(_seal, dict) and _seal.get("tag") not in (None, "none"):
+        out["seal"] = _seal
+
+    _st = _compact_intraday(card.get("intraday") or {}, notes)
+    if _st:
+        out["intraday"] = _st
+    return out
+
+
+def _compact_cards(cards: list) -> tuple:
+    """满卡交付瘦身：返回 (压缩后卡片, 交付级公共注记)。注记逐卡相同，只交一次。"""
+    notes: dict = {}
+    out = [_compact_card(c, notes) for c in (cards or []) if isinstance(c, dict)]
+    return out, notes
 
 
 def _full_card_quota(head: dict, cards: list, rank: list, budget: int) -> int:
@@ -1045,10 +1099,36 @@ def deep_analyze(codes: str, limit: int = 8, with_flow: bool = True,
         anchor = support.get("anchor") or {}
         anchor_ev = (support.get("anchor_evidence") or {}) \
             if isinstance(support.get("anchor_evidence"), dict) else {}
-        r["position_assess"] = assess_position_space(
+        _pa = assess_position_space(
             anchor=anchor, sup=support, res=support.get("resists"),
             price=(r.get("rt") or {}).get("price"),
             amp_avg5=tech.get("amp_avg5"), anchor_evidence=anchor_ev)
+        r["position_assess"] = _pa
+        # 赔率三件套（2026-11-29）：space_ok 只量「买点→止损」的下方空间。
+        # ★ 上行必须用**远端**压力：resists 由近到远 ≤2 档，取 [0] 时几乎都在现价上方
+        #   2~5%，而止损宽 5~8%，rr 结构性 <1 —— 6 天回放 53 张满卡因此 100% 被拒。
+        #   下行用 position_assess 的 operating_space_pct（现价→支撑外侧），同一口径。
+        # 零新增取数；写在满卡上，rank 行直接复制（单一真源）。
+        _px = _num_or_none((r.get("rt") or {}).get("price"))
+        _amp = _num_or_none(tech.get("amp_avg5"))
+        _res_list = support.get("resists") or []
+        _res_px = _num_or_none((_res_list[-1] or {}).get("px")) if _res_list else None
+        _down = _num_or_none(_pa.get("operating_space_pct"))
+        _up = round((_res_px / _px - 1) * 100, 1) if (_px and _res_px) else None
+        _smax = round(min(_amp, 8.0), 1) if _amp else None
+        # 下行空间过小时赔率会被除爆（实测 0.1% → rr=37），这种 rr 没有意义，判为无法评估
+        _rr = round(_up / _down, 2) if (_up is not None and _down and _down >= 1.0) else None
+        r["up_space_pct"] = _up
+        r["stop_max_pct"] = _smax
+        r["rr"] = _rr
+        # 进表闸（2026-11-29 用户裁定）：空间与赔率是同一件事的两个侧面，**二选一**：
+        #   · 有空间：op_pct ≥5%（原 space_ok）；
+        #   · 或有赔率：rr ≥1.5 且 op_pct ≥2%（2% 下限防止 0.x% 的假赔率）。
+        # 两个闸同时要求会把「贴着支撑启动、远端压力很远」的强势股系统性误杀
+        # （11-05 回放 9 只里 8 只 op_pct<5，但 5 只 rr≥1.5）。
+        _gate_ok = bool(_pa.get("space_ok")) or (
+            _rr is not None and _rr >= 1.5 and bool(_down) and _down >= 2.0)
+        r["gate_ok"] = _gate_ok
 
     for r in raw:
         r.pop("_bars", None)
@@ -1098,7 +1178,8 @@ def deep_analyze(codes: str, limit: int = 8, with_flow: bool = True,
         analyzed = report.output_data.get("analyzed", [])
     for a in analyzed:
         a.pop("_bars", None)
-    analyzed = sorted(analyzed, key=_delivery_key)
+    analyzed = sorted(analyzed, key=lambda c: _delivery_key(
+        c, sealed_last=(strategy != "post_market")))
 
     # 2026-10-30 双档交付：analyzed_rank 覆盖全部票（横向可比），满卡按预算截断
     rank = [_rank_row(a) for a in analyzed]
@@ -1609,14 +1690,27 @@ def build_deliverability_note(analyzed: list) -> str:
 # 交付给 LLM 的载荷（out 本体）不动；落盘失败只告警不阻断主流程。
 _SNAPSHOT_DIR = Path(__file__).resolve().parents[4] / "tmp" / "skill_output"
 _SNAPSHOT_KEEP = 30
+# 第二轮回填 L3 上下文：从当日第一轮证据快照的 `coarse_audit.picked_detail` 读取
+# （run() 先落盘再 pop 审计块）。只回填选人层事实，不重跑 L1/L2、不额外取数。
+_L3_CTX_FILES = 5
+_L3_CTX_KEYS = ("code", "name", "board", "track", "tier", "kind", "reason", "flags",
+                "dup_n", "board_rank", "t_first", "flow_valid", "circ_mv",
+                "turn_pct", "turn_cov_5d", "tier_ctx",
+                "vwap_dist_pct", "above_vwap", "is_leader")
 
 
 def _dump_evidence_snapshot(result, codes: list = None) -> None:
     """run() 交付快照落盘：day/as_of/round 元信息 + 完整交付载荷。
 
     含 report_guide（同轮重复文本）换取「与交付完全一致」的 diff 基准，
-    单份 ~40KB 可接受。清理：时间戳快照按名排序保留最近 _SNAPSHOT_KEEP 份
+    单份 ~40KB 可接受。清理：按文件修改时间保留最近 _SNAPSHOT_KEEP 份
     （latest 固定名不计入、不清理）。
+
+    ★ 不能按文件名排序清理：目录里并存 `YYYYMMDD_HHMMSS`（旧）与
+      `YYYY-MM-DD_HHMMSS`（新）两种格式，Python 的序数排序会让 `-`(0x2D)
+      排在数字之前 —— 新格式快照永远被当成「最旧」，刚写出的那份会在同一次
+      调用里自我删除（实测回放 6 天全部被删，第二轮 _load_l3_context 取不到
+      第一轮快照）。按 mtime 才是「最近」的真实语义。
     """
     try:
         if not isinstance(result, dict):
@@ -1638,9 +1732,10 @@ def _dump_evidence_snapshot(result, codes: list = None) -> None:
         ts_path.write_text(text, encoding="utf-8")
         latest = _SNAPSHOT_DIR / "latest_market-screener.json"
         latest.write_text(text, encoding="utf-8")
-        snaps = sorted(p for p in _SNAPSHOT_DIR.glob("*_market-screener.json")
-                       if p.name != latest.name)
-        for old in snaps[:max(0, len(snaps) - _SNAPSHOT_KEEP)]:
+        snaps = sorted((p for p in _SNAPSHOT_DIR.glob("*_market-screener.json")
+                        if p.name != latest.name),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snaps[_SNAPSHOT_KEEP:]:
             old.unlink(missing_ok=True)
         logger.info("[MktScreen] 证据快照已落盘: %s", ts_path.name)
     except Exception as e:
@@ -1656,39 +1751,179 @@ def _parse_codes(codes: str) -> list:
     return out
 
 
+def _load_l3_context(codes: list, day: str,
+                     max_files: int = _L3_CTX_FILES) -> tuple:
+    """第二轮回填第一轮 L3 选人上下文（不重跑 L1/L2、不额外取数）。
+
+    数据源：当日第一轮证据快照 `{day}_*_market-screener.json` 的
+    `deliver.coarse_audit.picked_detail`（`run()` 在 pop 审计块**之前**落盘）。
+    在最近 `max_files` 份快照里取「覆盖请求代码最多」的一份，返回
+    `({code: 投影行}, meta)`；找不到返回 `({}, None)`。
+
+    并发说明：同日多用户时各快照的 L3 事实同源（按日一致），取覆盖最多者；
+    时间敏感字段（`vwap_dist_pct`/`flags`）保留第一轮 as_of 口径，
+    `meta["as_of"]` 随交付给出，供判定时标注时效。
+    """
+    want = {str(c).strip() for c in (codes or []) if str(c).strip()}
+    if not want or not day:
+        return {}, None
+    try:
+        files = sorted(_SNAPSHOT_DIR.glob(f"{day}_*_market-screener.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)[:max_files]
+    except Exception as e:
+        logger.warning("[MktScreen] L3 上下文快照枚举失败: %s", e)
+        return {}, None
+    best: dict = {}
+    best_hit, best_meta = -1, None
+    for f in files:
+        try:
+            doc = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        meta = doc.get("meta") or {}
+        if meta.get("round") != "coarse":
+            continue
+        rows = ((doc.get("deliver") or {}).get("coarse_audit") or {}).get("picked_detail") or []
+        ctx = {}
+        for x in rows:
+            if not isinstance(x, dict):
+                continue
+            c = str(x.get("code") or "")
+            if c in want:
+                ctx[c] = {k: x.get(k) for k in _L3_CTX_KEYS if x.get(k) is not None}
+        if len(ctx) > best_hit:
+            best, best_hit, best_meta = ctx, len(ctx), meta
+    if best:
+        logger.info("[MktScreen] 第二轮回填 L3 上下文 %d/%d（快照 as_of=%s）",
+                    len(best), len(want), (best_meta or {}).get("as_of"))
+    return best, best_meta
+
+
+def _fine_narrow(codes: list, as_of: str = None, day: str = None) -> list:
+    """第二轮规则收窄：30~50 → ≤`_FINE_NARROW_MAX`（默认 30）。
+
+    2026-11-29 两轮接线：第一轮由 LLM 按主线板块选人，第二轮**不重跑 L2 板块闸**
+    （重复粗筛工作），只用一次 `snap_panel`（当日资金净占比）+ 一次 `kline_batch`
+    （60 日位置）做机器排序：
+        资金净占比降序 → 位置安全度（复用 _delivery_key）→ 可买性（涨停沉底）
+    资金净占比 = 当日量价方向净额 ÷ 当日成交额；缺失按 0 中性。
+    位置键与满卡交付序同一公式，避免两处口径漂移（贴近 20 日线 / 20 日偏低位 /
+    近 5 日涨幅小者在前；盘中涨停沉底，盘后不沉底）。
+    任一取数失败只降级为「原序截断」，不中断选股。
+    """
+    from app.data_sources import screen_query as _sq
+    lst = [str(c).strip() for c in (codes or []) if str(c).strip()]
+    if len(lst) <= _FINE_NARROW_MAX:
+        return lst
+    snap: dict = {}
+    try:
+        snap = (_sq.snap_panel(as_of=as_of, codes=lst, days=1, end_day=day,
+                               with_net=True, with_last=True) or {}).get("rows") or {}
+    except Exception as e:
+        logger.warning("[MktScreen] 细筛收窄取资金失败，按原序截断: %s", e)
+        return lst[:_FINE_NARROW_MAX]
+    try:
+        bars_map = (_sq.kline_batch(lst, days=60, as_of=day) or {}).get("codes") or {}
+    except Exception as e:
+        logger.warning("[MktScreen] 细筛收窄取日线失败，按原序截断: %s", e)
+        return lst[:_FINE_NARROW_MAX]
+
+    post = select_strategy() == "post_market"
+    scored = []
+    for code in lst:
+        rec = (snap.get(code) or {}).get(str(day or "")) or {}
+        net, amt = rec.get("net"), rec.get("amt")
+        fund = (float(net) / float(amt) * 100
+                if (amt is not None and net is not None and float(amt) > 0) else None)
+        bars = bars_map.get(code) or []
+        closes = [float(b["close"]) for b in bars if b.get("close")]
+        tech: dict = {}
+        rt: dict = {}
+        if len(closes) >= 6:
+            px = closes[-1]
+            win = closes[-20:]
+            hi20, lo20 = max(win), min(win)
+            ma20 = sum(win) / len(win)
+            tech = {
+                "dist_ma20_pct": (px / ma20 - 1) * 100 if ma20 else None,
+                "pos_in_20d_pct": ((px - lo20) / (hi20 - lo20) * 100
+                                   if hi20 > lo20 else None),
+                "ret_5d_pct": (px / closes[-6] - 1) * 100 if closes[-6] else None,
+            }
+            lim = get_limit_pct(code, "")
+            rt = {"limit_up": px >= closes[-2] * (1 + lim / 100.0) * 0.999}
+        card = {"tech": tech, "rt": rt}
+        scored.append((-(fund if fund is not None else 0.0),
+                       _delivery_key(card, sealed_last=not post), code))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [c for _, _, c in scored][:_FINE_NARROW_MAX]
+
+
 def _run_fine(codes: list, t0: float, ms: dict, run_started_at: str = ""):
-    """两轮协议第二轮（下层）：对粗筛短名单跑**一次** deep，内部收窄到 _FINE_KEEP 张满卡。
+    """第二轮（细筛）入口（2026-11-29 两轮接线）：规则收窄 → 多轮 deep → 只交满卡。
+
+    输入是第一轮 LLM 挑出的 30~50 只（也接受 30~200 只）。流程：
+      ① 解析/去重/上限 _FINE_MAX_N；
+      ② `_fine_narrow` 按「资金 → 位置 → 可买性」规则收窄到 ≤_FINE_NARROW_MAX（默认 30），
+         **不重跑 L1/L2**（避免重复粗筛工作）；
+      ③ 候选 ≤_FINE_CARD_CAP → 单轮 deep；> → 多轮循环（每轮 ≤25 只、每轮 ≤10 张满卡、
+         全程总满卡 ≤_MAX_FINE_CARDS），只交满卡、无紧凑 rank，载荷有界。
 
     market/mood_regime 必须随行交付（2026-11-25 审查修复）：report_guide 的
     entry_exit①「先定姿态（读 market 的两档情绪）」与 market 条「market 已在
-    本结果、不要再 get_market_overview」对两轮同样生效——原实现细筛轮不带
-    market 块，判定轮被指引去读一个不存在的块，还被禁止自拉数据。
-    细筛轮不重算漏斗打标（flags 属选人层），第一轮 rank 行的 flags 仍是有效
+    本结果、不要再 get_market_overview」对第二轮同样生效。
+    第二轮不重算漏斗打标（flags 属选人层），第一轮 rank 行的 flags 仍是有效
     护栏证据，判定时合并使用——flags_note 写进载荷本身。
-    候选数 ≤_FINE_CARD_CAP（单轮上限）：跑**一次** deep，内部收窄到 _FINE_KEEP 张满卡。
-    候选数超过单轮上限（选人层提供 1~200 只）：跑**多轮 deep 循环**
-    （每轮 ≤_FINE_CARD_CAP 只、每轮 ≤_FINE_KEEP 张满卡、全程总满卡≤_MAX_FINE_CARDS、
-    只交满卡、无紧凑 rank），载荷有界（见 `_run_fine_multi_round`）。
     """
+    from app.utils.trading_calendar import current_data_day
+    lst = codes if isinstance(codes, (list, tuple)) else _parse_codes(codes)
+    lst = list(dict.fromkeys(str(c).strip() for c in lst if str(c).strip()))[:_FINE_MAX_N]
+    if not lst:
+        return SkillResult({
+            "ok": False, "pipeline": "fine", "codes": [],
+            "error": "codes 为空：请把第一轮粗筛 analyzed_rank 中挑出的 30~50 只代码传入",
+        })
+    _d = str(current_data_day())[:10]
+    _t_narrow = time.perf_counter()
+    narrowed = _fine_narrow(lst, as_of=None, day=_d)
+    ms["fine_narrow"] = ms.get("fine_narrow", 0) + _elapsed(_t_narrow)
+
     try:
         mkt = _market_state() or {}
     except Exception as e:
         logger.warning("[market-screener] fine 取大盘状态失败: %s", e)
         mkt = {}
+    # ★ 2026-11-29 接线：第二轮回填第一轮 L3 上下文（board/board_rank/dup_n/
+    #   turn_pct/tier_ctx/flags/is_leader/vwap），让 _deep_and_deliver 的合并
+    #   真正生效——否则满卡只有深算字段，板块龙头身份与护栏证据断供。
+    #   数据来自当日第一轮证据快照，不重跑 L1/L2、不新增取数。
+    l3_ctx, l3_meta = _load_l3_context(narrowed, _d)
+    l3_rows = [l3_ctx[c] for c in narrowed if c in l3_ctx]
     funnel = {"rounds": 2, "pipeline": "fine", "verdict": None,
-              "pool_raw": len(codes), "baseline": len(codes), "deep_n": len(codes),
+              "pool_raw": len(lst), "baseline": len(narrowed), "deep_n": len(narrowed),
+              "fine_input_n": len(lst), "fine_kept_n": len(narrowed),
+              "l3_ctx_covered_n": len(l3_rows),
+              "fine_narrow_max": _FINE_NARROW_MAX,
               "fine_keep": _FINE_KEEP, "short_of_limit": False}
     outer = {"market": mkt, "mood_regime": _mood_regime(mkt),
-             "selection_snapshot": {"day": None, "as_of": None},
-             "flags_note": "细筛轮不重算漏斗打标：第一轮 analyzed_rank 行的 flags"
-                           "（连板放量/吸筹不足/已过度拉升/死水护栏）仍是有效证据，"
-                           "判定时合并使用。"}
-    if len(codes) <= _FINE_CARD_CAP:
-        return _deep_and_deliver(codes, outer, funnel, t0, ms,
+             "strategy": select_strategy(),
+             "selection_snapshot": {"day": _d, "as_of": (l3_meta or {}).get("as_of")},
+             # L3 上下文行只用于合并，_deep_and_deliver 合并后会清空，不进交付载荷。
+             "picked_detail": l3_rows,
+             "l3_context": {"source": "round1_snapshot" if l3_rows else "none",
+                            "as_of": (l3_meta or {}).get("as_of"),
+                            "covered_n": len(l3_rows), "requested_n": len(narrowed)},
+             "flags_note": ("L3 上下文已从第一轮证据快照回填 {n}/{m} 只（as_of={a}）："
+                            "flags/龙头/板块身份/换手/共识按第一轮口径合并；"
+                            "未回填的票只有深算证据，不得猜测。").format(
+                                n=len(l3_rows), m=len(narrowed),
+                                a=(l3_meta or {}).get("as_of") or "未知")}
+    if len(narrowed) <= _FINE_CARD_CAP:
+        return _deep_and_deliver(narrowed, outer, funnel, t0, ms,
                                  card_floor=_FINE_KEEP)
-    # 选人层候选超过单轮上限（1~200 只）：漏斗+多轮循环，deep 层每轮只吃 ≤_FINE_CARD_CAP
-    # 只，全程交付受总预算硬顶 ⇒ 不随候选数增长而爆上下文。
-    return _run_fine_multi_round(codes, outer, funnel, t0, ms, run_started_at)
+    # 收窄后仍超过单轮上限（≤30 时可发生）：多轮循环，每轮只吃 ≤_FINE_CARD_CAP 只，
+    # 全程交付受总预算硬顶 ⇒ 不随候选数增长而爆上下文。
+    return _run_fine_multi_round(narrowed, outer, funnel, t0, ms, run_started_at)
 
 
 def _chunk_codes(codes: list) -> list:
@@ -1734,6 +1969,7 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
     round_entries: list = []    # 每轮载荷（有界：轮号/代码/深算只数/本轮交付满卡数）
     report_guide = None
     fine_audit = {"per_round": []}
+    card_notes: dict = {}       # 交付级公共注记（资金口径/大盘同刻基准），逐卡相同只交一次
     total_cards = 0
     for idx, chunk in enumerate(chunks, start=1):
         floor = min(_FINE_KEEP, _MAX_FINE_CARDS - total_cards)
@@ -1749,6 +1985,8 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
         fa = rd.get("fine_audit") or {}
         if not report_guide:
             report_guide = rd.get("report_guide") or _REPORT_GUIDE
+        if not card_notes:
+            card_notes = dict(rd.get("card_notes") or {})
         # 每轮载荷只留有界元信息（轮号/代码/深算只数/本轮交付满卡数），
         # 满卡只放在顶层（已受总预算硬顶），避免逐轮重复撑爆载荷。
         round_entries.append({
@@ -1762,7 +2000,8 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
             "round": idx,
             "codes": chunk,
             "analyzed_rank": fa.get("analyzed_rank") or [],
-            "analyzed": rd.get("analyzed") or [],
+            # 快照保留全量满卡（交付侧是压缩口径），复盘时才不缺证据
+            "analyzed": fa.get("analyzed") or rd.get("analyzed") or [],
             "report_guide": rd.get("report_guide")})
 
     # 全程总预算硬顶：交付满卡合计有界（不随候选数增长而爆）
@@ -1785,6 +2024,7 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
             "funnel": f,
             "hints": outer.get("hints") or {},
             "pipeline": "fine",
+            "strategy": outer.get("strategy") or "",
             "rounds": round_entries,
             "analyzed": card_list,
             "analyzed_note": "多轮循环候选不完整或代码重复，不能据此生成推荐。",
@@ -1794,6 +2034,8 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
             "fine_audit": fine_audit,
             "notes": ["多轮循环候选完整性校验失败，禁止据此生成买入推荐。"],
         }
+        if card_notes:
+            out["card_notes"] = card_notes
         attach_monitor(out)
         _log_run(t0, ms, f, out)
         return SkillResult(out)
@@ -1807,6 +2049,8 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
         "funnel": f,
         "hints": outer.get("hints") or {},
         "pipeline": "fine",
+        "strategy": outer.get("strategy") or "",
+        "l3_context": outer.get("l3_context") or {},
         "rounds": round_entries,
         "analyzed": card_list,
         "analyzed_note": (
@@ -1815,15 +2059,19 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
             f"未交付候选的深度证据在快照 fine_audit，缺失证据不得猜测、禁止二次 run_skill。"
         ),
         "deliverability_note": build_deliverability_note(card_list),
-        "fine_audit": fine_audit,
         "notes": [
             "多轮循环：deep 层按轮分块（每轮 ≤25 只），全程只交付满卡（无紧凑 rank），"
             "总满卡受总预算硬顶，候选数 1~200 只都不爆 deep 层与 LLM 载荷；"
             "未交付候选深度证据只落快照。"
         ],
     }
+    if card_notes:
+        out["card_notes"] = card_notes
     attach_monitor(out)
-    # 预算兜底：超观察值预算时按上限交付，绝不抛给 LLM 触发重试
+    # 预算兜底：超观察值预算时按上限交付，绝不抛给 LLM 触发重试。
+    # ★ fine_audit（每轮完整 rank/满卡）**必须在压缩之后再挂**：它在交付前计入
+    #   预算时会把 2 轮 ×25 只的完整证据算进来（实测 114K/47K），导致整轮失败；
+    #   与单轮 _deep_and_deliver 的「先压缩、后挂审计」口径保持一致。
     try:
         out = _compact_delivery(out, min_cards=0)
     except RuntimeError as e:
@@ -1833,26 +2081,74 @@ def _run_fine_multi_round(codes: list, outer: dict, funnel: dict,
         )
         out["delivery_note"] = f"预算超限已按上限交付；{e}"
         out = _compact_delivery(out, min_cards=0)
+    # L3 覆盖元信息与单轮同口径落 fine_audit（多轮路径原先漏了这个审计字段）
+    fine_audit["l3_context"] = outer.get("l3_context") or {}
+    out["fine_audit"] = fine_audit
     _log_run(t0, ms, f, out)
     return SkillResult(out)
 
 
-def _deliver_coarse(outer: dict, funnel: dict, t0: float, ms: dict) -> dict:
-    """粗筛轮（上层）：漏斗候选 → 按排名收窄到 _COARSE_KEEP → 紧凑 rank，**不跑 deep**。
+def _coarse_odds(rows: list) -> None:
+    """粗筛赔率初估：只用日线算 `px` / `op_pct` / `rr`，供 LLM 选人（2026-11-29 用户裁定）。
 
-    deep 只在细筛轮（下层）跑一次：粗筛交付的紧凑 rank 只带漏斗自带的排名证据
-    （板块身份 board_rank / 板块资金 / 共识 dup_n / 时刻 t_first / 护栏 flags /
-    换手归一），不含 deep 才有的价位、技术、资金、分时字段——这些在细筛轮补齐。
-    picked_detail 完整证据留在证据快照，交付只保留收窄后的 25 只，避免 45→25 之后
-    再叠加 deep 全字段造成上下文爆掉。
+    为什么必须补：细筛只深算 ≤10 只，选人靠粗筛 rank；而 rank 原本只有板块/资金/共识，
+    与次日收益负相关（回放实测「按粗筛序取前 10」的过闸票 -0.62%，全量 25 只 +0.73%，
+    被前 10 排除的过闸票平均 +1.43%）。补上赔率后，选人才有和收益正相关的依据。
+
+    口径与满卡一致（同一 `assess_position_space` / `_key_levels`），区别是这里没有分时
+    承接证据（anchor_evidence 为空），因此打 `rr_src="coarse"`，细筛满卡的 `rr` 才是终值。
+    数据只多取一次批量日线（≤35 只），不跑 deep。
+    """
+    from app.data_sources import screen_query as _sq
+    codes = [str(r.get("code")) for r in rows if r.get("code")]
+    if not codes:
+        return
+    data = _sq.kline_batch(codes, days=60) or {}
+    bmap = data.get("codes") or {}
+    for r in rows:
+        bars = bmap.get(str(r.get("code"))) or []
+        if len(bars) < 6:
+            continue
+        closes = [float(b["close"]) for b in bars if b.get("close")]
+        if not closes:
+            continue
+        px = closes[-1]
+        ma = {f"ma{n}": (sum(closes[-n:]) / n if len(closes) >= n else None)
+              for n in (5, 10, 20, 60)}
+        seg = [b for b in bars[-5:] if b.get("close")]
+        amp5 = sum((float(b["high"]) - float(b["low"])) / float(b["close"]) * 100
+                   for b in seg) / len(seg)
+        lv = _key_levels(bars, px, ma, get_limit_pct(r["code"], r.get("name") or ""))
+        pa = assess_position_space(anchor={}, sup=lv, res=lv.get("resists"),
+                                   price=px, amp_avg5=amp5)
+        op = pa.get("operating_space_pct")
+        resists = lv.get("resists") or []
+        up = (resists[-1]["px"] / px - 1) * 100 if resists else None
+        r["px"] = round(px, 2)
+        r["op_pct"] = op
+        r["rr"] = round(up / op, 2) if (up is not None and op and op >= 1.0) else None
+        r["rr_src"] = "coarse"
+
+
+def _deliver_coarse(outer: dict, funnel: dict, t0: float, ms: dict) -> dict:
+    """第一轮（粗筛）：漏斗候选 → ≤150 行压缩 rank → 交 LLM 挑 30~50。
+
+    2026-11-29 两轮接线：本函数是第一轮出口，不跑 deep。交付的行只带漏斗自带
+    排名证据（板块身份 board_rank / 板块资金 / 共识 dup_n / 时刻 t_first / 护栏
+    flags / 龙头 is_leader / 当日 VWAP 位置）+ 日线初估赔率（px/op_pct/rr），
+    让 LLM 在 150 只里挑 30~50 只时有量化依据。
+    `reason`、原始 `tier_ctx`（含 note/代码表）、`turn_cov_5d` 与完整 picked_detail
+    只落 `coarse_audit` 证据快照（能力不删，只压缩交付形态，防 150 行撑爆预算）。
     """
     details = outer.get("picked_detail") or []
     # 完整 picked_detail（含涨停票与全部漏斗字段）留作审计：被筛掉的候选也要能逐票复盘，
     # 但只在证据快照保留，不交付给 LLM（省预算、防上下文膨胀）。
     full_picked = list(details)
-    # 涨停票已封板、不进 deep（见 limit_up_ref），粗筛只交付可分析的非涨停候选
+    # 盘中/尾盘：涨停票已封板买不进，粗筛只交付非涨停候选（涨停只进 limit_up_ref）。
+    # 盘后（post_market）：A股 T+1，次日竞价可买，涨停票与跳变票**统一排序**一并交细筛深算。
+    _post = (outer.get("strategy") == "post_market")
     coarse_detail = [d for d in details
-                     if isinstance(d, dict) and d.get("kind") != "limit_up"]
+                     if isinstance(d, dict) and (_post or d.get("kind") != "limit_up")]
     # picked_detail 已按漏斗排名排序（board_rank→板块资金→共识→时刻），直接取前 N
     coarse_detail = coarse_detail[:_COARSE_KEEP]
 
@@ -1860,12 +2156,21 @@ def _deliver_coarse(outer: dict, funnel: dict, t0: float, ms: dict) -> dict:
     for d in coarse_detail:
         row = {}
         for k in ("code", "name", "board", "board_rank", "dup_n", "t_first",
-                  "kind", "flags", "turn_pct", "turn_cov_5d", "tier_ctx",
-                  "flow_valid", "reason"):
+                  "kind", "flags", "turn_pct", "flow_valid",
+                  "vwap_dist_pct", "above_vwap", "is_leader"):
             v = d.get(k)
             if v is not None:
                 row[k] = v
+        # tier_ctx 只交四件事实（人数/同伴/资金质量/孤板），note 与 T-1 代码表
+        # 留在 coarse_audit；150 行下原样五件套会多占 ~20K 字符。
+        _tc = d.get("tier_ctx") or {}
+        for k in ("participants_5d", "today_peers", "funds_ok_n", "lone_surge"):
+            if _tc.get(k) is not None:
+                row[k] = _tc[k]
         coarse_rank.append(row)
+
+    # 赔率初估（日线口径）：让 LLM 在 ≤150 只里挑 30~50 只时有量化依据
+    _coarse_odds(coarse_rank)
 
     # 审计块：完整 picked_detail + 板块/涨停参考/漏斗明细只落快照，不进 LLM 交付。
     # ★ 不把 funnel["deep_n"] 清零（2026-11-27 漏斗+多轮循环修复）：deep_n 是漏斗层
@@ -1887,9 +2192,17 @@ def _deliver_coarse(outer: dict, funnel: dict, t0: float, ms: dict) -> dict:
     # 白付约 23k 字符，正是上下文膨胀、细筛轮「候选超预算」的主因。
     coarse_guide = {
         "coarse_step": (
-            "粗筛中间结果（未跑 deep）：把 analyzed_rank 的代码原样（≤25 只）作为 "
-            "codes= 传给 run() 取满卡，由细筛轮再收窄到前 10 只。"
-            "完整报告口径见 SKILL.md 与细筛轮结果，本块不重复。"),
+            "第一轮粗筛结果（未跑 deep）：请从 analyzed_rank（交付上限 150 行；若受预算"
+            "裁剪会标 coarse_kept/coarse_total）里按"
+            "「主线板块 → 资金 → **rr 降序**（`rr`/`op_pct` 是日线初估，rr_src=coarse；"
+            "缺失=无法评估）→ 位置 → 次日可买性」**挑 30~50 只**（不超过 50；"
+            "`is_leader=true` 是板块龙头，`vwap_dist_pct` 是现价相对当日均价，"
+            "负值=当日参与者浮亏）。把选中的代码作为 `codes=` 传给 run()。"
+            "第二轮会按「资金→位置→可买性」把 30~50 只规则收窄到 ≤30，再≤25 只/轮"
+            "多轮 deep，全程只交 ≤10 张满卡；收窄外的候选不会再深算，所以第一轮"
+            "选人要覆盖你想看的板块与形态。"
+            "⚠ 漏斗序（board_rank→板块资金）与次日收益无关甚至负相关，选人请以 rr 为主依据。"
+            "完整报告口径见 SKILL.md 与第二轮结果，本块不重复。"),
     }
     out = {"report_guide": coarse_guide,
            "market": outer.get("market") or {},
@@ -1897,21 +2210,52 @@ def _deliver_coarse(outer: dict, funnel: dict, t0: float, ms: dict) -> dict:
            "selection_snapshot": outer.get("selection_snapshot") or {},
            "run_started_at": outer.get("run_started_at"),
            "funnel": dict(funnel),
-           "pipeline": outer.get("pipeline", "topdown")}
-    # 紧凑交付：picked_detail 完整证据已落快照，交付只保留收窄后的 rank，省预算
+           "pipeline": outer.get("pipeline", "topdown"),
+           "strategy": outer.get("strategy") or ""}
+    # 紧凑交付：picked_detail 完整证据已落快照，交付只保留收窄后的 rank，省预算。
+    # limit_up_ref 随行（涨停板块情绪旁证；4.1 能力不删），但做交付压缩：
+    # 只留 8 个事实键并限 12 条；完整清单（含 reason/track/open_count）在 coarse_audit。
+    _zt_keys = ("code", "name", "board", "t_first", "dup_n",
+                "seal_ratio_pct", "seal_tier", "is_leader", "vwap_dist_pct")
     out["picked_detail"] = []
     out["analyzed_rank"] = coarse_rank
     out["analyzed"] = []
-    out["analyzed_note"] = (
-        "粗筛轮：漏斗候选收窄到前 {n} 只（按漏斗排名 board_rank→板块资金→共识→时刻），"
-        "无满卡（deep 只在细筛轮跑一次）。将这批代码作为 codes= 传入 run() 取满卡，"
-        "细筛再由 {n} 只收窄到前 {k} 只。").format(n=len(coarse_rank), k=_FINE_KEEP)
+    out["limit_up_ref"] = [{k: x[k] for k in _zt_keys if x.get(k) is not None}
+                           for x in (outer.get("limit_up_ref") or [])[:_LIMIT_UP_REF_MAX]]
     out["coarse_total"] = len([d for d in details
-                               if isinstance(d, dict) and d.get("kind") != "limit_up"])
+                               if isinstance(d, dict) and (_post or d.get("kind") != "limit_up")])
     out["coarse_kept"] = len(coarse_rank)
+    _coarse_note = (
+        "第一轮粗筛：漏斗候选 {tot} 只，交付前 {kept} 只（压缩 rank，含日线初估 rr / "
+        "龙头 / VWAP 位置）{cut}。无满卡（deep 只在第二轮跑）。请从中挑 **30~50 只**代码"
+        "作为 codes= 传入 run()；第二轮按资金→位置→可买性收窄到 ≤30 再深算，满卡 ≤10 张。"
+    )
+    out["analyzed_note"] = _coarse_note.format(tot=out["coarse_total"], kept=len(coarse_rank), cut="")
 
     attach_monitor(out)
-    out = _compact_delivery(out, min_cards=0)
+    try:
+        out = _compact_delivery(out, min_cards=0)
+    except RuntimeError:
+        # 别名压缩后仍超观察值预算（150 行 rank + 真实 market 块可能顶满）：
+        # 粗筛是**排序列表**，在已压缩的行上二分裁剪尾部并如实标注 kept/total
+        # （完整名单在 coarse_audit），避免整轮失败、也不掩盖「候选不完整」。
+        rank = out.get("analyzed_rank") or []
+        lo, hi, best = 1, len(rank) - 1, []
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            out["analyzed_rank"] = rank[:mid]
+            if _delivery_fits(out):
+                best, lo = rank[:mid], mid + 1
+            else:
+                hi = mid - 1
+        out["analyzed_rank"] = best
+        out["coarse_kept"] = len(best)
+        if isinstance(out.get("funnel"), dict):
+            out["funnel"]["coarse_kept"] = len(best)
+        out["analyzed_note"] = _coarse_note.format(
+            tot=out["coarse_total"], kept=len(best),
+            cut="；因观察值预算从尾部裁剪，完整名单见快照 coarse_audit，**结论须说明候选不完整**")
+        out = _compact_delivery(out, min_cards=0)
     _log_run(t0, ms, funnel, out)
     # 审计块挂在 _log_run 之后，保证日志统计的字符量反映的是实际交付载荷，
     # 不含审计全量明细。
@@ -1925,7 +2269,9 @@ def _deep_and_deliver(codes: list, outer: dict, funnel: dict,
 
     deep 只在这里跑一次——粗筛轮（上层）不跑 deep，见 `_deliver_coarse`。
     交付契约：`analyzed_rank` = 全部短名单的深度横向字段（不截断，供比强弱/追溯）；
-    `analyzed` = 前 _FINE_KEEP 张满卡（按交付序：非涨停优先、位置透支升序）。
+    `analyzed` = 前 _FINE_KEEP 张满卡（按交付序：非涨停优先、位置透支升序），
+    且已过 `_compact_cards` 压缩（可推导/与粗筛重复/逐卡恒定的字段不再交付，
+    全量满卡留在 fine_audit）。
     card_floor：满卡下限，默认 _FINE_KEEP。
     """
     _t = time.perf_counter()
@@ -1950,7 +2296,8 @@ def _deep_and_deliver(codes: list, outer: dict, funnel: dict,
             if _fl:
                 r["flags"] = _fl
             for _k in ("board", "board_rank", "dup_n",
-                       "turn_pct", "turn_cov_5d", "tier_ctx"):
+                       "turn_pct", "turn_cov_5d", "tier_ctx",
+                       "vwap_dist_pct", "above_vwap", "is_leader"):
                 _v = _p.get(_k)
                 if _v is not None:
                     r[_k] = _v
@@ -1964,11 +2311,20 @@ def _deep_and_deliver(codes: list, outer: dict, funnel: dict,
                 r["accum_note"] = _ac.get("note")
         for r in out.get("analyzed") or []:
             _p = _pm.get(str(r.get("code"))) or {}
+            # 护栏证据必须随满卡交付：最终报告只看满卡，rank 上的 flags 到不了
+            # 决策层（2026-11-29 接线修复：原实现只合并 rank）。
+            if _p.get("flags"):
+                r["flags"] = _p["flags"]
             for _k in ("board", "board_rank", "dup_n",
-                       "turn_pct", "turn_cov_5d", "tier_ctx"):
+                       "turn_pct", "turn_cov_5d", "tier_ctx",
+                       "vwap_dist_pct", "above_vwap", "is_leader"):
                 _v = _p.get(_k)
                 if _v is not None:
                     r.setdefault(_k, _v)
+        # L3 上下文行只做上面的合并，不留在交付载荷（完整行在当日第一轮快照）；
+        # 覆盖元信息随 fine_audit 落盘，便于复盘核对证据来源与时效。
+        _l3_meta = out.get("l3_context") or {}
+        out["picked_detail"] = []
         expected = set(codes)
         actual = [str(r.get("code")) for r in out.get("analyzed_rank") or []
                   if isinstance(r, dict) and r.get("code")]
@@ -2008,6 +2364,12 @@ def _deep_and_deliver(codes: list, outer: dict, funnel: dict,
                 "完整 {rank} 只深度 rank 与满卡证据在快照（fine_audit），"
                 "未交付的不得猜测。").format(
                     total=len(cards), keep=len(delivered), rank=len(full_rank))
+        # 交付口径压缩（2026-11-29）：粗筛已交过的板块/换手/共识，与同卡可推导或
+        # 逐卡恒定的字段不再重复；全量满卡留给快照 fine_audit（复盘用）。
+        _compacted, _card_notes = _compact_cards(delivered)
+        out["analyzed"] = _compacted
+        if _card_notes:
+            out["card_notes"] = _card_notes
         _floor = min(floor, len(delivered))
         try:
             out = _compact_delivery(out, min_cards=_floor)
@@ -2020,18 +2382,19 @@ def _deep_and_deliver(codes: list, outer: dict, funnel: dict,
             out["delivery_note"] = f"预算超限已按上限交付；{e}"
             out = _compact_delivery(out, min_cards=0)
         _log_run(t0, ms, funnel, out)
-        out["fine_audit"] = {"analyzed_rank": full_rank, "report_guide": full_guide}
+        out["fine_audit"] = {"analyzed_rank": full_rank, "report_guide": full_guide,
+                             "analyzed": delivered, "l3_context": _l3_meta}
         return SkillResult(out)
     return result
 
 
 def _run_topdown(t0: float, ms: dict, run_started_at: str = ""):
-    """三层漏斗选人管线：大盘闸 → 板块闸 → 板块内选股 → 截断。
+    """第一轮：三层漏斗选人（大盘闸 → 板块闸 → 板块内选股 → VWAP/龙头 → 截断 150）
+    → `_deliver_coarse` 交付压缩 rank（≤150），交 LLM 挑 30~50 只。
 
-    与 classic 的差别只在选人阶段；两轮上下层协议下，粗筛轮**不跑 deep**，
-    按漏斗排名收窄到 _COARSE_KEEP 只交付紧凑 rank（见 `_deliver_coarse`），
-    deep 留给细筛轮（下层）跑一次。失败时**如实返回**，不回落 classic ——
-    回落会把「漏斗选不出」伪装成「classic 有票」，掩盖数据或阈值问题。
+    2026-11-29 两轮接线：第一轮**不跑 deep**；第二轮 `run(codes=...)` 收窄后深算。
+    失败时**如实返回**，不回落 classic —— 回落会把「漏斗选不出」伪装成
+    「classic 有票」，掩盖数据或阈值问题。
     """
     from . import _topdown as _T
     run_started_at = run_started_at or datetime.now().astimezone().isoformat(timespec="seconds")
@@ -2090,25 +2453,33 @@ def _run_topdown(t0: float, ms: dict, run_started_at: str = ""):
         _log_run(t0, ms, funnel, _out)
         return SkillResult(_out)
 
-    # 涨停票**不进 deep 分析**：决策时已封板，可成交价在涨停价附近或之上，
-    # 满卡的长字段（价位/支撑/分时形态）对它当期没有操作意义；它们只作为
-    # 「该板块已封板、封板时刻、多板块共识」的参考清单（limit_up_ref），
-    # 供 LLM 判断未涨停票所在板块的强弱。deep 只分析非涨停票。
+    # 涨停票盘中不进入第二轮深算：已封板，可成交价在涨停价附近或之上，满卡的长字段
+    # （价位/支撑/分时形态）对它当期没有操作意义；只作「该板块已封板、封板时刻、
+    # 多板块共识」的参考清单（limit_up_ref），供 LLM 判断未涨停票所在板块的强弱。
+    # 盘后（post_market）T+1：次日竞价可买，涨停票并入统一排序（`_deliver_coarse` 处理），
+    # 但仍保留 limit_up_ref 供参考（2026-11-29 两轮接线，4.1 能力不删）。
+    _strategy = select_strategy()
     zt_ref = [x for x in picked if x.get("kind") == "limit_up"]
     cand = [x for x in picked if x.get("kind") != "limit_up"]
-    codes = [x["code"] for x in cand if x.get("code")][:_FUNNEL_DEEP_N]
+    codes = [x["code"] for x in cand if x.get("code")][:_COARSE_KEEP]
     funnel["deep_n"] = len(codes)
     funnel["zt_ref_n"] = len(zt_ref)
+    _zt_note = "并入候选" if _strategy == "post_market" else "仅参考"
+    funnel["funnel_note"] = (
+        f"{funnel.get('pool_raw') or 0}→{funnel.get('baseline') or 0}→{len(codes)} 只进粗筛"
+        f"+{len(zt_ref)} 只涨停{_zt_note}")
 
     limit_up_ref = [{k: x.get(k) for k in
                      ("code", "name", "board", "track", "t_first", "dup_n", "reason",
-                      "seal_ratio_pct", "seal_tier", "open_count")}
+                      "seal_ratio_pct", "seal_tier", "open_count",
+                      "is_leader", "vwap_dist_pct", "above_vwap")}
                     for x in zt_ref]
     if not codes:
         _out = {"report_guide": _REPORT_GUIDE, "pipeline": "topdown",
                 "selection_snapshot": snapshot, "run_started_at": run_started_at,
                 "market": mkt, "mood_regime": _mood_regime(mkt),
                 "funnel": funnel, "boards": td.get("boards") or {},
+                "strategy": _strategy,
                 "limit_up_ref": limit_up_ref,
                 "analyzed": [], "analyzed_rank": [],
                 "signal": "候选全部已封板：仅列涨停参考，无可分析标的",
@@ -2121,78 +2492,57 @@ def _run_topdown(t0: float, ms: dict, run_started_at: str = ""):
     outer = {"market": mkt, "mood_regime": _mood_regime(mkt),
              "selection_snapshot": snapshot, "run_started_at": run_started_at,
              "hints": {}, "funnel": funnel,
-             "strategy": select_strategy(),   # 三时段（盘中/尾盘/盘后）口径，驱动「盘后龙头优先」规则
+             "strategy": _strategy,           # 三时段（盘中/尾盘/盘后）口径，驱动「盘后龙头优先」规则
              "pipeline": "topdown",
              "boards": td.get("boards") or {},
              "limit_up_ref": limit_up_ref,
              "topdown_notes": (td.get("missing") or [])[:8],
-             "picked_detail": [{k: x.get(k) for k in
-                                ("code", "name", "board", "track", "tier", "kind", "reason",
-                                 "flags", "dup_n", "board_rank", "t_first", "flow_valid", "circ_mv",
-                                 "turn_pct", "turn_cov_5d", "tier_ctx")}
+             "picked_detail": [{k: x.get(k) for k in _L3_CTX_KEYS}
                                for x in picked]}
     return _deliver_coarse(outer, funnel, t0, ms)
 
 
 def run(codes: str = "") -> dict:
-    """漏斗+多轮循环筛选协议的唯一入口（2026-11-27 重构：粗筛/细筛从并行改为上下层，
-    细筛由单轮 deep 扩展为漏斗+多轮循环防 deep 层上下文爆）。
+    """两轮选股入口：无参=第一轮粗筛；传 codes=第二轮细筛。
 
-    第一轮（codes 为空，上层）：三层漏斗选人 → 按漏斗排名收窄到 ≤_COARSE_KEEP 只 →
-    交付**紧凑粗筛 rank**（analyzed_rank 只带漏斗排名证据，无满卡、不跑 deep）。
-    LLM 将这 ≤_COARSE_KEEP 只代码原样（或按资金资格再收窄）传给第二轮。
-    第二轮（codes="600518,603883"，下层，可选 1~200 只）：
-      · 候选数 ≤_FINE_CARD_CAP（25）只：对短名单跑**一次** deep_analyze(≤25)
-        → 内部再收窄到 ≤_FINE_KEEP（10）只 → 交付前 10 张满卡（只交满卡，不交紧凑 rank）；
-      · 候选数超过 25 只（选人层提供 1~200 只）：跑**多轮 deep 循环**——按 ≤25 只/轮分块，
-        每轮 deep 一次、每轮交付 ≤10 张满卡，全程总满卡 ≤_MAX_FINE_CARDS(10)（只交满卡、无紧凑 rank），
-        完整 per-round rank 只落快照（fine_audit）；未交付候选的深度证据只落快照（fine_audit）。
-    粗筛不跑 deep、细筛由多轮 deep 覆盖：deep 层每轮只吃 ≤25 只、交付合计有总预算硬顶，
-    避免同一批票重复深算或候选数增长导致上下文爆掉。两轮（多轮时含多轮）都在观察值预算内。
-    运行期预热两大单点（指数 K 线 mootdx 冷启、CNStock 连接池），失败不阻塞主流程。
+    第一轮（codes 为空）：L1 大盘闸 → L2 板块闸 → L3 板块内选股（跟随/跳变双分支）
+    → 连板放量/吸筹打标（不放弃，挂 flags）→ VWAP 准入 + 龙头打标 → 截断 150 →
+    `_deliver_coarse` 交付压缩 rank（≤150 行，含日线初估 rr / is_leader / vwap 位置）。
+    请从 analyzed_rank 中挑 **30~50 只**代码，再调 `run(codes="...")`。
+
+    第二轮（codes 非空）：`_fine_narrow` 按「资金 → 位置 → 可买性」把 30~50 只规则
+    收窄到 ≤30（不重跑 L2 板块闸）→ 每轮 ≤25 只多轮 deep → 只交满卡（全程 ≤10 张）。
+    报告层按 A+ 实际数出票，有几只写几只、零 A+ 写空仓卡。
+
+    两轮都不接受 date/strategy 参数：分析哪一天由服务端按交易日历决定。
     失败如实返回，不回落任何备用链路。
     """
     _t0 = time.perf_counter()
     _started = datetime.now().astimezone().isoformat(timespec="seconds")
     _ms: dict = {}
-    _req = _parse_codes(codes)
-    if len(_req) > _FINE_MAX_N:
-        raise ValueError(
-            f"细筛一次最多 {_FINE_MAX_N} 只（选人层候选池上限），收到 {len(_req)} 只；"
-            "请按资金资格再收窄后重调。")
-    # 预热两大单点（指数 K 线 mootdx 冷启 + CNStock 连接池）：粗筛/细筛两轮
-    # 预热内容相同（个股 K 线无进程级缓存可填充，不存在「按票预热」），
-    # 失败不阻塞主流程。
     prewarm_market_klines()
     warm_market_pool()
-    if _req:
-        # 细筛轮（下层）：对短名单跑一次 deep，内部收窄到 10 只
-        result = _run_fine(_req, _t0, _ms, _started)
-    else:
-        # 粗筛轮（上层）：全市场三层漏斗选人 → 收窄到 25 只紧凑 rank，不跑 deep
-        result = _run_topdown(_t0, _ms, _started)
+    _has_codes = bool(str(codes or "").strip()) or isinstance(codes, (list, tuple))
+    result = (_run_fine(codes, _t0, _ms, _started) if _has_codes
+              else _run_topdown(_t0, _ms, _started))
     # 证据快照落盘（P2 可复测基建）：完整交付 + day/as_of 元信息，供跨时刻重放 diff
-    _dump_evidence_snapshot(result, codes=_req)
+    _dump_evidence_snapshot(result)
     if isinstance(result, dict):
-        # 审计块（粗筛被筛掉候选的全量明细、细筛完整短名单 rank/指南）只随快照
-        # 落盘，不进 LLM 交付载荷：细筛轮依赖紧凑 rank + 预算内满卡起步，避免全量
-        # picked_detail / analyzed_rank 再度撑爆上下文。
+        # 审计块只随快照落盘，不进 LLM 交付载荷
         result.pop("coarse_audit", None)
         result.pop("fine_audit", None)
-        # 闭环测量旁路记录（不参与任何取舍）：粗筛轮只记耗时（终选尚未产生，
-        # picks 留空）；细筛轮记录**最终交付的 10 只**（而非传入的 25 只）作为终选，
+        # 闭环测量旁路记录（不参与任何取舍）：只记第二轮交付满卡（第一轮无满卡不写账本），
         # 供 T+N 结算与单位时间收益。
-        _round = "fine" if _req else "coarse"
-        pick_records = []
-        if _req:
-            pick_records = [{"code": str(x.get("code")), "name": str(x.get("name") or "")}
-                            for x in (result.get("analyzed") or [])
-                            if isinstance(x, dict) and x.get("code")]
-        _measurement.record_run(
-            pick_records, _round, time.perf_counter() - _t0,
-            date=(result.get("selection_snapshot") or {}).get("day"),
-            funnel=result.get("funnel") or {},
-            meta={"round": _round})
+        _strategy = select_strategy()
+        pick_records = [{"code": str(x.get("code")), "name": str(x.get("name") or "")}
+                        for x in (result.get("analyzed") or [])
+                        if isinstance(x, dict) and x.get("code")]
+        if pick_records:
+            _measurement.record_run(
+                pick_records, _strategy, time.perf_counter() - _t0,
+                date=(result.get("selection_snapshot") or {}).get("day"),
+                funnel=result.get("funnel") or {},
+                meta={"round": "fine" if _has_codes else "coarse"})
     return result
 
 

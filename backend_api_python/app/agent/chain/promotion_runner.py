@@ -12,7 +12,8 @@
 对照臂 = 同时间窗内、未注入该经验的 decision 的成熟方向 outcome。
 "未注入该经验"以当时落库的曝光事件 exposure_items 为准（PIT 安全）：
 其 shadow 项不含该 experience_id 即视为对照；按日轮转在同窗内天然产生对照。
-时间窗取注入臂 decision 的 created_at 范围，削减时期偏差。
+时间窗 = 注入臂 decision 的 created_at 日期集合（同日配对），确保两臂处于同一行情日；
+日期集合为空时返回 None（fail-closed）。
 簇内成功率 = 簇内 (hit=1, miss=0) 均值；臂均值差 ±1.96×Wald SE 为 95% CI。
 
 【look 纪律】looks = look_milestones 中 ≤ n_clusters 的里程碑数（alpha-spending
@@ -76,20 +77,19 @@ def _ci_diff(inj: List[float], ctl: List[float]) -> Optional[Dict[str, Any]]:
             "n_clusters": min(n_a, n_b), "n_injected": n_a, "n_control": n_b}
 
 
-def _control_window(conn) -> Optional[Dict[str, Any]]:
+def _control_window(conn, eid: str) -> Optional[Dict[str, Any]]:
     cur = conn.cursor()
     cur.execute("""
-        SELECT min(d.created_at) AS lo, max(d.created_at) AS hi
-          FROM qd_agent_experience_injection_events e
-          JOIN qd_agent_decisions d ON d.id = e.decision_id
-         WHERE e.decision_id IS NOT NULL
-    """)
-    r = cur.fetchone()
+    SELECT DISTINCT (d.created_at AT TIME ZONE 'Asia/Shanghai')::date AS dday
+      FROM qd_agent_experience_outcome_links lk
+          JOIN qd_agent_evaluation_outcomes o ON o.outcome_id = lk.outcome_id
+          JOIN qd_agent_decisions d ON d.id = o.decision_id::bigint
+         WHERE lk.experience_id = %s AND o.verdict IN ('hit', 'miss')
+    """, (eid,))
+    rows = cur.fetchall()
     cur.close()
-    d = dict(r) if isinstance(r, dict) else {"lo": r[0], "hi": r[1]}
-    if not d.get("lo") or not d.get("hi"):
-        return None
-    return d
+    days = [r.get("dday") if isinstance(r, dict) else r[0] for r in rows]
+    return {"days": days} if days else None
 
 
 def evidence_for_experience(eid: str) -> Optional[Dict[str, Any]]:
@@ -97,7 +97,7 @@ def evidence_for_experience(eid: str) -> Optional[Dict[str, Any]]:
     try:
         from .evaluation_store import _db
         with _db() as conn:
-            win = _control_window(conn)
+            win = _control_window(conn, eid)
             if not win:
                 return None
             inj = _rates_by_decision(conn, """
@@ -112,7 +112,7 @@ def evidence_for_experience(eid: str) -> Optional[Dict[str, Any]]:
             ctl = _rates_by_decision(conn, """
                 o.decision_id IN (
                     SELECT id FROM qd_agent_decisions
-                     WHERE created_at BETWEEN %s AND %s)
+                     WHERE (created_at AT TIME ZONE 'Asia/Shanghai')::date = ANY(%s))
                 AND o.decision_id NOT IN (
                     SELECT e.decision_id
                       FROM qd_agent_experience_injection_events e,
@@ -121,7 +121,7 @@ def evidence_for_experience(eid: str) -> Optional[Dict[str, Any]]:
                      WHERE e.decision_id IS NOT NULL
                        AND it->>'kind' = 'experience_shadow'
                        AND it->>'experience_id' = %s)
-            """, (win["lo"], win["hi"], eid))
+            """, (win["days"], eid))
         return _ci_diff(inj, ctl)
     except Exception as e:
         logger.debug("[Promotion] 证据计算失败（fail-closed）: %s: %s",

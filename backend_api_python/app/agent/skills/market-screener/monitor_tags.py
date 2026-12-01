@@ -20,13 +20,19 @@ _SMALL_CAP_CUTOFF = 80 * 1e8
 def monitor_chips(row: Dict[str, Any], t_first: str = "",
                   kind: str = "", reason: str = "",
                   market_verdict: str = "",
-                  market_idx_ret: Optional[float] = None) -> List[str]:
+                  market_idx_ret: Optional[float] = None,
+                  strategy: str = "") -> List[str]:
     """→ 重点监控格文案列表（空 = 无命中）。纯函数，无 IO。"""
     chips: List[str] = []
     t = str(t_first or "")[:5]
     chg = row.get("chg_pct")
     ret5 = row.get("ret5_pct")
     if kind == "limit_up":
+        if strategy == "post_market":
+            chips.append("盘后涨停为次日延续候选：核对连板高度、封单厚度与开板次数，不按当日买不进排除")
+            if "连板" in (reason or "") or (row.get("zt_streak") or 0) >= 2:
+                chips.append("连板代表辨识度而非次日可买：核对分歧、支撑与买入可执行性")
+            return chips
         if t and t < "10:00":
             chips.append("早盘涨停只作板块情绪参考；次日机会须独立验证可买条件、承接和剩余空间")
         if "连板" in (reason or "") or (row.get("zt_streak") or 0) >= 2:
@@ -97,17 +103,19 @@ def attach_monitor(out: Dict[str, Any]) -> Dict[str, Any]:
 
     analyzed_rank 行本身没有 t_first/kind——从同批 picked_detail 按 code 合并；
     classic 链路无 picked_detail 时跳过时段/类型判据（只用 chg/ret5 两格）。
+    strategy=post_market 时涨停提示切为次日延续候选口径，其余时段维持盘中口径。
     """
     pmap = {str(x.get("code")): x for x in (out.get("picked_detail") or [])}
     funnel = out.get("funnel") or {}
     market_verdict = str(funnel.get("verdict") or "")
     market_idx_ret = funnel.get("idx_ret")
+    strategy = str(out.get("strategy") or "")
     for coll in (out.get("limit_up_ref"), out.get("picked_detail")):
         for it in coll or []:
             chips = monitor_chips(it, str(it.get("t_first") or ""),
                                   str(it.get("kind") or ""),
                                   str(it.get("reason") or ""),
-                                  market_verdict, market_idx_ret)
+                                  market_verdict, market_idx_ret, strategy)
             if chips:
                 it["monitor"] = chips
     for r in out.get("analyzed_rank") or []:
@@ -116,7 +124,7 @@ def attach_monitor(out: Dict[str, Any]) -> Dict[str, Any]:
         chips = monitor_chips(row, str(p.get("t_first") or ""),
                               str(p.get("kind") or ""),
                               str(p.get("reason") or ""),
-                              market_verdict, market_idx_ret)
+                              market_verdict, market_idx_ret, strategy)
         if chips:
             r["monitor"] = chips
     return out

@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 """盘中三层漏斗选人层（自顶向下）：大盘闸 → 板块闸 → 板块内个股 → 截断。
 
-run() 的唯一选人链路。旧表述「与 classic 自底向上链路并列、run(strategy=...)
-走这里」已过时：2026-09-29 v7 删除 strategy 参数与 intraday/eod/post_market
-「策略模块」后，run() 只有 codes 一个参数（2026-11-25 审查更正）。
-细筛轮（run(codes=...)）不经过本模块——codes 即终选，无漏斗。
+run() 第一轮的唯一选人链路（2026-11-29 两轮接线）：漏斗截断 150 只交付粗筛
+压缩 rank，供 LLM 挑 30~50 只；第二轮 `run(codes=...)` 的规则收窄（资金→位置→
+可买性）在 run.py `_fine_narrow`，不重跑本模块的 L1/L2，避免重复选板块。
+
+L3 在合并去重/打标之后、全局截断之前新增两道纯代码处理：
+  · `_apply_vwap_gate`：最新价 ≥ 当日 VWAP(amt/vol) 才准入（数据缺失保留候选）；
+  · `_mark_leaders`：复用 limit_stats 的 leader（涨停最早+封单最大）；无涨停的
+    板块取先跳（board_rank=1）为龙头。两者都只打标/准入，不改其他证据。
 
 ═══════════════════════════════════════════════════════════════
   L1 大盘闸   market_gate()
@@ -75,6 +79,7 @@ run() 的唯一选人链路。旧表述「与 classic 自底向上链路并列�
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...log import logger
@@ -137,10 +142,25 @@ _L1_IDX_SCALE = _parse_idx_scale()
 _L2_BOARDS_STRONG = _env_i("L2_BOARDS_STRONG", 8)
 _L2_BOARDS_NEUTRAL = _env_i("L2_BOARDS_NEUTRAL", 6)
 _L2_BOARDS_WEAK = _env_i("L2_BOARDS_WEAK", 4)
-# 漏斗候选上限（选人层候选池，2026-11-27 漏斗+多轮循环：允许 1~200 只，deep 层由多轮循环分块防爆）；
-# 取值 env L3_LIMIT（默认 200），与 run.py _FUNNEL_DEEP_N 对齐。
-_L3_LIMIT = _env_i("L3_LIMIT", 200)
+# 漏斗候选上限（2026-11-29 两轮接线：漏斗 ≤150 → 粗筛压缩 rank 交 LLM 挑 30~50
+# → 第二轮规则收窄 ≤30 → 多轮 deep ≤25/轮、满卡 ≤10）。
+# 1~200 只的候选池能力保留；QD_TOPDOWN_L3_LIMIT=35 可回退 4.1 截断数。
+_L3_LIMIT = _env_i("L3_LIMIT", 150)
 _L3_PER_BOARD = _env_i("L3_PER_BOARD", 10)
+# VWAP 准入（2026-11-29 用户裁定，纯代码）：最新价 ≥ 当日 VWAP（成交额÷成交量）才
+# 进候选。价格在当日均价上方 = 当日参与者整体浮盈、卖压小；跌破均价 = 整体浮亏、
+# 反弹即抛压。数据缺失（vol/amt 空）保留候选并标 above_vwap=None，不淘汰。
+# 0=只算不筛（回退 4.1 出票数，字段照常给出）。
+_VWAP_GATE_ENABLE = _env_i("VWAP_GATE", 1)
+# VWAP 路：历史跳变池的当日延续判定（2026-11-30 用户拍板）。
+# 与 L3 路并排：L3 = 当日 pick_stocks_in_board（涨停闸+跟随闸+每板≤10）；
+# VWAP = 前 N 天 detect_jumps（只跳变判据）→ 当日 1m VWAP 连续性判定。
+# 两路独立取数，不共享快照。
+_VWAP_HIST_DAYS = _env_i("VWAP_HIST_DAYS", 5)
+_VWAP_BREAK_TOL = _env_i("VWAP_BREAK_TOL", 5)       # 连续破线容忍分钟
+_VWAP_MIN_MINUTES = _env_i("VWAP_MIN_MINUTES", 30)   # 数据长度下限（不足不判）
+_VWAP_ABOVE_RATIO = _env_f("VWAP_ABOVE_RATIO", 0.80)  # 09:40 起 VWAP 上方时间占比下限
+_VWAP_POOL_DIR = Path(__file__).resolve().parents[4] / "tmp" / "skill_output" / "vwap_pool"
 # 「先跳先选」区分板块（2026-11-26 用户拍板）：同板块内先跳的是龙头。
 # 1=全局截断排序键首位用 board_rank（同板块组内 t_first 升序序号，1=板块龙头）——
 #   各板块的龙头不被早启动板块的后续票挤掉；0=回退旧纯时间口径（跨板块裸 t_first）。
@@ -238,13 +258,39 @@ _EARLY_FLOW_IN_THR = _env_f("EARLY_FLOW_IN_THR", 1.0)
 # 前 N 日累计涨幅的**打标上限**（%）。≥ 此值打「已过度拉升」标（回测组明显变差）。
 _EARLY_RET5_MAX = _env_f("EARLY_RET5_MAX", 10.0)
 
+# ── 双顶乏力闸（trae 2026-11-30）：L3 jump 票强制放弃 ──
+# 形态：第一轮拉高到高点 H1 → 回落 → 第二轮拉高到 H2 < H1（二次拉升乏力）。
+# 这是拉高出货的典型分时特征——庄家第一轮拉高吸引跟风，出货后第二轮无力创新高。
+# 与早盘吸筹闸不同：本闸全天盘中生效（09:40 之后），只对 kind=jump 强制放弃。
+_DOUBLE_TOP_ENABLE = _env_i("DOUBLE_TOP_ENABLE", 1)
+# 第一轮高点的最小涨幅（%）：低于此值不算"拉高"，只是正常波动。
+_DOUBLE_TOP_MIN_H1 = _env_f("DOUBLE_TOP_MIN_H1", 3.0)
+# 回吐阈值（%）：H1 之后回落到 pc × (1 + 此值/100) 以下，即视为"拉高出货、涨幅被大部分抹掉"。
+# 负值 = 允许小幅跌破昨收后再回落也算；默认 -1.0 = 容忍 1% 噪声，比 0.0 多拦一批边缘出货形态。
+# trae 2026-11-30 阈值扫描：0.0 仅拦 3.4%，-1.0 放宽后拦截率提升且被拦组仍更差。
+_DOUBLE_TOP_GIVEBACK_THR = _env_f("DOUBLE_TOP_GIVEBACK_THR", -1.0)
+# 两轮高点之间的最小回落幅度（%）：H1→回落必须足够深，才构成"双顶"而非"震荡"。
+# 默认 0.8：放宽到 0.8% 即可识别第二轮拉升乏力（原 1.5% 太严，拦截率仅 3.4%）。
+_DOUBLE_TOP_PULLBACK = _env_f("DOUBLE_TOP_PULLBACK", 0.8)
+# 第二轮高点相对第一轮高点的最大高度差（%）：H2 < H1*(1-此值) 才算"乏力"。
+_DOUBLE_TOP_H2_DROP = _env_f("DOUBLE_TOP_H2_DROP", 0.5)
+# 两轮高点之间的最小间隔（分钟）：排除同一波拉升的噪声抖动。
+_DOUBLE_TOP_MIN_GAP = _env_i("DOUBLE_TOP_MIN_GAP", 3)
+
 _PRESETS: Dict[str, Dict[str, float]] = {
+    # mix_w2=net 绝对值加分权重（net_pct 主排序 + net 绝对值加分）：
+    #   strong 30%——大盘强时大板块（半导体/电子）当日涨幅未透支，龙头更可能延续；
+    #   neutral 15%——偏小板块但留大板块入口；
+    #   weak 0%——弱市纯 net_pct，防大板块当日涨幅已透支追进去深亏（历史回测 net 口径深亏 18.1% vs net_pct 9.2%）。
     "strong":  {"boards": _L2_BOARDS_STRONG, "jump_ret": 0.4, "jump_amt_mult": 2.5,
-                "follow_sync": 0.55, "follow_ratio": 0.4, "min_fund_pct": 0.5},
+                "follow_sync": 0.55, "follow_ratio": 0.4, "min_fund_pct": 0.5,
+                "mix_w2": 0.30},
     "neutral": {"boards": _L2_BOARDS_NEUTRAL, "jump_ret": 0.5, "jump_amt_mult": 3.0,
-                "follow_sync": 0.6, "follow_ratio": 0.5, "min_fund_pct": 1.0},
+                "follow_sync": 0.6, "follow_ratio": 0.5, "min_fund_pct": 1.0,
+                "mix_w2": 0.15},
     "weak":    {"boards": _L2_BOARDS_WEAK, "jump_ret": 0.7, "jump_amt_mult": 4.0,
-                "follow_sync": 0.7, "follow_ratio": 0.65, "min_fund_pct": 1.5},
+                "follow_sync": 0.7, "follow_ratio": 0.65, "min_fund_pct": 1.5,
+                "mix_w2": 0.0},
 }
 
 
@@ -380,8 +426,8 @@ def _drop_same_family(track: str, rows: List[Dict[str, Any]],
 
 def pick_boards(as_of: Optional[str] = None, per_track: Optional[int] = None,
                 min_fund_pct: float = 0.0, boards_n: Optional[int] = None,
-                day: Optional[str] = None) -> Dict[str, Any]:
-    """L2 板块闸：行业轨与概念轨**分开**各取 boards_n 个，按资金流净额降序。
+                day: Optional[str] = None, mix_w2: float = 0.0) -> Dict[str, Any]:
+    """L2 板块闸：行业轨与概念轨**分开**各取 boards_n 个。
 
     排序键 `QD_TOPDOWN_L2_SORT`，默认 **net_pct**（净额 ÷ 成交额）。
 
@@ -395,6 +441,11 @@ def pick_boards(as_of: Optional[str] = None, per_track: Optional[int] = None,
     原因是净额天然属于成分多的大板块（半导体 300 亿级），这些票当日涨幅已透支，
     追进去就是深亏；同时属性标签（证金持股 190 只等）会挤进前排。
     `QD_TOPDOWN_L2_MIN_NET_YI` 仅在 net 模式下生效（净额下限，亿元）。
+
+    **混合口径（mix_w2 > 0）**：net_pct 主排序 + net 绝对值加分。
+    strong 档时大板块（半导体/电子）当日涨幅未透支，龙头更可能延续，给 net 加分；
+    weak 档时 mix_w2=0，纯 net_pct 防大板块追高深亏。
+    排序公式：score = (1-w2) × net_pct_pctile + w2 × net_pctile（同轨内排名百分位加权）。
 
     **板块数随大盘档位**（weak 3 / neutral 4 / strong 6，行业与概念分开计数，
     由 `topdown_pick` 传入 gate 档位的 `boards`；无备选机制 —— 全部板块一次跑完，
@@ -430,6 +481,20 @@ def pick_boards(as_of: Optional[str] = None, per_track: Optional[int] = None,
         else:
             rows = [b for b in (g.get("boards") or [])
                     if (b.get("net_pct") or -1e9) >= float(min_fund_pct)]
+        # 混合口径：net_pct 主排序 + net 绝对值加分（strong 档时大板块倾斜）
+        if mix_w2 > 0 and rows:
+            # 同轨内按 net_pct 排名百分位（越大越好）
+            sorted_by_pct = sorted(rows, key=lambda b: -(b.get("net_pct") or -1e9))
+            pct_pctile = {id(b): (len(sorted_by_pct) - i) / len(sorted_by_pct)
+                          for i, b in enumerate(sorted_by_pct)}
+            # 同轨内按 net 排名百分位（越大越好）
+            sorted_by_net = sorted(rows, key=lambda b: -(b.get("net") or -1e18))
+            net_pctile = {id(b): (len(sorted_by_net) - i) / len(sorted_by_net)
+                          for i, b in enumerate(sorted_by_net)}
+            for b in rows:
+                b["_mix_score"] = ((1 - mix_w2) * pct_pctile[id(b)]
+                                   + mix_w2 * net_pctile[id(b)])
+            rows = sorted(rows, key=lambda b: -(b.get("_mix_score") or 0))
         out[track], fam_dropped = _drop_same_family(track, rows, n)
         for nm in fam_dropped:
             out["missing"].append({"track": track,
@@ -1520,6 +1585,96 @@ def _flag_early_accumulation(items: List[Dict[str, Any]], day: str,
     return out, flagged, unknown
 
 
+def _double_top_gate(items: List[Dict[str, Any]], day: str,
+                     as_of: Optional[str]
+                     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """拉高出货闸（全天盘中）：第一轮拉高后的走弱形态 → 强制放弃（trae 2026-11-30 用户拍板）。
+
+    触发形态（OR 关系，满足任一即放弃）：
+      A. **回吐全部涨幅**：H1 之后回落 ≤ pc × (1 + _DOUBLE_TOP_GIVEBACK_THR/100)
+         —— 回吐到拉升前（昨收）位置或更低，说明涨幅被全部抹掉，典型出货。
+      B. **第二轮乏力**：H1 后回落 ≥ _DOUBLE_TOP_PULLBACK，再拉高的 H2 < H1 × (1 - _DOUBLE_TOP_H2_DROP/100)
+         —— 第二轮高度不及第一轮，庄家无力再创新高。
+
+    前置条件：H1（第一轮高点）涨幅 ≥ _DOUBLE_TOP_MIN_H1（默认 3%），没拉起来不算。
+    只对 kind=jump 强制放弃；涨停票（已封板）不查。数据不足保留并计数。
+
+    Returns:
+        (kept, excluded, unknown)
+    """
+    if not _DOUBLE_TOP_ENABLE:
+        return list(items), [], 0
+    jump_items = [x for x in items if x.get("kind") == "jump"]
+    if not jump_items:
+        return list(items), [], 0
+    codes = sorted({str(x.get("code") or "").split(".")[0] for x in jump_items})
+    # 取当日 1m ticks（t_to=as_of 信息边界）
+    got = _sq.ticks(codes, day=day, t_to=as_of) or {}
+    kept: List[Dict[str, Any]] = []
+    excluded: List[Dict[str, Any]] = []
+    unknown = 0
+    for x in items:
+        if x.get("kind") != "jump":
+            kept.append(x)
+            continue
+        code = str(x.get("code") or "").split(".")[0]
+        box = got.get(code) or {}
+        tks = box.get("ticks") or []
+        pc = box.get("prev_close")
+        if len(tks) < 10 or not pc:
+            unknown += 1
+            kept.append(x)
+            continue
+        # 逐分钟提取价格序列
+        prices = [(t, px) for t, px, _cum in tks]
+        # 找第一轮高点 H1：第一个涨幅 >= MIN_H1 的分钟
+        h1_idx = None
+        for i, (t, px) in enumerate(prices):
+            ret = (px / pc - 1) * 100 if pc else 0
+            if ret >= _DOUBLE_TOP_MIN_H1:
+                h1_idx = i
+                break
+        if h1_idx is None:
+            kept.append(x)
+            continue
+        h1_t, h1_px = prices[h1_idx]
+        h1_ret = (h1_px / pc - 1) * 100 if pc else 0
+        # 从 H1 之后找回落最低点（最深回落）
+        pullback_px = h1_px
+        pullback_idx = h1_idx
+        for i in range(h1_idx + 1, len(prices)):
+            if prices[i][1] < pullback_px:
+                pullback_px = prices[i][1]
+                pullback_idx = i
+        pullback_pct = (h1_px - pullback_px) / h1_px * 100 if h1_px else 0
+
+        # 形态 A：回吐全部涨幅（回落到 ≤ pc × (1+THR/100)）
+        giveback_level = pc * (1 + _DOUBLE_TOP_GIVEBACK_THR / 100)
+        if pullback_px <= giveback_level:
+            excluded.append({**x, "excluded_reason":
+                             f"拉高出货-回吐：H1@{h1_t}({h1_ret:+.1f}%) → "
+                             f"回落{pullback_pct:.1f}% 跌破昨收{(pullback_px/pc-1)*100:+.1f}%"})
+            continue
+
+        # 形态 B：第二轮乏力（需先回落够深，再有第二轮拉高不及 H1）
+        if pullback_pct >= _DOUBLE_TOP_PULLBACK:
+            h2_idx = None
+            for i in range(pullback_idx + _DOUBLE_TOP_MIN_GAP, len(prices)):
+                if h2_idx is None or prices[i][1] > prices[h2_idx][1]:
+                    h2_idx = i
+            if h2_idx is not None:
+                h2_t, h2_px = prices[h2_idx]
+                h2_drop_pct = (h1_px - h2_px) / h1_px * 100 if h1_px else 0
+                if h2_drop_pct >= _DOUBLE_TOP_H2_DROP:
+                    excluded.append({**x, "excluded_reason":
+                                     f"拉高出货-乏力：H1@{h1_t}({h1_ret:+.1f}%) → "
+                                     f"回落{pullback_pct:.1f}% → H2@{h2_t}({(h2_px/pc-1)*100:+.1f}%) "
+                                     f"低于H1 {h2_drop_pct:.1f}%"})
+                    continue
+        kept.append(x)
+    return kept, excluded, unknown
+
+
 def _flag_deadpool_guard(items: List[Dict[str, Any]], day: str,
                          as_of: Optional[str]
                          ) -> Tuple[List[Dict[str, Any]], int, int]:
@@ -1660,6 +1815,231 @@ def _board_rank_sort(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         -(x.get("fund_circ_ratio") or 0)))
 
 
+def _apply_vwap_gate(items: List[Dict[str, Any]], as_of: Optional[str],
+                     day: str) -> Tuple[List[Dict[str, Any]], int, int]:
+    """VWAP 准入闸（纯代码）：最新价 ≥ 当日 VWAP(amt÷vol) 才保留。
+
+    口径：`snap_panel` 的 `amt` 是逐拍增量额之和、`vol` 是当日累计量，
+    `amt/vol` 即当日 VWAP；`last` 盘中=截至 as_of 最新价、盘后=收盘价。
+    数据缺失（vol/amt/last 空）→ 保留候选并写 `above_vwap=None`（缺证据不等于
+    不满足，不做兜底淘汰），计入 unknown。
+
+    Returns:
+        (kept, dropped_n, unknown_n)
+    """
+    if not _VWAP_GATE_ENABLE or not items:
+        return items, 0, 0
+    codes = sorted({str(x["code"]) for x in items if x.get("code")})
+    if not codes:
+        return items, 0, 0
+    try:
+        panel = _sq.snap_panel(as_of=as_of, codes=codes, days=1, end_day=day,
+                               with_net=True, with_last=True) or {}
+    except Exception as e:
+        logger.warning("[topdown] VWAP 闸取数失败，整批保留: %s", e)
+        return items, 0, len(items)
+    rows = panel.get("rows") or {}
+    kept: List[Dict[str, Any]] = []
+    dropped = unknown = 0
+    for x in items:
+        rec = (rows.get(str(x.get("code"))) or {}).get(day) or {}
+        vol, amt, last = rec.get("vol"), rec.get("amt"), rec.get("last")
+        if not vol or amt is None or last is None or float(amt) <= 0:
+            x["above_vwap"] = None
+            unknown += 1
+            kept.append(x)
+            continue
+        dist = (float(last) / (float(amt) / float(vol)) - 1) * 100
+        x["vwap_dist_pct"] = round(dist, 2)
+        x["above_vwap"] = dist >= 0
+        if dist >= 0:
+            kept.append(x)
+        else:
+            dropped += 1
+    return kept, dropped, unknown
+
+
+def _build_vwap_hist_pool(boards: Dict[str, Any], day: str, as_of: str
+                          ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """VWAP 路 Step 1：历史跳变池（独立于 L3 快照，对齐 L3 输出字段）。
+
+    对前 _VWAP_HIST_DAYS 个交易日，复用当日 L2 板块清单，跑 detect_jumps（只跳变判据，
+    不跑涨停闸/跟随闸/每板≤10），输出与 L3 候选 A 同口径字段（t_first/board/track/
+    dup_n/kind）。缓存到 tmp/skill_output/vwap_pool/{day}.json，当天重复跑不重算。
+
+    Args:
+        boards: pick_boards 输出（main + reserve）
+        day: 当日 YYYY-MM-DD（往前推 N 天的基准）
+        as_of: 当日时刻（历史池统一用 15:00 盘后口径）
+
+    Returns:
+        (hist_pool, notes)：hist_pool 每行 {code, t_first, kind="jump_hist", board,
+            track, board_net_pct, ret, delta_pct, amount, amt_mult, hist_day}
+    """
+    import json
+    from app.utils.trading_calendar import prev_trading_day
+
+    notes: List[str] = []
+    # 缓存检查（当天已跑过）
+    _VWAP_POOL_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = _VWAP_POOL_DIR / f"{day}.json"
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            pool = cached.get("pool") or []
+            notes.append(f"VWAP 历史池缓存命中（{len(pool)} 只，{cache_file.name}）")
+            return pool, notes
+        except Exception:
+            pass  # 缓存损坏，重建
+
+    # 取前 N 个交易日（不含当日）：prev_trading_day 逐日回推
+    try:
+        hist_days: List[str] = []
+        cur = day
+        for _ in range(_VWAP_HIST_DAYS):
+            cur = prev_trading_day(cur, 1)
+            hist_days.append(cur)
+    except Exception:
+        notes.append("VWAP 历史池：交易日历取数失败，整路跳过")
+        return [], notes
+
+    all_rows: List[Dict[str, Any]] = []
+    board_list = (boards.get("main") or []) + (boards.get("reserve") or [])
+    if not board_list:
+        return [], ["VWAP 历史池：L2 板块为空，整路跳过"]
+
+    for hd in hist_days:
+        for b in board_list:
+            track, bname = b["track"], b["name"]
+            try:
+                members = board_members(track, bname)
+                if not members:
+                    continue
+                jres = detect_jumps(members, as_of="15:00", day=hd)
+                for j in jres.get("jumps") or []:
+                    all_rows.append({
+                        "code": j["code"], "t_first": j["t_first"],
+                        "kind": "jump_hist", "board": bname, "track": track,
+                        "board_net_pct": b.get("net_pct"),
+                        "ret": j.get("ret"), "delta_pct": j.get("delta_pct"),
+                        "amount": j.get("amount"), "amt_mult": j.get("amt_mult"),
+                        "hist_day": hd,
+                    })
+            except Exception as e:
+                logger.warning("[topdown] VWAP 历史池 %s/%s 失败: %s", hd, bname, e)
+
+    # 去重：同票多板块/多天 → dup_n 累加，保留最早 t_first
+    seen: Dict[str, Dict[str, Any]] = {}
+    for x in all_rows:
+        c = x["code"]
+        if c in seen:
+            seen[c]["dup_n"] += 1
+        else:
+            seen[c] = {**x, "dup_n": 1}
+    pool = list(seen.values())
+
+    # 写缓存
+    try:
+        cache_file.write_text(json.dumps({"pool": pool, "hist_days": hist_days},
+                                         ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        logger.warning("[topdown] VWAP 历史池缓存写入失败: %s", e)
+
+    notes.append(f"VWAP 历史池重建完成（{len(pool)} 只，覆盖 {len(hist_days)} 天）")
+    return pool, notes
+
+
+def _apply_vwap_continuity(pool: List[Dict[str, Any]], day: str, as_of: str
+                           ) -> Tuple[List[Dict[str, Any]], int, int, int]:
+    """VWAP 路 Step 2：当日 1m VWAP 连续性判定。
+
+    对历史跳变池每只票，取当日 1m ticks（t_from="09:40", t_to=as_of），逐分钟算
+    日内累计 VWAP(t) = Σ(price×dVol) / ΣdVol，找最长连续「close < VWAP」分钟段。
+    淘汰条件（2026-11-30 用户收紧，两条同时满足才保留）：
+      ① 无连续 ≥_VWAP_BREAK_TOL 分钟破线；
+      ② 09:40 起 VWAP 上方时间占比 ≥_VWAP_ABOVE_RATIO（默认 80%）。
+    数据不足（<_VWAP_MIN_MINUTES 行）→ unknown 保留，不淘汰。
+
+    Returns:
+        (kept, dropped_n, unknown_n, pool_n)
+    """
+    if not pool:
+        return [], 0, 0, 0
+    codes = sorted({str(x["code"]) for x in pool if x.get("code")})
+    if not codes:
+        return [], 0, 0, len(pool)
+
+    try:
+        got = _sq.ticks(codes, day=day, t_from="09:40", t_to=as_of) or {}
+    except Exception as e:
+        logger.warning("[topdown] VWAP 连续性取数失败，整池保留: %s", e)
+        return pool, 0, len(pool), len(pool)
+
+    kept: List[Dict[str, Any]] = []
+    dropped = unknown = 0
+    for x in pool:
+        code = str(x["code"])
+        box = got.get(code) or {}
+        tks = box.get("ticks") or []
+        if len(tks) < _VWAP_MIN_MINUTES:
+            x["above_vwap"] = None
+            unknown += 1
+            kept.append(x)
+            continue
+        # 逐分钟算累计 VWAP，找最长连续破线段 + 上方时间占比
+        cum_amt = cum_vol = 0.0
+        prev_cum = tks[0][2]
+        max_break = cur_break = 0
+        above_minutes = 0
+        last_dist = None
+        for t, px, cum in tks:
+            dv = cum - prev_cum
+            prev_cum = cum
+            if dv > 0:
+                cum_amt += dv * px
+                cum_vol += dv
+            if cum_vol > 0:
+                vwap = cum_amt / cum_vol
+                dist = (px / vwap - 1) * 100
+                last_dist = dist
+                if dist < 0:
+                    cur_break += 1
+                    max_break = max(max_break, cur_break)
+                else:
+                    cur_break = 0
+                    above_minutes += 1
+        ratio = above_minutes / len(tks) if tks else 0.0
+        x["vwap_dist_pct"] = round(last_dist, 2) if last_dist is not None else None
+        x["vwap_above_ratio"] = round(ratio, 3)
+        x["vwap_max_break_min"] = max_break
+        # 淘汰条件：连续破线超阈值 OR 上方时间占比不足
+        if max_break >= _VWAP_BREAK_TOL or ratio < _VWAP_ABOVE_RATIO:
+            x["above_vwap"] = False
+            dropped += 1
+        else:
+            x["above_vwap"] = True
+            kept.append(x)
+    return kept, dropped, unknown, len(pool)
+
+
+def _mark_leaders(items: List[Dict[str, Any]],
+                  stats_by_board: Dict[tuple, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """龙头打标（只打标，不筛）：复用 limit_stats 的 leader，缺涨停取先跳。
+
+    板块有涨停 → `stats["leader"]`（涨停最早、封单最大）所在票 `is_leader=True`；
+    板块无涨停 → `board_rank == 1`（板块内先跳）为龙头。
+    其余不写 `is_leader`（缺键=非龙头，避免每行带 false 浪费预算）。
+    """
+    for x in items:
+        st = stats_by_board.get((x.get("track"), x.get("board"))) or {}
+        leader = st.get("leader") if st.get("n") else None
+        if leader and str(leader.get("code")) == str(x.get("code")):
+            x["is_leader"] = True
+        elif not st.get("n") and int(x.get("board_rank") or 0) == 1:
+            x["is_leader"] = True
+    return items
+
+
 def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
                  limit: Optional[int] = None) -> Dict[str, Any]:
     """三层漏斗主流程：L1 大盘闸 → L2 板块闸 → L3 板块内选股 → 截断。
@@ -1681,9 +2061,9 @@ def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
         as_of: 截断时刻 HH:MM；None=解析为当前时刻（盘中）或收盘 15:00（盘后），
             涨停集合两态都走 zt_rows_asof 曾触板重建（口径统一，见上方说明）
         day: 目标交易日；None=今天（涨停池/分时取数的日期）
-        limit: 涨停参考和非涨停候选合计上限；None 取 env QD_TOPDOWN_L3_LIMIT（默认 200，
-            2026-11-27 漏斗+多轮循环：选人层候选池 1~200，deep 层由多轮循环分块防爆
-            ——漏斗 200 → 粗筛 25 → 细筛多轮（≤25/轮、总满卡≤10、总 rank 行≤30））
+        limit: 涨停参考和非涨停候选合计上限；None 取 env QD_TOPDOWN_L3_LIMIT（默认 150，
+            2026-11-29 两轮接线：漏斗 ≤150 → 粗筛 rank 交 LLM 挑 30~50 → 第二轮
+            规则收窄 ≤30 → 多轮 deep；QD_TOPDOWN_L3_LIMIT=35 回退 4.1 截断数）
 
     Returns:
         {ok, gate, boards, per_board: [...], picked: [...], funnel: {...}, missing}
@@ -1696,7 +2076,8 @@ def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
     p = gate.get("params") or _preset("neutral")
     boards = pick_boards(as_of=as_of, day=d,
                          min_fund_pct=max(0.0, p["min_fund_pct"] - _MIN_BOARD_FUND_PCT),
-                         boards_n=int(p.get("boards") or _L2_BOARDS_NEUTRAL))
+                         boards_n=int(p.get("boards") or _L2_BOARDS_NEUTRAL),
+                         mix_w2=float(p.get("mix_w2") or 0.0))
 
     # 涨停集合统一「截至 as_of 曾触板池」（2026-11-26 用户拍板）：技能内只有
     # **信息边界语义**——盘中 as_of=此刻、盘后 as_of=15:00；T+N 回评是真实场景
@@ -1821,10 +2202,57 @@ def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
         notes.append(f"生态孤板（T-5 零在场且当日无同伴，回避档）："
                      f"{'、'.join(str(c) for c in _lone[:8])}")
 
-    # 全局截断：「先跳先选」区分板块——同板块内先跳的是龙头（board_rank=1），
+    # 全局截断之前的三步（2026-11-29 两轮接线）：
+    # ① VWAP 路（历史跳变池 + 当日连续性）：独立于 L3 路，合并去重；
+    # ② 旧 VWAP 准入（跌破当日均价淘汰；数据缺失保留）—— 对池 A 生效；
+    # ③ 重算 board_rank（在淘汰之后算，龙头序号不被已淘汰票占号）；
+    # ④ 龙头打标（涨停板块取封板龙头、无涨停板块取先跳）。
+    # 之后才全局截断：「先跳先选」区分板块——同板块内先跳的是龙头（board_rank=1），
     # 各板块龙头优先于任何板块的第 2 名（_BOARD_RANK_FIRST，2026-11-26 拍板）。
     # 开关关闭时退化为旧纯 t_first 口径（对照回测用）。
+    stats_by_board = {(pb.get("track"), pb.get("name")): pb.get("stats")
+                      for pb in per_board if pb.get("stats")}
+
+    # VWAP 路：历史跳变池 + 当日连续性（2026-11-30 用户拍板，与 L3 路并排）
+    vwap_hist_pool: List[Dict[str, Any]] = []
+    vwap_cont_kept: List[Dict[str, Any]] = []
+    vwap_cont_dropped = vwap_cont_unknown = vwap_pool_n = 0
+    if _VWAP_GATE_ENABLE:
+        vwap_hist_pool, vwap_notes = _build_vwap_hist_pool(boards, d, as_of_eff)
+        notes.extend(vwap_notes)
+        if vwap_hist_pool:
+            vwap_cont_kept, vwap_cont_dropped, vwap_cont_unknown, vwap_pool_n = \
+                _apply_vwap_continuity(vwap_hist_pool, d, as_of_eff)
+            # 合并池 A（all_picked）与池 B（vwap_cont_kept）：同票 dup_n 累加
+            pool_b_codes = {str(x["code"]) for x in vwap_cont_kept}
+            for x in all_picked:
+                if str(x["code"]) in pool_b_codes:
+                    x["dup_n"] = int(x.get("dup_n") or 1) + 1  # 当日跳 + 历史延续 = 强共识
+                    x["kind"] = "jump_vwap"  # 合并标记
+            for x in vwap_cont_kept:
+                if str(x["code"]) not in {str(y.get("code")) for y in all_picked}:
+                    all_picked.append(x)  # 只在历史池、当日未跳的票
+            if vwap_cont_dropped:
+                notes.append(f"VWAP 连续性淘汰 {vwap_cont_dropped}/{vwap_pool_n} 只"
+                             f"（连续 ≥{_VWAP_BREAK_TOL} 分钟破线）")
+            if vwap_cont_unknown:
+                notes.append(f"VWAP 连续性 {vwap_cont_unknown} 只数据不足保留"
+                             f"（<{_VWAP_MIN_MINUTES} 分钟）")
+
+    all_picked, vwap_dropped, vwap_unknown = _apply_vwap_gate(all_picked, as_of, d)
+    # 双顶乏力闸（trae 2026-11-30）：全天盘中 jump 票强制放弃拉高出货形态
+    all_picked, dt_excluded, dt_unknown = _double_top_gate(all_picked, d, as_of)
+    if dt_excluded:
+        notes.append(f"双顶乏力闸放弃 {len(dt_excluded)} 只："
+                     f"{'、'.join(str(x['code']) for x in dt_excluded[:6])}")
+    if dt_unknown:
+        notes.append(f"双顶乏力闸 {dt_unknown} 只 ticks 不足保留")
     all_picked = _board_rank_sort(all_picked)
+    all_picked = _mark_leaders(all_picked, stats_by_board)
+    if vwap_dropped:
+        notes.append(f"VWAP 准入淘汰 {vwap_dropped} 只（跌破当日均价）")
+    if vwap_unknown:
+        notes.append(f"VWAP 准入 {vwap_unknown} 只缺量价数据保留（above_vwap=None）")
     trunc = all_picked[:lim]
 
     for pb in per_board:
@@ -1853,6 +2281,8 @@ def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
             "streak_surge_unknown": streak_unknown,
             "early_accum_tagged": [x["code"] for x in early_flagged],
             "early_accum_unknown": early_unknown,
+            "double_top_excluded": [str(x["code"]) for x in dt_excluded],
+            "double_top_unknown": dt_unknown,
             "deadpool_tagged": deadpool_flagged_for_funnel,
             "deadpool_unknown": deadpool_unknown,
             "dup_codes": dup_codes,
@@ -1861,6 +2291,10 @@ def topdown_pick(as_of: Optional[str] = None, day: Optional[str] = None,
             "flow_invalid_n": flow_invalid,
             "limit": lim,
             "board_rank_first": bool(_BOARD_RANK_FIRST),
+            "vwap_gate": bool(_VWAP_GATE_ENABLE),
+            "vwap_gate_dropped": vwap_dropped,
+            "vwap_unknown": vwap_unknown,
+            "leaders_n": sum(1 for x in trunc if x.get("is_leader")),
             "short_of_limit": len(trunc) < lim,
             "by_kind": {k: sum(1 for x in trunc if x.get("kind") == k)
                         for k in ("limit_up", "follow", "jump")},

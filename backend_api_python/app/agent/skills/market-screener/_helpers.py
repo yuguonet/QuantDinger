@@ -1096,7 +1096,7 @@ def seal_ratio_tier(seal_amount: Any, amount: Any) -> Tuple[Optional[float], Opt
     """封单率与档位（纯函数，实施规格 3.4）：seal_ratio_pct = 封单额 ÷ 当日成交额 × 100。
 
     档位边界 _seal_tag_rules()（缺省 thin≤5 / mid≤15 / thick≤40 / vthick>40，
-    与 seal_summary 同口径）；limit_up_ref 补 seal 档用——涨停票不进 deep，
+    与 seal_summary 同口径）；limit_up_ref 补 seal 档用——盘中/尾盘涨停票不进 deep，
     原先 seal 强度只活在满卡里（盲区，方案 4.2）。缺成交额 → (None, None) 不猜。
     """
     a = float(amount or 0)
@@ -1945,8 +1945,10 @@ def apply_rt_overlay(row: Dict[str, Any], rt: Optional[Dict[str, Any]],
         # 不再要求 limit_up_price 有值（2026-10-21 C1）：价缺失但按公式近似判出
         # 封板时，同样要留痕，否则 rt.buyable=false 与 rt_risks 口径分裂。
         risks = row.setdefault("rt_risks", [])
-        if "涨停封板-当日买不进" not in risks:
-            risks.append("涨停封板-当日买不进")
+        _tag = ("涨停封板-盘后延续候选（核对连板/封单/开板，买点按次日条件单）"
+                if select_strategy() == "post_market" else "涨停封板-当日买不进")
+        if _tag not in risks:
+            risks.append(_tag)
     if limit_down is True:
         risks = row.setdefault("rt_risks", [])
         if "跌停封死-无流动性" not in risks:
