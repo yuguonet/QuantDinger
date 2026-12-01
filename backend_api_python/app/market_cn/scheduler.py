@@ -362,6 +362,38 @@ def _refresh_realtime_snapshot():
     """盘中: 全市场实时行情快照原始数据采集 + 派生资金流今日行。"""
     from app.market_cn.realtime_snapshot import collect_realtime_snapshot
     collect_realtime_snapshot()
+    # ── 接线 task scanner：采集完成后发 tick 事件，唤醒条件求值 ──
+    #    （scheduler 是 market_cn 域，bus 是 tasks 域的公共事件通道；
+    #     import 延迟 + 失败静默，不污染数据采集主链路）
+    try:
+        from app.tasks.scanner import get_default_scanner
+        from app.tasks.types import TickContext
+        bus = get_default_scanner().bus
+        # 从 DB 快照表批量取刚采集的行，逐只发 tick 事件
+        from app.utils.db_market import get_market_db_manager
+        mgr = get_market_db_manager()
+        pool = mgr._get_pool("CNStock")
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    'SELECT symbol, time, "last", open, high, low, volume '
+                    'FROM realtime_snapshot WHERE time >= NOW() - INTERVAL \'2 minutes\''
+                )
+                rows = cur.fetchall()
+        for row in rows:
+            bus.publish_tick(TickContext(
+                symbol=str(row[0]),
+                ts=row[1],
+                timeframe="1m",
+                price=float(row[2]) if row[2] else None,
+                open=float(row[3]) if row[3] else None,
+                high=float(row[4]) if row[4] else None,
+                low=float(row[5]) if row[5] else None,
+                close=float(row[2]) if row[2] else None,
+                volume=float(row[6]) if row[6] else None,
+            ))
+    except Exception:
+        pass  # 接线失败不影响数据采集主链路
     # 2026-09-26: 资金流是 snapshot 的派生视图, 采集后就地刷新今日行 (幂等)。
     # 失败不影响快照; 不另开分时任务。
     try:
@@ -377,7 +409,13 @@ def _refresh_realtime_snapshot():
 
 
 def _mark_event(name: str, date: str = None):
-    """数据任务完成后打事件点 (策略 ScanSpec.after_events 消费; 见 auto/events.py)。"""
+    """数据任务完成后打事件点 (策略 ScanSpec.after_events 消费; 见 auto/events.py)。
+
+    2026-11-29 集成：事件到任务总线的转发不在本函数内联（曾内联直转，与
+    bridge.install 的 subscribe 转发双重发事件，已回退）——由
+    app/tasks/adapters/bridge.py 的 install_event_forwarder 经
+    auto.events.subscribe 订阅转发（带 event_id，消费方可去重）。
+    """
     try:
         from app.market_cn.auto.events import mark_event
         if date is None:
@@ -1261,6 +1299,22 @@ def _launch(task: Task, slot=None):
 # ═══════════════════════════════════════════════════════════
 
 
+def bridge_startup():
+    """qd_jobs 登记桥（集成F 2026-11-29，新增函数，不动既有 TASKS 逻辑）。
+
+    只做「登记/可见性/事件转发」（TASKS 元数据 → qd_jobs system 任务 +
+    mark_event → app/tasks/bus），**不迁移执行** —— 调度循环继续原样运行
+    （稳定性优先）。实现在 app/tasks/adapters/bridge.py；失败只记日志，
+    绝不影响调度循环。详见 .openclaw/tmp/report_integration_f.md。
+    """
+    try:
+        from app.tasks.adapters.bridge import install as _bridge_install
+        return _bridge_install()
+    except Exception as e:
+        logger.warning("[scheduler] qd_jobs 登记桥未启动: %s", e)
+        return None
+
+
 def start():
     """应用启动时调用。只拉一个调度线程。"""
     logger.info("[scheduler] market_cn 调度器启动 (v4 全 fire-and-forget)")
@@ -1271,6 +1325,9 @@ def start():
 
     # daily_scan 主触发走事件推送 (mark_event → 立即分发), 兜底轮询见 TASKS
     _start_daily_scan_wake()
+
+    # 集成F: TASKS → qd_jobs 登记桥（可见性/事件转发, 不迁移执行; 失败不影响调度）
+    bridge_startup()
 
     # ── mootdx 全局单例保活（L1，2026-10-25）──────────────────
     # 单例 TTL 3600s，到期重建走 mootdx_client._create_client 的免扫描直连

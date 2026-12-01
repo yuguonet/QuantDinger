@@ -21,7 +21,7 @@ screen_query — 横向（横截面）只读查询层：某一时刻 × 一批�
     realtime_snapshot      60s/拍    09:15~15:01     是        KEEP_TRADING_DAYS
     kline_1D_YYYY          日        盘后落库        盘中缺    多年(分年表)
     kline_1m               1分钟     盘后回填        盘中空    较长
-    qd_fund_flow_sector    日×板块   按需同步落库    否        snapshot KEEP_TRADING_DAYS
+    qd_fund_flow_sector    日×板块   盘后落库        否        kline_1m 同源
     stock_basic_info       静态      随同步更新      —        当前快照
 
     ⇒ 今日那根「日线」盘中不存在，只能由 snapshot 现算；本模块统一在
@@ -32,10 +32,10 @@ screen_query — 横向（横截面）只读查询层：某一时刻 × 一批�
        realtime_snapshot / kline_1D_YYYY / kline_1m / kline_index_5m /
        stock_basic_info / qd_fund_flow_market / qd_fund_flow_sector；
        以及连接池预热这类池内部细节。
-       · qd_fund_flow_sector（来源：概念资金流接入，2026-11-05）：只读接口
-         `sector_fund_flow()`，按 board_type + source 硬隔离口径（本地 snapshot
-         量价净额 vs 历史残留的东财四档主力不可混排），trade_date <= day 是硬上界。
-         该表由 fund_flow_api 按需同步，本层不写、不建物化、不做定时刷新。
+       · qd_fund_flow_sector：只读接口 `sector_fund_flow()`，按 board_type + source
+         硬隔离口径（本地 kline_1m 量价净额 vs 历史残留的东财四档主力不可混排），
+         trade_date <= day 是硬上界。该表由 fund_flow_api.backfill_sector_from_1m
+         盘后落库，本层不写、不建物化、不做定时刷新。
 
     ❌ 不收（各有归属，别顺手塞进来）：
        · 远端行情 get_index_realtime / get_fund_flow_realtime / get_hot_sectors
@@ -1409,20 +1409,20 @@ def market_day_flow_pct(since: Optional[str] = None) -> Dict[str, float]:
 def sector_fund_flow(board_type: str = "concept", day: Optional[str] = None,
                      days: int = 5, names: Optional[Iterable[str]] = None,
                      top: Optional[int] = None, sort_by: str = "main_pct",
-                     source: str = "realtime_snapshot",
+                     source: str = "kline_1m",
                      min_members: Optional[int] = None,
                      max_members: Optional[int] = None) -> Dict[str, Any]:
     """派生表 `qd_fund_flow_sector` 的行业/概念板块按日资金流（被动只读）。
 
     本层零物化、零定时刷新、不写库、不打远端；数据由
-    `fund_flow_api.sector_fund_flow_realtime` + `upsert_sector` 按需同步。
+    `fund_flow_api.backfill_sector_from_1m` 盘后按 1m 同源落库。
 
-    ★ 口径隔离：默认只取 `source='realtime_snapshot'`（本地量价方向净额按
+    ★ 口径隔离：默认只取 `source='kline_1m'`（本地 1m 量价方向净额按
       `stock_basic_info` 成分聚合）。表内另有 `eastmoney_or_sina` 的东财四档
       主力口径残留，两者不可换算、不可混排，用 source 参数硬隔离。
     ★ `trade_date <= day` 是硬上界，盘中调用不会读到未来交易日。
     ★ 与 `group_by_concept` 不可直接对数值：本表是**全天累计**且个股净额聚合
-      排除科创/北证（`_stock_nets_from_snapshot`）；`group_by_concept` 是截至
+      排除科创/北证（`_stock_nets_from_kline1m_day`）；`group_by_concept` 是截至
       as_of 的**同刻**累计且不排除。只能比方向与排名。
     ★ 成分映射取 `stock_basic_info` 当前快照，历史回算有成分偏差（静态残留）。
     ★ 本表不含成员数列，故用 `_tag_map` 现算 `n_members` 并默认套用与

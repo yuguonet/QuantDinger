@@ -12,6 +12,7 @@ fund_flow_api.py — 资金流**唯一出入口** (2026-09-29 收口)
   实时/盘中  一律由 **realtime_snapshot** 量价方向近似派生 (approx=True, 零外网)
   日线/历史  一律由 **kline_1m** 量价方向近似派生 (approx=True)
   板块       由 stock_basic_info 成分映射 + 上述个股净额聚合, 不再打东财/新浪板块接口
+             按日落库走 backfill_sector_from_1m (scheduler 盘后调用, source='kline_1m')
 
 口径 (不编造):
   net = Σ 符号(Δ价) x Δ量 x 价  (涨计流入 / 跌计流出 / 平 0)
@@ -846,6 +847,60 @@ def backfill_market_from_1m(days: int = 7) -> Dict[str, Any]:
     return {"source_days": src_days, "todo": todo, "written": written}
 
 
+def backfill_sector_from_1m(days: int = 7,
+                            board_types: Optional[List[str]] = None) -> Dict[str, Any]:
+    """最近 N 个交易日板块资金流按 1m 同源落库（每日调度调用，自愈）。
+
+    口径与大盘/个股盘后定稿一致：_stock_flows_from_1m_day -> _aggregate_sector
+    -> upsert_sector，source='kline_1m'；成分取 stock_basic_info 当前快照。
+    判据与 backfill_stock_from_1m 同型：源侧覆盖票数不足则跳过（半截 1m
+    不固化），缺日与末日在窗口内自动补。一个交易日只算一次全市场个股净额，
+    供 industry / concept 两种成分映射复用。
+    """
+    days = max(1, min(int(days), 60))
+    bts = sorted({str(b).strip().lower() for b in (board_types or ["industry", "concept"])
+                  if str(b).strip().lower() in ("industry", "concept")})
+    if not bts:
+        return {"source_days": [], "todo": [], "written": []}
+    src_days = _recent_1m_days(days=days)
+    if not src_days:
+        return {"source_days": [], "todo": [], "written": []}
+    last_day = src_days[-1]
+    try:
+        with _pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT trade_date, board_type, COUNT(*) FROM {T_SECTOR} "
+                    f"WHERE trade_date IN %s AND coalesce(source, '') = 'kline_1m' "
+                    f"GROUP BY 1, 2", (tuple(src_days),))
+                have = {(str(r[0])[:10], str(r[1])): int(r[2]) for r in cur.fetchall()}
+    except Exception as e:
+        logger.warning("[fund_flow_api] 板块落库候选日查询失败: %s", e)
+        return {"error": repr(e)[:160]}
+    todo = [(d, bt) for d in src_days for bt in bts
+            if (d, bt) not in have or d == last_day]
+    written: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for day in src_days:
+        need = [bt for bt in bts if (day, bt) not in have or day == last_day]
+        if not need:
+            continue
+        nets = _stock_nets_from_kline1m_day(day)
+        if len(nets) < MIN_SYMBOLS_PER_DAY_STORE:
+            logger.warning("[fund_flow_api] 板块 %s 覆盖票数 %d < %d => 跳过落库(源未就绪)",
+                           day, len(nets), MIN_SYMBOLS_PER_DAY_STORE)
+            skipped.append({"day": day, "nsym": len(nets)})
+            continue
+        for bt in need:
+            rows = _aggregate_sector(bt, [(day, nets)])
+            for r in rows:
+                r["source"] = "kline_1m"
+            written.append({"day": day, "board_type": bt, "rows": upsert_sector(rows)})
+    logger.info("[fund_flow_api] 板块 1m 日度落库: 候选 %d 天, 需补 %d 项, 写入 %s, 跳过 %s",
+                len(src_days), len(todo), written, skipped)
+    return {"source_days": src_days, "todo": todo, "written": written, "skipped": skipped}
+
+
 def _load_stock_db(code: str, days: int) -> List[Dict[str, Any]]:
     with _pool().connection() as conn:
         with conn.cursor() as cur:
@@ -1443,6 +1498,12 @@ if __name__ == "__main__":
         bt = sys.argv[2] if len(sys.argv) > 2 else "industry"
         rows = sector_fund_flow_realtime(board_type=bt, indicator="今日")
         print(json.dumps(rows[:15], ensure_ascii=False, indent=2, default=str))
+    elif cmd == "sector_1m":
+        days = int(sys.argv[2]) if len(sys.argv) > 2 else 7
+        bts = (sys.argv[3].split(",") if len(sys.argv) > 3 and sys.argv[3]
+               else ["industry", "concept"])
+        print(json.dumps(backfill_sector_from_1m(days=days, board_types=bts),
+                         ensure_ascii=False, indent=2))
     elif cmd == "rt":
         print(json.dumps({"market": market_fund_flow_realtime()}, ensure_ascii=False, indent=2, default=str))
     elif cmd == "sync":
@@ -1454,4 +1515,5 @@ if __name__ == "__main__":
                          ensure_ascii=False, indent=2))
     else:
         print("usage: python -m app.market_cn.fund_flow_api "
-              "[market N|stock CODE N|sector industry|rt|sync DAYS codes bt1,bt2]")
+              "[market N|stock CODE N|sector industry|sector_1m N bt1,bt2|rt|"
+              "sync DAYS codes bt1,bt2]")

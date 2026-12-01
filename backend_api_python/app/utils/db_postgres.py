@@ -564,8 +564,18 @@ class PostgresConnection:
     def close(self):
         """Return connection to pool.  Broken connections are discarded so
         we don't poison the pool with closed sockets.
+
+        ★ L10（cron 模块缺陷审计 20261128）：归还前统一 ``rollback()``——
+        只读路径不 commit/rollback 就还池会留下 idle-in-transaction 连接
+        （长期占快照/阻碍 vacuum）；若事务处于 aborted 态，下一位借用人
+        首条语句即报 "current transaction is aborted"，故障跨请求传播。
+        一处修全库收益（本文件是唯一允许的 utils 改动点）。
         """
         if self._pool and self._conn:
+            try:
+                self._conn.rollback()
+            except Exception as e:
+                logger.warning(f"Rollback before pool return failed: {e}")
             try:
                 broken = bool(getattr(self._conn, "closed", 0))
                 self._pool.putconn(self._conn, close=broken)
@@ -605,6 +615,11 @@ def get_pg_connection():
         raise
     finally:
         if conn is not None:
+            try:
+                # ★ L10：归还前统一 rollback（见 PostgresConnection.close 同款注释）
+                conn.rollback()
+            except Exception:
+                pass
             try:
                 pg_pool.putconn(conn, close=broken)
             except Exception:

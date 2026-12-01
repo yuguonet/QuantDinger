@@ -4,24 +4,21 @@
 ────────────────────────────────────────────────────────────
 ★ 为什么本文件是"薄封装"而不是 re-export（2026-10-23）
 
-实现在 `app/agent/cron/cron_tools.py`，但它在 `cron/` 包下，而工具扫描只覆盖
-`tools/`（`_provider.get_or_build()` 的构建口径）⇒ 那些函数**从未进入工具面**，
-LLM 在会话里根本看不见（实测：工具面 53 个工具，cron 相关 0 个）。
+实现在 `app/tasks/registry.py`，但工具扫描只覆盖 `tools/` 目录
+（`_provider.get_or_build()` 的构建口径）⇒ 那些函数**从未进入工具面**。
 
-不能直接 `from ..cron.cron_tools import create_cron_job` 了事：
-`_schema_gen._is_tool_function` 第 184 行要求 `obj.__module__ == module.__name__`，
-re-export 的函数 `__module__` 仍是 `app.agent.cron.cron_tools` ⇒ 判据直接拒绝。
-所以这里必须**定义同名函数**，内部委托给 cron 包 —— 顺带让 docstring 可以
+不能直接 `from app.tasks.registry import create_cron_job` 了事：
+`_schema_gen._is_tool_function` 要求 `obj.__module__ == module.__name__`，
+re-export 的函数 `__module__` 仍是 `app.tasks.registry` ⇒ 判据直接拒绝。
+所以这里必须**定义同名函数**，内部委托实现 —— 顺带让 docstring 可以
 针对 LLM 重写（原实现面向程序调用，缺少"什么时候该用"的指引）。
 
-依赖方向：`app.agent.tools` → `app.agent.cron`（外部消费方 → cron，符合
-`cron/__init__.py` 记录的单向契约）。实现内部延迟导入，避免工具扫描期
-触发 cron_worker 加载。
+依赖方向：`app.agent.tools` → **`app.tasks.registry`**
+（app.agent → app.tasks 是允许的消费方向；app.tasks 不反向依赖 app.agent）。
+实现内部延迟导入，避免工具扫描期触发执行机加载。
 
-★ 域归属（2026-10-23 用户裁定）：本文件在 `tools/schedule/` 子目录下 ⇒
-domain = schedule（子目录名即域，`_provider.scan_subdirectories` 登记），
-**不在必注入层**。诉求：5 个窄场景工具每轮白占 ~3.8k 字符 schema，改走按需
-预选（域词典见 `preselect/tool_preselect.py::DATA_DOMAINS` 的 schedule 条目）。
+★ 域归属：本文件在 `tools/schedule/` 子目录下 ⇒ domain = schedule
+（子目录名即域，`_provider.scan_subdirectories` 登记），**不在必注入层**。
 ────────────────────────────────────────────────────────────
 
 用户典型说法 → 本文件的调用：
@@ -36,29 +33,10 @@ from __future__ import annotations
 from typing import Any, Dict
 
 
-
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "create_alert_job": PreselectMeta(domains=(("schedule", 1),)),
-    "create_cron_job": PreselectMeta(domains=(("schedule", 0),)),
-    "list_cron_jobs": PreselectMeta(domains=(("schedule", 2),)),
-    "remove_cron_job": PreselectMeta(domains=(("schedule", 3),)),
-    "toggle_cron_job": PreselectMeta(domains=(("schedule", 4),)),
-}
-
 def _impl():
-    """延迟导入 cron 实现（工具扫描期不触发 cron_worker 加载）。
-
-    ⚠ 相对导入层级：本文件在 `tools/schedule/` 子目录（比原来深一层），
-    `..cron` 会解析到 `app.agent.tools.cron`（不存在）⇒ 必须三个点。
-    """
-    from ...cron import cron_tools
-    return cron_tools
+    """延迟导入任务注册表实现（工具扫描期不触发执行机加载）。"""
+    from app.tasks import registry
+    return registry
 
 
 def create_cron_job(

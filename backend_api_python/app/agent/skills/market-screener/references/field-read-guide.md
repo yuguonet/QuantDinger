@@ -1,5 +1,6 @@
 <!-- 由 SKILL.md「字段读法」整段迁出（2026-11-29 瘦身：SKILL.md 34.5K→约 24K 字符）。
-用途：analyzed_rank / 满卡 / flow / seal / funnel 的完整字段读法（Level 3 按需读）。
+2026-12-01 二次瘦身：SKILL.md 的「字段速查表」与「deliverability_note 生成逻辑」整段迁入本文件。
+用途：analyzed_rank / 满卡 / flow / seal / funnel 的完整字段读法 + 字段速查 + deliverability_note 生成逻辑（Level 3 按需读）。
 运行时同源口径在 run() 返回的 report_guide 里，写报告直接照它落笔，不必读本文件。 -->
 
 # 字段读法（analyzed_rank / 满卡 / flow / seal / funnel）
@@ -33,3 +34,43 @@
 - `warnings` 经验型软提示（如「弱势市涨停活跃源无题材支撑」）——你可以采纳也可以否决
 - `hints` 是历史经验门槛（建议值），**不是硬规则**
 - `funnel` 是 `run()` 返回的漏斗统计键：`pipeline=topdown` / `verdict`（L1 大盘档） / `pool_raw`（闸前收集只数）/ `baseline`（截断入选只数 = 全部入 deep）/ `limit`（截断额定上限，默认 35）/ `dup_max`（入选票最大重复板块数，重复=多板块资金共识）/ `short_of_limit`（不足额定额、不凑数）/ `deep_n`（真正进 deep 的非涨停只数）/ `zt_ref_n`（只列参考的涨停只数）/ `flow_invalid_n`（资金流通比落在低区无效区间的只数）/ `streak_surge_tagged`/`early_accum_tagged`（闸门打标保留的票，挂 `flags` 不放弃）/ `streak_surge_unknown`/`early_accum_unknown`（数据不足未打标数），用于复盘「漏斗各层过了多少、最后进 deep 几只」
+
+---
+
+## 关键输出字段速查（直接供 LLM/人阅读）
+
+> **重要区分**：技能只输出**客观事实字段**；**不输出任何评级、买卖建议、主观结论**。LLM/决策层需基于客观字段自行推导。
+
+| 字段 | 含义 | 需要 LLM 计算/解读吗？ | 备注 |
+|------|------|------------------|------|
+| `market_mood_score` | 大盘情绪分（0-100），分桶：<40弱、40-70中、>70强 | 否 | 大盘档，回答「指数和资金强不强」 |
+| `stock_mood_score` | 个股情绪分（0-100），基于涨跌停比/炸板率 | 否 | 个股档，回答「钱好不好赚」 |
+| `vr_rel` | 量比相对值（个股/大盘），>2 表示放大，<0.5 表示缩量 | 否 | 盘中用 `vr_rel_st`（同刻口径） |
+| `rs_same_t` | 超额收益%（个股收盘-基准收盘），>3 视为强势 | 否 | 盘中用 `intraday.rs_same_t` |
+| `net5d_wan` | 5 日累计资金净额（元），>0 表示净流入 | 否 | 连续性看 `flow.recent` |
+| `patterns` | 识别的 K 线形态列表（六种：平台突破、底部启动、均线支撑回踩、放量突破、高位放量滞涨、断崖下跌） | 否 | 每项含 `pattern`/`bias`/`evidence` |
+| `flags` | 闸门打标：连板放量/吸筹不足/过度拉升（缺键 = 无命中） | 否 | 高波动档护栏证据，非排除令 |
+| `seal.tag` | 封板结构标签：none/one_word/open0/open1_2/open3_5/open6p/unknown | 否 | 开板次数分档，次日表现正相关 |
+| `seal.seal_tier` | 封单厚薄：thin/mid/thick/vthick（正交于 tag） | 否 | 厚度与次日表现正相关 |
+| `shape` | 分时形态标签（"冲高回落"/"全天缓涨"/"放量突破"等） | **是** | LLM 需结合 `intraday` 判断强弱 |
+| `intraday` | 同刻快照：vr_same_t/vr_rel_st/fp_same_t/flow_rel_st/ret_same_t/rs_same_t 等 | **是** | 仅盘中给出，收盘后用日线口径 |
+| `flow_risks` | 拉高出货线索（开盘脉冲后转流出/冲高回落/单日脉冲背离） | **是** | 经验型，LLM 自行定夺否决 |
+| `flow.divergence` | 量价背离：价升钱出/脉冲背离（上涨/下跌分钟净额拆分，up+down=net 守恒） | **是** | 价升钱出=拉升定性四问①**一票否决级**；缺键=未命中或数据缺，不反推安全 |
+| `anchor` | 承接位主锚 {primary:{k,px,rule}, dist_pct}（全量锚列表在满卡 tech.support.anchor） | **是** | primary 规则合成（默认 R1，不许手调）；dist_pct 负=锚在现价下方 |
+| `anchor_evidence` | 承接证据 {touched_today, hold_minutes, band_net_wan, level} | **是** | level=confirmed/partial/none；缺键=分时数据缺（未知≠none） |
+| `tier_ctx` | 生态地图（承接位 4.1）：板块 5 日领涨事件前四 `lead4=[{c,d,t,k,r}]`——**1 龙头(r=L)+3 跟随(r=F)**，事件=涨停/跳变（1m 领涨时刻），按事件时刻升序；另含当日同伴/跟随资金质量/`lone_surge` | **是** | 不认角色只报生态；lone_surge=true 不进「买什么」但留在 rank 带标；跟随资金全负=互倒造势 |
+| `confidence` | 证据完整度（拿到几维 / 共几维），**不是模型自信度** | 否 | 维度：tech/patterns/flow/prediction |
+| `deliverability_note` | 给决策层的买入/观望提示（由技能内逻辑自动生成） | **是** | 基于位置/分时/强信号三维生成的**客观提示**，非主观评分 |
+
+## deliverability_note 生成逻辑（技能内部自动生成，供参考）
+
+> 生成时机在交付压缩**之前**（短键压缩/满卡裁剪不影响它）；patterns 与 seal 证据取自满卡。
+
+| 维度 | 判定阈值 | 输出示例 |
+|------|----------|----------|
+| **位置** | `price` 距 `hi20` ≤ -3% | "位置清洁（距20日高点 -11.2%<=-3%）" |
+| **分时** | `shape` 偏弱标签（strong_to_weak / strong_to_divergence / sustained_weak / limit_down_locked，与 cross 同一套强弱分类） | "分时走势偏弱（strong_to_weak）" |
+| **强信号** | 满卡 `patterns` 含平台突破/底部启动/均线支撑回踩/放量突破 **且** `seal.tag`∈{one_word,open0} **且** `vr_rel`≥2；无满卡写「证据未交付」 | "强信号命中（平台突破/底部启动/均线支撑回踩/放量突破 + 封板结构清洁 + 放量）" |
+
+> LLM/决策层应**直接阅读 `deliverability_note`**，不再自行重复计算上述三维；
+> 满卡被交付预算裁掉的候选：位置维写「位置数据不足」、分时维写「分时走势中性」，强信号维写「证据未交付」，**不读作「未命中」**。

@@ -426,17 +426,18 @@ def create_app(config_name='default'):
             start_reflection_worker()
         except Exception as e:
             logger.warning(f"Reflection worker not started: {e}")
-        # ── Cron Worker（定时任务调度）──
-        # ⚠ 模块路径必须是 `cron.cron_worker`：真身在 `app/agent/cron/cron_worker.py`，
-        # 裸名 `cron_worker` **根本不存在**（app/agent/ 下没有同名文件）。此前写成
-        # `from cron_worker import ...` ⇒ ImportError 被下面的 except 吞成一行
-        # warning ⇒ **定时任务从未启动过**（事故 C-1，静默失效）。
-        # 与 `cron/cron_tools.py`、`app/routes/cron.py` 的写法保持一致。
+        # ── 任务执行机（多形态任务调度，app/tasks）──
+        # ⚠ 2026-11-28 执行机已从 app/agent/cron 摘出到 app/tasks（底座层，
+        # 依赖铁律：app.tasks 不 import app.agent/app.services），本启动点同步
+        # 搬家。历史事故 C-1（模块路径写错被 except 吞掉 ⇒ 定时任务从未启动）
+        # 的教训仍在：import 路径必须写全，勿改成裸名。
+        # agent/服务能力按依赖铁律走 components 启动期注入（泛化
+        # set_alert_notifier 模式）：告警推送、agent_prompt、trace。
         try:
-            from app.agent.cron.cron_worker import start_cron_worker, set_alert_notifier
+            from app.tasks import components
+            from app.tasks.worker import start_cron_worker
 
-            # 告警推送实现注入（依赖倒置：cron 包不得反向依赖 app.services）。
-            # 未注入时命中告警会 fail-loud 报错，而不是静默丢弃。
+            # 告警推送实现注入（未注入时命中告警会 fail-loud 报错，不静默丢弃）。
             def _alert_notify(*, user_id, title, message, channels, targets,
                               symbol, alert_name):
                 from app.services.signal_notifier import SignalNotifier
@@ -446,11 +447,35 @@ def create_app(config_name='default'):
                     symbol=symbol, alert_name=alert_name,
                 )
 
-            set_alert_notifier(_alert_notify)
+            # agent_prompt 动作处理器（把 prompt 交给 Agent 执行，同步返回摘要）。
+            def _agent_prompt_run(prompt, session_id=None, timeout=300):
+                from app.agent.message_queue import submit
+                future = submit(prompt, session_id=session_id, timeout=timeout)
+                return future.result(timeout=timeout)
+
+            # trace 留痕（可选；失败不影响执行）。
+            def _trace_emit(event, **fields):
+                from app.agent.audit.trace_adapter import TraceAdapter
+                TraceAdapter().emit(event, **fields)
+
+            components.register_alert_notifier(_alert_notify)
+            components.register_agent_prompt_handler(_agent_prompt_run)
+            components.register_trace_emitter(_trace_emit)
+
+            # ── bridge.install()：补齐 scanner 线程 / fire_function / action adapters
+            #    / risk_gate / agent_trigger sweep / tick_provider 等生产接线 ──
+            #    （之前只有 cron 定时走 start_cron_worker，非时间型触发全部断链）
+            try:
+                from app.tasks.adapters.bridge import install as _bridge_install
+                _bridge_install()
+                logger.info("[TaskWorker] bridge 生产接线完成（scanner/action/risk/fire）")
+            except Exception as _be:
+                logger.warning(f"[TaskWorker] bridge 接线失败（非时间型触发不可用）: {_be}")
+
             start_cron_worker()
-            logger.info("[CronWorker] 定时任务调度器已启动")
+            logger.info("[TaskWorker] 任务执行机已启动（app/tasks，组件注入完成）")
         except Exception as e:
-            logger.warning(f"CronWorker not started: {e}")
+            logger.warning(f"TaskWorker not started: {e}")
 
         # ── 统一消息队列 Worker 线程池 ─────────────────────
         try:

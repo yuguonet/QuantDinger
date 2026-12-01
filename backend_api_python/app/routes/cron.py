@@ -1,294 +1,294 @@
 # -*- coding: utf-8 -*-
 """
-Cron Jobs API — 定时任务 REST 接口。
+Cron Jobs API — 多形态任务调度 REST 接口（薄路由，业务在 app/tasks/registry）
 
-供前端管理定时任务（CRUD + 手动触发）。
-Agent 工具通过 cron_tools.py 直接操作数据库，不经过此路由。
+作用：任务 CRUD / 手动触发 / 运行史 / dry-run 占位 / health / 风控状态 / SSE。
+     改造要点（多形态任务调度 P0，2026-11-28）：
+       · 业务全部改调 `app.tasks.registry`（qd_jobs/qd_job_runs，契约 B/D）；
+       · 每个端点同时挂在**现状口径** `/api/agent/cron/*`（旧前端 api/cron.js）
+         与**契约 F** `/api/cron/*`（新前端 api/task.js）两个前缀下——
+         蓝图不设 url_prefix、规则写绝对路径（health_bp 同款做法），
+         无需改动 app/routes/__init__.py 的注册；
+       · 响应信封保持现状口径：{jobs,total,enabled} / {id,status:"created"} /
+         {status:"updated"} / {status:"deleted"} / {error:"..."}；
+       · ★ M5：手动触发走 worker.execute_manual_job，按任务自身模式走完整管线
+         （alert 任务照常告警判定+推送，不再被 force_mode 按 prompt 烧 LLM）；
+       · ★ L8：update 沿 create 校验 mode/function_path/condition/name（在
+         registry.update_job 内收口）。
+
+契约 F 端点对照（多形态任务调度_接口契约_v1.md §F）：
+  GET    /jobs?include_disabled=1   POST /jobs        GET|PATCH|DELETE /jobs/<id>
+  POST   /jobs/<id>/toggle          POST /jobs/<id>/run（旧名 /trigger 保留）
+  GET    /jobs/<id>/runs            GET  /runs?job_id=&limit=
+  POST   /jobs/dry-run              GET  /sse         GET /health
+  GET    /risk/state                PATCH /risk/rules
+
+来源：OpenClaw assistant / 后端A·多形态任务调度 P0 / 2026-11-28
 """
 from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+import queue
+import threading
+from datetime import datetime
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 logger = logging.getLogger(__name__)
 
-cron_bp = Blueprint('cron', __name__, url_prefix='/api/agent/cron')
+#: 不设 url_prefix：规则写绝对路径，同一视图挂两个前缀（现状 + 契约 F）
+cron_bp = Blueprint('cron', __name__)
 
-TZ_CN = timezone(timedelta(hours=8))
-
-
-def _get_db():
-    from app.utils.db import get_db_connection
-    return get_db_connection()
+_PREFIXES = ("/api/agent/cron", "/api/cron")
 
 
-def _row_to_dict(row) -> dict:
-    d = dict(row)
-    for k in ("last_run_at", "last_success_at", "created_at", "updated_at",
-              "next_run", "locked_until"):
-        v = d.get(k)
-        if v and hasattr(v, "strftime"):
-            d[k] = v.strftime("%Y-%m-%d %H:%M:%S")
-    return d
+def _route(rule: str, *methods: str):
+    """把同一视图注册到两个前缀下（旧前端 /api/agent/cron，契约 F /api/cron）。"""
+    def deco(fn):
+        for p in _PREFIXES:
+            cron_bp.add_url_rule(p + rule, endpoint=fn.__name__,
+                                 view_func=fn, methods=list(methods))
+        return fn
+    return deco
+
+
+def _err(res: dict):
+    """registry 的错误信封 → HTTP 响应（{error} 口径不变）。"""
+    code = res.get("http_status") or (404 if res.get("not_found") else 400)
+    return jsonify({"error": res.get("error", "unknown error")}), code
+
+
+# ── SSE（保留现有 subscribe 语义；health.py 的 /api/cron/events 复用本生成器）──
+
+def sse_stream():
+    """SSE 事件生成器（`data: {json}\n\n`；30s 心跳保保活）。"""
+    from app.tasks import worker
+    q = worker.subscribe()
+    try:
+        yield f"data: {json.dumps({'type': 'connected', 'timestamp': datetime.now().isoformat()}, ensure_ascii=False)}\n\n"
+        while True:
+            try:
+                event = q.get(timeout=30)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except queue.Empty:
+                yield ": heartbeat\n\n"
+    except GeneratorExit:
+        pass
+    finally:
+        worker.unsubscribe(q)
+
+
+@_route("/sse", "GET")
+def cron_sse():
+    """SSE 实时推送任务执行事件（契约 F：GET /api/cron/sse）。"""
+    return Response(
+        sse_stream(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 # ── 列表 ──────────────────────────────────────────────────
 
-@cron_bp.route('/jobs', methods=['GET'])
+@_route("/jobs", "GET")
 def list_jobs():
-    """获取所有定时任务。"""
-    try:
-        with _get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM qd_agent_cron_jobs ORDER BY id")
-            rows = cur.fetchall()
-        jobs = [_row_to_dict(r) for r in rows]
-        return jsonify({
-            "jobs": jobs,
-            "total": len(jobs),
-            "enabled": sum(1 for j in jobs if j.get("enabled")),
-        })
-    except Exception as e:
-        logger.error("[CronAPI] 列表失败: %s", e)
-        return jsonify({"error": str(e)}), 500
+    """任务列表。契约 F：?include_disabled=1 含停用任务。信封沿现状口径。"""
+    from app.tasks import registry
+    include_disabled = str(request.args.get("include_disabled", "")) in ("1", "true", "True")
+    res = registry.list_jobs(include_disabled=include_disabled)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"jobs": res["jobs"], "total": res["total"], "enabled": res["enabled"]})
 
 
 # ── 创建 ──────────────────────────────────────────────────
 
-@cron_bp.route('/jobs', methods=['POST'])
+@_route("/jobs", "POST")
 def create_job():
-    """创建定时任务。"""
+    """创建任务。body 支持两种口径（registry.create_job 归一化）：
+    旧：{name, cron_expr|at, mode, prompt|function_path, session_id, ...}
+    新（契约 F）：{name, trigger_spec, condition, actions, risk, ...}
+    """
+    from app.tasks import registry
     data = request.get_json() or {}
-    name = (data.get("name") or "").strip()
-    cron_expr = (data.get("cron_expr") or "").strip()
-    mode = data.get("mode", "prompt")
-    prompt = (data.get("prompt") or "").strip() or None
-    function_path = (data.get("function_path") or "").strip() or None
-    description = (data.get("description") or "").strip() or None
-
-    if not name:
-        return jsonify({"error": "任务名称不能为空"}), 400
-    if not cron_expr:
-        return jsonify({"error": "cron 表达式不能为空"}), 400
-    if mode not in ("prompt", "function"):
-        return jsonify({"error": "mode 必须是 prompt 或 function"}), 400
-    if mode == "prompt" and not prompt:
-        return jsonify({"error": "prompt 模式需要提供 prompt"}), 400
-    if mode == "function" and not function_path:
-        return jsonify({"error": "function 模式需要提供 function_path"}), 400
-
-    # 校验函数路径
-    if mode == "function" and function_path:
-        try:
-            module_path, _, func_name = function_path.rpartition(".")
-            import importlib
-            mod = importlib.import_module(module_path)
-            fn = getattr(mod, func_name)
-            if not callable(fn):
-                return jsonify({"error": f"{function_path} 不可调用"}), 400
-        except (ImportError, AttributeError) as e:
-            return jsonify({"error": f"函数路径无效: {e}"}), 400
-
-    # ── v2 新列（附录 D 遗留1）：类型校验 ──
-    session_id = (data.get("session_id") or "").strip() or None
-    timeout_seconds = data.get("timeout_seconds", 300)
-    misfire_grace_time = data.get("misfire_grace_time")
-    trading_days_only = bool(data.get("trading_days_only", False))
-
-    if type(timeout_seconds) is not int or timeout_seconds <= 0:
-        return jsonify({"error": "timeout_seconds 必须是正整数"}), 400
-    if misfire_grace_time is not None and (
-            type(misfire_grace_time) is not int or misfire_grace_time <= 0):
-        return jsonify({"error": "misfire_grace_time 必须是正整数或 null"}), 400
-
-    # ── guards 校验（附录 D 遗留2）：与 cron_tools 同闸——表达式格式/最短间隔/
-    #    任务数上限。REST 不得绕过；fail-closed（校验本身失败即 500，不静默放行）。──
-    try:
-        from app.agent.cron.guards import guard_create
-        with _get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) AS n FROM qd_agent_cron_jobs")
-            r = cur.fetchone()
-            existing = int((r.get("n") if isinstance(r, dict) else r[0]) or 0)
-        v = guard_create(cron_expr=cron_expr, existing_count=existing)
-        if not v.get("ok"):
-            return jsonify({"error": v.get("error")}), 400
-    except Exception as e:
-        logger.error("[CronAPI] guard 校验失败: %s", e)
-        return jsonify({"error": str(e)}), 500
-
-    try:
-        with _get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO qd_agent_cron_jobs
-                    (name, cron_expr, mode, prompt, function_path, description,
-                     session_id, misfire_grace_time, trading_days_only, timeout_seconds)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-            """, (name, cron_expr, mode, prompt, function_path, description,
-                  session_id, misfire_grace_time, trading_days_only, timeout_seconds))
-            row = cur.fetchone()
-            conn.commit()
-
-        # 自调度：立即注册 Timer
-        try:
-            from app.agent.cron import schedule_job_from_db
-            schedule_job_from_db(row["id"])
-        except Exception as e:
-            logger.warning("[CronAPI] 调度注册失败: %s", e)
-
-        return jsonify({"id": row["id"], "status": "created"}), 201
-    except Exception as e:
-        logger.error("[CronAPI] 创建失败: %s", e)
-        return jsonify({"error": str(e)}), 500
+    res = registry.create_job(data)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"id": res["id"], "status": "created"}), 201
 
 
-# ── 更新 ──────────────────────────────────────────────────
+# ── 详情 / 更新 / 删除 ────────────────────────────────────
 
-@cron_bp.route('/jobs/<int:job_id>', methods=['PUT'])
+@_route("/jobs/<int:job_id>", "GET")
+def get_job_detail(job_id):
+    """任务详情（契约 F）。"""
+    from app.tasks import registry
+    res = registry.get_job(job_id)
+    if res.get("error"):
+        return _err(res)
+    return jsonify(res["job"])
+
+
+@_route("/jobs/<int:job_id>", "PUT", "PATCH")
 def update_job(job_id):
-    """更新定时任务。"""
+    """更新任务（白名单字段；mode/function_path/condition/name 沿 create 校验）。"""
+    from app.tasks import registry
     data = request.get_json() or {}
-    updates = []
-    params = []
-
-    # ── guards 校验（附录 D 遗留2）：改 cron_expr 必须过校验，不得直写 DB ──
-    if "cron_expr" in data:
-        new_expr = (data.get("cron_expr") or "").strip()
-        try:
-            from app.agent.cron.guards import validate_cron_expr
-            v = validate_cron_expr(new_expr)
-        except Exception as e:
-            logger.error("[CronAPI] guard 校验失败: %s", e)
-            return jsonify({"error": str(e)}), 500
-        if not v.get("ok"):
-            return jsonify({"error": v.get("error")}), 400
-
-    for field in ("name", "cron_expr", "mode", "prompt", "function_path", "description"):
-        if field in data:
-            updates.append(f"{field} = %s")
-            params.append(data[field] if data[field] else None)
-
-    if "enabled" in data:
-        updates.append("enabled = %s")
-        params.append(bool(data["enabled"]))
-
-    # ── v2 新列（附录 D 遗留1）：此前白名单缺失，任何新列更新都 400 ──
-    if "session_id" in data:
-        updates.append("session_id = %s")
-        params.append((data.get("session_id") or "").strip() or None)
-
-    if "trading_days_only" in data:
-        updates.append("trading_days_only = %s")
-        params.append(bool(data["trading_days_only"]))
-
-    if "misfire_grace_time" in data:
-        mg = data["misfire_grace_time"]
-        if mg is not None and (type(mg) is not int or mg <= 0):
-            return jsonify({"error": "misfire_grace_time 必须是正整数或 null"}), 400
-        updates.append("misfire_grace_time = %s")
-        params.append(mg)
-
-    if "timeout_seconds" in data:
-        ts = data["timeout_seconds"]
-        if type(ts) is not int or ts <= 0:
-            return jsonify({"error": "timeout_seconds 必须是正整数"}), 400
-        updates.append("timeout_seconds = %s")
-        params.append(ts)
-
-    if not updates:
-        return jsonify({"error": "没有要更新的字段"}), 400
-
-    updates.append("updated_at = NOW()")
-    params.append(job_id)
-
-    try:
-        with _get_db() as conn:
-            cur = conn.cursor()
-            cur.execute(f"UPDATE qd_agent_cron_jobs SET {', '.join(updates)} WHERE id = %s RETURNING id, enabled", params)
-            row = cur.fetchone()
-            conn.commit()
-
-        if not row:
-            return jsonify({"error": "任务不存在"}), 404
-
-        # 自调度：重算 Timer
-        try:
-            from app.agent.cron import schedule_job_from_db, unschedule_job
-            if row["enabled"]:
-                schedule_job_from_db(row["id"])
-            else:
-                unschedule_job(row["id"])
-        except Exception as e:
-            logger.warning("[CronAPI] 调度更新失败: %s", e)
-
-        return jsonify({"status": "updated"})
-    except Exception as e:
-        logger.error("[CronAPI] 更新失败: %s", e)
-        return jsonify({"error": str(e)}), 500
+    res = registry.update_job(job_id, data)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"status": "updated"})
 
 
-# ── 删除 ──────────────────────────────────────────────────
-
-@cron_bp.route('/jobs/<int:job_id>', methods=['DELETE'])
+@_route("/jobs/<int:job_id>", "DELETE")
 def delete_job(job_id):
-    """删除定时任务。"""
+    from app.tasks import registry
+    res = registry.remove_job(job_id)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"status": "deleted"})
+
+
+# ── 启停 / 手动触发 ───────────────────────────────────────
+
+@_route("/jobs/<int:job_id>/toggle", "POST")
+def toggle_job(job_id):
+    """启用/停用（契约 F：body {enabled: bool}）。"""
+    from app.tasks import registry
+    data = request.get_json() or {}
+    if "enabled" not in data:
+        return jsonify({"error": "缺少 enabled 字段"}), 400
+    res = registry.toggle_job(job_id, bool(data["enabled"]))
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"status": "toggled", "job_id": job_id, "enabled": bool(data["enabled"])})
+
+
+@_route("/jobs/<int:job_id>/run", "POST")
+@_route("/jobs/<int:job_id>/trigger", "POST")     # 旧前端 api/cron.js 的手动触发名
+def run_job(job_id):
+    """手动触发任务（契约 F：POST /jobs/<id>/run）。
+
+    ★ M5：走 worker.execute_manual_job —— 按任务自身模式走完整管线（alert 任务
+    做告警判定+推送），不再 force_mode="prompt" 把条件文本烧给 LLM。
+    """
+    from app.tasks import registry, worker
+    row = registry.get_job_row(job_id)
+    if not row:
+        return jsonify({"error": f"任务 {job_id} 不存在"}), 404
+    t = threading.Thread(target=worker.execute_manual_job, args=(row,), daemon=True,
+                         name=f"task-manual-{job_id}")
+    t.start()
+    return jsonify({"status": "triggered", "job_id": job_id, "name": row.get("name")})
+
+
+# ── 运行史 ────────────────────────────────────────────────
+
+@_route("/jobs/<int:job_id>/runs", "GET")
+def job_runs(job_id):
+    from app.tasks import registry
+    limit = request.args.get("limit", 50)
+    res = registry.list_runs(job_id=job_id, limit=limit)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"runs": res["runs"], "total": res["total"], "job_id": job_id})
+
+
+@_route("/runs", "GET")
+def global_runs():
+    """全局运行史（跨进程真源 runs 表；SSE 断流时前端降级轮询此端点）。"""
+    from app.tasks import registry
+    job_id = request.args.get("job_id", type=int)
+    limit = request.args.get("limit", 50)
+    res = registry.list_runs(job_id=job_id, limit=limit)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"runs": res["runs"], "total": res["total"], "job_id": job_id})
+
+
+# ── 条件历史回放 dry-run（设计 §13.3#9）──────────────────
+# 集成F（2026-11-29）：P0 占位已换为 B 条件引擎的真实回放（app/tasks/adapters/
+# dryrun_replay.py：dsl.compile_expr/IndicatorEngine 逐 bar 回放 + edge/level
+# 语义），经 components.set_dry_run_hook 注入、registry.dry_run 校验后调用。
+# body：{spec, condition?, days}（condition 并入 spec 交 hook；契约 F 的
+# {spec, days} 口径不变）。无历史数据返回可解释空结果 + reason，不炸端点。
+
+@_route("/jobs/dry-run", "POST")
+def dry_run():
+    from app.tasks import registry
+    data = request.get_json() or {}
+    spec = data.get("spec") or {}
+    if isinstance(spec, dict) and data.get("condition") is not None:
+        spec = dict(spec)
+        spec.setdefault("condition", data.get("condition"))
     try:
-        with _get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM qd_agent_cron_jobs WHERE id = %s RETURNING id", (job_id,))
-            row = cur.fetchone()
-            conn.commit()
+        from app.tasks.adapters.dryrun_replay import install_hook
+        install_hook()          # 幂等；失败时 registry 的占位分支兑底
+    except Exception as e:                         # noqa: BLE001
+        logger.warning("dry-run 回放引擎未就绪（降级为占位响应）: %s", e)
+    res = registry.dry_run(spec, data.get("days", 30))
+    if res.get("error"):
+        return _err(res)
+    return jsonify(res)
 
-        if not row:
-            return jsonify({"error": "任务不存在"}), 404
 
-        # 自调度：取消 Timer
-        try:
-            from app.agent.cron import unschedule_job
-            unschedule_job(job_id)
-        except Exception as e:
-            logger.warning("[CronAPI] 取消调度失败: %s", e)
+# ── health（设计 §13.3#12 观测指标；B/C 的观测经 components 注入）──
 
-        return jsonify({"status": "deleted"})
-    except Exception as e:
-        logger.error("[CronAPI] 删除失败: %s", e)
+@_route("/health", "GET")
+def cron_health():
+    """调度引擎健康：任务/武装数、24h 运行统计、组件注入状态、扩展观测。"""
+    from app.tasks import components, registry, worker
+    try:
+        scheduled = worker.get_scheduled_jobs()
+        jobs = registry.list_jobs()
+        runs = registry.list_runs(limit=500)
+        stat: dict = {}
+        for r in (runs.get("runs") or []):
+            stat[r.get("status")] = stat.get(r.get("status"), 0) + 1
+        obs: dict = {}
+        for provider in components.get_health_providers():
+            try:
+                obs.update(provider() or {})
+            except Exception as e:                     # noqa: BLE001
+                obs.setdefault("provider_errors", []).append(str(e))
+        return jsonify({
+            "status": "healthy",
+            "scheduled_count": len(scheduled),
+            "total_jobs": jobs.get("total", 0),
+            "enabled_jobs": jobs.get("enabled", 0),
+            "scheduled_jobs": scheduled,
+            "runs_status": stat,
+            "components": components.component_status(),
+            "obs": obs,
+            "timestamp": datetime.now().isoformat(),
+        })
+    except Exception as e:                             # noqa: BLE001
         return jsonify({"error": str(e)}), 500
 
 
-# ── 手动触发 ──────────────────────────────────────────────
+# ── 风控状态/规则（契约 F；admin 权限裁定待 §12.2，当前无鉴权与现状一致）──
 
-@cron_bp.route('/jobs/<int:job_id>/trigger', methods=['POST'])
-def trigger_job(job_id):
-    """手动触发任务。"""
-    try:
-        with _get_db() as conn:
-            cur = conn.cursor()
-            # 2026-10-19 修正（cron 重实现附录 B2-5）：必须取**完整行**——旧 SELECT 缺
-            # one_shot/session_id，手动触发一次性任务不删行且被 _reschedule_job 重新
-            # 武装 ⇒ 手动点一次变双跑。执行改走统一包装器（claim 互斥/交易日/记账）。
-            cur.execute("SELECT * FROM qd_agent_cron_jobs WHERE id = %s", (job_id,))
-            row = cur.fetchone()
+@_route("/risk/state", "GET")
+def risk_state():
+    from app.tasks import registry
+    res = registry.get_risk_state()
+    if res.get("error"):
+        return _err(res)
+    return jsonify(res)
 
-        if not row:
-            return jsonify({"error": "任务不存在"}), 404
 
-        job = dict(row)
-        mode = job.get("mode", "prompt")
-
-        import threading
-        from app.agent.cron.cron_worker import _execute_prompt_job, _execute_function_job
-
-        target = _execute_function_job if mode == "function" else _execute_prompt_job
-        t = threading.Thread(target=target, args=(job,), daemon=True,
-                             name=f"cron-manual-{job_id}")
-        t.start()
-
-        return jsonify({"status": "triggered", "job_id": job_id, "name": job["name"]})
-    except Exception as e:
-        logger.error("[CronAPI] 触发失败: %s", e)
-        return jsonify({"error": str(e)}), 500
+@_route("/risk/rules", "PATCH")
+def risk_rules():
+    """风控规则更新（body 整体写入 rules 键；reset_circuit_breaker 等语义键
+    由 C 的 risk 层消费——契约只有这一个写入口）。"""
+    from app.tasks import registry
+    data = request.get_json() or {}
+    res = registry.update_risk_rules(data)
+    if res.get("error"):
+        return _err(res)
+    return jsonify({"status": "updated", "key": "rules"})

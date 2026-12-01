@@ -38,16 +38,19 @@ def api_health_check():
 
 @health_bp.route('/api/cron/status', methods=['GET'])
 def cron_worker_status():
-    """查看 Cron Worker 健康状态。"""
+    """查看 Cron Worker 健康状态（信封沿现状口径；新口径见 /api/cron/health）。
+
+    2026-11-28：执行机已迁至 app/tasks（多形态任务调度 P0），任务表为 qd_jobs。
+    """
     try:
-        from app.agent.cron import get_scheduled_jobs
+        from app.tasks.worker import get_scheduled_jobs
         from app.utils.db import get_db_connection
 
         scheduled = get_scheduled_jobs()
 
         with get_db_connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) as total, COUNT(*) FILTER (WHERE enabled) as enabled FROM qd_agent_cron_jobs")
+            cur.execute("SELECT COUNT(*) as total, COUNT(*) FILTER (WHERE enabled) as enabled FROM qd_jobs")
             row = cur.fetchone()
 
         return jsonify({
@@ -77,29 +80,14 @@ def cron_events_stream():
         data: {"type":"job_start","job_id":1,"job_name":"盘后回溯","timestamp":"..."}
         data: {"type":"job_success","job_id":1,"job_name":"盘后回溯","steps":3,...}
         data: {"type":"job_error","job_id":1,"job_name":"盘后回溯","error":"..."}
+
+    2026-11-28：生成器与 routes/cron.py::sse_stream 共用（契约 F 的
+    GET /api/cron/sse 同源），本端点为旧前端保留。
     """
-    from app.agent.cron import subscribe, unsubscribe
-
-    def _stream():
-        q = subscribe()
-        try:
-            # 连接建立时发一个 hello
-            yield f"data: {json.dumps({'type': 'connected', 'timestamp': datetime.now().isoformat()}, ensure_ascii=False)}\n\n"
-
-            while True:
-                try:
-                    event = q.get(timeout=30)
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                except queue.Empty:
-                    # 30 秒无事件，发心跳保活
-                    yield f": heartbeat\n\n"
-        except GeneratorExit:
-            pass
-        finally:
-            unsubscribe(q)
+    from app.routes.cron import sse_stream
 
     return Response(
-        _stream(),
+        sse_stream(),
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

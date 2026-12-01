@@ -1,444 +1,355 @@
+<!--
+  views/cron-jobs/index.vue — 多形态任务调度「任务中心」
+  作用：任务中心四块的组装层——
+        ① 任务列表（形态徽标/启用开关/下次触发/最近状态/失败计数/危险标识/筛选）
+        ② 创建/编辑四步向导（形态→触发→动作→风控，产出契约 §B trigger_spec）
+        ③ 表达式编辑器 + dry-run 条件回放（向导内，后端未就绪优雅降级）
+        ④ 运行史 + 风控面板（SSE 实时推送 GET /api/cron/sse，降级轮询 runs 表）
+  坑点：
+   1. 本页是 views/cron-jobs/ 的重写版（原单文件定时任务页已升级为任务中心）；
+      路由 /cron-jobs（config/router.config.js）无需改动，组件名沿用目录默认入口。
+   2. SSE 断流自动降级轮询（15s 拉 runs/jobs，设计 §12.9：跨进程以 runs 表为真源），
+      sseMode 三态贯穿到 RunHistory 展示，别静默降级。
+   3. 列表响应容错解包（res.jobs || res.data），错误统一 e.response.data.error——
+      与 api/task.js 的"现状信封口径"注释配套。
+   4. 启用开关失败必须回滚本地状态（catch 里反置），否则 UI 与后端漂移。
+   5. live 交易危险任务在列表红标 + 手动触发前再弹确认（真实资金）。
+  来源：OpenClaw assistant / 前端D·多形态任务调度任务中心 / 2026-11-28
+-->
 <template>
-  <div class="cron-jobs-page">
+  <div class="task-center">
     <!-- 顶部状态栏 -->
     <div class="status-bar">
       <div class="status-left">
         <a-icon type="clock-circle" class="header-icon" />
-        <span class="header-title">定时任务</span>
-        <a-tag :color="workerAlive ? 'green' : 'red'" class="status-tag">
-          {{ workerAlive ? '运行中 (' + scheduledCount + ' 个调度)' : '未启动' }}
+        <span class="header-title">任务中心</span>
+        <a-tag :color="healthOk ? 'green' : 'red'" class="status-tag">
+          {{ healthOk ? '调度引擎运行中' : '调度引擎状态未知' }}
+        </a-tag>
+        <a-tag v-if="health && health.leader != null" color="blue" class="status-tag">
+          Leader: {{ health.leader }}
         </a-tag>
         <span class="job-count">
-          共 {{ jobs.length }} 个任务，{{ enabledCount }} 个启用
+          共 {{ jobs.length }} 个任务，{{ enabledCount }} 个启用，{{ failedCount }} 个失败中
         </span>
       </div>
       <div class="status-right">
-        <a-button type="primary" @click="showCreateModal">
+        <a-button type="primary" @click="openCreate">
           <a-icon type="plus" /> 新建任务
         </a-button>
-        <a-button style="margin-left: 8px" @click="fetchJobs">
+        <a-button style="margin-left: 8px" :loading="loading" @click="refreshAll">
           <a-icon type="reload" /> 刷新
         </a-button>
       </div>
     </div>
 
-    <!-- 实时事件通知 -->
-    <transition-group name="event-slide" tag="div" class="event-feed">
-      <div
-        v-for="ev in recentEvents"
-        :key="ev.id"
-        :class="['event-item', 'event-' + ev.type]"
-      >
-        <a-icon :type="eventIcon(ev.type)" />
-        <span class="event-time">{{ ev.timestamp }}</span>
-        <span class="event-name">{{ ev.job_name }}</span>
-        <span class="event-msg">{{ eventMessage(ev) }}</span>
-      </div>
-    </transition-group>
-
-    <!-- 任务列表 -->
-    <a-table
-      :columns="columns"
-      :data-source="jobs"
-      :loading="loading"
-      row-key="id"
-      :pagination="false"
-      size="middle"
-      style="margin-top: 16px"
-    >
-      <template #enabled="text, record">
-        <a-switch
-          :checked="record.enabled"
-          size="small"
-          @change="(checked) => toggleEnabled(record, checked)"
+    <!-- 主体选项卡 -->
+    <a-tabs v-model="activeTab" class="main-tabs">
+      <a-tab-pane key="list" tab="任务列表">
+        <task-list
+          :jobs="jobs"
+          :loading="loading"
+          @toggle="onToggle"
+          @edit="openEdit"
+          @run="onRun"
+          @delete="onDelete"
+          @viewRuns="onViewRuns"
         />
-      </template>
+      </a-tab-pane>
 
-      <template #mode="text">
-        <a-tag :color="text === 'prompt' ? 'blue' : 'green'">
-          {{ text === 'prompt' ? 'Prompt' : 'Function' }}
-        </a-tag>
-      </template>
+      <a-tab-pane key="runs" tab="运行史">
+        <run-history
+          :runs="runs"
+          :loading="runsLoading"
+          :live-events="liveEvents"
+          :sse-mode="sseMode"
+          :scope-job="scopeJob"
+          :limit="runsLimit"
+          @refresh="onRefreshRuns"
+          @clearScope="onClearScope"
+        />
+      </a-tab-pane>
 
-      <template #cron_expr="text">
-        <a-tooltip :title="describeCron(text)">
-          <code>{{ text }}</code>
-        </a-tooltip>
-      </template>
+      <a-tab-pane key="risk" tab="风控面板">
+        <risk-panel :health="health" />
+      </a-tab-pane>
+    </a-tabs>
 
-      <template #last_run_at="text">
-        <span v-if="text">{{ text }}</span>
-        <span v-else class="text-muted">从未执行</span>
-      </template>
-
-      <template #status="_, record">
-        <a-tag v-if="record.last_error" color="red" :title="record.last_error">
-          失败 ({{ record.error_count }})
-        </a-tag>
-        <a-tag v-else-if="record.last_success_at" color="green">
-          正常
-        </a-tag>
-        <a-tag v-else color="default">
-          待执行
-        </a-tag>
-      </template>
-
-      <template #action="_, record">
-        <a-space>
-          <a-button size="small" @click="handleTrigger(record)" :loading="record._triggering">
-            <a-icon type="play-circle" /> 触发
-          </a-button>
-          <a-button size="small" @click="showEditModal(record)">
-            <a-icon type="edit" />
-          </a-button>
-          <a-popconfirm
-            title="确定删除此任务？"
-            @confirm="handleDelete(record)"
-          >
-            <a-button size="small" type="danger">
-              <a-icon type="delete" />
-            </a-button>
-          </a-popconfirm>
-        </a-space>
-      </template>
-    </a-table>
-
-    <!-- 创建/编辑弹窗 -->
-    <a-modal
-      v-model="modalVisible"
-      :title="editingJob ? '编辑定时任务' : '新建定时任务'"
-      @ok="handleSubmit"
-      @cancel="closeModal"
-      :confirm-loading="submitting"
-      width="600px"
-    >
-      <a-form-model
-        ref="formRef"
-        :model="form"
-        :rules="rules"
-        layout="vertical"
-      >
-        <a-form-model-item label="任务名称" prop="name">
-          <a-input v-model="form.name" placeholder="如：盘后回溯验证" />
-        </a-form-model-item>
-
-        <a-form-model-item label="Cron 表达式" prop="cron_expr">
-          <a-input v-model="form.cron_expr" placeholder="0 18 * * 1-5">
-            <template #suffix>
-              <a-tooltip :title="describeCron(form.cron_expr)">
-                <a-icon type="question-circle" />
-              </a-tooltip>
-            </template>
-          </a-input>
-          <div class="cron-hint">
-            格式：分 时 日 月 周。常用示例：
-            <a @click="form.cron_expr = '0 18 * * 1-5'">工作日18:00</a>
-            <a @click="form.cron_expr = '30 9 * * 1-5'">工作日9:30</a>
-            <a @click="form.cron_expr = '*/5 9-15 * * 1-5'">盘中每5分钟</a>
-            <a @click="form.cron_expr = '0 */2 * * *'">每2小时</a>
-          </div>
-        </a-form-model-item>
-
-        <a-form-model-item label="执行模式" prop="mode">
-          <a-radio-group v-model="form.mode">
-            <a-radio-button value="prompt">
-              <a-icon type="message" /> Prompt（调 Agent）
-            </a-radio-button>
-            <a-radio-button value="function">
-              <a-icon type="code" /> Function（0 token）
-            </a-radio-button>
-          </a-radio-group>
-        </a-form-model-item>
-
-        <a-form-model-item
-          v-if="form.mode === 'prompt'"
-          label="Agent 消息"
-          prop="prompt"
-        >
-          <a-textarea
-            v-model="form.prompt"
-            :rows="4"
-            placeholder="如：检查今日板块涨跌排名，找出异动板块，简要汇报"
-          />
-        </a-form-model-item>
-
-        <a-form-model-item
-          v-if="form.mode === 'function'"
-          label="函数路径"
-          prop="function_path"
-        >
-          <a-input
-            v-model="form.function_path"
-            placeholder="app.agent.chain.evaluator.auto_evaluate"
-          />
-          <div class="cron-hint">
-            常用：
-            <a @click="form.function_path = 'app.agent.chain.evaluator.auto_evaluate'">盘后回溯验证</a>
-          </div>
-        </a-form-model-item>
-
-        <a-form-model-item label="描述">
-          <a-input v-model="form.description" placeholder="可选" />
-        </a-form-model-item>
-      </a-form-model>
-    </a-modal>
+    <!-- 创建/编辑向导 -->
+    <task-wizard
+      :visible="wizardVisible"
+      :edit-job="editingJob"
+      :submitting="submitting"
+      @cancel="closeWizard"
+      @submit="onWizardSubmit"
+    />
   </div>
 </template>
 
 <script>
 import {
-  getCronJobs,
-  createCronJob,
-  updateCronJob,
-  deleteCronJob,
-  triggerCronJob,
-  getCronStatus,
-  createCronEventStream
-} from '@/api/cron'
+  getTaskJobs,
+  createTaskJob,
+  updateTaskJob,
+  deleteTaskJob,
+  toggleTaskJob,
+  runTaskJob,
+  getTaskJobRuns,
+  getTaskRuns,
+  getTaskHealth,
+  createTaskEventStream
+} from '@/api/task'
+import { inspectActions, unwrapList, errText } from './taskCenter'
+import TaskList from './components/TaskList.vue'
+import TaskWizard from './components/TaskWizard.vue'
+import RunHistory from './components/RunHistory.vue'
+import RiskPanel from './components/RiskPanel.vue'
+
+const POLL_INTERVAL_MS = 15000
 
 export default {
   name: 'CronJobs',
+  components: { TaskList, TaskWizard, RunHistory, RiskPanel },
   data () {
     return {
-      jobs: [],
+      activeTab: 'list',
       loading: false,
-      workerAlive: false,
-      scheduledCount: 0,
-      modalVisible: false,
-      submitting: false,
-      editingJob: null,
-      recentEvents: [],
+      runsLoading: false,
+      jobs: [],
+      runs: [],
+      runsLimit: 100,
+      health: null,
+      healthOk: false,
+      liveEvents: [],
+      sseMode: 'offline', // 'sse' | 'polling' | 'offline'
       sseConnection: null,
-      form: {
-        name: '',
-        cron_expr: '',
-        mode: 'prompt',
-        prompt: '',
-        function_path: '',
-        description: ''
-      },
-      rules: {
-        name: [{ required: true, message: '请输入任务名称', trigger: 'blur' }],
-        cron_expr: [
-          { required: true, message: '请输入 cron 表达式', trigger: 'blur' },
-          { validator: this.validateCron, trigger: 'blur' }
-        ],
-        prompt: [{ required: true, message: '请输入 Agent 消息', trigger: 'blur' }],
-        function_path: [{ required: true, message: '请输入函数路径', trigger: 'blur' }]
-      },
-      columns: [
-        { title: 'ID', dataIndex: 'id', width: 60 },
-        { title: '名称', dataIndex: 'name', width: 160 },
-        { title: '启用', dataIndex: 'enabled', scopedSlots: { customRender: 'enabled' }, width: 70 },
-        { title: '模式', dataIndex: 'mode', scopedSlots: { customRender: 'mode' }, width: 90 },
-        { title: 'Cron', dataIndex: 'cron_expr', scopedSlots: { customRender: 'cron_expr' }, width: 160 },
-        { title: '上次执行', dataIndex: 'last_run_at', scopedSlots: { customRender: 'last_run_at' }, width: 170 },
-        { title: '状态', scopedSlots: { customRender: 'status' }, width: 90 },
-        { title: '累计', dataIndex: 'total_runs', width: 60 },
-        { title: '操作', scopedSlots: { customRender: 'action' }, width: 200 }
-      ]
+      pollTimer: null,
+      scopeJob: null,
+      wizardVisible: false,
+      editingJob: null,
+      submitting: false
     }
   },
   computed: {
     enabledCount () {
       return this.jobs.filter(j => j.enabled).length
+    },
+    failedCount () {
+      return this.jobs.filter(j => j.fail_streak > 0 || j.last_error).length
     }
   },
   mounted () {
-    this.fetchJobs()
-    this.fetchStatus()
+    this.refreshAll()
     this.connectSSE()
   },
   beforeDestroy () {
-    if (this.sseConnection) {
-      this.sseConnection.close()
-    }
+    if (this.sseConnection) this.sseConnection.close()
+    if (this.pollTimer) clearInterval(this.pollTimer)
   },
   methods: {
+    // ── 数据拉取 ──────────────────────────────────────────
+
+    async refreshAll () {
+      this.fetchJobs()
+      this.fetchRuns()
+      this.fetchHealth()
+    },
+
     async fetchJobs () {
       this.loading = true
       try {
-        const res = await getCronJobs()
-        this.jobs = (res.jobs || []).map(j => ({ ...j, _triggering: false }))
+        const res = await getTaskJobs({ include_disabled: 1 })
+        this.jobs = unwrapList(res, 'jobs').map(j => ({ ...j, _toggling: false, _running: false }))
       } catch (e) {
-        this.$message.error('获取任务列表失败: ' + (e.message || e))
+        this.$message.error('获取任务列表失败: ' + errText(e))
       } finally {
         this.loading = false
       }
     },
 
-    async fetchStatus () {
+    async fetchRuns () {
+      this.runsLoading = true
       try {
-        const res = await getCronStatus()
-        this.workerAlive = (res.scheduled_count || 0) > 0
-        this.scheduledCount = res.scheduled_count || 0
+        const res = this.scopeJob
+          ? await getTaskJobRuns(this.scopeJob.id, { limit: this.runsLimit })
+          : await getTaskRuns({ limit: this.runsLimit })
+        // 契约只提供 limit（无分页游标）：加载更多=扩大 limit 重拉全量，不做假分页拼接
+        this.runs = unwrapList(res, 'runs')
       } catch (e) {
-        this.workerAlive = false
-        this.scheduledCount = 0
+        this.$message.error('获取运行史失败: ' + errText(e))
+      } finally {
+        this.runsLoading = false
       }
     },
 
+    async fetchHealth () {
+      try {
+        const res = await getTaskHealth()
+        this.health = res || null
+        this.healthOk = !!res
+      } catch (e) {
+        this.health = null
+        this.healthOk = false
+      }
+    },
+
+    // ── SSE + 轮询降级 ────────────────────────────────────
+
     connectSSE () {
-      this.sseConnection = createCronEventStream({
+      this.sseConnection = createTaskEventStream({
         onConnected: () => {
-          this.workerAlive = true
+          this.sseMode = 'sse'
         },
         onStart: (data) => {
-          this.addEvent(data)
+          this.pushEvent(data)
         },
         onSuccess: (data) => {
-          this.addEvent(data)
-          this.fetchJobs() // 刷新列表状态
+          this.pushEvent(data)
+          this.refreshAll()
         },
         onError: (data) => {
-          this.addEvent(data)
-          this.fetchJobs()
+          this.pushEvent(data)
+          this.refreshAll()
           this.$notification.warning({
-            message: '定时任务失败',
-            description: `${data.job_name}: ${data.error}`,
+            message: '任务执行失败',
+            description: `${data.job_name || '#' + data.job_id}: ${data.error || ''}`,
             duration: 8
           })
+        },
+        onFallback: () => {
+          this.sseMode = 'polling'
+          this.startPolling()
         }
       })
     },
 
-    addEvent (data) {
+    startPolling () {
+      if (this.pollTimer) return
+      this.pollTimer = setInterval(() => {
+        this.refreshAll()
+      }, POLL_INTERVAL_MS)
+    },
+
+    pushEvent (data) {
       const ev = { ...data, id: Date.now() + Math.random() }
-      this.recentEvents.unshift(ev)
-      if (this.recentEvents.length > 20) {
-        this.recentEvents = this.recentEvents.slice(0, 20)
-      }
+      this.liveEvents.unshift(ev)
+      if (this.liveEvents.length > 30) this.liveEvents = this.liveEvents.slice(0, 30)
     },
 
-    eventIcon (type) {
-      return { job_start: 'loading', job_success: 'check-circle', job_error: 'close-circle' }[type] || 'info-circle'
-    },
+    // ── 任务操作 ──────────────────────────────────────────
 
-    eventMessage (ev) {
-      if (ev.type === 'job_start') return '开始执行...'
-      if (ev.type === 'job_success') return ev.result_preview || '执行成功'
-      if (ev.type === 'job_error') return ev.error || '执行失败'
-      return ''
-    },
-
-    showCreateModal () {
+    openCreate () {
       this.editingJob = null
-      this.form = {
-        name: '',
-        cron_expr: '0 18 * * 1-5',
-        mode: 'prompt',
-        prompt: '',
-        function_path: '',
-        description: ''
-      }
-      this.modalVisible = true
+      this.wizardVisible = true
     },
 
-    showEditModal (job) {
+    openEdit (job) {
       this.editingJob = job
-      this.form = {
-        name: job.name,
-        cron_expr: job.cron_expr,
-        mode: job.mode || 'prompt',
-        prompt: job.prompt || '',
-        function_path: job.function_path || '',
-        description: job.description || ''
-      }
-      this.modalVisible = true
+      this.wizardVisible = true
     },
 
-    closeModal () {
-      this.modalVisible = false
+    closeWizard () {
+      this.wizardVisible = false
       this.editingJob = null
     },
 
-    async handleSubmit () {
-      try {
-        await this.$refs.formRef.validate()
-      } catch (e) {
-        return
-      }
-
+    async onWizardSubmit (payload, opts) {
       this.submitting = true
       try {
         if (this.editingJob) {
-          await updateCronJob(this.editingJob.id, this.form)
+          await updateTaskJob(this.editingJob.id, payload)
           this.$message.success('任务已更新')
         } else {
-          await createCronJob(this.form)
-          this.$message.success('任务已创建')
+          await createTaskJob(payload)
+          this.$message.success(opts && opts.isLive ? '实盘交易任务已创建（等待风控闸放行）' : '任务已创建')
         }
-        this.modalVisible = false
-        this.fetchJobs()
+        this.closeWizard()
+        this.refreshAll()
       } catch (e) {
-        this.$message.error((e.response?.data?.error || e.message || '操作失败'))
+        this.$message.error(errText(e))
       } finally {
         this.submitting = false
       }
     },
 
-    async toggleEnabled (job, checked) {
+    async onToggle (job, checked) {
+      this.$set(job, '_toggling', true)
       try {
-        await updateCronJob(job.id, { enabled: checked })
+        await toggleTaskJob(job.id, checked)
         job.enabled = checked
-        this.$message.success(checked ? '已启用' : '已暂停')
+        this.$message.success(checked ? '已启用' : '已停用')
       } catch (e) {
-        this.$message.error('操作失败')
-      }
-    },
-
-    async handleTrigger (job) {
-      this.$set(job, '_triggering', true)
-      try {
-        await triggerCronJob(job.id)
-        this.$message.success(`已触发: ${job.name}`)
-      } catch (e) {
-        this.$message.error('触发失败: ' + (e.response?.data?.error || e.message))
+        job.enabled = !checked // 回滚 UI
+        this.$message.error('切换失败: ' + errText(e))
       } finally {
-        this.$set(job, '_triggering', false)
+        this.$set(job, '_toggling', false)
       }
     },
 
-    async handleDelete (job) {
+    onRun (job) {
+      // live 交易类任务手动触发前二次确认（真实资金）。
+      // ⚠ antd-vue 1.x 的 $confirm 是回调式（不返回 Promise，不可 await）
+      if (inspectActions(job.actions).live) {
+        this.$confirm({
+          title: `手动触发「${job.name}」？`,
+          content: '该任务包含 live 实盘交易动作，触发即可能真实下单。',
+          okText: '确认触发',
+          okType: 'danger',
+          cancelText: '取消',
+          onOk: () => this.doRun(job)
+        })
+        return
+      }
+      this.doRun(job)
+    },
+
+    async doRun (job) {
+      this.$set(job, '_running', true)
       try {
-        await deleteCronJob(job.id)
-        this.$message.success('已删除')
-        this.fetchJobs()
+        await runTaskJob(job.id)
+        this.$message.success(`已触发: ${job.name}`)
+        this.fetchRuns()
       } catch (e) {
-        this.$message.error('删除失败')
+        this.$message.error('触发失败: ' + errText(e))
+      } finally {
+        this.$set(job, '_running', false)
       }
     },
 
-    validateCron (rule, value, callback) {
-      if (!value) {
-        callback(new Error('请输入 cron 表达式'))
-        return
+    async onDelete (job) {
+      try {
+        await deleteTaskJob(job.id)
+        this.$message.success('已删除')
+        this.refreshAll()
+      } catch (e) {
+        this.$message.error('删除失败: ' + errText(e))
       }
-      const parts = value.trim().split(/\s+/)
-      if (parts.length !== 5) {
-        callback(new Error('需要 5 段：分 时 日 月 周'))
-        return
-      }
-      callback()
     },
 
-    describeCron (expr) {
-      if (!expr) return ''
-      const descs = {
-        '0 18 * * 1-5': '工作日 18:00',
-        '30 9 * * 1-5': '工作日 9:30',
-        '*/5 9-15 * * 1-5': '工作日盘中每 5 分钟',
-        '0 */2 * * *': '每 2 小时',
-        '*/1 * * * *': '每分钟'
+    onViewRuns (job) {
+      this.scopeJob = { id: job.id, name: job.name }
+      this.activeTab = 'runs'
+      this.fetchRuns()
+    },
+
+    onClearScope () {
+      this.scopeJob = null
+      this.fetchRuns()
+    },
+
+    onRefreshRuns (append) {
+      if (append) {
+        // 无分页游标，加载更多=扩大 limit 重拉全量
+        this.runsLimit += 100
       }
-      return descs[expr] || expr
+      this.fetchRuns()
     }
   }
 }
 </script>
 
 <style scoped>
-.cron-jobs-page {
+.task-center {
   padding: 24px;
 }
 
@@ -446,12 +357,15 @@ export default {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .status-left {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
 }
 
@@ -465,98 +379,16 @@ export default {
   font-weight: 600;
 }
 
+.status-tag {
+  margin-left: 0;
+}
+
 .job-count {
   color: #999;
   font-size: 13px;
 }
 
-.event-feed {
-  max-height: 200px;
-  overflow-y: auto;
-  margin-bottom: 8px;
-}
-
-.event-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 4px;
-  margin-bottom: 4px;
-  font-size: 13px;
-  animation: slideIn 0.3s ease;
-}
-
-.event-start {
-  background: #e6f7ff;
-  color: #1890ff;
-}
-
-.event-success {
-  background: #f6ffed;
-  color: #52c41a;
-}
-
-.event-error {
-  background: #fff2f0;
-  color: #ff4d4f;
-}
-
-.event-time {
-  color: #999;
-  font-size: 12px;
-  min-width: 80px;
-}
-
-.event-name {
-  font-weight: 500;
-  min-width: 120px;
-}
-
-.event-msg {
-  color: #666;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.text-muted {
-  color: #bbb;
-}
-
-.cron-hint {
-  margin-top: 4px;
-  font-size: 12px;
-  color: #999;
-}
-
-.cron-hint a {
-  margin-left: 8px;
-  cursor: pointer;
-}
-
-.cron-hint a:hover {
-  color: #1890ff;
-}
-
-@keyframes slideIn {
-  from {
-    opacity: 0;
-    transform: translateY(-8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.event-slide-enter-active {
-  transition: all 0.3s ease;
-}
-
-.event-slide-enter {
-  opacity: 0;
-  transform: translateX(-20px);
+.main-tabs {
+  margin-top: 8px;
 }
 </style>
