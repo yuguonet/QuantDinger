@@ -927,7 +927,8 @@ SELECT symbol, d,
 
 def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
                  t2: Optional[str] = None, codes: Optional[Iterable[str]] = None,
-                 lookback: int = 5, with_fund_ratio: bool = True) -> Dict[str, Any]:
+                 lookback: int = 5, with_fund_ratio: bool = True,
+                 end_day: Optional[str] = None) -> Dict[str, Any]:
     """任意时段 [t1, t2] 的量能 / 资金净额，及与前 lookback 日**同一时段**的比值。
 
     这是「不同时段资金流 / 资金同比 / 实时量比 / 资金流通比」的统一入口：
@@ -952,6 +953,8 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
         codes: 标的；None=全市场
         lookback: 前 N 个交易日做同窗对比（0=不对比，只出今日）
         with_fund_ratio: 是否附带资金流通比（需查一次流通股本；缺 circ_shares 时为 None）
+        end_day: 指定 today 为哪个交易日（YYYY-MM-DD）；None=库内最新日。
+            传入时 SQL 扫描上界亦截到该日，前 N 日同窗对比仍从该日往前取。
 
     Returns:
         {
@@ -969,12 +972,14 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
         t_beg, t_end = t_end, t_beg
     lb = max(0, int(lookback))
     cls = _codes_key(codes)
-    key = f"win:{as_of_r}:{t_beg}-{t_end}:{cls}:{lb}:{int(with_fund_ratio)}"
+    key = (f"win:{as_of_r}:{t_beg}-{t_end}:{cls}:{lb}:{int(with_fund_ratio)}"
+           f":{str(end_day)[:10] if end_day else '-'}")
     hit = _cache_get(key)
     if hit is not None:
         return hit
 
-    end = datetime.now()
+    end = (datetime.strptime(str(end_day)[:10], "%Y-%m-%d") if end_day
+           else datetime.now())
     start = end - timedelta(days=int(lb * 2) + 12)
     multi = bool(codes)
     codes_list = [str(c).split(".")[0] for c in codes] if multi else None
@@ -1727,3 +1732,213 @@ def eod_start_raw(day: str, which: str = "both") -> Dict[str, Any]:
     return out
 
 
+
+
+_SQL_AUCTION_1M = """
+SELECT symbol, "time"::date AS d, "time"::time AS t, open, close, volume
+  FROM "{table}"
+ WHERE "time" >= %s::timestamp - interval '15 days'
+   AND "time" < %s::timestamp + interval '1 day'
+   AND ("time"::time BETWEEN '09:31:00' AND '09:35:00'
+        OR "time"::time BETWEEN '14:55:00' AND '15:00:00')
+   AND symbol = ANY(%s)
+"""
+
+_SQL_AUCTION_DAY = """
+SELECT symbol, pre_close_price, open_price, open_volume, open_amount,
+       open_change_pct, match_price, match_volume, order_count, side, event_kind,
+       close_price, close_volume, close_amount, close_order_count,
+       close_side, close_event_kind
+  FROM "{table}"
+ WHERE trade_date = %s::date AND symbol = ANY(%s)
+"""
+
+_BOARD_EXCLUDE_DEFAULT = (
+    "融资融券,沪股通,深股通,昨日涨停,昨日连板,昨日触板,"
+    "MSCI中国,标普道琼斯A股,富时罗素,证金持股,汇金持股,"
+    "机构重仓,基金重仓,社保重仓,QFII重仓,预盈预增,预亏预减,"
+    "ST板块,次新股,高送转,低价股,微盘股,百元股,破净股")
+
+
+def auction_proxy_1m(day: Optional[str] = None,
+                     codes: Optional[Iterable[str]] = None,
+                     lookback: int = 5) -> Dict[str, Any]:
+    """集合竞价信号的可回测代理：按日线 1m 复算开盘/尾盘窗口量价。
+
+    `auction_*` 逐拍表当前只有 1 个交易日，历史不可回测，故用 kline_1m 构造
+    六个可复现代理量：open_gap / op5_ret / op5_vr / tail3_ret / cl5_ret / cl5_vr。
+    前收取「day 之前最后一个有 1m 数据的交易日 15:00 收盘」，与 eod_start_raw 同口径。
+    量比 = 今日窗口量 ÷ 前 lookback 个交易日同窗均量；无历史同窗数据则为 None。
+    尾盘常态只有 14:55/14:56/14:57/15:00 四根（14:58、14:59 进入集合竞价后
+    无连续成交，1m 表不留 bar），故尾盘窗口门槛为 4 根，不是 5 根。
+    """
+    from app.utils.trading_calendar import current_data_day
+    d = str(day or current_data_day())[:10]
+    lst = sorted({str(c).split(".")[0] for c in codes}) if codes else []
+    out = {"day": d, "rows": {},
+           "meta": {"caliber": "kline_1m_auction_proxy", "as_of": d,
+                    "missing": [], "lookback": int(lookback)}}
+    if not lst:
+        out["meta"]["missing"].append({"code": "*", "reason": "未传 codes，无标的可算"})
+        return out
+    try:
+        table = _year_table("kline_1m", d)
+        with _pool().cursor() as c:
+            c.execute(_SQL_AUCTION_1M.replace("{table}", table), (d, d, lst))
+            fetched = c.fetchall()
+    except Exception as e:
+        logger.warning("[screen_query] auction_proxy_1m 失败: %s", e)
+        out["meta"]["missing"].append({"code": "*",
+                                       "reason": f"{type(e).__name__}: {e}"})
+        return out
+
+    bars: Dict[str, Dict[str, List[tuple]]] = {}
+    for sym, dd, tt, op, cl, vol in fetched:
+        code = str(sym).split(".")[0]
+        bars.setdefault(code, {}).setdefault(str(dd)[:10], []).append(
+            (str(tt)[:5], float(op or 0), float(cl or 0), float(vol or 0)))
+    for code in bars:
+        for dd in bars[code]:
+            bars[code][dd].sort()
+
+    for code in lst:
+        arr = bars.get(code, {}).get(d)
+        if not arr:
+            out["meta"]["missing"].append({"code": code, "reason": "当日无 1m 窗口数据"})
+            continue
+        am = [x for x in arr if "09:31" <= x[0] <= "09:35"]
+        pm = [x for x in arr if "14:55" <= x[0] <= "15:00"]
+        if len(am) < 5 or len(pm) < 4:
+            out["meta"]["missing"].append({"code": code, "reason": "开盘/尾盘窗口 bar 不足"})
+            continue
+        prev_days = sorted(k for k in bars[code] if k < d)
+        if not prev_days:
+            out["meta"]["missing"].append({"code": code, "reason": "无前收（1m 前一交易日）"})
+            continue
+        p15 = [x for x in bars[code][prev_days[-1]] if x[0] == "15:00"]
+        pc = p15[0][2] if p15 else 0.0
+        p14 = [x for x in pm if x[0] == "14:57"]
+        if pc <= 0 or am[0][1] <= 0 or not p14 or p14[0][2] <= 0:
+            out["meta"]["missing"].append({"code": code, "reason": "前收/开盘/14:57 价非正"})
+            continue
+        v_am = sum(x[3] for x in am)
+        v_pm = sum(x[3] for x in pm[1:])
+        base_days = prev_days[-max(0, int(lookback)):]
+        b_am = [sum(x[3] for x in bars[code][dd] if "09:31" <= x[0] <= "09:35")
+                for dd in base_days]
+        b_pm = [sum(x[3] for x in bars[code][dd] if "14:56" <= x[0] <= "15:00")
+                for dd in base_days]
+        b_am = [v for v in b_am if v > 0]
+        b_pm = [v for v in b_pm if v > 0]
+        out["rows"][code] = {
+            "open_gap": (am[0][1] / pc - 1) * 100.0,
+            "op5_ret": (am[-1][2] / am[0][1] - 1) * 100.0,
+            "op5_vr": v_am / (sum(b_am) / len(b_am)) if b_am else None,
+            "tail3_ret": (pm[-1][2] / p14[0][2] - 1) * 100.0,
+            "cl5_ret": (pm[-1][2] / pm[0][1] - 1) * 100.0 if pm[0][1] > 0 else None,
+            "cl5_vr": v_pm / (sum(b_pm) / len(b_pm)) if b_pm else None,
+        }
+    out["meta"]["n"] = len(out["rows"])
+    return out
+
+
+def auction_day(day: Optional[str] = None,
+                codes: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """竞价逐拍事实（只读）：开盘 09:15~09:25 与尾盘 14:57~15:00 的匹配结果。
+
+    数据源为分年表 `auction_0925_YYYY`；当前仅有 1 个交易日，历史日会显式
+    返回 missing 而不伪造数据。逐拍明细（虚拟撮合量/未匹配方向）在
+    `auction_series_YYYY`，本函数只取两段收敛结果，供 Phase 3 盘中口径消费。
+    """
+    from app.utils.trading_calendar import current_data_day
+    d = str(day or current_data_day())[:10]
+    lst = sorted({str(c).split(".")[0] for c in codes}) if codes else []
+    out = {"day": d, "rows": {},
+           "meta": {"caliber": "auction_0925", "as_of": d, "missing": []}}
+    if not lst:
+        out["meta"]["missing"].append({"code": "*", "reason": "未传 codes，无标的可算"})
+        return out
+    try:
+        table = _year_table("auction_0925", d)
+        with _pool().cursor() as c:
+            c.execute(_SQL_AUCTION_DAY.replace("{table}", table), (d, lst))
+            cols = [x[0] for x in c.description]
+            fetched = [dict(zip(cols, r)) for r in c.fetchall()]
+    except Exception as e:
+        logger.warning("[screen_query] auction_day 失败: %s", e)
+        out["meta"]["missing"].append({"code": "*",
+                                       "reason": f"竞价表不可用: {type(e).__name__}: {e}"})
+        return out
+    for r in fetched:
+        out["rows"][str(r.get("symbol") or "")] = r
+    for code in lst:
+        if code not in out["rows"]:
+            out["meta"]["missing"].append({"code": code,
+                                           "reason": "该交易日无竞价逐拍记录"})
+    out["meta"]["n"] = len(out["rows"])
+    return out
+
+
+def board_window(day: Optional[str] = None, t1: str = "09:30",
+                 t2: Optional[str] = None, field: str = "concepts",
+                 codes: Optional[Iterable[str]] = None,
+                 min_amt: Optional[float] = None,
+                 min_members: int = 8, max_members: int = 300,
+                 exclude: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """指定历史日的 5 分钟窗口板块聚合（只读、内存聚合，不写库）。
+
+    复用 window_panel(end_day=day) 的同源净额口径，按 stock_basic_info 标签
+    把票窗汇总成板块；net_pct = 板块窗口净额 ÷ 板块窗口成交额 × 100。
+    票窗成交额低于 min_amt（缺省取当日窗口 amt 的 p25）的不计入，避免小单噪音；
+    成分数超出 [min_members, max_members] 的板块丢弃；属性标签由 exclude 剔除
+    （缺省读 QD_SCR_BOARD_EXCLUDE，与 Phase 2 板块统计同一份配置）。
+    """
+    from app.utils.trading_calendar import current_data_day
+    d = str(day or current_data_day())[:10]
+    beg = str(t1)[:5]
+    if t2:
+        end_t = str(t2)[:5]
+    else:
+        hh, mm = (int(x) for x in beg.split(":"))
+        end_t = "%02d:%02d" % ((hh * 60 + mm + 5) // 60, (hh * 60 + mm + 5) % 60)
+    panel = window_panel(as_of=end_t, t1=beg, t2=end_t, codes=codes,
+                         lookback=0, with_fund_ratio=True, end_day=d)
+    today = panel.get("today") or {}
+    out = {"day": d, "t1": beg, "t2": end_t, "boards": [],
+           "meta": {"caliber": panel.get("caliber"), "as_of": end_t,
+                    "missing": list(panel.get("missing") or []),
+                    "min_amt": None, "n_codes": len(today)}}
+    if not today:
+        out["meta"]["missing"].append({"code": "*", "reason": "该日该窗口无 snapshot 数据"})
+        return out
+
+    amts = sorted(r["amt"] for r in today.values() if r.get("amt") and r["amt"] > 0)
+    thr = float(min_amt) if min_amt is not None else (amts[len(amts) // 4] if amts else 0.0)
+    out["meta"]["min_amt"] = thr
+    exc = set(str(x).strip() for x in (exclude if exclude is not None else
+              (os.getenv("QD_SCR_BOARD_EXCLUDE", "") or _BOARD_EXCLUDE_DEFAULT).split(","))
+              if str(x).strip())
+    tmap = _tag_map(field, list(today))
+    agg: Dict[str, Dict[str, Any]] = {}
+    for code, r in today.items():
+        if not r.get("amt") or r["amt"] < thr:
+            continue
+        for tag in tmap.get(code, []):
+            if tag in exc:
+                continue
+            a = agg.setdefault(tag, {"amt": 0.0, "net": 0.0, "codes": []})
+            a["amt"] += r["amt"]; a["net"] += r["net"] or 0.0
+            a["codes"].append(code)
+    for tag, a in agg.items():
+        n = len(a["codes"])
+        if n < int(min_members) or n > int(max_members):
+            continue
+        out["boards"].append({"tag": tag, "n": n, "amt": a["amt"], "net": a["net"],
+                             "net_pct": (a["net"] / a["amt"] * 100.0) if a["amt"] else None,
+                             "codes": sorted(set(a["codes"]))})
+    out["boards"].sort(key=lambda b: -(b["net_pct"] if b["net_pct"] is not None else -1e18))
+    if not out["boards"]:
+        out["meta"]["missing"].append({"code": "*",
+                                       "reason": "无满足成分数/成交额门槛的板块"})
+    out["meta"]["n_boards"] = len(out["boards"])
+    return out

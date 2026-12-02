@@ -5,8 +5,7 @@
 
 【代码来源（2026-10-26）】
   取自 `app/market_cn/tape.py`，AST 按函数边界原样抽出，未改一字。
-  运行期依赖：`app.utils.mootdx_client`（唯一 TDX 客户端管理点，用户裁定允许）
-  与 stdlib `urllib`。**不 import market_cn**。
+  运行期依赖：stdlib `urllib`。**不 import market_cn**。
 
 【与生产实现的唯一差别】
   生产 `get_ticks_*` 在外面再包一层内存缓存；本层不带缓存，返回新鲜数据。
@@ -70,7 +69,7 @@ def _quote_tencent(code: str) -> Optional[Dict[str, Any]]:
         code: 股票/指数代码
 
     Returns:
-        同 _quote_mootdx 格式，source 为 "tencent"
+        同五档盘口格式，source 为 "tencent"
         失败: None
     """
     import urllib.request
@@ -109,7 +108,7 @@ def _quote_tencent(code: str) -> Optional[Dict[str, Any]]:
         "change_percent": float(v[32]) if v[32] else 0,
         # 单位口径（2026-10-29 实测标定 600519: v36=38805 / v37=518732）：
         #   v[36] 是**手**（38805 手 = 388.05 万股，与新浪源 3880493 股同源同量级），
-        #     ×100 转"股"才能与 sina/mootdx 源对齐；
+        #     ×100 转"股"才能与 sina/eltdx 源对齐；
         #   v[37] 是**万元**（518732 万元 = 51.87 亿元，与 sohu 源 A2[12] 同值），
         #     ×1e4 转"元"。
         # 此前本函数两者都原样透出 ⇒ 与同族差 100 倍 / 1 万倍，外围
@@ -147,11 +146,11 @@ def _orderbook(code: str) -> Dict[str, Any]:
 # 腾讯分笔 API: https://stock.gtimg.cn/data/index.php?appn=detail&action=data&c=sh600519&p=0&l=2000
 # 返回 JS 变量赋值格式，每条: [时间, 价格, 成交量(股), 成交额(元), 买卖方向]
 # 买卖方向: "B"=主动买 "S"=主动卖 "N"=中性
-# 归一化为 mootdx 格式: buy_sell "0"=买 "1"=卖 "2"=中性
+# 归一化为族内五档格式: buy_sell "0"=买 "1"=卖 "2"=中性
 
 
 def _parse_tencent_ticks(raw: str, code: str) -> List[Dict[str, Any]]:
-    """解析腾讯分笔响应 → 标准 tick 列表（与 mootdx 格式对齐）。
+    """解析腾讯分笔响应 → 标准 tick 列表（与族内 tick 契约对齐）。
 
     腾讯格式: v_detail_data_sh600519=[0,"0/09:25:02/1325.40/-14.59/905/119948700/S|..."]
     每条: index/time/price/change/vol/amount/direction

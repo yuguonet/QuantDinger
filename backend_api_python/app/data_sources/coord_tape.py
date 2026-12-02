@@ -3,8 +3,8 @@
 
 【职责】声明本族能力表 → 取候选源 → 交给 dispatch（同 coord_pool，不重复实现调度）。
 
-【多源】`orderbook` 有 4 个上游（mootdx 主、sina/tencent/eastmoney_dc 兜底）——本族是
-少数真多源之一。mootdx 挂了后面顶上，这就是"源坏了随时换"的落点。
+【多源】`orderbook` 有 4 个上游（eltdx 主、sina/tencent/eastmoney_dc 兜底）——本族是
+少数真多源之一。eltdx 挂了后面顶上，这就是"源坏了随时换"的落点。
 `ticks_today` 同为 4 源；`ticks_history` 2026-10-29 起只剩 sina（东财
 RPT_TRANSACTION_DET 报表下线、腾讯无历史通道，两者原恒空 ⇒ 已摘，见各自 docstring）。
 
@@ -13,7 +13,7 @@ change_percent, volume(股), amount(元), bid/ask}（2026-10-29 统一：sina/ea
 原输出 normalize_quote 形状 last/changePercent/previousClose，与外围 tape.py 消费的
 price/last_close/change_percent 对不上，主源命中时 7 个字段恒 0）。
 
-【模式】全 sequential（与生产 `tape.py` 的回退顺序一致：mootdx → tencent）。
+【模式】全 sequential（与生产 `tape.py` 的回退顺序一致：eltdx → tencent）。
 tick 级 race 会把 TCP 连接数翻倍，收益极小。
 """
 
@@ -88,7 +88,7 @@ def coordinate(kind: str, **params) -> Dict[str, Any]:
                          % (", ".join(unknown), ", ".join(spec.params) or "无")}
 
     # 批量入口: codes=[...] → dispatch.run_batch（主池+重试池；tencent 声明 batch_kinds
-    # 走 fanout_codes 多股并发，sina/eastmoney/mootdx 为限频 RST 源保持逐码串行）。
+    # 走 fanout_codes 多股并发，sina/eastmoney/eltdx 为逐码串行）。
     codes = params.pop("codes", None)
     if codes is not None:
         if isinstance(codes, (str, bytes)):

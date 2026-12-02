@@ -34,7 +34,7 @@ def _kind_priority(provider: Any, kind: str, timeframe: Optional[str] = None) ->
     """优先级：tf_priority[timeframe] > kind_priority[kind] > 类级 priority。
 
     为什么需要 per-timeframe 覆盖：同一 provider 对不同周期的可信度不同
-    （例：mootdx 日线 vol 可用、5m vol 字段错位 ⇒ 5m 必须排在 sina 之后），
+    （例：eltdx 日线 vol 可用、5m vol 字段错位 ⇒ 5m 必须排在 sina 之后），
     仅靠类级 priority 无法表达。timeframe 仅用于排序，不改变 fetch 签名。
     """
     tfp = getattr(provider, "tf_priority", None) or {}

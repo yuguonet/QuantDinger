@@ -131,7 +131,7 @@ def _orderbook(code: str) -> Dict[str, Any]:
         "volume": vol,
         "amount": amount,
         # sohu 心跳不带买卖档位 ⇒ 空 dict（比 None 强：下游可读价格部分）。
-        # 字段数与族内一致；五档真实值只有 mootdx/sina/tencent 能给。
+        # 字段数与族内一致；五档真实值只有 eltdx/sina/tencent 能给。
         "bid": {},
         "ask": {},
     }

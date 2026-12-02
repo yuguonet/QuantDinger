@@ -130,7 +130,7 @@ def fetch_index_kline(code: str, timeframe: str = "1D", limit: int = 250) -> Dic
     API: ifzq.gtimg.cn/appstock/app/fqkline/get
     （不要用 web.ifzq.gtimg.cn：高频批量时返回 HTTP 501 WAF，2026-11-24 实测）
     返回 data.{code}.day = [[date, open, close, high, low, volume], ...]
-    volume 原始"手"→×100 转"股"对齐 mootdx 口径。
+    volume 原始"手"→×100 转"股"对齐 TDX 口径。
     """
     from app.data_sources.normalizer import normalize_chart_timeframe
     from app.data_sources.dispatch import NotSupported
@@ -161,7 +161,7 @@ def fetch_index_kline(code: str, timeframe: str = "1D", limit: int = 250) -> Dic
             if getattr(e, "code", None) == 501:
                 logger.debug("[tencent] index_kline %s %s HTTP 501, 切换镜像主机", code, host)
                 continue
-            # 必须 raise 让 dispatch 换源：同族还有 sina / baostock / akshare / mootdx。
+            # 必须 raise 让 dispatch 换源：同族还有 eltdx / sina / baostock / akshare。
             # 返回空信封会被 is_rows 判「成功」（它只校验 rows 是 list，不看是否为空），
             # 于是一个 501 就把同族全部备用源挡在门外 —— 2026-10-28 1.log 九个指数
             # 日线全灭、error 还是空串，根因就在这里。

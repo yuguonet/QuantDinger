@@ -36,12 +36,12 @@ cn_stock_ext — 指数扩展数据源（kline_index_5m 底仓的读/聚合层�
      · 1D 按日归并（SQL GROUP BY time::date，与原 index._kline_local_agg 同构）；
      · 1W 由 1D 按 ISO 周归并（周线 time=周一 00:00，抄 cn_stock._aggregate_weekly）；
      · 1M 由 1D 按自然月归并（月线 time=月初）。
-     · 1m 无 5m 底仓可下钻 ⇒ 不聚合，远端 mootdx 原生直拉即终点。
+     · 1m 无 5m 底仓可下钻 ⇒ 不聚合，远端 TDX 原生直拉即终点。
 
   4. 兜底 = coord_index("index_kline") 统 kind + timeframe 参数
      （对齐 coordinator 的 fetch_kline(symbol, timeframe, limit) 语义）：
      · 1D → timeframe="1D"（深度 ~800 日）；
-     · 5m/15m/… → timeframe="5m"（sina≤5001 根，mootdx 价格兜底），必要时远端聚合。
+     · 5m/15m/… → timeframe="5m"（sina≤5001 根，tencent 价格兜底），必要时远端聚合。
 
   5. 出口契约（与被替换点逐字段对齐，勿漂移）：
      · index_minute()     = market_cn/auto/core/data/hub.index_minute 形态
@@ -64,7 +64,7 @@ cn_stock_ext — 指数扩展数据源（kline_index_5m 底仓的读/聚合层�
   易错点：
   - kline_index_5m 的 time 是 **bar 结束时刻**（09:35 首根），volume=股；
     aggregate_daily_df 出口 volume=手（÷100）是历史契约（test_index_local_agg 锁定），
-    而 index_kline 远端各源 volume 单位不统一（mootdx=手/sina·baostock=股/
+    而 index_kline 远端各源 volume 单位不统一（eltdx=手/sina·baostock=股/
     tencent=手×100→股）——远端行按原样透传，不做静默换算（已知限度，勿"顺手统一"）。
   - 聚合分钟槽位：`(分钟数-1)//N` 归桶（bar 结束时刻），09:35/09:40/09:45 同属
     09:30-09:45 的 15m 桶；直接 `//N` 会把 09:45 错推进下一桶。
@@ -106,7 +106,7 @@ _PM_START, _PM_END = 13 * 60, 15 * 60
 # 开盘前远端也只有上一完结交易日，锚点不该前移到今天。
 _FIRST_BAR_MIN = 9 * 60 + 31
 
-# 远端 5m 窗口取量：历史缺口拉满（sina 硬顶 5001 根 ≈104 交易日，mootdx/tencent 兜底）；
+# 远端 5m 窗口取量：历史缺口拉满（sina 硬顶 5001 根 ≈104 交易日，tencent 兜底）；
 # 只缺当日时拉近端 60 根（≈1.25 个交易日，够覆盖当日已有 bar），盘中每次读都打远端，
 # 窗口越小代价越低（实测 sina 200 根 1.24s / 60 根亚秒级）。
 _REMOTE_5M_FULL = 5001
@@ -649,7 +649,7 @@ def get_index_kline(code: str = "000001", timeframe: str = "1D", limit: int = 20
                else aggregate_weekly(bars) if tf == "1W"
                else aggregate_monthly(bars))
     elif tf == "1m":
-        # 1m 不可由 5m 聚合（coord 亦无 1m kind），mootdx 原生直拉即终点
+        # 1m 不可由 5m 聚合（coord 亦无 1m kind），TDX 原生直拉即终点
         agg = _remote_tdx_minute(code, "1m", limit)
     else:
         want = ((_tf_5m_bars(tf, limit) + 48)
@@ -706,31 +706,19 @@ def _fmt_exit_rows(bars: List[Dict[str, Any]], tf: str,
 
 
 def _remote_tdx_minute(code: str, tf: str, limit: int) -> List[Dict[str, Any]]:
-    """1m 原生直拉（mootdx TDX frequency=7）——1m 不可由 5m 聚合，兜底即终点。
+    """1m 原生直拉（TDX 1m 通道）——1m 不可由 5m 聚合，兜底即终点。
 
     与 market_cn.index.get_index_kline 旧路径同源同口径（date 保留时分秒）。
+    指数 volume 取 TDX 原值（该字段对指数是成交额/100，沿用旧路径口径）。
     """
-    from app.utils.mootdx_client import get_client
-    cli = get_client()
-    if cli is None:
-        logger.warning("[cn_stock_ext] mootdx 不可用，1m %s 无源", code)
-        return []
+    from app.utils.eltdx_legacy_adapter import index_minute_bars
     try:
-        df = cli.index_bars(symbol=str(code).split(".")[0], frequency=7,
-                            start=0, offset=min(limit, 800))
-        if df is None or df.empty:
+        rows = index_minute_bars(code, min(limit, 800))
+        if not rows:
             return []
-        rows = []
-        for _, r in df.iterrows():
-            rows.append({
-                "time": str(r.get("datetime", r.get("date", "")))[:19],
-                "open": float(r.get("open", 0)), "high": float(r.get("high", 0)),
-                "low": float(r.get("low", 0)), "close": float(r.get("close", 0)),
-                "volume": float(r.get("vol", r.get("volume", 0)) or 0),
-            })
         return _remote_5m_to_bars(rows)
     except Exception as e:
-        logger.warning("[cn_stock_ext] 1m %s mootdx 失败: %s", code, e)
+        logger.warning("[cn_stock_ext] 1m %s eltdx 失败: %s", code, e)
         return []
 
 

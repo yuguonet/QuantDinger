@@ -15,8 +15,8 @@
                日级   本地 kline_1m 派生（+ qd_fund_flow_stock 缓存）
 
 遗留直连（未收敛，勿增用）:
-  `_get_liutongguben` 仍经 utils/mootdx_client 直连 TDX get_finance_info（万股口径），
-  改走 coord_basic 需先解决"万股 vs 股"单位对拍，单列。
+  `_get_liutongguben` 经 utils/eltdx_legacy_adapter 直连 TDX 财务接口，
+  单位沿用原口径（股），改走 coord_basic 需先完成单位对拍，单列。
 """
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ from app.utils.logger import get_logger
 logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════
-#  mootdx 客户端管理 — 使用全局共享客户端
+#  财务接口 — eltdx 适配层
 # ══════════════════════════════════════════════════════════════
 
-from app.utils.mootdx_client import get_client as _get_client
+from app.utils.eltdx_legacy_adapter import finance_like as _finance_like
 
 
 # ══════════════════════════════════════════════════════════════
@@ -320,23 +320,15 @@ def _get_liutongguben(code: str) -> Optional[float]:
         if (now - ts) < _FINANCE_CACHE_TTL:
             return val
 
-    # 从 mootdx finance 接口拉取
+    # 从 TDX 财务接口拉取（eltdx 适配层，单位沿用原口径）
     try:
-        cli = _get_client()
-        if cli is None:
+        r = _finance_like(code)
+        if not r:
             return None
-
-        mkt = 1 if code.startswith("6") else 0
-        result = cli.client.get_finance_info(mkt, code)
-        if not result:
-            return None
-
-        r = result[0] if isinstance(result, list) and result else result
-        if isinstance(r, dict):
-            val = float(r.get("liutongguben", 0))
-            if val > 0:
-                _finance_cache[code] = (val, now)
-                return val
+        val = float(r.get("liutongguben", 0))
+        if val > 0:
+            _finance_cache[code] = (val, now)
+            return val
     except Exception as e:
         logger.warning("[tape] 获取流通股本失败(%s): %s", code, e)
 

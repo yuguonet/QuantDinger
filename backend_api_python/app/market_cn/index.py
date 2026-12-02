@@ -10,7 +10,7 @@
   6. 行业资金流向  — 行业板块资金流入/流出排名
 
 数据源（2026-10-28 Phase 3 收敛后）:
-  实时行情: coord_index("index_quote") —— tencent 优先(多股单请求) / mootdx / akshare 兜底
+  实时行情: coord_index("index_quote") —— tencent 优先(多股单请求) / eltdx / akshare 兜底
   日K线:    本地 kline_index_5m 聚合 → coord_index("index_kline") 多源
             原 `_rt_mootdx/_rt_tencent/_rt_akshare` 自建三级降级链已删除
   北向/资金流: 仍是本文件自建链（coord 无对应 kind，见 §3 不动清单标注）
@@ -98,7 +98,7 @@ def get_index_realtime(codes: Optional[List[str]] = None, force: bool = False) -
     """获取指数实时行情（2026-10-28 Phase 3：改走 coord_index 多源调度）
 
     一次调用 `coord_index("index_quote", codes=...)`，选源/排序/批量/降级全在
-    data_sources 层（tencent 真·多股单请求批量优先，mootdx/akshare 兜底）。
+    data_sources 层（tencent 真·多股单请求批量优先，eltdx/akshare 兜底）。
     原 `_rt_mootdx → _rt_tencent → _rt_akshare` 三级自建降级链已删除。
 
     Returns:
@@ -134,7 +134,7 @@ def get_index_daily_kline(code: str = "000001", days: int = 200, force: bool = F
     """获取指数日K线（自动降级）
 
     依次尝试 本地聚合(kline_index_5m, cn_stock_ext) → coord_index 多源调度
-    （mootdx → 腾讯 → 新浪 → BaoStock）。本地聚合门控（白名单∧深度≥days∧
+    （eltdx → 腾讯 → 新浪 → BaoStock）。本地聚合门控（白名单∧深度≥days∧
     新鲜度≥trading_calendar 锚点）不过自动回落远端。
 
     Args:
@@ -177,7 +177,7 @@ def get_index_kline(code: str = "000001", frequency: str = "1D", days: int = 200
 
     2026-10-27 起非日线周期聚合收口 `app/data_sources/cn_stock_ext.get_index_kline`
     （5m 底仓聚合 5m/15m/30m/1H/2H/4H/1W/1M + trading_calendar 新鲜度闸门
-    + coord_index 兜底；1m 无 5m 底仓，远端 mootdx 原生直拉）。
+    + coord_index 兜底；1m 无 5m 底仓，远端 TDX 原生直拉）。
     1D 仍走 get_index_daily_kline 降级链（含内存缓存）。
     本函数保留原签名/返回口径作门面。
 

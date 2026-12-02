@@ -120,7 +120,7 @@ def _fetch_5m(code: str, limit: int) -> Dict[str, Any]:
                 raise
             _time.sleep(3)
     if not isinstance(data, list) or not data:
-        # 同 _fetch_daily：空信封会挡死同族源（mootdx 是 5m 的价格兜底）
+        # 同 _fetch_daily：空信封会挡死同族源（tencent 是 5m 的价格兜底）
         raise RuntimeError("sina index_kline 5m 无列表数据（code=%s limit=%s）" % (code, limit))
 
     rows = []

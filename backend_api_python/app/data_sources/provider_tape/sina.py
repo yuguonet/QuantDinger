@@ -2,7 +2,7 @@
 """provider_tape / sina —— 分笔与盘口族新浪源（orderbook + ticks_today + ticks_history）。
 
 新浪 hq.sinajs.cn 五档盘口 + stock.gtimg.cn 当日分笔 + CN_Bill.GetBillList 历史逐笔。
-字段与 mootdx/tencent 对齐:
+字段与 eltdx/tencent 对齐:
   orderbook → {code, name, price, open, high, low, last_close, change, change_percent,
                volume(股), amount(元), bid, ask}
   ticks     → {time, price, vol(手), amount(元), buy_sell}
@@ -84,14 +84,14 @@ def _orderbook(code: str) -> Dict[str, Any]:
     except (ValueError, IndexError):
         return {"object": None}
 
-    # 字段口径 = 族内 mootdx/tencent 的形状（外围 tape.py 与 agent 工具只读这套）：
+    # 字段口径 = 族内 eltdx/tencent 的形状（外围 tape.py 与 agent 工具只读这套）：
     #   price/open/high/low/last_close/change/change_percent/code/name/volume/amount
     # 2026-10-29 前本函数输出的是 normalize_quote 形状（last/changePercent/previousClose
     # /symbol），而 orderbook 的主消费方 `market_cn/tape.py:597-609` 读的是
     # price/open/high/low/last_close/change_percent/amount ⇒ 主源命中时七个字段恒 0，
     # 换手率与快照行情全废。按「多源归一化铁律：以库表/族内消费口径为基准」改为本形状。
     # 单位（2026-10-29 实测 600519: vol=3880493 / amount=5187320000）：
-    #   parts[8] 成交量=股、parts[9] 成交额=元 —— 与 mootdx/tencent 源标定后一致。
+    #   parts[8] 成交量=股、parts[9] 成交额=元 —— 与 eltdx/tencent 源标定后一致。
     result = {
         "code": code,
         "name": name,
@@ -186,7 +186,7 @@ def fetch_ticks_history(code: str, date: str, limit: int = 2000) -> Dict[str, An
     （akshare `stock_intraday_sina` 用的同一通道，不另造轮子）。
     一次请求即可取全天：num ≥ 当日总笔数时返回全部（实测 num=5000/20000 均返回 3708）。
 
-    归一化（与 tencent/mootdx/eastmoney_dc 的 ticks 契约一致）:
+    归一化（与 tencent/eltdx/eastmoney_dc 的 ticks 契约一致）:
         time=ticktime(HH:MM:SS) / price=成交价 / vol=成交量(**手**，上游股÷100)
         / amount=成交额(**元**，价×股，数学恒等非估算) / buy_sell: "0"买 "1"卖 "2"中性
     ⚠ buy_sell 由上游 `kind` 映射，实测（2026-10-29，600519/000001/300750 各 1000 笔

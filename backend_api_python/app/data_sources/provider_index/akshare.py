@@ -4,7 +4,7 @@
 
 ak 调用点与 `market_cn/index.py` 一致（index spot、北向汇总、北向日级 hist_em）；
 index_kline 走 `stock_zh_index_daily`（全历史），是同族的**大窗口回填兜底**
-（sina/腾讯在约 1000 根上限、mootdx 单次 800 根，只有它能覆盖 10 年）。
+（sina/腾讯在约 1000 根上限、TDX 协议单次 800 根，只有它能覆盖 10 年）。
 """
 from __future__ import annotations
 

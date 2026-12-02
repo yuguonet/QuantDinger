@@ -270,7 +270,7 @@ def sync(symbols: Optional[List[str]] = None, dry_run: bool = False,
 # 个股 1D / 1m K线盘后覆写（coordinate_market_kline → kline_1D/kline_1m）
 # ────────────────────────────────────────────────────────────────
 # 2026-10-27 从 app/data_sources/backfill_db 迁入：原 mootdx 直连通达信已不可用，
-# 改为走 coordinator.coordinate_market_kline（多源并发/重试/熔断，mootdx 坏了自动绕开）。
+# 改为走 coordinator.coordinate_market_kline（多源并发/重试/熔断，坏源自动绕开）。
 # 写入口径与原 backfill_db._batch_insert 完全一致（不复权原始价，volume 单位=股）。
 # ================================================================
 

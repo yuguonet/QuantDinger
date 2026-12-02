@@ -1,5 +1,5 @@
 """
-个股财务 / F10 / 除权除息 — mootdx 主源
+个股财务 / F10 / 除权除息 — 通达信协议源
 
 功能:
   1. 财务摘要   — 总资产/净资产/营收/净利润/每股净资产/股东人数等核心指标
@@ -7,10 +7,11 @@
   3. 除权除息   — 分红/送转/配股历史记录
 
 数据源:
-  全部通过 mootdx(TCP) 从通达信服务器拉取，无备用数据源。
+  全部经 app/utils/eltdx_legacy_adapter.py 从通达信服务器拉取，无备用数据源。
+  适配层按 TDX 协议还原 mootdx 的字段名与单位，上层契约不变。
   通达信 F10 数据来源于各上市公司公告，数据权威性高。
 
-依赖: pip install mootdx
+依赖: pip install eltdx
 """
 from __future__ import annotations
 
@@ -21,11 +22,12 @@ from app.utils.logger import get_logger
 
 logger = logging.getLogger(__name__)
 
-# ══════════════════════════════════════════════════════════════
-#  mootdx 客户端管理 — 使用全局共享客户端
-# ══════════════════════════════════════════════════════════════
-
-from app.utils.mootdx_client import get_client as _get_client
+from app.utils.eltdx_legacy_adapter import (
+    company_categories_like as _company_categories,
+    company_content_like as _company_content,
+    finance_like as _finance,
+    xdxr_like as _xdxr,
+)
 
 
 def _market(code: str) -> int:
@@ -87,27 +89,14 @@ def get_finance(code: str) -> Dict[str, Any]:
         >>> print(f"净资产: {fin.get('jingzichan', 0)} 万元")
         >>> print(f"每股净资产: {fin.get('meigujingzichan', 0)} 元")
     """
-    cli = _get_client()
-    if cli is None:
-        return {"code": code, "error": "mootdx 不可用"}
-
     try:
-        mkt = _market(code)
-        # get_finance_info: 通达信财务数据接口
-        # 返回 list of dict 或单个 dict
-        result = cli.client.get_finance_info(mkt, code)
-        if not result:
+        r = _finance(code)
+        if not r:
             return {"code": code, "error": "无数据"}
-
-        # 兼容返回格式: list 或 dict
-        r = result[0] if isinstance(result, list) and result else result
-        if isinstance(r, dict):
-            r["code"] = code
-            return r
-
-        return {"code": code, "error": "数据格式异常"}
+        r["code"] = code
+        return r
     except Exception as e:
-        logger.warning("[mootdx] 财务数据失败(%s): %s", code, e)
+        logger.warning("[eltdx] 财务数据失败(%s): %s", code, e)
         return {"code": code, "error": str(e)}
 
 
@@ -152,21 +141,15 @@ def get_f10_categories(code: str) -> List[Dict[str, Any]]:
               start: 内容在文件中的起始偏移量
               length: 内容长度（字节）
               description: 栏目中文描述
-        失败: []（mootdx 不可用或无数据）
+        失败: []（无数据或取数失败）
 
     Example:
         >>> cats = get_f10_categories("600519")
         >>> for c in cats:
         ...     print(f"{c['name']}: {c['description']}")
     """
-    cli = _get_client()
-    if cli is None:
-        return []
-
     try:
-        mkt = _market(code)
-        # get_company_info_category: 获取 F10 栏目列表
-        cats = cli.client.get_company_info_category(mkt, code)
+        cats = _company_categories(code)
         if not cats:
             return []
 
@@ -182,15 +165,10 @@ def get_f10_categories(code: str) -> List[Dict[str, Any]]:
             })
         return out
     except Exception as e:
-        logger.warning("[mootdx] F10 栏目失败(%s): %s", code, e)
+        logger.warning("[eltdx] F10 栏目失败(%s): %s", code, e)
         return []
 
 
-# 【不动清单 · coord 缺口】mootdx「F10 资料」/「除权除息」
-#   coord_basic 的 cn_fundamental / cn_financial 是否覆盖 F10 与除权除息尚未实测确认；
-#   未确认前不得替换（替换即可能丢字段 ⇒ 违反禁止降智红线）。
-#   收敛前须先逐字段对拍 coord_basic 输出，确认覆盖后再切；否则维持现状。
-#   见 docs/数据源外围收敛改造方案_20261028.md §3
 def get_f10_content(code: str, category: str = "", max_length: int = 50000) -> Dict[str, Any]:
     """获取 F10 指定栏目的详细内容。
 
@@ -218,13 +196,8 @@ def get_f10_content(code: str, category: str = "", max_length: int = 50000) -> D
         >>> result = get_f10_content("600519", "公司概况")
         >>> print(result["content"][:500])  # 打印前500字
     """
-    cli = _get_client()
-    if cli is None:
-        return {"code": code, "error": "mootdx 不可用"}
-
     try:
-        mkt = _market(code)
-        cats = cli.client.get_company_info_category(mkt, code)
+        cats = _company_categories(code)
         if not cats:
             return {"code": code, "error": "无 F10 数据"}
 
@@ -255,12 +228,9 @@ def get_f10_content(code: str, category: str = "", max_length: int = 50000) -> D
                 "available": [c.get("name", "") for c in cats],
             }
 
-        # 读取栏目内容
-        # get_company_info_content: 通达信文件读取接口
-        # 参数: 市场号, 代码, 文件名, 起始偏移, 读取长度
         read_len = min(target["length"], max_length)
-        content = cli.client.get_company_info_content(
-            mkt, code, target["filename"], target["start"], read_len
+        content = _company_content(
+            code, target["filename"], target["start"], read_len
         )
 
         # 解码: 通达信 F10 数据以 GBK 编码存储
@@ -271,7 +241,6 @@ def get_f10_content(code: str, category: str = "", max_length: int = 50000) -> D
             elif isinstance(content, str):
                 text = content
             elif isinstance(content, list):
-                # 某些 mootdx 版本返回 list of dict
                 text = "".join(
                     item.get("content", "") if isinstance(item, dict) else str(item)
                     for item in content
@@ -286,7 +255,7 @@ def get_f10_content(code: str, category: str = "", max_length: int = 50000) -> D
             "read_length": read_len,           # 实际读取大小
         }
     except Exception as e:
-        logger.warning("[mootdx] F10 内容失败(%s, %s): %s", code, category, e)
+        logger.warning("[eltdx] F10 内容失败(%s, %s): %s", code, category, e)
         return {"code": code, "error": str(e)}
 
 
@@ -310,13 +279,8 @@ def get_f10_all(code: str, max_per_category: int = 20000) -> Dict[str, Any]:
         ...     print(f"=== {sec['name']} ===")
         ...     print(sec["content"][:200])
     """
-    cli = _get_client()
-    if cli is None:
-        return {"code": code, "error": "mootdx 不可用"}
-
     try:
-        mkt = _market(code)
-        cats = cli.client.get_company_info_category(mkt, code)
+        cats = _company_categories(code)
         if not cats:
             return {"code": code, "error": "无 F10 数据"}
 
@@ -325,9 +289,7 @@ def get_f10_all(code: str, max_per_category: int = 20000) -> Dict[str, Any]:
             name = c.get("name", "")
             read_len = min(c.get("length", 0), max_per_category)
             try:
-                content = cli.client.get_company_info_content(
-                    mkt, code, c["filename"], c["start"], read_len
-                )
+                content = _company_content(code, c["filename"], c["start"], read_len)
                 text = ""
                 if content:
                     if isinstance(content, bytes):
@@ -350,7 +312,7 @@ def get_f10_all(code: str, max_per_category: int = 20000) -> Dict[str, Any]:
 
         return {"code": code, "sections": sections}
     except Exception as e:
-        logger.warning("[mootdx] F10 全量失败(%s): %s", code, e)
+        logger.warning("[eltdx] F10 全量失败(%s): %s", code, e)
         return {"code": code, "error": str(e)}
 
 
@@ -399,7 +361,7 @@ def get_dividend(code: str) -> List[Dict[str, Any]]:
             qianzongguben: None,      # 前总股本
             houzongguben: None,       # 后总股本
         }, ...]
-        失败: []（mootdx 不可用或无数据）
+        失败: []（无数据或取数失败）
 
     Example:
         >>> divs = get_dividend("600519")
@@ -407,15 +369,8 @@ def get_dividend(code: str) -> List[Dict[str, Any]]:
         ...     if d["fenhong"] and d["category"] == 1:
         ...         print(f"{d['date']}: 每10股派{d['fenhong']}元")
     """
-    cli = _get_client()
-    if cli is None:
-        return []
-
     try:
-        mkt = _market(code)
-        # get_xdxr_info: 通达信除权除息数据接口
-        # xdxr = 除权除息的拼音缩写
-        result = cli.client.get_xdxr_info(mkt, code)
+        result = _xdxr(code)
         if not result:
             return []
 
@@ -443,5 +398,5 @@ def get_dividend(code: str) -> List[Dict[str, Any]]:
             })
         return out
     except Exception as e:
-        logger.warning("[mootdx] 除权除息失败(%s): %s", code, e)
+        logger.warning("[eltdx] 除权除息失败(%s): %s", code, e)
         return []

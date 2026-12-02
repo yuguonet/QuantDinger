@@ -54,10 +54,10 @@ CAPS: Dict[str, CapSpec] = {
     # 默认 8s 预算会在重试链跑完前把 future 判超时（2026-10-27 实测）。
     "index_fflow": CapSpec("index_fflow", "sequential", ("code", "codes", "limit"),
                            "QD_EXT_TIMEOUT_INDEX_FFLOW", is_rows, timeout=90.0),
-    # index_quote: 指数实时快照（腾讯 qt.gtimg.cn 真·多股单请求批量；mootdx 兜底）。
+    # index_quote: 指数实时快照（腾讯 qt.gtimg.cn 真·多股单请求批量；eltdx 兜底）。
     # 接受 codes=[...]（一次性批量）或 code=单码；不传返回 provider 默认主要指数。
     # codes 入口 → dispatch.run_batch：腾讯声明 batch_kinds 走并发批量分支（单 HTTP 多股），
-    # mootdx 不声明 ⇒ 作为串行兜底按 code= 逐码补（2026-10-27 接通，此前 params 为空、无批量入口）。
+    # eltdx 不声明 ⇒ 作为串行兜底按 code= 逐码补（承接原 mootdx 顺位，通道语义不变）。
     "index_quote": CapSpec("index_quote", "sequential", ("code", "codes"),
                            "QD_EXT_TIMEOUT_INDEX_QUOTE", is_rows),
     "northbound_summary": CapSpec("northbound_summary", "sequential", (),

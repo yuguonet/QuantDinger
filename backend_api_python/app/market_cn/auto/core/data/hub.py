@@ -43,7 +43,7 @@ IO 通道边界 (2026-10-06 登记, 防后人开出第二条"顺手写盘"通道
   2. 本模块 `_index_*_cache` (下文) —— **指数**日线私有文件缓存, 每 code 一个 JSON,
      "末根 date < 今日 = 过期"的 L2 盘后补数语义, 命中即零外网。
   3. `core/present/runner.StateStore` —— 展示层切片 (可重建缓存, 见上一条写盘例外)。
-  为何 2 不复用 1: ① 数据来源不同 —— 指数走远端降级链 (mootdx→tencent→sina→
+  为何 2 不复用 1: ① 数据来源不同 —— 指数走远端降级链 (eltdx→tencent→sina→
   baostock) 规范后的 bar, 不在 kline 分区表, window_cache 的入口是它拿不到的;
   ② 语义不同 —— 滑动窗口 + 复权指纹是为"每天 5236 票全量重拉"省 IO, 指数只有
   几只、每天一次, 要的是"过期才触外网"而非滑动; ③ 为几只票建滑动窗口是负收益。
@@ -512,7 +512,7 @@ def lhb(stock_code=None, trade_date="", days=30):
 from app.market_cn.auto.core._paths import CACHE_ROOT as _CACHE_ROOT
 INDEX_CACHE_DIR = _os.path.join(_CACHE_ROOT, "index")
 
-_INDEX_FETCH_CAP = 800   # mootdx TDX 协议单次上限 (index.py 同款约束)
+_INDEX_FETCH_CAP = 800   # TDX 协议单次上限 (index.py 同款约束)
 
 
 def _index_cache_path(code):
@@ -568,7 +568,7 @@ def index_daily(code="000001", days=800, as_of=None, force=False):
 
     code 默认 "000001"=上证指数 (index.py 约定, 非个股); 沪深300 用 "000300"。
     缓存策略 (L2 盘后补数语义): 磁盘缓存 {code}_1d.json, 末根 date < 今日 视为过期
-    → force/缺失/过期才触远端降级链 (mootdx→tencent→sina→baostock), 命中缓存零外网;
+    → force/缺失/过期才触远端降级链 (eltdx→tencent→sina→baostock), 命中缓存零外网;
     远端失败但有旧缓存时回退旧缓存 (告警, 不空手)。
     as_of: 只返回该交易日(含)以前 —— 与 daily() 同语义, 离线重放防未来函数。
     注意: 远端只保证最近 ~800 根 (TDX 上限), 更长窗口不可用。
