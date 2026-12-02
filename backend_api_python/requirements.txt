@@ -48,6 +48,9 @@ curl_cffi>=0.7.0
 # mootdx(pytdx): 通达信二进制协议；coordinate_market_kline 经 provider/mootdx 拉 K线（原 backfill_db 已迁入 cn_stock_putdb）
 pytdx>=1.72
 mootdx>=0.11.7
+# zzshare: 自在量化开放接口 SDK（provider{,_basic,_pool,_index}/zzshare.py 四族共用；
+# 缺失时对应 Provider 静默不注册 / prepare() 返回 False 由调度层跳过）
+zzshare>=0.4.19
 
 # smolagents built-in tool dependencies
 ddgs>=7.0.0

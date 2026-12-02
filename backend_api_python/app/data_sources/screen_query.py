@@ -1143,6 +1143,23 @@ def _industry_map(codes: Optional[List[str]] = None) -> Dict[str, List[str]]:
     return _tag_map("industry", codes)
 
 
+def board_members(codes: Optional[Iterable[str]] = None,
+                  kind: str = "both") -> Dict[str, Dict[str, List[str]]]:
+    """个股 → 板块/概念归属（供 market-screener Phase 1 龙头判定）。
+
+    kind: industry | concept | both。标签是 stock_basic_info 当前快照（无历史
+    时点版本），历史回测存在成分静态残留，已知口径限制。
+    Returns: {"industry": {code:[board...]}, "concept": {code:[board...]}}
+    """
+    code_list = list(codes) if codes else None
+    out: Dict[str, Dict[str, List[str]]] = {}
+    if kind in ("industry", "both"):
+        out["industry"] = _tag_map("industry", code_list)
+    if kind in ("concept", "both"):
+        out["concept"] = _tag_map("concepts", code_list)
+    return out
+
+
 _ALLOWED_OPS = ("BETWEEN", ">=", "<=", "!=", "=", ">", "<")
 _ALLOWED_JOIN = ("AND", "OR")
 
@@ -1708,3 +1725,5 @@ def eod_start_raw(day: str, which: str = "both") -> Dict[str, Any]:
     out = {"day": d, "snap": snap, "m1": m1, "prev": prev, "missing": missing}
     _cache_put(key, out)
     return out
+
+

@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import threading
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+import requests
 from datetime import timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -60,27 +60,23 @@ HEADERS = {
     "Accept": "*/*",
 }
 
-SSL_CTX = ssl.create_default_context()
-SSL_CTX.check_hostname = False
-SSL_CTX.verify_mode = ssl.CERT_NONE
-
-
 # ================================================================
 # HTTP 工具
 # ================================================================
 
 def _http_get_json(url: str, timeout: int = TIMEOUT) -> Optional[Any]:
     try:
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
-            raw = resp.read()
-            for enc in ("utf-8", "gbk", "gb2312", "latin-1"):
-                try:
-                    text = raw.decode(enc)
-                    return json.loads(text)
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
+        resp = requests.get(url, headers=HEADERS, timeout=timeout, verify=False)
+        if resp.status_code != 200:
             return None
+        raw = resp.content
+        for enc in ("utf-8", "gbk", "gb2312", "latin-1"):
+            try:
+                text = raw.decode(enc)
+                return json.loads(text)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return None
     except Exception:
         return None
 

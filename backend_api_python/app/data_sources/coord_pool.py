@@ -62,6 +62,16 @@ POOL_CAPS: Dict[str, CapSpec] = {
     "broken_board_pool": _spec("broken_board_pool", ("trade_date",),
                                "QD_EXT_TIMEOUT_BROKEN_BOARD_POOL"),
     "hot_rank": _spec("hot_rank", (), "QD_EXT_TIMEOUT_HOT_RANK"),
+    # uplimit_reason: 涨停原因（个股 stock_uplimit_reason / 全市场复盘 review_uplimit_reason_open）。
+    # 与 limit_up_pool 行内的 reason 字段是两个契约：本 kind 查单股/全市场的原因归因明细。
+    # timeout=30: 全市场归因是近 3000 行长文本表（题材+逻辑分析），实测 >8s（2026-12-02）。
+    # 2026-12-02 新增 kind，当前源: provider_pool/zzshare。
+    "uplimit_reason": CapSpec("uplimit_reason", "sequential", ("trade_date", "stock_code"),
+                              "QD_EXT_TIMEOUT_UPLIMIT_REASON", is_rows, timeout=30.0),
+    # uplimit_hot: 当日涨停热门板块及连板梯队（题材热度视角）。
+    # 2026-12-02 新增 kind，当前源: provider_pool/zzshare。
+    "uplimit_hot": _spec("uplimit_hot", ("trade_date", "board"),
+                         "QD_EXT_TIMEOUT_UPLIMIT_HOT"),
     # em_stock_search: 东财智能选股（自然语言关键词 → 股票列表，全仓唯一真源）。
     # timeout=30: 上游是 LLM 式语义检索，冷查询常见 3~10s。
     "em_stock_search": CapSpec("em_stock_search", "sequential",

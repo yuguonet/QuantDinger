@@ -19,9 +19,11 @@ API来源 & 最新信息:
   - 港股: ✅ 支持港股K线和行情
 
 单位注意（重要）:
-  - fetch_ticker: parts[3]=最新价(元), parts[6]=成交量, 已×100转"股"
-  - fetch_batch_quotes: 同上，parts[6]已×100转"股"
-  - fetch_kline (_rows_to_dicts): volume(r[5])已×100转"股"
+  - fetch_ticker: parts[3]=最新价(元), parts[6]=成交量, 经 _volume_to_shares 判单位转"股"
+  - fetch_batch_quotes: 同上
+  - fetch_kline (_rows_to_dicts): volume(r[5]) 经 qt 行判单位转"股"（2026-12-02 补修：
+    原无条件 ×100，科创板 688/689 上游已返回"股"时被二次放大 100 倍，行情路径
+    2026-10-23 已修而 K线路径漏修）
   - 所有价格单位都是"元"，不需要÷
 """
 
@@ -191,11 +193,14 @@ def _parse_time(ds: str) -> Optional[str]:
 
 
 def _rows_to_dicts(rows: list, timeframe: str = "1D",
-                   quote_row: Optional[list] = None) -> List[Dict[str, Any]]:
+                   quote_row: Optional[list] = None,
+                   vol_factor: Optional[float] = None) -> List[Dict[str, Any]]:
     """将腾讯API返回的原始行数据转换为标准化K线字典列表。
 
     quote_row: mkline 响应里的 qt.<code> 实时行情行，含日期；
                分钟线 rows 的时间只有 "HH:MM:SS"，需用它补全日期。
+    vol_factor: volume 单位因子（1.0=已是股, 100.0=手→股），由 _kline_vol_factor
+               判定后传入；None=判不出 ⇒ volume 置 None（不猜，见 _kline_vol_factor）。
     """
     out = []
     _daily_tfs = {"1D", "1W"}
@@ -228,7 +233,10 @@ def _rows_to_dicts(rows: list, timeframe: str = "1D",
                 ts = ts[:16] + ":00"
         out.append({
             "time": ts, "open": round(o, 4), "high": round(h, 4),
-            "low": round(low, 4), "close": round(c, 4), "volume": round(vol * 100, 2),
+            "low": round(low, 4), "close": round(c, 4),
+            # 单位因子判不出时置 None（2026-10-23 裁定：允许值是空的，
+            # 不允许值是错误的）——见 _kline_vol_factor
+            "volume": round(vol * vol_factor, 2) if vol_factor else None,
         })
     return out
 
@@ -286,6 +294,34 @@ def _volume_to_shares(vol: float, amount_wan: float, last: float) -> Optional[fl
     if ratio < _VOL_UNIT_RATIO_MID:
         return vol
     return vol * 100
+
+
+def _kline_vol_factor(quote_row: Optional[list]) -> Optional[float]:
+    """整段K线的 volume 单位因子（1.0=上游已"股"，100.0=上游"手"，None=判不出）。
+
+    为什么要整段判一次而不是逐 bar 判:
+      - fqkline 日线行 len=6 [date,o,c,h,l,vol]、mkline 分钟行也不含成交额
+        （实测 2026-12-02），单行拿不到 _volume_to_shares 所需的 amount 判据；
+      - 同一标的同一上游的单位口径整段一致，用同响应的 qt 实时行情行
+        （parts[6]量 + parts[37]额万 + parts[3]价）判定一次即可，
+        所有 bars 共用同一因子。
+
+    判不出（qt 缺失/停牌零量/缺成交额）⇒ 返回 None，volume 置 None，
+    **不回落到 ×100 猜测**（2026-10-23 裁定：允许值是空的，但不允许值是错误的；
+    历史无条件 ×100 正是 2026-10-22 科创板事故的根源）。
+    """
+    if not isinstance(quote_row, (list, tuple)) or len(quote_row) <= 37:
+        return None
+    try:
+        vol = float(quote_row[6] or 0)
+        last = float(quote_row[3] or 0)
+        amount_wan = float(quote_row[37] or 0)
+    except (TypeError, ValueError):
+        return None
+    if vol <= 0 or last <= 0 or amount_wan <= 0:
+        return None
+    ratio = (amount_wan * 10000.0) / vol / last
+    return 1.0 if ratio < _VOL_UNIT_RATIO_MID else 100.0
 
 
 @register(priority=10)
@@ -414,8 +450,12 @@ class TencentDataSource:
         # 抛 TypeError，被协助层当成"源失败"计进熔断（830799 实测必现）。
         if not rows:
             return {}
-        bars = _rows_to_dicts(rows, timeframe, quote_row=root.get("qt", {}).get(c)
-                              if isinstance(root.get("qt"), dict) else None)
+        bars = _rows_to_dicts(rows, timeframe,
+                              quote_row=root.get("qt", {}).get(c)
+                              if isinstance(root.get("qt"), dict) else None,
+                              vol_factor=_kline_vol_factor(
+                                  root.get("qt", {}).get(c)
+                                  if isinstance(root.get("qt"), dict) else None))
         if not bars:
             return {}
         # mkline 取的是全量，按 count 截断（保留最新 count 根）

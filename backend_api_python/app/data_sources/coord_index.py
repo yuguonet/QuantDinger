@@ -95,6 +95,10 @@ CAPS: Dict[str, CapSpec] = {
     # emotion_cycle: 市场情绪周期整表（stockapi.com.cn，单源；快照落盘在 market_cn/emotion.py）。
     "emotion_cycle": CapSpec("emotion_cycle", "sequential", (),
                               "QD_EXT_TIMEOUT_EMOTION_CYCLE", is_rows, timeout=20.0),
+    # sentiment_kline: 综合市场情绪K线（zzshare market_sentiment，2026-12-02 新增 kind）。
+    # 与 emotion_cycle（stockapi 情绪周期表）是两个数据集、列名语义互不通用，故单列 kind 不混用。
+    "sentiment_kline": CapSpec("sentiment_kline", "sequential", ("start_date", "end_date"),
+                                "QD_EXT_TIMEOUT_SENTIMENT_KLINE", is_rows, timeout=20.0),
 
 }
 
