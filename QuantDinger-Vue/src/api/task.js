@@ -172,7 +172,9 @@ export function createTaskEventStream (callbacks) {
     }
   }
   // 具名事件兜底（若后端用 event: job_start 写法）
-  ;['connected', 'job_start', 'job_success', 'job_error'].forEach((type) => {
+  // 先赋给变量再遍历：行首直接写 [ 会被解析成上一行表达式的成员访问（ASI 陷阱）
+  const namedEvents = ['connected', 'job_start', 'job_success', 'job_error']
+  namedEvents.forEach((type) => {
     es.addEventListener(type, (e) => {
       try {
         handle(JSON.parse(e.data))

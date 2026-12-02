@@ -54,3 +54,6 @@ ddgs>=7.0.0
 markdownify>=0.14.0
 # cron 重实现 (2026-10-19): APScheduler 调度核心 (4.x 为不兼容重写, 锁 <4)
 APScheduler>=3.10,<4
+# 多形态任务调度 (2026-11-28): 条件表达式三态求值 (simpleeval) + 技术指标 (ta)
+simpleeval>=1.0,<2
+ta>=0.11,<0.12
