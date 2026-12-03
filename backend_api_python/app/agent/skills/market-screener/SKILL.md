@@ -140,22 +140,30 @@ ret5 = 今收/5个交易日前收盘 − 1（含今日涨幅 ⇒ 涨停票天然
 `run.phase3()` 输出只进 `signals` 块，`ranked` 与 Phase 2 返回对象逐键一致；
 所有标签 `decision=False`，不进评分、不进入场规则、不改 top 数。
 
-### 3A · 竞价信号（可回测，优先口径）
+### 3A · 竞价信号（双口径：当日真竞价优先 + 1m 代理回放）
 
-标签口径锁定 `kline_1m`（`screen_query.auction_proxy_1m`，204 交易日可复测）：
+**当日真竞价口径**（`auction_0925` 落库后可用，**盘中当日 1m 未落库 ⇒ 代理恒空，
+此路是盘中唯一竞价证据**）：`gap_pct`（开盘竞价涨幅）、`amount_yi`（竞价金额亿）、
+`match_volume_wan`、`order_count`、`overnight_ratio`（隔夜承接比 = 今开竞价金额 ÷
+昨日收盘竞价金额，昨日行取 prev 日 `auction_0925` 的 `close_amount`；阈值
+`QD_AUCTION_OVERNIGHT_RATIO_HI` 默认 5）。昨日无竞价行时承接比如实缺省不伪造。
+
+**1m 代理口径**（`screen_query.auction_proxy_1m`，204 交易日可复测，盘后/历史日可用）：
 `open_gap`（09:31 开/前收）、`op5_ret`（09:35 收/09:31 开）、`op5_vr`、
 `tail3_ret`（15:00 收/14:57 收）、`cl5_ret`（15:00 收/14:55 开）、`cl5_vr`。
-竞价逐拍表（`auction_0925_*`）仅有单日数据，其字段只作 `auction_raw` 附加描述，
-不参与标签计算；该日无逐拍数据时显式进 `missing`。
+两口径因子键无冲突，合并进同一 `factors`，`source` 标实际来源。
 
 | 标签 | 触发 | 作用方向 |
 |---|---|---|
 | `tail_overheat` | `cl5_ret` ≥ `QD_SCR_P3_TAIL_TH`（默认 0.14） | 否决/减仓提示 |
-| `gap_overheat` | `open_gap` ≥ `QD_SCR_P3_GAP_TH`（默认 3.0） | 否决/减仓提示 |
+| `gap_overheat` | `open_gap` 或 `gap_pct` ≥ `QD_SCR_P3_GAP_TH`（默认 3.0） | 否决/减仓提示 |
 | `op5_strong` | `op5_ret` ≥ `QD_SCR_P3_OP5_TH`（默认 1.40） | top1-5 确认提示 |
+| `overnight_strong` | `overnight_ratio` ≥ 5 且非低开 | 隔夜抢筹确认提示 |
 
 量比按 `QD_SCR_P3_VR_CAP`（默认 10）截尾并标 `vr_capped`，不删原值语义。
-增强只投 top1-5；top6~20 为系统性负区间、top21+ 中性，均不做增强。
+增强只投 top1-5（`QD_SCR_P3_TOP_N`，默认 5）；top6~20 为系统性负区间、top21+ 中性，均不做增强。
+**全市场**竞价异动扫描（热度榜 + 承接比，盘前/盘中快速预判）走 agent 直调工具
+`scan_eltdx_auction`（tools/finance/eltdx_auction_tools，按竞价金额降序 + 信号标签）。
 
 ### 3B · 5 分钟板块资金异动（描述性，不进决策）
 
@@ -172,6 +180,21 @@ amt p25 不计入、`fund_circ_ratio` 截尾 p99、成分数区间
 `support_candidate`（流出板块内按 `QD_SCR_P3_SUPPORT_MODE`，默认 `min` 超跌口径）
 均带 `decision=False`，只作关注列表。`circ_shares` 缺失的票显式进 `missing`，
 不伪造 0、不参与极值评选。
+
+### 3C · 早盘 09:25~09:50 三框架扫描（`_phase3.early_scan`，用户关注框架）
+
+盘中/当日数据可得时随 `phase3()` 一起产出（失败隔离不拖垮主体）：
+
+| 框架 | 判定 | 阈值 |
+|---|---|---|
+| ① 高位票健康度 | ret5 ≥ 阈的高位票 → 四态（放量上涨/缩量回撤/放量下跌/缩量横盘，量比=当日累计量/昨日全天量）；高位集体放量下跌 ⇒ 早盘市场转弱信号 | `QD_SCR_EARLY_HI_RET5`（默认 30%）、`QD_SCR_EARLY_SHRINK_VOL`（默认 0.7） |
+| ② 1进2 / 2进3 | 昨 1/2 连板 + 今盘中涨幅达起步阈（`promo_run`）或竞价承接比达阈（`promo_auction`）⇒ 当日晋级候选 | `QD_SCR_EARLY_PROMO_PCT`（默认 3%）、`QD_AUCTION_OVERNIGHT_RATIO_HI`（默认 5） |
+| ③ 涨幅回踩 | ret5 ≥ 20% 且当日回撤 ∈ (0, 回踩带] ⇒ 回踩观察；站稳动态 MA5=健康（重点关注）、跌破=破位（不接） | `QD_SCR_EARLY_PULLBACK_BAND`（默认 8%） |
+
+数据口径：当日实时价/量 = `realtime_snapshot`（盘中权威源）；昨收/昨量/近 4 收 =
+`kline_batch`；竞价 = `auction_0925`。历史日回测无 snapshot ⇒ 行进 missing，不伪造。
+三张清单全部 `decision=False`，是关注框架非交易指令；**高位票健康度是市场信号，
+读法优先于个股结论**（高位集体破位 ⇒ 当日买入档位整体降档）。
 
 ### 双源纪律与 LLM 边界
 

@@ -39,6 +39,7 @@ from __future__ import annotations
 import logging
 import time as _time
 from typing import Any, Callable
+from abc import ABCMeta
 
 # ⚠ 本模块**没有**沿用项目 `from log import logger` 的写法：cli 直跑与单元测试两种
 # 入口下 `log` 不一定在 sys.path，一旦缺失就是 NameError（2026-10-01 实测：新增的
@@ -91,12 +92,50 @@ def _purge_transient_control(messages: list) -> int:
 from .prompts import load_prompt as _load_prompt
 _WRAPUP_SUMMARY_PROMPT = _load_prompt("wrapup_summary")
 
-class QDAgent(ToolFaceMixin, PreselectMixin, GuardMixin, BudgetMixin,
-              AftercareMixin, GroundingMixin, MimocodeAgent):
-    """QuantDinger 执行核：mimoagent MimocodeAgent（MiMo Desktop 引擎）+ 金融域增强。
+class _CapabilityMeta(ABCMeta):
+    """P2-9 能力注入表 metaclass。
 
-    ★ MRO 顺序是契约：mixin 必须整体排在 `MimocodeAgent` 之前（理由见文件头）。
+    显式能力表(_CAPABILITY_MIXINS)取代"mixin 顺序隐式契约":class 创建时
+    把表内 mixin 拼到 bases 前面(MimocodeAgent 仍是末位 base)——MRO 链
+    与旧写法完全等价,但 mixin 顺序由表驱动,单文件可查、可单测。
+
+    ★ 必须继承 ABCMeta,不能只继承 type——MimocodeAgent(BaseAgent(ABC))
+    是 ABCMeta 后代;Python 3.10+ 派生类 metaclass 必须是 base metaclass 的
+    非严格子类,type 不是 ABCMeta 的子类 ⇒ 直接继承 type 会触发
+    `TypeError: metaclass conflict`(P2-9 落地时静态 lint 漏掉的真实运行期 bug)
+    —— 真跑 import 时才暴露。
+
+    红线:ToolFaceMixin._build_tool_registry 的 super() 必须可达
+    MimocodeAgent 原版(否则工具面静默空掉)—— metaclass 拼 bases 时刻
+    即把 caps 拼在 MimocodeAgent 之前, 该红线由表序 + metaclass 联合保证。
     """
+
+    def __new__(mcs, name, bases, ns):
+        caps = tuple(ns.pop("_CAPABILITY_MIXINS", ()) or ())
+        if caps:
+            bases = (*caps, *bases)
+        return super().__new__(mcs, name, bases, ns)
+
+
+class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
+    """QuantDinger 执行核:mimoagent MimocodeAgent(MiMo Desktop 引擎)+ 金融域增强。
+
+    ★ P2-9(2026-12-03):mixin 顺序从"class 定义参数隐式契约"改为"显式能力表
+       _CAPABILITY_MIXINS" + metaclass 拼 bases, 链等价。本表每行一一对应一个
+       职责 mixin, 调整顺序只动此表一处;tests/test_v6_qd_agent_split.py
+       新守卫 test_capability_tables_* 锁序。
+    """
+
+    # ── 能力注入表(P2-9):每张表一一对应一个 mixin 类 ─────────────────
+    # 顺序与原 mixin 继承完全一致:ToolFace → Preselect → Guard → Budget →
+    # Aftercare → Grounding → (MimocodeAgent 在 metaclass 拼 bases 末位)。
+    TOOLS_FACE = ToolFaceMixin
+    PRESELECT = PreselectMixin
+    GUARDS = GuardMixin
+    BUDGET = BudgetMixin
+    AFTERCARE = AftercareMixin
+    GROUNDING = GroundingMixin
+    _CAPABILITY_MIXINS = (TOOLS_FACE, PRESELECT, GUARDS, BUDGET, AFTERCARE, GROUNDING)
 
     def __init__(self, model, env, *, config_class: Callable = QDAgentConfig, **kwargs):
         super().__init__(model, env, config_class=config_class, **kwargs)
@@ -368,6 +407,17 @@ class QDAgent(ToolFaceMixin, PreselectMixin, GuardMixin, BudgetMixin,
         # docs/AGENT_DESIGN_v2_20261001.md §阶段验收（暂缓）。搜索本标记即可定位。
         # 溯源 + 合规收尾；异常结束状态不做重写（见 GroundingMixin）。
         status, message = self._run_grounding_gate(status, message)
+
+        # ── P1-6 证据审查回合(2026-12-03)──────────────────────────────
+        # grounding 通过后追加一次轻量反问(不重写 message,只用问答段追加到末尾;
+        # 异常状态(truncated/empty/budget_wrapped/grounding_failed)不做——那些
+        # 已经在主链处理过,再加自审无意义)。env QD_EVIDENCE_REVIEW=1 才开。
+        if status not in ("truncated", "empty", "budget_wrapped", "grounding_failed"):
+            _corpus = self._observation_corpus()
+            _review_text = self._run_evidence_review_call(message, _corpus)
+            if _review_text:
+                message = (message or "") + (
+                    "\n\n【证据强度自审·P1-6】\n" + _review_text)
 
         # ① 结果先出：收尾链转后台（C3P 实测 80~155s，原先用户干等）；细节见
         #   `qd_aftercare._spawn_tail`，QD_TAIL_ASYNC=0 回退同步。

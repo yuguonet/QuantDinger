@@ -27,10 +27,11 @@ eltdx_auction — 通达信集合竞价全量拉取 + CNStock 落库（写侧作
   5. 全 A 代码表 codes.all_a_shares() 实测 5585 个，格式 'sh600000'/'sz000001'
      （含 sh689009 等 CDR），直接传给 auction_data。
   6. 15:00 收盘撮合不在 auction_data() 内（其 snapshot_0925 只取 opening_matches[0]，
-     series 末帧 14:59:51）。收盘笔是 0x0fc6 逐笔流里 time_minutes=900 / status=2 的
-     普通 trade（eltdx 无 closing_match 语义）。批量走 trades.history_batch 两页
-     （start=0/1800，最新页在前）——实测首页覆盖 30/30，但收盘笔 index 最高到 1791，
-     逼近 1800 边界，故必须取两页防溢出；8 票首页实测 0.087s。
+     series 末帧 14:59:51）。收盘笔是逐笔流里 time_minutes=900 且 status_raw != 8 的
+     普通 trade（eltdx 无 closing_match 语义）。通道按日期分流：
+       - 当天 15:01 定稿走 0x0fc5 trades.today（历史归档 0x0fc6 当日尚未生成）；
+       - 历史日期/补采走 0x0fc6 trades.history_batch 两页（start=0/1800，最新页在前）。
+     两页是因为收盘笔 index 实测最高到 1795，逼近 1800 边界，必须防溢出。
 
   易错点:
   - 单位：matched_volume / open_volume 是**手**（eltdx 文档）；
@@ -150,6 +151,54 @@ def _is_today(day: str) -> bool:
     return day == datetime.now().strftime("%Y-%m-%d")
 
 
+def _tick_get(tick: Any, name: str) -> Any:
+    """兼容 TradeTick 对象与 to_jsonable(dict) 两种逐笔载体。"""
+    if isinstance(tick, dict):
+        return tick.get(name)
+    return getattr(tick, name, None)
+
+
+def _close_row(hit: Any, day: str, full: str, symbol: str) -> Dict[str, Any]:
+    """逐笔收盘成交 → 落库行（TradeTick 与 dict 共用）。"""
+    price = _num(_tick_get(hit, "price"))
+    volume = _num(_tick_get(hit, "volume"))
+    return {
+        "trade_date": day, "symbol": symbol, "code": full,
+        "close_price": price,
+        "close_price_milli": _int(_tick_get(hit, "price_milli")),
+        "close_volume": volume,
+        "close_amount": _num(price * volume * 100
+                             if price is not None and volume is not None else None),
+        "order_count": _int(_tick_get(hit, "order_count")),
+        "status_raw": _int(_tick_get(hit, "status_raw")),
+        "side": _tick_get(hit, "side") or "",
+        "event_kind": _tick_get(hit, "event_kind") or "",
+        "price_delta_raw": _int(_tick_get(hit, "price_delta_raw")),
+    }
+
+
+def _close_today_one(code: str, day: str, cli, page_size: int) -> Dict[str, Any]:
+    """当天收盘撮合：0x0fc5 当日通道逐票取（today_batch 不支持批量）。
+
+    0x0fc6 历史归档在 15:01 尚未生成，故当天必须走 0x0fc5。start=0 是最新页；
+    收盘笔后面可能还有 15:05-15:30 盘后固定价格成交，超过一页时再翻 start=1800。
+    """
+    full, symbol = _norm_code(code)
+    try:
+        for start in (0, page_size):
+            page = cli.trades.today(full, start=start, count=page_size)
+            ticks = getattr(page, "ticks", None) or ()
+            for t in ticks:
+                if (getattr(t, "time_minutes", None) == 900
+                        and getattr(t, "status_raw", None) != 8):
+                    return {"row": _close_row(t, day, full, symbol), "error": None}
+            if len(ticks) < page_size:
+                break
+        return {"row": None, "error": None}
+    except Exception as e:
+        return {"row": None, "error": "%s: %s" % (type(e).__name__, e)}
+
+
 def fetch_one(code: str, day: str, cli=None) -> Dict[str, Any]:
     """单票拉竞价：返回 {series:[...], snapshot:{...}}，失败返回 error。
 
@@ -264,11 +313,12 @@ def fetch_all(day: str, codes: Optional[Iterable[str]] = None,
 
 def fetch_close_all(day: str, codes: Optional[Iterable[str]] = None,
                     limit: Optional[int] = None) -> Dict[str, Any]:
-    """批量拉 15:00 正式收盘撮合（trades.history_batch 两页，status=2）。
+    """批量拉 15:00 正式收盘撮合（当天 0x0fc5，历史 0x0fc6）。
 
-    eltdx 无 closing_match 语义：收盘笔是 0x0fc6 逐笔流里 time_minutes=900
-    且 status=2 的普通 trade。history_batch 最新页在 start=0，实测收盘笔
-    index 最高 1791（逼近 1800 边界），故取 start=0/1800 两页防溢出。
+    eltdx 无 closing_match 语义：收盘笔是逐笔流里 time_minutes=900 且
+    status_raw != 8 的普通 trade。通道按日期分流：
+      - 当天：trades.today 逐票并发（0x0fc6 历史归档 15:01 尚未生成）；
+      - 历史：trades.history_batch 两页（start=0/1800，最新页在前）。
     """
     from eltdx import to_jsonable
 
@@ -286,54 +336,65 @@ def fetch_close_all(day: str, codes: Optional[Iterable[str]] = None,
     t0 = time.perf_counter()
     page_size = _env_int("QD_ELTDX_TRADE_PAGE", 1800)
     batch_size = _env_int("QD_ELTDX_TRADE_BATCH", 8)
+    same_day = _is_today(day)
     with _client() as cli:
-        for i in range(0, total, batch_size):
-            chunk = all_codes[i:i + batch_size]
-            try:
-                batches = cli.trades.history_batch(
-                    chunk, day, start=0, count=page_size,
-                    batch_size=max(1, batch_size))
-                batches2 = cli.trades.history_batch(
-                    chunk, day, start=page_size, count=page_size,
-                    batch_size=max(1, batch_size))
-            except Exception as e:
-                failed.extend({"code": c, "error": "%s: %s" % (type(e).__name__, e)}
-                              for c in chunk)
-                continue
-            for full in chunk:
-                symbol = _norm_code(full)[1]
-                pages = (batches.get(full), batches2.get(full))
-                hit = None
-                for b in pages:
-                    if b is None:
-                        continue
-                    for t in (to_jsonable(b).get("ticks") or []):
-                        if t.get("time_minutes") == 900 and t.get("status_raw") == 2:
-                            hit = t
-                            break
-                    if hit:
-                        break
-                if not hit:
-                    missing.append(symbol)
+        if same_day:
+            # 当日 15:00 撮合走 0x0fc5；today_batch 不支持批量，逐票并发。
+            workers = max(1, _env_int("QD_ELTDX_CLOSE_WORKERS", _pool_size() * 2))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(_close_today_one, code, day, cli, page_size): code
+                        for code in all_codes}
+                for i, fut in enumerate(as_completed(futs), 1):
+                    code = futs[fut]
+                    try:
+                        r = fut.result()
+                    except Exception as e:
+                        r = {"row": None, "error": "%s: %s" % (type(e).__name__, e)}
+                    if r.get("error"):
+                        failed.append({"code": code, "error": r["error"]})
+                    elif r.get("row"):
+                        rows.append(r["row"])
+                    else:
+                        missing.append(_norm_code(code)[1])
+                    if i % 500 == 0 or i == total:
+                        logger.info("[eltdx] 收盘撮合拉取 %d/%d: 命中 %d, 缺失 %d, 失败 %d, %.1fs",
+                                    i, total, len(rows), len(missing), len(failed),
+                                    time.perf_counter() - t0)
+        else:
+            for i in range(0, total, batch_size):
+                chunk = all_codes[i:i + batch_size]
+                try:
+                    batches = cli.trades.history_batch(
+                        chunk, day, start=0, count=page_size,
+                        batch_size=max(1, batch_size))
+                    batches2 = cli.trades.history_batch(
+                        chunk, day, start=page_size, count=page_size,
+                        batch_size=max(1, batch_size))
+                except Exception as e:
+                    failed.extend({"code": c, "error": "%s: %s" % (type(e).__name__, e)}
+                                  for c in chunk)
                     continue
-                rows.append({
-                    "trade_date": day, "symbol": symbol, "code": full,
-                    "close_price": _num(hit.get("price")),
-                    "close_price_milli": _int(hit.get("price_milli")),
-                    "close_volume": _num(hit.get("volume")),
-                    "close_amount": _num(_num(hit.get("price")) * _num(hit.get("volume")) * 100
-                                         if hit.get("price") is not None
-                                         and hit.get("volume") is not None else None),
-                    "order_count": _int(hit.get("order_count")),
-                    "status_raw": _int(hit.get("status_raw")),
-                    "side": hit.get("side") or "",
-                    "event_kind": hit.get("event_kind") or "",
-                    "price_delta_raw": _int(hit.get("price_delta_raw")),
-                })
-            if (i + len(chunk)) % 500 == 0 or i + len(chunk) >= total:
-                logger.info("[eltdx] 收盘撮合拉取 %d/%d: 命中 %d, 缺失 %d, 失败 %d, %.1fs",
-                            min(i + len(chunk), total), total, len(rows),
-                            len(missing), len(failed), time.perf_counter() - t0)
+                for full in chunk:
+                    symbol = _norm_code(full)[1]
+                    pages = (batches.get(full), batches2.get(full))
+                    hit = None
+                    for b in pages:
+                        if b is None:
+                            continue
+                        for t in (to_jsonable(b).get("ticks") or []):
+                            if t.get("time_minutes") == 900 and t.get("status_raw") != 8:
+                                hit = t
+                                break
+                        if hit:
+                            break
+                    if not hit:
+                        missing.append(symbol)
+                        continue
+                    rows.append(_close_row(hit, day, full, symbol))
+                if (i + len(chunk)) % 500 == 0 or i + len(chunk) >= total:
+                    logger.info("[eltdx] 收盘撮合拉取 %d/%d: 命中 %d, 缺失 %d, 失败 %d, %.1fs",
+                                min(i + len(chunk), total), total, len(rows),
+                                len(missing), len(failed), time.perf_counter() - t0)
     return {
         "closes": rows,
         "stats": {
@@ -560,7 +621,7 @@ def run(day: str = "", codes: Optional[Iterable[str]] = None,
     """作业入口：拉取 → 落库 → 返回统计。day 缺省今天。close_only 只补 15:00 收盘。
 
     fetch_close=False 供开盘/尾盘中途（09:25/14:59 拍）跳过 15:00 撮合拉取——
-    该时点逐笔流里尚无 15:00 tick，全量 history_batch 约 700 批全 missing 纯耗主站。"""
+    该时点逐笔流里尚无 15:00 tick，全量拉取纯耗主站。"""
     day = (day or datetime.now().strftime("%Y-%m-%d"))[:10]
     try:
         datetime.strptime(day, "%Y-%m-%d")

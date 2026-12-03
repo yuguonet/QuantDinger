@@ -60,10 +60,17 @@ def _prev_windows(beg: str, end_t: str, n: int) -> List[tuple]:
 
 
 def auction_signals(day: str, codes: List[str]) -> Dict[str, Any]:
+    """竞价标签：① kline_1m 代理因子（可回测口径，盘后/历史日可用）+
+    ② 当日 auction_0925 真竞价结构化因子（开盘竞价落库后可用，**盘中当日
+    1m 未落库 ⇒ 代理恒空，真竞价是盘中唯一竞价证据**）+ 隔夜承接比
+    （今开竞价金额 ÷ 昨日收盘竞价金额，昨日行取 prev 日 auction_0925）。
+    两个口径的因子键无冲突，合并进同一 factors；全部 decision=False。
+    """
     tail_th = _cfg("QD_SCR_P3_TAIL_TH", 0.14, float)
     gap_th = _cfg("QD_SCR_P3_GAP_TH", 3.0, float)
     op5_th = _cfg("QD_SCR_P3_OP5_TH", 1.40, float)
     vr_cap = _cfg("QD_SCR_P3_VR_CAP", 10.0, float)
+    ratio_hi = _cfg("QD_AUCTION_OVERNIGHT_RATIO_HI", 5.0, float)
 
     from app.data_sources import screen_query as sq
     proxy = sq.auction_proxy_1m(day, codes=codes,
@@ -93,11 +100,63 @@ def auction_signals(day: str, codes: List[str]) -> Dict[str, Any]:
         rows[code] = {"band": "top1-5", "source": "kline_1m_proxy",
                       "factors": fac, "vr_capped": capped, "labels": labels,
                       "auction_raw": raw["rows"].get(code) if raw_ok else None}
+
+    # ── ② 当日真竞价结构化（auction_0925 落库后；盘中当日唯一竞价证据） ──
+    auction_ok = False
+    if raw_ok:
+        prev_close_amt: Dict[str, float] = {}
+        try:
+            from app.utils.trading_calendar import prev_trading_day
+            prev_day = str(prev_trading_day(day))[:10]
+            if prev_day:
+                prev_raw = sq.auction_day(prev_day, codes=codes)
+                prev_close_amt = {c: float(r.get("close_amount") or 0)
+                                  for c, r in (prev_raw.get("rows") or {}).items()}
+        except Exception as e:
+            missing.append({"code": "*",
+                            "reason": f"昨日收盘竞价读取失败: {type(e).__name__}: {e}"})
+        for code, r in (raw.get("rows") or {}).items():
+            try:
+                gap = float(r.get("open_change_pct")) if r.get("open_change_pct") is not None else None
+                amt = float(r.get("open_amount") or 0)
+                yc = prev_close_amt.get(code) or 0.0
+                ratio = round(amt / yc, 1) if yc > 0 else None
+                mv = float(r.get("match_volume") or 0)
+            except (TypeError, ValueError):
+                continue
+            auc_fac = {"gap_pct": gap,
+                       "amount_yi": round(amt / 1e8, 3) if amt else None,
+                       "match_volume_wan": round(mv / 1e4, 1) if mv else None,
+                       "order_count": r.get("order_count"),
+                       "yc_amount_yi": round(yc / 1e8, 3) if yc > 0 else None,
+                       "overnight_ratio": ratio}
+            auc_labels = []
+            if gap is not None and gap >= gap_th:
+                auc_labels.append({"name": "gap_overheat", "action": "veto_hint",
+                                   "decision": False})
+            if ratio is not None and ratio >= ratio_hi and (gap is None or gap > 0):
+                auc_labels.append({"name": "overnight_strong", "action": "confirm_hint",
+                                   "decision": False})
+            if code in rows:
+                rows[code]["factors"].update(
+                    {k: v for k, v in auc_fac.items() if v is not None})
+                rows[code]["labels"].extend(auc_labels)
+                rows[code]["source"] = "kline_1m_proxy+auction_0925"
+            else:
+                rows[code] = {"band": "top1-5", "source": "auction_0925",
+                              "factors": {k: v for k, v in auc_fac.items()
+                                           if v is not None},
+                              "labels": auc_labels}
+            auction_ok = True
+
+    cal = "auction_0925" if auction_ok and not (proxy.get("rows") or {}) else \
+          ("kline_1m_proxy+auction_0925" if auction_ok else "kline_1m_auction_proxy")
     return {"rows": rows,
-            "meta": {"caliber": "kline_1m_auction_proxy", "as_of": day,
+            "meta": {"caliber": cal, "as_of": day,
                      "auction_raw_available": raw_ok,
                      "thresholds": {"tail_th": tail_th, "gap_th": gap_th,
-                                    "op5_th": op5_th, "vr_cap": vr_cap},
+                                    "op5_th": op5_th, "vr_cap": vr_cap,
+                                    "overnight_ratio_hi": ratio_hi},
                      "missing": missing}}
 
 
@@ -195,6 +254,160 @@ def board_signals(day: str, t1: str, t2: str) -> Dict[str, Any]:
                      "decision": False, "missing": missing}}
 
 
+def early_scan(day: str, ranked: Dict[str, Any],
+               as_of: str = "09:50") -> Dict[str, Any]:
+    """早盘 09:25~09:50 结构化扫描（用户三条关注框架的落地，全部 decision=False）：
+
+    ① 高位票健康度（市场信号）：ret5 前 1/3 且 ret5>=30% 的高位票，用
+       realtime_snapshot 上午快照看三态——缩量回撤/放量上涨/破 MA5 减速带。
+       高位票集体破线 ⇒ 早盘环境转弱信号（读法，不砍池）。
+    ② 1进2 / 2进3：昨涨停（连续 zt 天数 1/2）今盘面涨幅 >= 起步阈（默认 3%）
+       ⇒ 当日晋级候选；竞价承接比 >= 阈 ⇒ 抢筹型候选。
+    ③ 前期涨幅回踩：ret5>=20% 且现价回撤在 (0, 回踩带]（默认 8%）⇒ 回踩观察，
+       站稳动态 MA5 上方为健康回踩、跌破为破位回踩。
+
+    数据口径：当日实时价/量取 realtime_snapshot（盘中权威源）；动态 MA5 =
+    昨 4 收 + 现价；竞价因子取 auction_0925（昨承接行为空则如实缺省）。
+    回测场景（历史日）snapshot 无当日数据 ⇒ 行进 missing，不伪造。
+    """
+    lb_start_th = _cfg("QD_SCR_EARLY_PROMO_PCT", 3.0, float)
+    pull_band = _cfg("QD_SCR_EARLY_PULLBACK_BAND", 8.0, float)
+    hi_ret5_min = _cfg("QD_SCR_EARLY_HI_RET5", 30.0, float)
+    shrink_vol = _cfg("QD_SCR_EARLY_SHRINK_VOL", 0.7, float)
+    ratio_hi = _cfg("QD_AUCTION_OVERNIGHT_RATIO_HI", 5.0, float)
+
+    rows = (ranked or {}).get("ranked") or []
+    if not rows:
+        return {"ok": False, "error": "ranked 为空", "decision": False}
+
+    # 昨收/昨量/ret5/lianban/ma5(昨) 从 ranked 行取（12-02 收盘口径）
+    by_code: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        by_code[str(r.get("code"))] = r
+    codes = sorted(by_code)
+
+    # 当日实时快照：最新拍（realtime_snapshot 盘中权威源）。
+    # as_of=None ⇒ resolve_as_of 取当前时刻（盘中=now、盘后=15:00 全日量）；
+    # 传固定 "09:50" 只用于显式复现早盘窗口（此后时刻会截掉当日数据 ⇒ 空）。
+    snap: Dict[str, Dict[str, Any]] = {}
+    try:
+        from app.data_sources.screen_query import snap_panel
+        panel = snap_panel(as_of=None, codes=codes, days=1, with_last=True)
+        rows_p = panel.get("rows") or {}
+        today_key = max((d for m in rows_p.values() for d in m), default="")
+        for c, m in rows_p.items():
+            rec = m.get(today_key) or {}
+            if rec and rec.get("last"):
+                snap[str(c)] = {"last": float(rec["last"]),
+                                "vol": float(rec.get("vol") or 0),
+                                "day": today_key}
+    except Exception as e:
+        return {"ok": False, "error": f"snapshot 不可用: {type(e).__name__}: {e}",
+                "decision": False}
+
+    # 竞价快照（auction_0925）：今开竞价金额 + 昨收竞价金额（承接比）
+    auc: Dict[str, Dict[str, Any]] = {}
+    try:
+        from app.data_sources.screen_query import auction_day
+        auc = {str(c): r for c, r in (auction_day(day, codes=codes).get("rows") or {}).items()}
+    except Exception:
+        auc = {}
+
+    # 批量取昨日量与近4收（一次 kline_batch，避免逐票往返）；
+    # bars 最后一根即 day 前一交易日收盘（kline ≤as_of 且不回落语义）⇒ 昨收/昨量同源
+    yv_map: Dict[str, float] = {}
+    cl4_map: Dict[str, List[float]] = {}
+    pc_map: Dict[str, float] = {}
+    try:
+        from app.data_sources.screen_query import kline_batch
+        kd = kline_batch(codes, days=6, as_of=day)["codes"]
+        for c in codes:
+            bars = kd.get(c) or []
+            if bars:
+                yv_map[c] = float(bars[-1].get("volume") or 0)
+                pc_map[c] = float(bars[-1].get("close") or 0)
+                cl4_map[c] = [float(b.get("close") or 0) for b in bars
+                              if float(b.get("close") or 0) > 0][-4:]
+    except Exception as e:
+        missing.append({"code": "*", "reason": f"K线批量取数失败: {type(e).__name__}: {e}"})
+
+    missing: List[Dict[str, Any]] = []
+
+    high_health: List[Dict[str, Any]] = []
+    promo: List[Dict[str, Any]] = []
+    pullback: List[Dict[str, Any]] = []
+    for c in codes:
+        r = by_code[c]
+        s = snap.get(c)
+        if not s:
+            missing.append({"code": c, "reason": "当日快照缺失（回测/未落库）"})
+            continue
+        last, vol = s["last"], s["vol"]
+        pc = pc_map.get(c)
+        if not pc:
+            missing.append({"code": c, "reason": "昨收缺失"})
+            continue
+        chg = (last / pc - 1) * 100.0
+        ret5 = float(r.get("ret5") or 0) or None
+        lb = int(r.get("lianban") or 0)
+
+        row = {"code": c, "name": r.get("name"), "ret5": ret5, "lianban": lb,
+               "chg_pct": round(chg, 2), "last": last}
+
+        # ① 高位健康：ret5 前1/3 且 >= 阈，量比 = 当日累计量/昨日全天量
+        if ret5 is not None and ret5 >= hi_ret5_min:
+            yv = yv_map.get(c)
+            vr = round(vol / yv, 2) if yv else None
+            st = "未知"
+            if vr is not None:
+                st = ("放量上涨" if chg >= 0 and vr >= 1.0 else
+                      ("缩量回撤" if chg < 0 and vr <= shrink_vol else
+                       ("放量下跌" if chg < 0 else "缩量横盘")))
+            row_h = dict(row)
+            row_h.update({"vol_ratio_day": vr, "state": st})
+            high_health.append(row_h)
+
+        # ② 1进2/2进3：昨 1/2 连板，今涨幅>=起步阈 或 竞价承接比>=阈
+        if lb in (1, 2):
+            a = auc.get(c) or {}
+            a_amt = float(a.get("open_amount") or 0)
+            yc_amt = float(a.get("close_amount") or 0)
+            ratio = round(a_amt / yc_amt, 1) if (a_amt and yc_amt > 0) else None
+            mode = None
+            if chg >= lb_start_th:
+                mode = "promo_run"
+            elif ratio is not None and ratio >= ratio_hi:
+                mode = "promo_auction"
+            if mode:
+                row2 = dict(row)
+                row2["from"] = f"{lb}板"
+                row2["mode"] = mode
+                if ratio is not None:
+                    row2["overnight_ratio"] = ratio
+                promo.append(row2)
+
+        # ③ 回踩：ret5>=20% 且当日回撤在回踩带内，动态 MA5 判健康/破位
+        if ret5 is not None and ret5 >= 20.0 and 0 < -chg <= pull_band:
+            cl4 = cl4_map.get(c) or []
+            ma5_dyn = round((sum(cl4) + last) / 5.0, 2) if len(cl4) >= 4 and last > 0 else None
+            row3 = dict(row)
+            row3["ma5_dyn"] = ma5_dyn
+            row3["healthy"] = (ma5_dyn is not None and last >= ma5_dyn)
+            pullback.append(row3)
+
+    out = {
+        "ok": True, "day": day, "as_of": as_of, "decision": False,
+        "high_health": high_health, "promo": promo, "pullback": pullback,
+        "meta": {"caliber": "realtime_snapshot+auction_0925",
+                 "n_pool": len(codes), "n_snap": len(snap),
+                 "thresholds": {"promo_pct": lb_start_th, "pull_band": pull_band,
+                                "hi_ret5": hi_ret5_min,
+                                "shrink_vol": shrink_vol, "ratio_hi": ratio_hi},
+                 "missing": missing},
+    }
+    return out
+
+
 def phase3(day: str, ranked: Dict[str, Any], t1: Optional[str] = None,
            t2: Optional[str] = None, top_n: Optional[int] = None) -> Dict[str, Any]:
     """竞价标签覆盖排名前 top_n 只（QD_SCR_P3_TOP_N，默认 5）。
@@ -209,8 +422,15 @@ def phase3(day: str, ranked: Dict[str, Any], t1: Optional[str] = None,
     codes = [str(x["code"]) for x in rows[:max(1, int(top_n))]]
     auc = auction_signals(day, codes)
     brd = board_signals(day, beg, end_t)
+    # 早盘 09:25~09:50 三框架扫描（用户关注框架：高位健康/晋级/回踩），
+    # 仅盘中/当日数据可得时产出，失败不拖垮 Phase 3 主体
+    early = None
+    try:
+        early = early_scan(day, ranked)
+    except Exception as e:
+        early = {"ok": False, "error": f"{type(e).__name__}: {e}", "decision": False}
     return {"ok": True, "day": day, "ranked": ranked,
-            "signals": {"auction": auc, "boards": brd},
+            "signals": {"auction": auc, "boards": brd, "early": early},
             "meta": {"caliber": "phase3_descriptive", "as_of": day,
                      "window": [beg, end_t], "top_n": len(codes),
                      "decision": False,

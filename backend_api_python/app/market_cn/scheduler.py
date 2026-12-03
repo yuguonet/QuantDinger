@@ -986,7 +986,7 @@ def _save_tail_recall_daily():
 def _auction_job(tag: str, fetch_close: bool):
     """eltdx 集合竞价落库共用入口（三拍同体，仅日志标签与 close 开关不同）。
 
-    幂等 UPSERT：09:25/14:59 拍写入的过程点会被 15:01 拍覆盖补全；
+    幂等 UPSERT：09:25 拍写入的过程点会被 15:01 拍覆盖补全；
     当天走实时通道（eltdx_auction.fetch_one 内部裁决），close 仅 15:01 拉取。"""
     from app.data_sources.eltdx_auction import run
     r = run(fetch_close=fetch_close)
@@ -999,14 +999,6 @@ def _auction_open_daily():
         _auction_job("open", fetch_close=False)
     except Exception as e:
         logger.warning("[auction_open] 失败(忽略): %s: %s", type(e).__name__, e)
-
-
-def _auction_tail_1459():
-    """14:59 尾盘首拍：补尾盘过程点(14:57~14:59)，不拉收盘撮合。"""
-    try:
-        _auction_job("tail_1459", fetch_close=False)
-    except Exception as e:
-        logger.warning("[auction_tail_1459] 失败(忽略): %s: %s", type(e).__name__, e)
 
 
 def _auction_close_1501():
@@ -1055,11 +1047,10 @@ TASKS = [
     # P0-A tail_recall 诊断回填 (2026-11-23, §4.3 轮子层归因): 17:30 —— 晚于 17:20 分数落库;
     # 标签成熟才回填(跳过未成熟日); 默认关闭(QD_TAIL_RECALL_ENABLED=1 才跑)。
     Task("tail_recall_daily", _save_tail_recall_daily, interval=86400, trading_only=False, once_per_day=True, trigger_hour=17, trigger_minute=30),
-    # eltdx 集合竞价落库 (2026-12-03 用户拍板三拍): 09:25 开盘快照 + 14:59 尾盘首拍
+    # eltdx 集合竞价落库 (2026-12-03 用户拍板三拍): 09:25 开盘快照
     # + 15:01 收盘定稿(close_*)。三拍全幂等 UPSERT; 15:01 拍须落在 _is_trading_time
     # 窗口右端 1501 内, 10s 轮询在该分钟内必有触发机会。
     Task("auction_open",       _auction_open_daily,  interval=86400, trading_only=True, once_per_day=True, trigger_hour=9,  trigger_minute=25),
-    Task("auction_tail_1459",  _auction_tail_1459,   interval=86400, trading_only=True, once_per_day=True, trigger_hour=14, trigger_minute=59),
     Task("auction_close_1501", _auction_close_1501,  interval=86400, trading_only=True, once_per_day=True, trigger_hour=15, trigger_minute=1),
 ]
 

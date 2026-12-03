@@ -89,6 +89,28 @@ _REPORT_GUIDE: Dict[str, str] = {
         "lhb_net_yi=龙虎榜净买入(亿)：席位普遍一日游特性，仅作当日资金关注度/分歧信号，"
         "不构成持续流入证据；净卖出同样只作分歧信号，不单独定方向。"
     ),
+    "AUCTION": (
+        "signals.auction（with_intraday=true 时）：双口径因子。"
+        "auction_0925 真竞价（盘前/盘中可得）：gap_pct=开盘竞价涨幅%；amount_yi=竞价金额(亿)；"
+        "match_volume_wan=捉合量(万手)；order_count=笔数；overnight_ratio=隔夜承接比"
+        "（今开竞价金额/昨收竞价金额，>=5 显著承接、>=10 常见消息/连板驱动）。"
+        "kline_1m 代理（盘后/历史回放）：open_gap/op5_ret/op5_vr/tail3_ret/cl5_ret/cl5_vr。"
+        "标签：overnight_strong=隔夜抢筹（confirm_hint）、gap_overheat=竞价过热（veto_hint）。"
+        "纪律：竞价信号日内时效强，不单独定方向；与龙虎榜同为关注度证据非持续流入。"
+        "全市场竞价异动扫描另有工具 scan_eltdx_auction（热度榜+承接比）。"
+    ),
+    "EARLY": (
+        "signals.early（with_intraday=true 时，09:25~09:50 三框架，用户关注的早盘结构）："
+        "① high_health=高位票健康度（ret5>=阈值）：state=放量上涨/缩量回撤/放量下跌/"
+        "缩量横盘/未知，vol_ratio_day=当日累计量/昨日全天量——高位票集体「放量下跌」"
+        "或扎堆缩量破位 ⇒ 早盘市场转弱信号，当日所有买入档位降一档；"
+        "② promo=1进2/2进3 候选（昨1/2连板）：mode=promo_run(盘中涨幅达起步阈)或"
+        "promo_auction(竞价承接比达阈)，当日重点买入对象，写清 from=N板；"
+        "③ pullback=前期涨幅回踩（ret5>=20%且回撤在带内）：healthy=true=站稳动态MA5"
+        "健康回踩（重点关注对象）、false=破MA5破位回踩（不接）。"
+        "纪律：三张清单全部 decision=False，是关注框架非交易指令；"
+        "高位票健康度是市场信号，读法优先于个股结论。"
+    ),
     "MISSING": "market.source_errors / missing 里的项如实写「来源不可用」；缺的字段写未知，不补 0。",
 }
 
@@ -122,7 +144,6 @@ def _market_view(market: Dict[str, Any]) -> Dict[str, Any]:
         "broken_count": rt.get("broken_count"),
         "broken_rate": rt.get("broken_rate"),
         "fund_flow_yi": _yi(rt.get("fund_flow")),
-        "fund_flow_day": dy.get("fund_flow_day") or {},
         "fund_flow_day": dy.get("fund_flow_day") or {},
         "intraday_bias": rt.get("intraday_bias"),
         "cautious": rt.get("cautious"),
@@ -343,12 +364,28 @@ def _auc_slim(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _early_view(early: Dict[str, Any]) -> Dict[str, Any]:
+    """早盘三框架扫描摘要：只留三张清单 + 阈值，丢 missing 明细（meta 留计数）。"""
+    e = early or {}
+    if not e.get("ok"):
+        return {"ok": False, "error": e.get("error"), "decision": False}
+    out: Dict[str, Any] = {"ok": True, "as_of": e.get("as_of"), "decision": False}
+    for key in ("high_health", "promo", "pullback"):
+        out[key] = (e.get(key) or [])[:15]
+    m = e.get("meta") or {}
+    out["meta"] = {"n_pool": m.get("n_pool"), "n_snap": m.get("n_snap"),
+                    "n_missing": len(m.get("missing") or []),
+                    "thresholds": m.get("thresholds")}
+    return out
+
+
 def signals_view(signals: Dict[str, Any]) -> Dict[str, Any]:
     """Phase 3 盘中标签摘要（仅 with_intraday=True 时附加，全部 decision=False）。"""
     sig = signals or {}
     auc = sig.get("auction") or {}
     brd = sig.get("boards") or {}
-    return {
+    early = sig.get("early")
+    out = {
         "auction": {
             "rows": {str(c): _auc_slim(r) for c, r in (auc.get("rows") or {}).items()},
             "meta": {k: (auc.get("meta") or {}).get(k)
@@ -361,3 +398,6 @@ def signals_view(signals: Dict[str, Any]) -> Dict[str, Any]:
         },
         "decision": False,
     }
+    if early is not None:
+        out["early"] = _early_view(early)
+    return out

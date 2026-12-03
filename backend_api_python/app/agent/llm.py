@@ -98,6 +98,8 @@ __all__ = [
     "acomplete",
     "complete_direct",
     "set_profile_sink",
+    "_prompt_cache_enabled",
+    "_looks_anthropic",
 ]
 
 
@@ -131,6 +133,35 @@ def _env(name: str) -> str:
 
 def _key_of(provider: str) -> str:
     return _env(_KEY_ENV.get(provider, ""))
+
+
+# ── P1-7 prompt caching 热开关 ──────────────────────────────────
+# 默认开；任何显式 0/false/off 关闭。
+# 关闭时：anthropic 风格端点仍走 chat 协议（automatic prefix caching 由网关自己处理）。
+# 开启时：anthropic 风格端点切 anthropic 协议，让 mimo 自带 cache_control 生效。
+def _prompt_cache_enabled() -> bool:
+    v = (os.getenv("QD_LLM_PROMPT_CACHE") or "").strip().lower()
+    if v in ("", "1", "true", "on", "yes", "auto"):
+        return True
+    return False
+
+
+def _looks_anthropic(spec: ProviderSpec) -> bool:
+    """**只看** base_url/model 名，不猜 provider 名——用户配网关时 provider 名常
+    随便写（"openai" 但 base_url 是 Anthropic 网关），按名猜会失配。
+
+    判据（覆盖常见 anthropic 端点）：
+      · base_url 含 "anthropic"（含子路径 /v1/messages）
+      · model 名含 "/claude" 或以 "claude" 开头（claude-3 / claude-4 /
+        openrouter 前缀 "anthropic/claude-…" —— 两种都要判）
+    """
+    base = (spec.base_url or "").lower()
+    if "anthropic" in base:
+        return True
+    model = (spec.model or "").lower()
+    if "/claude" in model or model.startswith("claude"):
+        return True
+    return False
 
 
 def _default_timeout() -> float:
@@ -290,22 +321,32 @@ def get_model(
     spec = resolve_provider(provider, model, base_url=base_url, api_key=api_key)
     tmo = timeout if timeout is not None else _default_timeout()
     extra = _with_thinking_default(extra)
+    # P1-7: anthropic 风格且开关开 ⇒ 切 anthropic 协议（让 mimo 自带 cache_control 生效）。
+    # 调用方显式传 protocol=anthropic/chat/responses 时尊重显式，不切。
+    proto = (extra.get("protocol") if isinstance(extra, dict) else None) or "chat"
+    effective_proto = proto
+    if proto == "chat" and _prompt_cache_enabled() and _looks_anthropic(spec):
+        effective_proto = "anthropic"
     key = (spec.name, spec.base_url, spec.model, tmo,
-           hash(spec.api_key), _freeze(extra))
+           hash(spec.api_key), _freeze(extra), effective_proto)
     with _CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
             return cached
         cfg = {
             "model_name": spec.model,
-            "protocol": "chat",
+            "protocol": effective_proto,
             "api_key": spec.api_key or "EMPTY",
             "base_url": spec.base_url,
             # ⚠ 不填就是 3600 秒，闭环里一次网络挂起会吊死整条链。
             "timeout": tmo,
             "model_kwargs": {},
         }
-        cfg.update(extra)
+        # extra 里的 protocol 已经是 effective_proto 一部分（key 已含之），不覆盖；
+        # 其它 extra 字段原样透传（temperature/max_tokens 等）
+        extra_only = {k: v for k, v in (extra or {}).items()
+                      if k not in ("protocol", "model_name")}
+        cfg.update(extra_only)
         m = _mimo_get_model(spec.model, cfg)
         m = _wrap_query_logging(m)
         _MODEL_CACHE[key] = m
