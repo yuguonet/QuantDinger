@@ -252,9 +252,69 @@ def compute_deviation(claim: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str
 # ═══════════════════════════════════════════════════════════════
 #  阶段 A'：代码锚点判定（judge 关闭时的默认路径）
 # ═══════════════════════════════════════════════════════════════
+def _rank_of(claim: Dict[str, Any], exec_date: Optional[date],
+             horizon: str) -> Optional[Dict[str, Any]]:
+    """取该 claim 主窗口的横截面分位统计（排序型判定基准）。
+
+    ★ 2026-12-02：判定口径从绝对方向（±0.3%）改为横截面相对强弱——
+      回测实锤方向准确率 48.3%（=抛硬币）而排序能力真实（T+3 RankIC 0.162）。
+    fail-soft：统计不可用 ⇒ None ⇒ verdict_by_rule 回退绝对方向判定。
+    """
+    if claim.get("claim_type") != "direction":
+        return None
+    if exec_date is None:
+        return None
+    try:
+        from . import universe_stats
+        return universe_stats.rank_stats(exec_date,
+                                          label_spec.hold_days(horizon) or 3)
+    except Exception as e:
+        logger.debug("[Resolver] 横截面统计失败(回退方向判定): %s", e)
+        return None
+
+
+def _verdict_by_rank(pred_dir: str, pct: float,
+                     rank: Dict[str, Any]) -> Dict[str, Any]:
+    """排序型判定（2026-12-02）：hit = 入选当日横截面 top/bottom decile。
+
+    阈值：p_hi = top 分位门槛（默认 top 10%）；p_mid = 中位数；p_lo = bottom 门槛。
+    · bullish：pct ≥ p_hi ⇒ hit；≥ p_mid ⇒ partial；否则 miss
+    · bearish：pct ≤ p_lo ⇒ hit；≤ p_mid ⇒ partial；否则 miss
+    """
+    p_hi, p_mid, p_lo = rank["p_hi"], rank["p_mid"], rank["p_lo"]
+    if pred_dir == "bullish":
+        if pct >= p_hi:
+            return {"verdict": "hit", "verdict_score": 0.75,
+                    "attribution": "",
+                    "note": "入选当日横截面 top decile（相对强弱）"}
+        if pct >= p_mid:
+            return {"verdict": "partial", "verdict_score": 0.5,
+                    "attribution": "timing",
+                    "note": "超额为正但未进 top decile"}
+        return {"verdict": "miss", "verdict_score": 0.2,
+                "attribution": "logic_error", "note": "跑输市场中位数"}
+    if pred_dir == "bearish":
+        if pct <= p_lo:
+            return {"verdict": "hit", "verdict_score": 0.75,
+                    "attribution": "",
+                    "note": "落于当日横截面 bottom decile（相对弱势兑现）"}
+        if pct <= p_mid:
+            return {"verdict": "partial", "verdict_score": 0.5,
+                    "attribution": "timing",
+                    "note": "弱势但未垫底"}
+        return {"verdict": "miss", "verdict_score": 0.2,
+                "attribution": "logic_error", "note": "跑赢市场中位数（预测落空）"}
+    return {"verdict": "undecidable", "verdict_score": None,
+            "attribution": "caliber", "note": "预测方向无法解析"}
+
+
 def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
-                    dev: Dict[str, Any]) -> Dict[str, Any]:
+                    dev: Dict[str, Any],
+                    rank: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """用代码锚点出 verdict（**放宽版**：方向对即 hit，见模块头修正②）。
+
+    ★ 2026-12-02：direction claim 优先走**排序型判定**（rank 非 None 时）——
+      hit = 入选当日横截面 top decile；rank=None（统计不可用）回退绝对方向。
 
     magnitude 分支保留但不在生产路径上：该维度 2026-11-19 起抽取与到期扫描双双停用
     （`claims.DISABLED_CLAIM_TYPES`），此处只用于解读历史 resolution 与回归直测。
@@ -262,6 +322,12 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
     ctype = claim.get("claim_type") or ""
 
     if ctype == "direction":
+        if rank is not None:
+            try:
+                return _verdict_by_rank(str((claim.get("predicted") or {}).get("dir") or ""),
+                                       float(actual.get("pct") or 0.0), rank)
+            except (TypeError, ValueError):
+                pass  # pct 不可解析 ⇒ 回退方向口径（不因排序基建故障丢判定）
         d = dev.get("direction") or {}
         if d.get("hit"):
             return {"verdict": "hit", "verdict_score": 0.75,
@@ -413,16 +479,26 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
                 "resolver_kind": "market_data", "sampled": False}
 
     dev = compute_deviation(claim, actual)
-    # ── 双窗口偏差（v5 D3 方案 D）：每个观测点各算一份，挂 `deviation.windows`
-    #    ★ **只作诊断，不参与 verdict** —— 主判据恒为主窗口 T+3（v5 §0.4 用户拍板）。
-    #      若让 T+1 也进 verdict，同一条预测就会被记两票（与 G24 同一类错误）。
+    # ── 排序型判定基准（2026-12-02）：主窗口横截面分位统计 ────────────────
+    _rank = _rank_of(claim, exec_date, claim.get("horizon") or "T+3")
+    if _rank is not None and (dev.get("direction") or {}).get("hit") is not None:
+        dev.setdefault("direction", {})["rank"] = _rank   # 审计留痕
+    out = verdict_by_rule(claim, actual, dev, rank=_rank)
+    # ── 双窗口独立判定（2026-12-02）：每个观测点各判一份，挂 deviation.windows
+    #    ★ 主 verdict 仍只取主窗口（G24：一 claim 一票）；附加窗口的 verdict
+    #      供分层诊断（短期反转/趋势型信号区分），不进权重。
     _wd: Dict[str, Any] = {}
     for _lab, _wa in (actual.get("windows") or {}).items():
-        if isinstance(_wa, dict):
-            _wd[_lab] = compute_deviation(claim, _wa)
+        if not isinstance(_wa, dict) or _wa.get("truncated"):
+            continue
+        _wdev = compute_deviation(claim, _wa)
+        _wrank = _rank_of(claim, exec_date, _lab)
+        _wv = verdict_by_rule(claim, _wa, _wdev, rank=_wrank)
+        _wdev["verdict"] = _wv["verdict"]
+        _wdev["verdict_score"] = _wv["verdict_score"]
+        _wd[_lab] = _wdev
     if _wd:
         dev["windows"] = _wd
-    out = verdict_by_rule(claim, actual, dev)
     kind, model, raw = "market_data", "", ""
     sampled = False
     if use_judge and out.get("verdict") != "undecidable":

@@ -72,7 +72,18 @@ def _freeze_snapshot(*, decision_id: int, domain: str, model: str,
     try:
         from . import prediction_contract as _pc
         from . import evaluation_store as _evs
+        from . import condition_atoms as _ca
         ctx = context or {}
+        # ── Xₜ 市场状态原子（第 0 步，2026-12-03）：决策时点可见的最近收盘帧 ──
+        _atoms = _ca.collect_atoms(exec_date)
+        _ckey = ""
+        _adata: Dict[str, Any] = {}
+        if isinstance(_atoms, dict):
+            from . import evidence as _ev
+            _ckey = _ev.condition_key(None, {"regime": _atoms.get("regime"),
+                                            "vol_bucket": _atoms.get("vol_bucket")})
+            _adata = {"atoms": _atoms,
+                     "source_available_at": _atoms.get("data_day") or ""}
         claim_snaps = []
         for cid, claim in zip(claim_ids, claims):
             if not cid or not isinstance(claim, dict):
@@ -101,7 +112,8 @@ def _freeze_snapshot(*, decision_id: int, domain: str, model: str,
                 probability_horizon=p.get("p_horizon") or "",
                 predicted_probability=p.get("p"),
                 predicted_direction=p.get("dir") or "",
-                condition_key=claim.get("condition_key") or "",
+                condition_key=_ckey,
+                adapter_data=_adata,
                 entry_rule=ctx.get("entry_rule") or "",
                 entry_price=ctx.get("entry_price"),
                 stop_rule=ctx.get("stop_rule") or "",
@@ -130,6 +142,8 @@ def _freeze_snapshot(*, decision_id: int, domain: str, model: str,
             entry_price=ctx.get("entry_price"), stop_rule=ctx.get("stop_rule") or "",
             stop_price=ctx.get("stop_price"), target_rule=ctx.get("target_rule") or "",
             target_price=ctx.get("target_price"),
+            condition_key=_ckey,
+            adapter_data=_adata,
             is_actionable=bool(ctx.get("is_actionable", False)),
             claim_snapshots=claim_snaps)
         _evs.save_decision_snapshot(

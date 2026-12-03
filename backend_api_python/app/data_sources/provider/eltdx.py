@@ -8,7 +8,8 @@
   - K 线 volume 取 volume_wire_value=股，与 kline_1m 库表一致；
     bar_time 默认 'start' 标签 09:31..15:00，与库内逐根一致。
   - 行情 total_hand=手 ⇒ volume ×100 转股（与 tencent/sina 个股行情契约一致）。
-  - 名称：eltdx 报价无 name，按需从 codes 表惰性查（见 app.utils.eltdx_common.code_name）。
+  - 名称：eltdx 报价无 name，本源不补；前端展示取自 watchlist 表自身字段，
+    避免代码表全量拉取（5s+）击穿协调层 8s 硬超时。
 
 易错点:
   - 裸码 000001 在 eltdx 是深市平安银行；个股一律经 stock_code() 补前缀。
@@ -20,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 from app.utils.eltdx_common import (
     bar_rows,
-    code_name,
+    depth_batch_size,
     new_client,
     shares_from_hand,
     stock_code,
@@ -58,14 +59,32 @@ def _fetch_kline(code: str, timeframe: str = "1D", count: int = 250,
 
 
 def _quote_rows(codes: List[str]) -> Dict[str, Dict[str, Any]]:
-    """原生批量五档行情 → {code: quote}。单次请求，records 按 code 对齐。"""
+    """原生批量五档行情 → {code: quote}。
+
+    ★ 原生 0x0547 单次硬上限 100 码（实测 101 抛 codes contains too many items），
+    协调层按 500 只一批下发 ⇒ 必须在此分片，不修改全局 _BATCH_GROUP_SIZE
+    （tencent 等源走单 HTTP 多股，依赖 500 分组减少请求数）。
+    片内失败只丢该片，其余片照常返回，由协调层把缺失码放回重试池。
+
+    ★ 不查名称：codes 表全量需 5s+（实测 sh 2.23s + sz 2.68s），叠加建连 1.5s
+    超过协调层 8s 硬上限 ⇒ 整批超时返回空（自选股无行情）。前端名称取自
+    watchlist 表自身字段，行情链路不承担名称补齐。
+    字段同时提供 last/change/changePercent（个股行情契约）与 price/last_close
+    （eltdx 原生口径），保证 /watchlist/prices 与各消费方都能取到值。
+    """
     from eltdx import to_jsonable
 
     fulls = [stock_code(c)[0] for c in codes]
+    size = depth_batch_size()
+    records: List[Dict[str, Any]] = []
     with new_client() as cli:
-        data = to_jsonable(cli.quotes.get_depth(fulls)) or {}
-        records = data.get("records") or []
-        names = {c: code_name(c, cli) for c in codes}
+        for i in range(0, len(fulls), size):
+            part = fulls[i:i + size]
+            try:
+                data = to_jsonable(cli.quotes.get_depth(part)) or {}
+                records.extend(data.get("records") or [])
+            except Exception as e:
+                logger.warning("[eltdx] batch_quote 分片 %d-%d 失败: %s", i, i + len(part), e)
     out: Dict[str, Dict[str, Any]] = {}
     by_code = {str(r.get("code") or ""): r for r in records}
     for code, full in zip(codes, fulls):
@@ -74,11 +93,17 @@ def _quote_rows(codes: List[str]) -> Dict[str, Dict[str, Any]]:
             continue
         price = float(r.get("last_price") or 0)
         last = float(r.get("last_close_price") or r.get("pre_close_price") or 0)
+        change = round(price - last, 4) if price and last else 0.0
+        pct = round(change / last * 100, 4) if change and last else 0.0
         out[code] = {
             "code": code,
-            "name": names.get(code, ""),
+            "symbol": code,
             "price": price,
+            "last": price,
             "last_close": last,
+            "previousClose": last,
+            "change": change,
+            "changePercent": pct,
             "open": float(r.get("open_price") or 0),
             "high": float(r.get("high_price") or 0),
             "low": float(r.get("low_price") or 0),
@@ -118,7 +143,10 @@ class EltdxDataSource:
         "quote": True,
         "quote_priority": 5,
         "batch_quote": True,
-        "batch_quote_priority": 5,
+        # 0x0547 五档盘中实测 4~9s，高于协调层单批 8s 硬上限；置后让
+        # tencent/sina 快源先答，避免自选股单批（不足 500 只）被慢源拖到超时。
+        # 能力不摘除：全市场 5594 只分批并行时本源仍承接约 2/5 流量。
+        "batch_quote_priority": 35,
         "hk": False,
         "markets": {"CNStock"},
     }

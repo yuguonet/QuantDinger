@@ -146,8 +146,16 @@ def get_pool():
     return mgr._get_pool("CNStock")
 
 
+def _is_today(day: str) -> bool:
+    return day == datetime.now().strftime("%Y-%m-%d")
+
+
 def fetch_one(code: str, day: str, cli=None) -> Dict[str, Any]:
-    """单票拉竞价：返回 {series:[...], snapshot:{...}}，失败返回 error。"""
+    """单票拉竞价：返回 {series:[...], snapshot:{...}}，失败返回 error。
+
+    通道选择（2026-12-03 盘中实测）：auction_data 显式传日期走历史通道，
+    当日盘中快照字段（snapshot_0925/pre_close/open_*）全为 None；不传日期走
+    实时通道，09:25 撮合后即有完整快照。故 day=今天时不传日期，历史日才传。"""
     from eltdx import to_jsonable
 
     full, symbol = _norm_code(code)
@@ -157,7 +165,9 @@ def fetch_one(code: str, day: str, cli=None) -> Dict[str, Any]:
         if own:
             c = _client()
             c.__enter__()
-        data = to_jsonable(c.helpers.auction_data(full, day)) if c is not None else {}
+        data = (to_jsonable(c.helpers.auction_data(full) if _is_today(day)
+                            else c.helpers.auction_data(full, day))
+                if c is not None else {})
         pts = ((data.get("series") or {}).get("points")) or []
         series = []
         for p in pts:
@@ -545,8 +555,12 @@ def query_series(day: str, codes: Optional[Iterable[str]] = None,
 
 def run(day: str = "", codes: Optional[Iterable[str]] = None,
         limit: Optional[int] = None, dry_run: bool = False,
-        write: bool = True, close_only: bool = False) -> Dict[str, Any]:
-    """作业入口：拉取 → 落库 → 返回统计。day 缺省今天。close_only 只补 15:00 收盘。"""
+        write: bool = True, close_only: bool = False,
+        fetch_close: bool = True) -> Dict[str, Any]:
+    """作业入口：拉取 → 落库 → 返回统计。day 缺省今天。close_only 只补 15:00 收盘。
+
+    fetch_close=False 供开盘/尾盘中途（09:25/14:59 拍）跳过 15:00 撮合拉取——
+    该时点逐笔流里尚无 15:00 tick，全量 history_batch 约 700 批全 missing 纯耗主站。"""
     day = (day or datetime.now().strftime("%Y-%m-%d"))[:10]
     try:
         datetime.strptime(day, "%Y-%m-%d")
@@ -555,12 +569,13 @@ def run(day: str = "", codes: Optional[Iterable[str]] = None,
     t0 = time.perf_counter()
     result: Dict[str, Any] = {}
     closes = None
-    try:
-        closes = fetch_close_all(day, codes=codes, limit=limit)
-        result["close_stats"] = closes["stats"]
-    except Exception as e:
-        result["close_error"] = "%s: %s" % (type(e).__name__, e)
-        logger.error("[eltdx] 收盘撮合拉取失败: %s", e)
+    if fetch_close or close_only:
+        try:
+            closes = fetch_close_all(day, codes=codes, limit=limit)
+            result["close_stats"] = closes["stats"]
+        except Exception as e:
+            result["close_error"] = "%s: %s" % (type(e).__name__, e)
+            logger.error("[eltdx] 收盘撮合拉取失败: %s", e)
     if not close_only:
         data = fetch_all(day, codes=codes, limit=limit)
         result["stats"] = data["stats"]
@@ -590,11 +605,12 @@ def _main(argv: List[str]) -> int:
     p.add_argument("--dry-run", action="store_true", help="只拉取不落库")
     p.add_argument("--no-write", action="store_true", help="只拉取落库外的统计")
     p.add_argument("--close-only", action="store_true", help="只补 15:00 收盘撮合（不重拉竞价）")
+    p.add_argument("--no-close", action="store_true", help="跳过 15:00 收盘撮合拉取（开盘/尾盘中途用）")
     a = p.parse_args(argv)
     codes = [x.strip() for x in a.codes.split(",") if x.strip()] or None
     r = run(a.date, codes=codes, limit=a.limit,
             dry_run=a.dry_run, write=not a.no_write and not a.dry_run,
-            close_only=a.close_only)
+            close_only=a.close_only, fetch_close=not a.no_close)
     print(json.dumps(r, ensure_ascii=False, indent=2))
     return 1 if r.get("error") or r.get("save_error") else 0
 

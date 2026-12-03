@@ -89,8 +89,11 @@ _SNAPSHOT_KEY = "strategy_fingerprint"
 # 2026-09-26: 唯一实现 = store.retire_unfilled (本常量仅作语义备忘, 不再被 SQL 使用)
 _RETIREABLE_STATES = ("watch_pending",)
 
-# 2026-10-12 P2: `_RESCAN_MAX_WAIT_SEC` 随未接线的 `_rescan_worker` 一并删除（原为
-#   "只缺当天数据"的轻量补扫保留态，生产无调用点；需要时从 git 历史找回）。
+# 补扫等待数据就绪的上限 (秒)。原为"只缺当天数据"的轻量补扫保留态，2026-10-12 清理
+# `_rescan_worker` 时被误删 —— 但 `_rebuild_worker` 仍在调用 `run_scan(..., max_wait_sec=...)`
+# ⇒ 每次启动对账都在 `NameError` 处失败、跳过补扫 (2026-12-03 复现)。恢复原值 1800s：
+# 补扫失败会让启动对账只剩「投影刷新」一条腿，而投影刷新覆盖不了当日入库的权威性。
+_RESCAN_MAX_WAIT_SEC = 1800
 
 _reconcile_lock = threading.Lock()
 _reconciled_once = False

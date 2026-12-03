@@ -939,6 +939,8 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
         已按盘子归一，可跨票比较。分母取「流通股本 × 该时段末价格」。
         历史日不产出该字段（前 N 日只有均值、没有对应价格，硬算会引入隐含误差），
         要看趋势请用 `ratio[code]["net"]`（净额同比）——分母不变时它与资金流通比同比等价。
+      · 区间换手率：`today[code]["turnover_pct"]` = 该时段成交量（股）÷ 流通股本 × 100（%），
+        衡量区间内换手强度；缺 circ_shares 时为 None。
 
     ⚠ 边界陷阱（实现要点）：窗口起点不是开盘时，`lag()` 那条前值必须由窗口外的上一拍
       提供，否则首拍 dv 会退化成「全天累计量」而严重高估。故 SQL 的 WHERE 只切到 t2，
@@ -959,7 +961,7 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
     Returns:
         {
           "t1","t2","as_of","days":[...],
-          "today": {code:{vol,net,amt,pct,last,last_ts,fund_circ_ratio}},
+          "today": {code:{vol,net,amt,pct,last,last_ts,fund_circ_ratio,turnover_pct}},
           "prev":  {code:{vol,net,amt,pct}},                  # 前 N 日同窗**均值**
           "ratio": {code:{"vol":量比,"net":同比,"pct":占比差}},
           "caliber":"snapshot_window", "missing":[...]
@@ -1023,6 +1025,8 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
             px = _num(rec.get("last"))
             rec["fund_circ_ratio"] = (round(rec["net"] / (cs * px) * 100, 4)
                                       if cs and px else None)
+            rec["turnover_pct"] = (round(rec["vol"] / cs * 100, 4)
+                                   if cs and rec.get("vol") else None)
             today[code] = rec
         if prev_days:
             vals = [m[d] for d in prev_days if d in m]

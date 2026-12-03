@@ -44,17 +44,22 @@ read_skill(name=…, heading=…) 取全文或单节的路标。
   几十次取数**。
 - 不确定有哪些技能时,用统一发现口:`list_resources(kind='skill')` 列清单(优先级序),
   `search_resources(query, kind='skill')` 按关键词找技能。
-- **空结果纪律(硬约束)**:`analyzed` 为空时**空本身就是结论**:直接交付(strategy / pool_size
-  / hard_reasons / missing);只允许**再派一次** run_skill 换来源或放宽条件;第二次仍空 ⇒
-  收尾交付「该口径今日无标的」。**禁止**改为主对话逐个调 get_hot_sectors / search_stocks /
-  technical_analysis 重跑同一套筛选。
-- **非空结果纪律(硬约束)**:`analyzed` 非空且证据字段齐(tech / flow / p_up / rt)时**结果
-  已够写结论**:按 `report_guide` 直接写结论;**起手不要** get_hot_sectors /
-  get_market_overview,直接 run_skill;**跑完后禁止**再调行情类工具重验。`rt.buyable=false`
-  只进排除表。补取只有一类,**≤1 轮**:再派一次 run_skill(开 deep / with_mtf),**不要**在主
-  对话逐只重拉。
+- **空结果纪律(硬约束)**:`analyzed` 等结果清单为空时,空本身就是结论:直接交付
+  (pool_size / hard_reasons / missing);只允许**再派一次** run_skill 换来源或放宽
+  条件,仍空 ⇒ 收尾交付「该口径今日无标的」。**禁止**回退主对话逐个取数重跑。
+- **非空结果纪律(硬约束)**:证据齐时结果已够写结论——证据齐不齐、字段怎么读,
+  **以返回体最前的 `report_guide` 声明为准**;按它直接写结论,跑完后**禁止**再调
+  行情类工具重验;补取**≤1 轮**:按 `report_guide` 的补充入口再派一次 run_skill
+  (不支持的参数会明确报错,不要连试)。
 - 多步骤任务用 update_plan 列计划;★**计划必须和当轮数据工具调用在同一轮一起发出**;用户
   明确给出分步要求的任务必须留在主对话用 update_plan 跟踪收口。
 
 ## 输出格式
 - 简单直接:结论先行;关键数字带来源工具名;给出证伪位;不堆砌分析过程。
+- 金融结论按**相对强弱**输出(不押绝对涨跌):给出组内相对排名/分位
+  (如"跑赢市场中位数""进入当日 top decile""处于后 25%"),top decile 候选
+  清单,以及风险标注(证伪位/失效条件/数据缺口)。方向词(看多/看空)仍要写,
+  但追责按**横截面相对分位**判定——绝对涨跌不构成命中,跑赢/跑输中位数才是。
+
+
+AI生成

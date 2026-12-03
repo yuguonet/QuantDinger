@@ -280,3 +280,125 @@ def analyze_eltdx_auction(codes: str, date: str = "") -> Dict[str, Any]:
     except Exception as e:
         logger.warning("analyze_eltdx_auction failed: %s", e)
         return {"error": str(e), "retriable": False}
+
+
+_SCAN_GUIDE = {
+    "FIELDS": (
+        "gap_pct=今日开盘竞价涨幅%；amount_yi=今日开盘竞价金额(亿)；"
+        "match_volume_wan=竞价撮合量(万手)；order_count=撮合笔数；"
+        "yc_amount_yi=昨日收盘竞价金额(亿)；overnight_ratio=隔夜承接比=今开竞价金额/昨收竞价金额"
+        "（>=5 属显著承接、>=10 常见于消息/连板驱动，比值为相对强度非绝对含义）；"
+        "gap_level=高开/平开/低开；open_price/pre_close=开盘竞价价/前收。"
+    ),
+    "READ": (
+        "排序按今日开盘竞价金额降序=竞价热度榜。三种典型读法："
+        "① 高开+高overnight_ratio=隔夜资金抢筹（连板/消息票典型）；"
+        "② 低开+大额竞价=获利盘兑现分歧，开盘承接强弱看随后半小时量价（realtime_snapshot 链路）；"
+        "③ 平开+竞价金额平平=无信息量。"
+    ),
+    "DISCIPLINE": (
+        "竞价信号日内时效强（开盘定调，随盘中衰减），不构成持续流入证据、不单独定方向；"
+        "涨停开盘（gap 触板）竞价金额大=封单意愿强但买不进，只作强度参考；"
+        "数据为本地 auction_0925 落库口径，未落库日期会显式返回 missing，不要重试同一日期。"
+    ),
+}
+
+
+def scan_eltdx_auction(date: str = "", top_n: int = 25,
+                       min_amount_yi: float = 0.1) -> Dict[str, Any]:
+    """全市场集合竞价异动快速扫描（本地 auction_0925 落库口径，盘前/盘中可调）。
+
+    扫描当日全市场开盘竞价（09:25 撮合快照），结合**昨日收盘竞价撮合**
+    计算隔夜承接比：今开竞价金额 ÷ 昨收竞价金额。按今日竞价金额降序返回
+    前 top_n 只，用于早盘快速预判（竞价热度榜 / 抢筹 / 兑现分歧识别）。
+
+    Args:
+        date: 交易日 YYYY-MM-DD，默认今天
+        top_n: 返回条数上限（默认 25，范围 1~100）
+        min_amount_yi: 竞价金额门槛（亿，默认 0.1），过滤无信息量的小票
+
+    Returns:
+        {"date", "prev_date", "count", "top": [{code, name?, gap_pct, gap_level,
+        open_price, pre_close, amount_yi, match_volume_wan, order_count,
+        yc_amount_yi, overnight_ratio, signals}], "report_guide": {...},
+        "meta": {caliber, n_market, n_pass}, "error": None}
+    """
+    try:
+        day = _day(date)
+        top_n = max(1, min(100, int(top_n)))
+        min_amt = float(min_amount_yi)
+
+        from app.data_sources.eltdx_auction import query_snapshots
+        from app.utils.trading_calendar import prev_trading_day
+        try:
+            prev_day = str(prev_trading_day(day))[:10]
+        except Exception:
+            prev_day = ""
+        snaps = query_snapshots(day, None) or []
+        if not snaps:
+            return {"date": day, "error": f"{day} 竞价快照未落库（auction_0925 无数据）",
+                    "retriable": False}
+        prev_map: Dict[str, Dict[str, Any]] = {}
+        if prev_day:
+            try:
+                prev_map = {str(s.get("symbol")): s
+                            for s in (query_snapshots(prev_day, None) or [])}
+            except Exception as e:
+                logger.warning("scan prev snaps failed: %s", e)
+
+        hi = _env_f("QD_AUCTION_GAP_HIGH_PCT", 3.0)
+        lo = _env_f("QD_AUCTION_GAP_LOW_PCT", -3.0)
+        ratio_hi = _env_f("QD_AUCTION_OVERNIGHT_RATIO_HI", 5.0)
+
+        rows: List[Dict[str, Any]] = []
+        for s in snaps:
+            amount = _f(s.get("open_amount"))
+            if amount is None or amount < min_amt * 1e8:
+                continue
+            gap = _f(s.get("open_change_pct"))
+            if gap is None:
+                gap = _pct(s.get("open_price"), s.get("pre_close_price"))
+            yc_amt = _f((prev_map.get(str(s.get("symbol"))) or {}).get("close_amount"))
+            ratio = round(amount / yc_amt, 1) if yc_amt and yc_amt > 0 else None
+            mv = _f(s.get("match_volume"))
+            signals: List[str] = []
+            if gap is not None:
+                if gap >= hi:
+                    signals.append("竞价高开")
+                elif gap <= lo:
+                    signals.append("竞价低开")
+                if gap >= 9.7:
+                    signals.append("竞价涨停开盘")
+            if ratio is not None and ratio >= ratio_hi and (gap is None or gap > 0):
+                signals.append("隔夜强承接")
+            if ratio is not None and ratio >= ratio_hi and gap is not None and gap <= lo:
+                signals.append("低开大承接(分歧)")
+            rows.append({
+                "code": str(s.get("symbol") or ""),
+                "gap_pct": gap,
+                "gap_level": ("高开" if (gap is not None and gap >= hi) else
+                              ("低开" if (gap is not None and gap <= lo) else "平开")),
+                "open_price": _f(s.get("open_price")),
+                "pre_close": _f(s.get("pre_close_price")),
+                "amount_yi": round(amount / 1e8, 3),
+                "match_volume_wan": round(mv / 1e4, 1) if mv is not None else None,
+                "order_count": s.get("order_count"),
+                "yc_amount_yi": round(yc_amt / 1e8, 3) if yc_amt is not None else None,
+                "overnight_ratio": ratio,
+                "signals": signals,
+            })
+        rows.sort(key=lambda r: -(r.get("amount_yi") or 0))
+        n_pass = len(rows)
+        return {
+            "date": day,
+            "prev_date": prev_day,
+            "count": min(len(rows), top_n),
+            "top": rows[:top_n],
+            "report_guide": dict(_SCAN_GUIDE),
+            "meta": {"caliber": "auction_0925_open+prev_close", "n_market": len(snaps),
+                     "n_pass": n_pass, "min_amount_yi": min_amt},
+            "error": None,
+        }
+    except Exception as e:
+        logger.warning("scan_eltdx_auction failed: %s", e)
+        return {"error": str(e), "retriable": False}

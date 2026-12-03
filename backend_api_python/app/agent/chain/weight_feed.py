@@ -43,6 +43,7 @@ import logging
 import os
 from typing import Dict, List
 
+from . import label_spec
 from .schema import COUNTED_VERDICTS as _COUNTED_VERDICTS   # 真源在 schema.py
 from .schema import VERDICT_SCORE as _VERDICT_SCORE         # 真源在 schema.py
 
@@ -136,6 +137,24 @@ def _aggregate_domain(rows: List[dict]) -> List[dict]:
     return out
 
 
+def _weight_horizon() -> str:
+    """权重反哺只吃哪个窗口的 claim（2026-12-02 用户裁定）。
+
+    回测实锤：T+3 的 RankIC（0.162）是 T+1（0.058）的近 3 倍 ⇒ 主评估窗口挪到
+    T+3。评估与判定双窗口独立（deviation.windows 各判一份），但**权重单口径**
+    ——双权重会把同一信号算两遍、样本减半更噪。
+
+    env `QD_WEIGHT_HORIZON` 默认 T+3；"ANY" = 不限窗口（调试用）。
+    """
+    hz = os.getenv("QD_WEIGHT_HORIZON", "T+3").strip().upper()
+    if hz == "ANY":
+        return "ANY"
+    if label_spec.hold_days(hz) is None:
+        logger.warning("[weight_feed] QD_WEIGHT_HORIZON=%s 不是合法 horizon，回退 T+3", hz)
+        return "T+3"
+    return hz
+
+
 def collect_domain_stats() -> List[dict]:
     """按 domain 聚合已判定 resolutions（每 claim 只算一票，见模块头 G24）。
 
@@ -155,6 +174,9 @@ def collect_domain_stats() -> List[dict]:
     # ★ 白名单来自模块常量，不在这里硬编码（改一处漏一处的教训，2026-10-13）。
     #   SQL 侧先用同一常量做一次粗筛（省传输），真正的口径仍在 Python 侧。
     _in_list = ", ".join("'" + str(v) + "'" for v in _COUNTED_VERDICTS)
+    # ★ 2026-12-02：权重只吃主窗口（默认 T+3）——见 _weight_horizon docstring。
+    _hz = _weight_horizon()
+    _hz_sql = "" if _hz == "ANY" else "  AND c.horizon = %s"
     sql = f"""
         SELECT r.claim_id AS claim_id,
                r.id       AS res_id,
@@ -163,12 +185,13 @@ def collect_domain_stats() -> List[dict]:
         FROM qd_agent_resolutions r
         JOIN qd_agent_claims     c ON c.id = r.claim_id
         JOIN qd_agent_decisions  d ON d.id = c.decision_id
-        WHERE r.verdict IN ({_in_list})
+        WHERE r.verdict IN ({_in_list}){_hz_sql}
     """
+    _params = [_hz] if _hz != "ANY" else None
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()          # ★ RealDictRow：必须 row['k']
-            cur.execute(sql)
+            cur.execute(sql, _params)
             raw = [dict(x) for x in (cur.fetchall() or [])]
             cur.close()
     except Exception as e:

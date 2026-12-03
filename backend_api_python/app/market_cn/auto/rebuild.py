@@ -1018,6 +1018,53 @@ def apply_ledger_plan(plan, dry_run=True):
 # ================================================================
 # P5-⑤ 投影刷新 (2026-10-08) —— 替代 build_expected + replay_ledger
 # ================================================================
+
+def _apply_day_postfilter(proj, win, logger=None):
+    """投影行按交易日重放生产后处理链 (同族去重 + daily_limit 截断)。
+
+    为什么必须做: `Record.ready` 是 fold 的**未截断判定全集** —— g56 单日可达数百条
+    (2026-11-30 实测 494 条)，而生产落库前还有 `scan.finalize_signal_rows` 一道闸:
+    同族去重 → 每策略每日 `daily_limit` 截断 (score 降序)。投影刷新若跳过这道闸，
+    就会把全量 ready 直接写进库，自选组/标签数量随之暴涨。
+    2026-12-03 实证: window=20 的投影刷新 inserted=921，g56 单日 494 条
+    (daily_limit=30)，次日自选组 723 只、label 提交 760 条。
+
+    U1~U4 不在此重放: 投影侧没有 K 线，无法复算策略 prefilter_anchor (涨停日/确认日)。
+    当前 break/dragon 的窗口内 ready 量很小 (12/3 条)，daily_limit 截断后写库量
+    不超名额，残余差异有限；彻底对齐需在切片 payload 里记录预筛结果。
+
+    Args:
+        proj: {(trade_date, strategy, code, entry_style): row}
+        win:  窗口内交易日 (升序)；按日聚合的顺序与 run_scan 的"按日聚齐再截断"一致。
+
+    Returns:
+        (filtered_proj, stat) —— stat: {"before": n, "after": m, "capped": n-m}
+    """
+    from collections import defaultdict as _dd
+
+    from app.market_cn.auto.scan import finalize_signal_rows
+
+    by_date = _dd(list)
+    for (d, _k, _c, _s), row in proj.items():
+        by_date[d].append(row)
+
+    out = {}
+    for d in win:
+        rows = by_date.get(d) or []
+        if not rows:
+            continue
+        # env_mode=None ⇒ 不降额。当前所有启用策略 market_env=off (config/yaml 均未声明)，
+        # 与生产 finalize 的 full 档等价；将来若有 trend 策略需按日复算资金面档位。
+        for r in finalize_signal_rows(rows, logger=logger):
+            out[(d, r["strategy"], r["code"], r.get("style") or "a")] = r
+
+    stat = {"before": len(proj), "after": len(out), "capped": len(proj) - len(out)}
+    if stat["capped"] and logger is not None:
+        logger.info("[rebuild] 投影后处理: %d → %d (同族去重+daily_limit 截断 %d 行)",
+                    stat["before"], stat["after"], stat["capped"])
+    return out, stat
+
+
 def projection_ledger_refresh(window=30, keys=None, dry_run=True):
     """Record 切片投影 → 生命周期行 → 写库计划 (P5-⑤-1)。
 
@@ -1077,6 +1124,11 @@ def projection_ledger_refresh(window=30, keys=None, dry_run=True):
     win_set = set(win)
     proj = {k: v for k, v in proj_all.items() if k[0] in win_set}
 
+    # 2026-12-03 修复: 投影 = 判定全集 (Record.ready)，落库前必须补上与 run_scan 相同的
+    # 后处理链 (同族去重 + daily_limit)；否则未截断的全量 ready 会直接写库 (g56 单日
+    # 数百条 ⇒ 自选组/标签暴涨)。详见 `_apply_day_postfilter`。
+    proj, post_stat = _apply_day_postfilter(proj, win, logger=logger)
+
     actual = load_actual(win, keys=active_keys)
     meta = {"strategies": active_keys, "win_dates": win, "source": "projection"}
     plan = build_ledger_plan(proj, actual, meta)
@@ -1084,11 +1136,13 @@ def projection_ledger_refresh(window=30, keys=None, dry_run=True):
         "source": "projection", "window": window, "win_from": win[0] if win else None,
         "win_to": win[-1] if win else None, "proj_rows": len(proj),
         "all_proj_rows": len(proj_all), "actual_rows": len(actual),
+        "postfilter": post_stat,
         # 2026-10-12 P2: 过滤条件已保证是 list ⇒ `else v` 分支恒不可达, 简化为直计长度
         "plan_counts": {k: len(v) for k, v in plan.items() if isinstance(v, list)},
     }
     stat = {"source": "projection", "dry_run": bool(dry_run),
-            "proj_rows": len(proj), "actual_rows": len(actual)}
+            "proj_rows": len(proj), "actual_rows": len(actual),
+            "postfilter": post_stat}
     if direct:
         stat["direct_jurisdiction"] = direct
     if dry_run:

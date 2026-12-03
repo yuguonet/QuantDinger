@@ -60,6 +60,15 @@ def pool_size() -> int:
     return max(1, _env_int("QD_ELTDX_POOL_SIZE", 4))
 
 
+def depth_batch_size() -> int:
+    """quotes.get_depth 单次代码数上限（实测 100 OK / 101 ValueError）。
+
+    原生 0x0547 硬上限 100，协调层按 500 只一批下发，故由 provider 分片；
+    env 可下调但不可上调（超过 100 必抛错），避免误配把整批打废。
+    """
+    return max(1, min(100, _env_int("QD_ELTDX_DEPTH_BATCH", 100)))
+
+
 def new_client():
     """建一个 eltdx 客户端（调用方用 with 上下文关闭）。"""
     from eltdx import TdxClient

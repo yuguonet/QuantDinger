@@ -547,6 +547,21 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
         if d and d != "neutral":
             _add("direction", {"dir": d}, _conclusion_text(answer, span=200)[:200])
 
+    # ②-b 排序语（2026-12-02）：无方向词但有明确相对强弱表述时补一条 direction claim。
+    #    输出形态已改为「相对强弱排序」（qd_system.txt），agent 可能只写
+    #    「跑赢市场中位数 / 进入当日 top decile」而不写看多/看空——不补抽则
+    #    排序型结论漏追责。bench 字段供 resolver 审计（判定基准仍是全市场分位）。
+    if not any(c["claim_type"] == "direction" for c in out):
+        m_up = re.search(r"(跑赢|强于|优于|居前|进入前\s*\d+\s*%|top\s*decile|排名靠前)",
+                         concl, re.I)
+        m_dn = re.search(r"(跑输|弱于|垫底|掉队|排名靠后)", concl, re.I)
+        if m_up and not m_dn:
+            _add("direction", {"dir": "bullish", "bench": "top_decile"},
+                 _conclusion_text(answer, span=200)[:200])
+        elif m_dn and not m_up:
+            _add("direction", {"dir": "bearish", "bench": "bottom_decile"},
+                 _conclusion_text(answer, span=200)[:200])
+
     # ③ 点位：目标价/支撑/压力/跌破
     m2 = _LEVEL_RE.search(answer)
     if m2:

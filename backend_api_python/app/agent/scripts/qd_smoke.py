@@ -1157,6 +1157,7 @@ def test_26_accountability_v11():
     断链，正是 2026-11-19 实测断链 16 天无人发现的盲区。
     """
     from app.agent.chain import claims as C
+    from app.agent.chain import weight_feed as WF
     from app.agent.chain.resolver import compute_deviation, verdict_by_rule
 
     # ① 闸门：金融放行，天气/纯查询拦下
@@ -1208,6 +1209,32 @@ def test_26_accountability_v11():
     wrong = {"claim_type": "direction", "predicted": {"dir": "bullish"}}
     check("方向反 ⇒ miss", verdict_by_rule(wrong, act, compute_deviation(wrong, act))
           ["verdict"] == "miss", "")
+
+    # ③-b 排序型判定（2026-12-02）：hit = 入选当日横截面 top decile（中位数作 partial 界）
+    _rank = {"n": 1000, "p_hi": 5.0, "p_mid": 0.0, "p_lo": -5.0}
+    _r_act = {"pct": 6.0, "dir": "bullish", "as_of": None, "source": "test",
+              "truncated": False}
+    check("排序判定：入选 top decile ⇒ hit",
+          verdict_by_rule({"claim_type": "direction", "predicted": {"dir": "bullish"}},
+                          _r_act, {"direction": {"hit": True}}, rank=_rank)["verdict"] == "hit", "")
+    check("排序判定：中位数以上未进 top decile ⇒ partial",
+          verdict_by_rule({"claim_type": "direction", "predicted": {"dir": "bullish"}},
+                          {"pct": 2.0, "dir": "bullish"}, {"direction": {"hit": True}},
+                          rank=_rank)["verdict"] == "partial", "")
+    check("排序判定：跑输中位数 ⇒ miss",
+          verdict_by_rule({"claim_type": "direction", "predicted": {"dir": "bullish"}},
+                          {"pct": -3.0, "dir": "bearish"}, {"direction": {"hit": False}},
+                          rank=_rank)["verdict"] == "miss", "")
+    check("排序判定：bearish 落于 bottom decile ⇒ hit",
+          verdict_by_rule({"claim_type": "direction", "predicted": {"dir": "bearish"}},
+                          {"pct": -6.0, "dir": "bearish"}, {"direction": {"hit": True}},
+                          rank=_rank)["verdict"] == "hit", "")
+    check("排序判定：rank 不可用回退方向口径（fail-soft）",
+          verdict_by_rule({"claim_type": "direction", "predicted": {"dir": "bullish"}},
+                          {"pct": 1.5, "dir": "bullish"},
+                          {"direction": {"hit": True}})["verdict"] == "hit", "")
+    check("权重只吃主窗口：QD_WEIGHT_HORIZON 默认 T+3",
+          WF._weight_horizon() == "T+3", "")
 
     # ④ 多域留位（修正③）：关掉 finance ⇒ 立刻 0 条（证明走配置而非硬编码）
     pol_off = {"finance": {"enabled": False, "horizon_default": "T+3",

@@ -45,9 +45,8 @@ smolagents[openai]>=1.26.0
 # ── CN 行情数据源强依赖（缺失时对应 Provider 静默不注册）──
 # eastmoney: TLS 指纹绕过（push2 CDN 对 urllib/requests 封锁 JA3）
 curl_cffi>=0.7.0
-# mootdx(pytdx): 通达信二进制协议；coordinate_market_kline 经 provider/mootdx 拉 K线（原 backfill_db 已迁入 cn_stock_putdb）
-pytdx>=1.72
-mootdx>=0.11.7
+# eltdx: 通达信行情/F10/财务/权息统一 Rust 驱动；provider* 三族 + eltdx_auction 竞价落库 + market_cn 财务/F10/除权 + eltdx_legacy_adapter
+eltdx>=3.3.7
 # zzshare: 自在量化开放接口 SDK（provider{,_basic,_pool,_index}/zzshare.py 四族共用；
 # 缺失时对应 Provider 静默不注册 / prepare() 返回 False 由调度层跳过）
 zzshare>=0.4.19

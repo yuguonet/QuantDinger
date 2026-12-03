@@ -513,20 +513,6 @@ def recompute_experience_stats(experience_id: str,
         denom = hits + misses
         rate = (hits / denom) if denom else None
         weight, wver = None, None
-        if applicability is not None:
-            try:
-                from . import effective_weight as _ew
-                r = _ew.compute(
-                    {"success_count": hits, "failure_count": misses,
-                     "partial_count": partials,
-                     "matured_attributable": int(o.get("matured") or 0),
-                     "n_clusters": int(o.get("matured") or 0),
-                     "prediction_eligible": int(o.get("pred_ok") or 0)},
-                    source_kind=str(m.get("source_kind") or ""),
-                    applicability=str(applicability))
-                weight, wver = r.get("weight"), r.get("weight_policy_version")
-            except Exception as e2:
-                _debug("经验权重计算跳过（fail-soft）: %s", e2)
         with _db() as conn:
             cur = conn.cursor()
             cur.execute("""
@@ -824,23 +810,6 @@ def backfill_decision_by_session(session_id: str, decision_id: int,
         return 0
 
 
-def shadow_experience_ids(items: Any) -> set:
-    """从曝光条目列表提取 shadow 注入的经验 ID 集合（纯函数）。"""
-    if isinstance(items, str):
-        try:
-            items = json.loads(items)
-        except ValueError:
-            return set()
-    out = set()
-    for it in items or []:
-        if isinstance(it, dict) \
-                and str(it.get("kind") or "") == "experience_shadow":
-            eid = str(it.get("experience_id") or "")
-            if eid:
-                out.add(eid)
-    return out
-
-
 def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                                  verdict: str = "", verdict_score: Optional[float] = None,
                                  actual: Optional[dict] = None,
@@ -1008,11 +977,8 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                 _debug("曝光事件反查跳过（fail-soft）: %s", e)
                 exp_ids = []
                 raw_items = []
-            _shadow_ids = shadow_experience_ids(raw_items)
-            _attributed = next((x for x in exp_ids if x in _shadow_ids), "")
-            if not _attributed and exp_ids:
-                _attributed = exp_ids[0]
-            _arm = "shadow" if _attributed in _shadow_ids else ""
+            _attributed = exp_ids[0] if exp_ids else ""
+            _arm = ""
             if inst:
                 link_outcomes(event_id=inst, outcome_ids=[oid],
                               experience_id=_attributed,

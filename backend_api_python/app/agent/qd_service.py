@@ -911,21 +911,6 @@ class QDAgentService:
             logger.debug("[prefetch] 案例注入失败（fail-open）: %s", e)
             blocks.append({"kind": "case", "injected": False, "chars": 0,
                            "reason": f"注入异常（fail-open）: {e}"})
-        _shadow_items: list = []
-        try:
-            from .chain import shadow_injection as _si
-            _shadow_items = _si.select_for_decision(
-                domain=_dom,
-                entity_code=str((resolve_info or {}).get("entity_code") or ""))
-            _sb = _si.inject_block(_shadow_items) if _shadow_items else ""
-        except Exception as e:
-            logger.debug("[prefetch] 经验影子注入跳过（fail-closed）: %s", e)
-            _shadow_items, _sb = [], ""
-        if _sb:
-            parts.append(_sb)
-            blocks.append({"kind": "experience_shadow", "injected": True,
-                           "chars": len(_sb),
-                           "reason": "shadow 对照注入（observe 态，不参与消费）"})
         report = {
             "blocks": blocks,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
@@ -945,7 +930,6 @@ class QDAgentService:
                  "content_sha": _capture_sha(c.get("text") or "")}
                 for c in capture_items
             ],
-            "shadow_experiences": _shadow_items,
         }
         if not parts:
             return _user_q, report
@@ -1103,24 +1087,9 @@ class QDAgentService:
                             "content_sha": str(c.get("content_sha") or ""),
                             "source_ref": str(c.get("source_ref") or ""),
                             "reason": _reason.get(_k, "")})
-                    _shadow = [x for x in (prefetch_report.get("shadow_experiences")
-                                           or []) if isinstance(x, dict)
-                               and x.get("experience_id")]
-                    for _j, x in enumerate(_shadow):
-                        _items.append({
-                            "kind": "experience_shadow",
-                            "injected": True,
-                            "chars": int(x.get("chars") or 0),
-                            "position": len(_items),
-                            "experience_id": str(x.get("experience_id") or ""),
-                            "content_sha": str(x.get("content_sha") or ""),
-                            "source_ref": str(x.get("source_ref") or ""),
-                            "reason": "shadow 对照注入"})
                     _bundle_id = _uuid.uuid4().hex
                     _bundle_sha = _evs.fingerprint("|".join(sorted(
-                        str(c.get("content_sha") or "") for c in _caps)
-                        + sorted(str(x.get("content_sha") or "")
-                                 for x in _shadow)))
+                        str(c.get("content_sha") or "") for c in _caps)))
                     _evs.record_exposure(
                         request_id=_uuid.uuid4().hex, session_id=session_id,
                         subject="", subject_kind="",
@@ -1129,9 +1098,7 @@ class QDAgentService:
                         skill_id=str(prefetch_report.get("skill_resolved") or ""),
                         exposure_stage="injected",
                         experience_ids=[str(c.get("experience_id") or "")
-                                        for c in _caps if c.get("experience_id")]
-                                        + [str(x.get("experience_id") or "")
-                                           for x in _shadow],
+                                        for c in _caps if c.get("experience_id")],
                         exposure_items=_items,
                         bundle_id=_bundle_id,
                         bundle_sha=_bundle_sha,

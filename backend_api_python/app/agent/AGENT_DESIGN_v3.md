@@ -3662,3 +3662,54 @@ re-export 同一实例（`_TOOL_MODULE_IMPORT_FAILURES`）保持。
 - 若行情结果未提供实际退出日，trace 验证记录使用同一交易日成熟日期，而非自然日加法。
 - 针对性回归：`tests/test_v57_trading_day_horizons.py` 覆盖周末、节假日、覆盖不足、
   日历不可用及 claim/evaluator 日期一致性。
+
+---
+
+## 附录 BA · 判定口径改排序型 + 主窗口挪 T+3 + 输出形态改相对强弱（2026-12-02，用户裁定）
+
+> 出处：`del/archive_temp_files_20261203/bt_diag_baseline.py` 全量回测（192,512 个股-日样本，2026-03~12，
+> 零前视重算 `predict_next_day`）+ 用户拍板「按建议改造 1/2/3」。
+
+### 1 回测诊断结论（改造依据）
+
+| 指标 | T+1 | T+3 |
+|---|---|---|
+| 方向准确率（±0.3% 口径） | 48.3%（基线涨率 48.9% = 抛硬币） | — |
+| Spearman RankIC | +0.058 | **+0.162** |
+| top10% / bottom10% 均值 | +138 / +1 bp | **+242 / −146 bp** |
+
+模型是**排序器不是方向预测器**：「明天涨跌」用在模型最弱处，「相对强弱排序」恰是
+edge 所在。40~50% 成功率不是链路问题，是 claim 判定口径与模型能力错配。
+
+### 2 落地（生产码）
+
+| 件 | 内容 |
+|---|---|
+| `chain/universe_stats.py`（新） | 横截面分位统计：`rank_stats(exec_date, hold_days)` → {n, p_hi, p_mid, p_lo}（top decile / 中位数 / bottom decile 门槛）。宇宙 = 两日期均有 bar 的全部股票（停牌/退市自然缺席，无幸存者补）。直连市场库（横截面批量查询门面无批量接口，同 market-screener 专用场景口径）；进程级缓存；fail-soft ⇒ None ⇒ 回退绝对方向判定 |
+| `chain/resolver.py` | `verdict_by_rule(..., rank=)`：direction claim 优先排序型判定——bullish hit = pct ≥ p_hi（入选当日 top decile）、≥ p_mid ⇒ partial、否则 miss；bearish 对称（bottom decile）。rank=None（统计不可用）回退旧 ±0.3% 方向口径（旧测试不回归）。**双窗口独立判定**：`deviation.windows[label]` 各挂 verdict/verdict_score（诊断层），主 verdict 仍只取主窗口（G24：一 claim 一票） |
+| `chain/weight_feed.py` | 权重只吃主窗口：`QD_WEIGHT_HORIZON`（默认 T+3，"ANY"=不限）过滤 `c.horizon`——评估与判定双窗口独立，但权重单口径（双权重 = 同一信号算两遍 + 样本减半更噪） |
+| `chain/claims.py` | 排序语补抽：无方向词但有「跑赢/强于/进入前X%」⇒ direction claim（bullish, bench=top_decile）；「跑输/弱于/垫底」⇒ bearish（bench=bottom_decile）。方向词路径不带 bench（判定不依赖 bench，仅审计留痕） |
+| `prompts/qd_system.txt` | 输出形态：金融结论按**相对强弱**输出（组内排名/分位、top decile 候选清单、风险标注）；方向词仍写，但追责按横截面分位判定 |
+
+### 3 env
+
+`QD_RANK_TOP`（默认 0.10，top 分位阈值）、`QD_WEIGHT_HORIZON`（默认 T+3）。
+
+### 4 守卫与回归
+
+- 新守卫 `tests/test_v58_ranking_judgment_20261202.py`（24 例）：排序阈值五档 /
+  fail-soft 回退 / 分位统计与缓存 / fail-soft 失败 / 双窗口独立判定 + 截断窗口不给 verdict /
+  weight_feed 窗口过滤（ANY 与非法回退）/ claims 排序语补抽（正反 + 无语不产）/ prompt 指令存在。
+- qd_smoke test_26 增补 6 项排序判定检查。
+- 受影响的旧测试（dual_window / v9 payload / v5_p0_closure）经 fail-soft 回退路径**零改动全绿**。
+
+### 5 已知边界（登记不动）
+
+- universe_stats 依赖市场库可达；DB 故障期间判定降级为绝对方向口径（fail-soft，
+  一天一告警），resolution 不丢。
+- 历史 resolution 行仍是方向口径判定（旧数据），新旧口径在同一 domain 权重流里
+  并存——胜率含义从「方向对错」渐变为「相对强弱」，过渡期解读报表时注意口径切换点
+  （2026-12-02 起新行）。
+- judge（阶段B）开启时 LLM 判定的仍是主窗口 verdict；排序型 note 已进 payload 供 judge 参考。
+
+> AI生成

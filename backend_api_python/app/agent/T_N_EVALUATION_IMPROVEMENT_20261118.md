@@ -1701,3 +1701,60 @@ consumption_policy 2 处。
 
 **回滚**：本次文档定稿改状态行 1 处 + §13 说明段 + 本节；备份
 `tmp/T_N_EVALUATION_IMPROVEMENT_before_finalize_20261120.md`，回滚=备份覆盖。零生产代码改动。
+
+---
+
+## §29 后续裁定登记（2026-12-03，两条）
+
+### 1 端点口径过期：方向成功率 → 排序型命中
+
+2026-12-02 回测诊断（192,512 样本零前视）实锤：次日方向准确率 48.3% = 抛硬币，
+模型 edge 在排序（T+3 RankIC 0.162）。claim 判定口径已改为横截面相对强弱
+（入选当日 top decile = hit），主评估窗口 T+3，权重只吃 T+3——落地登记见
+`AGENT_DESIGN_v3.md` 附录 BA。
+
+影响本节三处旧锚点：
+- §6.1 主端点 `direction_success_rate` 的语义从「方向对错」变为「相对分位命中」，
+  随机基线从 50% 变为 10%（top decile）；
+- §9.4 / §24 预注册阈值（δ_pred=0.08/0.05、n_min=60/80 等）数值**未重定档**——
+  且其消费场景已随下文第 2 条关闭，数值仅存档，不再驱动任何判定。
+
+### 2 经验层消费接线关闭（实验层停用）
+
+用户裁定（2026-12-03）：经验层消费接线**结构性不可行**（归因不可识别 + 代理信号
+实测否证 §9.4.5 + 对照臂构造失效 §27），正式关闭而非暂缓。登记见
+`docs/经验库演化闭环方案_20261130.md` §10.2。
+
+连带状态：
+- 第 1、2 步（条件化经验 + 分层注入实验）停用；521 条经验池降级为统计层挖掘原料；
+- shadow 注入（§23）下线：`QD_SHADOW_INJECT=0`；
+- promotion_runner（§24）已随 §29.3 物理退役（升档目标 consumption_mode 的唯一
+  消费方=注入，已关；升档闸逻辑如需复用，统计层届时按排序型口径另写，不复活旧模块）；
+- 本节 §28「数据前置层未达」的观察继续成立，但「升档/全量启用」两个出口
+  永久关闭——不是等数据，是路线关闭。
+
+### 3 代码物理退役（2026-12-03，用户追问「为什么不删」后执行）
+
+16 个纯机制/消费层模块（零生产调用方，唯一消费者=已关闭的消费接线）物理
+移出 `app/agent/chain/` → `del/experience_layer_retired_20261203/`（25 文件，
+含各自版本化配置；回滚=移回 + 反向恢复接线，README 在归档目录）：
+
+- 实验/消费层：shadow_injection / promotion_runner / experience_effect_report /
+  consumption_policy / experiment_config / power_analysis / baseline_report /
+  replay / rollout_policy
+- 演化引擎：effective_weight / conflict_resolution / counterfactual_learning /
+  meta_learning / ingestion_quality / extraction_funnel / source_budget
+
+接线撤销四处：`qd_service`（shadow 注入块 + shadow 曝光合并 + report 键）、
+`evaluator.auto_evaluate`（升档驱动段）、`routes/agent_analysis`（/effect-report
+路由）、`evaluation_store`（shadow 归因回退 exp_ids[0]、effective_weight 计算块）。
+
+保留（有独立存在理由）：condition_eval + condition_whitelist、applicability
+（条件谓词通用机制，统计层复用）、experience_capture（曝光观测留痕）、
+evaluation_store（快照/outcome/曝光共享存储）、condition_atoms（第 0 步）。
+**表全部保留**——历史审计账本，代码退役不删数据。
+
+验证：py_compile + 全模块 import 通过；qd_service/evaluator/prefetch 相关回归
+323 例全过；qd_smoke 与改动前基线一致（266/269，1 failed 为并行会话既有问题）。
+
+> AI生成
