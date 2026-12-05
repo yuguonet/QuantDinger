@@ -120,13 +120,15 @@ def _import_agent():
 import concurrent.futures as concurrent_futures_timeout
 
 
-async def _run_chat(message: str, session_id: str = "cli", _future_sink: list = None):
+async def _run_chat(message: str, session_id: str = None, _future_sink: list = None):
     """统一对话入口：通过消息队列执行，和 Flask/Cron 同一条链路。
 
     _future_sink: 可选列表，调用方传入后本次任务的 Future 会被 append 进去，
     供 SIGINT handler / KeyboardInterrupt 分支置取消位（Ctrl+C 协作中止）。
     """
     from app.agent.message_queue import submit
+    from app.agent.session_names import cli_session
+    session_id = session_id or cli_session()
 
     print(f"\n[会话] Session: {session_id}", flush=True)
     print(f"[对话] Message: {message}", flush=True)
@@ -301,8 +303,11 @@ def main():
         _list_skills()
         return
 
-    _, _, _, DEFAULT_SESSION_ID = _import_agent()
-    session_id = args.session or DEFAULT_SESSION_ID
+    _import_agent()
+    # P2（2026-12-03）：默认不再用共享 'default'，改为**进程级** cli:<pid> ——
+    # 同一进程多轮共享历史，跨进程（含定时播报短进程）隔离。显式 --session 仍原样生效。
+    from app.agent.session_names import cli_session
+    session_id = args.session or cli_session()
 
     # ── LLM 录制探针（默认关闭）──────────────────────────────────
     # ★ 位置是硬要求：必须在 `_import_agent()` **之后**。探针要 import

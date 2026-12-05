@@ -18,18 +18,6 @@ from .fund_flow_tools import get_fund_flow
 _SLOPE_POINTS: deque = deque(maxlen=200)
 
 
-
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_market_flow_state": PreselectMeta(domains=(("fundflow", 3), ("market", 2),),
-                                            index_route=3),
-}
-
 def _env_float(name: str, default: float) -> float:
     """阈值统一走环境变量；非法值回落默认值，不静默改变判据量级。"""
     try:

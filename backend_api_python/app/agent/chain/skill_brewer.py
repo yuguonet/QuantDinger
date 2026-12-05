@@ -13,7 +13,7 @@ qd_agent_weights layer='skill' 打分），无需键匹配与短路逻辑。
 不假设轨迹所属领域；签名清单/低权重规避经占位符注入）。
 
 易错点：
-  - 生成的 SKILL.md 必须符合 market-screener 样例的 frontmatter 契约
+  - 生成的 SKILL.md 必须符合 frontmatter 契约
     （name/description + metadata.version/tags/tools），否则 _scan_markdown 解析失败静默丢弃；
   - tools 白名单真实性：LLM 从日志推断工具名可能编造——写盘前与 provider
     注册表求交集剔除（不存在的名字 = 执行期必踩坑）；

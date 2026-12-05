@@ -169,6 +169,7 @@ class KeywordRetriever:
         query: str,
         top_k: Optional[int] = None,
         filter: Optional[dict] = None,
+        intent: str = "",   # 【拔插化 2026-12-03】与 ChatHistoryRetriever/MultiRouteRetriever 同签名
     ) -> list[dict]:
         query_tokens = _tokenize(query)
         if not query_tokens:
@@ -231,6 +232,7 @@ class ChatHistoryRetriever:
         query: str,
         top_k: Optional[int] = None,
         filter: Optional[dict] = None,
+        intent: str = "",
     ) -> list[dict]:
         """搜索历史聊天记录。
 
@@ -238,6 +240,11 @@ class ChatHistoryRetriever:
             query: 搜索关键词
             top_k: 返回数量（覆盖默认值）
             filter: 可选过滤条件（如 {"session_id": "xxx"}）
+            intent: 调用方（qd_service._rag_block / MultiRouteRetriever）统一传的
+                意图信号，本检索器不消费，仅做**签名兼容**——2026-12-03 实测发现
+                缺此参数时单路部署（retriever 直接是 ChatHistoryRetriever）会被
+                `retrieve(..., intent="")` 的 TypeError 打进 fail-open，聊天历史
+                检索静默失效（多路 MultiRoute 形态不受影响故此前未暴露）。
 
         Returns:
             list[dict]: 与 MultiRouteRetriever 兼容的文档格式

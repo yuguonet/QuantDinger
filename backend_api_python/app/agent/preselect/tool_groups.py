@@ -23,33 +23,35 @@ group 单位此前**没有注册表**——`tool_connect("finance")` 恒 residen
 """
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .tool_preselect import DATA_DOMAIN_TOOLS, capability_domain
 
 # 组描述（检索面）：模型主要靠它决定"要不要这一组" ⇒ 写用途，不罗列工具名
-# （口径对齐 OpenAI namespace 的 description）。域键与 DATA_DOMAIN_TOOLS 对齐。
+# （口径对齐 OpenAI namespace 的 description）。
+# ★ 2026-12-04 约束清理（app/agent/约束.md 第 5/13 条）：data 域描述**不再字面维护**
+#   ——唯一事实源 = `tools/<域>/__init__` docstring（DOMAIN_LABELS），由
+#   `init_group_desc()` 在域表装配时派生并原地写入本字典。这里只保留**框架组**
+#   （编码/能力/原生——框架概念，非领域知识）。
+#   旧版 15 条细粒度域（quote/kline/trend/…）硬编码表已删：一级域化后新域
+#   finance/knowledge 无描述 ⇒ 组展开 KeyError（test_v17i 红的根因）。
 GROUP_DESC: Dict[str, str] = {
-    "quote": "实时行情/报价/指数点位",
-    "kline": "K线/多周期/盘中结构（日线、分钟、VWAP、开盘区间）",
-    "trend": "技术面趋势/形态/指标（MACD KDJ 均线）",
-    "fundflow": "资金流/主力净流入/融资融券",
-    "sector": "板块题材概念行业",
-    "screen": "选股筛选/榜单排行",
-    "valuation": "估值/市盈率市净率/财报业绩",
-    "chip": "筹码分布/成本/集中度",
-    "volume": "成交量能/换手/盘口",
-    "market": "大盘概览/两市统计",
-    "dragon": "龙虎榜席位",
-    "strategy": "策略管理/回测/交易信号",
-    "intel": "新闻公告研报舆情",
-    "capital": "账户资金/持仓/市值盈亏",
-    "knowledge": "本地知识库检索",
-    "schedule": "定时任务/条件告警（到点执行、参数达阈值才提醒）",
     "coding": "读写改文件/跑 shell/派子任务（编码与调试）",
     "capability": "外部能力包（域内无覆盖时的兜底）",
     "native": "agent 原生工具",
 }
+
+
+def init_group_desc(members: Optional[Dict[str, List[str]]] = None) -> None:
+    """data 域组描述从 DOMAIN_LABELS 派生（原地更新，容器身份不变）。
+
+    与 `init_domain_tables`/`init_domain_labels` 同批装配（preselect/__init__）。
+    已存在的键保留（框架组手工条目不被覆盖）；新域自动获得描述，缺失回退域名。
+    """
+    from .domain_state import DOMAIN_LABELS
+
+    for dom in (members or DATA_DOMAIN_TOOLS):
+        GROUP_DESC.setdefault(dom, DOMAIN_LABELS.get(dom, f"{dom} 域工具"))
 
 # 编码组（mimo 原生，不在 DATA_DOMAIN_TOOLS 里）——名字集由
 # `constants.CODING_NATIVE_TOOL_LABELS`（单一事实源）派生；qd_tool_face 的

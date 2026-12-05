@@ -8,7 +8,7 @@ Flask 和 Cron 共用同一个队列 + worker 线程池，
 用法：
     from app.agent.message_queue import submit, init_workers
     init_workers(4)
-    future = submit("提醒我上网", session_id="default")
+    future = submit("提醒我上网", session_id="my-session")
     result = future.result(timeout=300)  # 阻塞等待
 """
 from __future__ import annotations
@@ -20,6 +20,8 @@ import threading
 import uuid
 from concurrent.futures import Future, InvalidStateError
 from typing import Optional
+
+from .session_names import normalize_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -165,15 +167,19 @@ def init_workers(n: int = 4):
 
 def submit(
     message: str,
-    session_id: str = "default",
+    session_id: str = None,
     timeout: int = 300,
     event_cb=None,
 ) -> Future:
     """提交消息到统一队列，返回 Future 用于获取结果。
 
+    ★ P2（2026-12-03）：`session_id=None`/空/legacy 'default' 会派生独立桶
+    （`adhoc:<uuid>`），不再落共享 default —— 防止定时播报/自选股操作等**一次性
+    短进程**与交互问答共用一个历史桶（实测 default 桶 357 条混装三类内容）。
+
     Args:
         message: 消息内容
-        session_id: 会话 ID
+        session_id: 会话 ID；None/空/'default' → 自动派生独立桶
         timeout: 超时秒数
 
     Returns:
@@ -181,6 +187,12 @@ def submit(
     """
     if not _workers_started:
         init_workers()
+
+    # 写侧分桶：唯一真源 session_names.normalize_session_id（空/legacy default → 派生）。
+    _sid_raw = session_id
+    session_id = normalize_session_id(session_id, source="adhoc")
+    if _sid_raw != session_id:
+        logger.info("[MQ] submit 未给出有效 session（%r），派生独立桶 %s", _sid_raw, session_id)
 
     future: Future = Future()
     run_id = uuid.uuid4().hex  # per-run 标识（A-02 止血①：停止位按 run 粒度，互不误杀）
@@ -333,6 +345,22 @@ def _worker_loop():
                     logger.warning("[MQ] 超时后置停止位失败: %s: %s",
                                    type(se).__name__, se)
                 _settle(future, result="")
+            elif isinstance(e, asyncio.TimeoutError):
+                # 墙钟超时（2026-12-05 P0-2）：`wait_for` 超时在 py3.11+ 是内置
+                # TimeoutError —— 旧实现落进 else 分支把异常塞回 future，调用方
+                # （CLI/前端）直接吃 traceback 崩（Run M 实测：actor 阻塞 + 子代理
+                # 未封顶 → 整轮 8 分钟 → TimeoutError 崩栈）。改为与"超时取消"
+                # 同款软收尾：置停止位让孤儿 run 自停，给调用方可读的中止说明。
+                logger.warning("[MQ] Worker 墙钟超时（%ss），软收尾中止本轮",
+                               task.get("timeout"))
+                try:
+                    request_stop_run(str(task["run_id"]))
+                except Exception as se:
+                    logger.warning("[MQ] 超时后置停止位失败: %s: %s",
+                                   type(se).__name__, se)
+                _settle(future, result=(
+                    f"（本轮执行超过墙钟上限 {task.get('timeout')}s，已中止；"
+                    "已取到的数据可继续追问或用于下一步。）"))
             elif type(e).__name__ == "_UserInterruptError":
                 # 用户停止（CLI Ctrl+C / Web request_stop）：安静收尾。
                 # set_result('') 让仍阻塞在 result() 的调用方立刻解除（不抛给无人等的场景）。

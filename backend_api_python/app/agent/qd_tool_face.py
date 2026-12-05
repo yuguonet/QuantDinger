@@ -224,7 +224,6 @@ class ToolFaceMixin:
 
         【热生效载体】改 `QD_TOOL_CONNECT` 后**下一 run** 工具面即变，
         无需重启进程（方案 §8.6「无重启」验收项）。挂在 `reset_run_activation()`
-        （`_run_inner` 每 run 已调用）⇒ 不新增 qd_agent 行数（420 行护栏）。
         【为什么不重建 defs】`_defs_by_name` 是全量 schema 快照，与 T7 状态
         无关；本方法只做 O(工具数) 的字符串/集合比较，零网络零 schema 序列化。
         """
@@ -332,9 +331,10 @@ class ToolFaceMixin:
     # P3（2026-11-28）：与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
     # （constants.CODING_NATIVE_TOOL_LABELS）——本属性是**同对象引用**，勿重建。
     _DEFERRED_NATIVE_LABELS = CODING_NATIVE_TOOL_LABELS
+    # 框架组描述（非领域知识，约束第 3 条允许字面）：data 域的描述**不在此维护**
+    # ——查 preselect.domain_state.DOMAIN_LABELS（派生自 tools/<域>/__init__ docstring，
+    # 约束第 5 条）。旧版此处硬编码 finance/knowledge 两句领域文案，2026-12-04 清理。
     _DEFERRED_DOMAIN_HINTS = {
-        "finance": "A股行情/财务/资金面/板块等取数与分析",
-        "knowledge": "本地知识库检索",
         "common": "通用技能执行入口",
         "capability": "外部能力包",
         "other": "其他未分域工具",
@@ -357,12 +357,19 @@ class ToolFaceMixin:
             return []
 
     def _deferred_group_desc(self, group: str) -> str:
-        """组描述（检索面）：coding 用贴合量化场景的自述，其余走域/原生提示表。"""
+        """组描述（检索面）：coding 用贴合量化场景的自述；data 域查派生标签；
+        框架组（common/capability/native）走本类字面表。"""
         if group == "coding":
             return ("读写改文件 / 跑 shell 命令 / 派子任务，"
                     "用于写分析脚本、调试回测、查代码")
         if group.startswith("native"):
             return "agent 原生能力（文件/shell/子任务）"
+        try:
+            from .preselect.domain_state import DOMAIN_LABELS
+            if group in DOMAIN_LABELS:
+                return DOMAIN_LABELS[group]
+        except Exception:
+            pass
         return self._DEFERRED_DOMAIN_HINTS.get(
             group, "%s 域工具" % group if group and group != "other" else "其他未分域工具")
 
@@ -421,6 +428,22 @@ class ToolFaceMixin:
                 registry.register(UpdatePlanTool({}))
         except Exception:
             pass
+        # 子 agent 委派（2026-12-04）：QD 本地 actor —— 建 QDAgent 子 agent，
+        # 经 ToolFaceMixin 重建同样工具面（金融工具照常可用）。mimoagent 原生
+        # actor 建的是 MimocodeAgent，工具面不继承父 ⇒ 派金融子任务会拿不到工具。
+        # 不进 provider 扫描（框架级元工具，避免落金融域分级）。
+        try:
+            from .tools._actor_tool import actor_run
+            if "actor" not in registry.list_tools():
+                # FnToolAdapter 用模块级导入（本文件第 36 行）——函数内再 import
+                # 会让 Python 把 FnToolAdapter 标记为整个函数的局部名，前段
+                # 第 411 行的使用点触发 UnboundLocalError（2026-12-04 实测）。
+                # name="actor"（2026-12-05）：函数名 actor_run 与提示词契约名 actor
+                # 不一致——此前模型按提示调 actor 永远落到 mimo 内置版；注册名对齐
+                # 后，契约名与实现名归一到项目版（纯执行子代理）。
+                registry.register(FnToolAdapter(actor_run, domain="meta", name="actor"))
+        except Exception as _e:
+            logger.warning("[tool_face] actor 工具注册失败(fail-open): %s", _e)
         return registry
 
     def _collect_tool_functions(self) -> list:
@@ -527,9 +550,10 @@ class ToolFaceMixin:
                 #   多出一个没点过的工具，实测把能补 PE/PB 的 batch_valuation_compare
                 #   白白放着没用，报告留了本可避免的"未获取"缺口。
                 #   来源：qd_agent 在预选后、渲染前写好 last_preselect_report；
-                #   此处现算（不落新属性）以守住 qd_agent ≤420 行拆分红线。
+                #   此处现算（不落新属性）——历史选择（qd_agent ≤420 拆分红线
+                #   已于 2026-12-04 随全部文件长度约束废除）。
                 #   2026-10-19：域词汇表迁入 preselect 包（qd_preselect ≤600 行
-                #   单职责预算），导入路径随迁。
+                #   单职责预算守卫已同步废除），导入路径随迁。
                 from .preselect import preselect_additions
                 additions = preselect_additions(
                     getattr(self, "last_preselect_report", {}) or {})

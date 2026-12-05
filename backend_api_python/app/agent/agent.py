@@ -14,6 +14,7 @@ from .constants import get_agent_max_steps
 from .skills_adapter import QDSkillAdapter
 from .memory import LocalMemory, PostgresMemory
 from .qd_service import QDAgentService
+from .session_names import normalize_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -29,19 +30,51 @@ except ImportError:
 VERSION = "1.0.0"
 AGENT_ENV = os.getenv("AGENT_ENV", "development")
 
+
+# 【环境解析 fail-safe(用户 2026-12-03)】env 数字解析无 ValueError 兜底时,
+# 一个"abc"会让整 agent 包 import 失败、整个后端起不来。统一走 fail-safe
+# helper:非数字/空值回落默认;不抛错。范式与 qd_config._context_window 同款。
+def _safe_int(key: str, default: int) -> int:
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning("[env] %s 非整数(%r),回落 %d", key, raw, default)
+        return default
+
+
+def _safe_float(key: str, default: float) -> float:
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning("[env] %s 非浮点(%r),回落 %f", key, raw, default)
+        return default
+
+
 LLM_PROVIDER     = os.getenv("LLM_PROVIDER", "")
 LLM_MODEL        = os.getenv("OPENAI_MODEL", "qwen-plus")
 LLM_API_KEY      = os.getenv("OPENAI_API_KEY", "")
 LLM_BASE_URL     = os.getenv("OPENAI_BASE_URL")
-LLM_TEMPERATURE  = float(os.getenv("AGENT_LLM_TEMPERATURE", "0.1"))
-LLM_MAX_TOKENS   = int(os.getenv("OPENAI_MAX_TOKENS", "16384"))
-MEMORY_MAX_HISTORY = int(os.getenv("AGENT_MEMORY_MAX_HISTORY", "2000"))
+LLM_TEMPERATURE  = _safe_float("AGENT_LLM_TEMPERATURE", 0.1)
+LLM_MAX_TOKENS   = _safe_int("OPENAI_MAX_TOKENS", 16384)
+MEMORY_MAX_HISTORY = _safe_int("AGENT_MEMORY_MAX_HISTORY", 2000)
 MEMORY_BACKEND    = os.getenv("MEMORY_BACKEND", "local").lower()
 DATABASE_URL      = os.getenv("DATABASE_URL", "")
-# 步数语义对齐（2026-10-01）：AGENT_MAX_STEPS 旧语义 = CodeAgent 代码轮数，
-# mimo 语义 = 模型查询次数（一次查询可带多个工具调用）。1 轮 ≈ 2~3 次查询，
+# 步数语义对齐（2026-10-01）：AGENT_MAX_STEPS 旧语义 = CodeAgent 代码轮数,
+# mimo 语义 = 模型查询次数（一次查询可带多个工具调用）。1 轮 ≈ 2~3 次查询,
 # 线性放大 QD_STEP_SCALE（默认 3）；精确控制用 QD_STEP_LIMIT 直接覆盖。
-MAX_TOOL_ROUNDS = int(os.getenv("QD_STEP_LIMIT") or max(1, get_agent_max_steps() * int(os.getenv("QD_STEP_SCALE", "3"))))  # 统一常量源 constants.py（审计 B2）
+# 【fail-safe 2026-12-03】QD_STEP_LIMIT/QD_STEP_SCALE 非数字时回落默认(不抛错)。
+_step_scale = _safe_int("QD_STEP_SCALE", 3)
+_step_limit_raw = (os.getenv("QD_STEP_LIMIT") or "").strip()
+_step_limit = _safe_int("QD_STEP_LIMIT", 0) if _step_limit_raw else 0
+MAX_TOOL_ROUNDS = _step_limit or max(1, get_agent_max_steps() * max(1, _step_scale))  # 统一常量源 constants.py（审计 B2）
+#: 历史共享会话名（仅作兼容常量保留；新写入一律经 session_names.normalize_session_id
+#: 分桶，空值/legacy 'default' 会派生独立桶 —— 见 P2，2026-12-03）。
 DEFAULT_SESSION_ID = "default"
 
 # ---------- settings 兼容对象（cli.py / flask_app.py 使用）----------
@@ -315,16 +348,20 @@ agent = QDAgentService(
 # 工具注册改由 QDAgent._build_tool_registry 在会话首建时一次性完成（同样有进程内缓存）。
 
 
-def run_agent(message: str, session_id: str = "default", timeout: int = 300) -> str:
+def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
     """统一同步入口：Flask / CLI / Cron 等所有调用方都走这里。
 
     内部处理事件循环 + LLM 客户端重置，调用方无需关心 async 细节。
 
+    ★ P2（2026-12-03）：`session_id=None`/空/legacy 'default' 派生独立桶，
+    不再与交互问答共用 default（防一次性脚本/播报污染历史）。
+
     Args:
         message: 用户消息
-        session_id: 会话 ID
+        session_id: 会话 ID；None/空/'default' → 自动派生独立桶
         timeout: 超时秒数，0 表示不超时
     """
+    session_id = normalize_session_id(session_id, source="adhoc")
     import asyncio
     loop = asyncio.new_event_loop()
     try:

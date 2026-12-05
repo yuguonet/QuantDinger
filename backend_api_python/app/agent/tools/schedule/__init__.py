@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""schedule 域工具包（定时任务/条件告警，2026-10-23，署名：QuantDinger agent）。
+"""schedule — 定时任务/条件告警（到点执行、阈值提醒）。
 
 域名由 `tools/<子目录>` 登记表推导（项目红线：域判定一律登记表化，禁硬编码）——
 本目录名 `schedule` 即域。工具实现见 schedule_tools.py。

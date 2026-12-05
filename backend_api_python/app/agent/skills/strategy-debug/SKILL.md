@@ -5,7 +5,7 @@ metadata:
   version: 1.0.0
   tags: strategy, debug, quant, auto, a_share
   # ★ 2026-10-17 修正：原声明 `list_strategies, why_strategy, debug_strategy,
-  #   doctor_auto` —— 后三个是**本技能 run.py 的子进程导出函数**，不是 agent
+  #   doctor_auto` —— 后三个是**本技能 scripts/run.py 的子进程导出函数**，不是 agent
   #   工具（注册表 101 个里没有，见 EXECUTABLE_SKILLS 的 exports 元组）。把它们
   #   当工具声明 ⇒ 预选目录（2026-10-17 起真的进 LLM 输入）会教模型去直调不存在
   #   的工具 = 制造幻觉。执行型技能的唯一 agent 侧入口是 `run_skill` 派活。

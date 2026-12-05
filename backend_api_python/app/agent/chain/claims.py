@@ -83,8 +83,8 @@ _LEVEL_RE = re.compile(
     r"(?:在)?\s*(\d+(?:\.\d+)?)")
 
 # ── 概率契约（2026-11-19）：claim 携带与 horizon 对应的概率 ─────────
-# 两个来源严格分开（勿合并，对应 1118 §5.4.2 / stock-analyzer 两置信度字段纪律）：
-#   heuristic_confidence — 方向词后的把握括注「(把握58%)」，取自 stock-analyzer
+# 两个来源严格分开（勿合并）：
+#   heuristic_confidence — 方向词后的把握括注「(把握58%)」，
 #     的结构化把握度（档位上限×evidence×一致度），不是标定概率，不进 Brier；
 #   calibrated — 「P(T+1涨)=0.62」，predict_nextday 标定分，唯一进 Brier 的源。
 # 抽不到一律 None（同 confidence：绝不填 0.5）。
@@ -490,11 +490,22 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     conf = guess_confidence(strip_prob_annotations(concl))
     out: List[Dict[str, Any]] = []
 
+    # 【根因修复 2026-12-04】旧实现 `due_date_of` 抛 CalendarUnavailable 直接
+    # 从 _add 抛到 extract_claims,被 intake 外层 try 吞成 reason="error:CalendarUnavailable"
+    # → 整条不入追责,与 intake 模块头"宁可漏掉"自相违背(那是指单条漏,不是整链失联)。
+    # 修法:单条 try/except —— 该条 due_date=None 跳过;日历整体不可用时由 intake 顶层 warn。
+    from app.utils.trading_calendar import CalendarUnavailable as _CalendarUnavailable
+
     def _add(claim_type: str, predicted: Dict[str, Any], quote: str,
              hz: Optional[str] = None) -> None:
         if len(out) >= max_claims or claim_type in DISABLED_CLAIM_TYPES:
             return
         h = hz or horizon
+        try:
+            _due = due_date_of(h, exec_date)
+        except _CalendarUnavailable:
+            _due = None  # 该条无法定到期日 → 跳过 due_date,claim 仍入库(无 due_date 由
+                        # 上层判定 unverifiable / 等待白天数据补齐)
         out.append({
             "claim_type": claim_type,
             "subject": subject,
@@ -504,7 +515,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             "confidence": conf,
             "evidence": concl[:300],
             "source_quote": quote,
-            "due_date": due_date_of(h, exec_date),
+            "due_date": _due,
             "seq": len(out),
         })
 

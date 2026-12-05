@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
-"""plan_io.py — 预选提示词 · plan 解析 · 消息装配（2026-11-29 P7 拆分）。
+"""plan_io.py — 规划调用 I/O · plan 解析 · 消息装配（2026-11-29 P7 拆分）。
 
-【职责】外置 plan 的两端：出口（`build_preselect_messages` 拼预选 LLM 的
-消息，提示词正文在 prompts/tool_preselect.yaml）与入口（`parse_selection` /
-`parse_plan`/`parse_skill_field` 容错解析）。变更驱动：提示词调优与解析容错
-链各自独立演进，与 lint 规则/目录呈现无关。
+【职责】外置 plan 的两端：出口（`build_preselect_messages` 拼规划 LLM 的
+消息，提示词正文在 prompts/task_plan.yaml，旧名 tool_preselect.yaml 同内容
+保兼容）与入口（`parse_selection` / `parse_plan`/`parse_skill_field` 容错
+解析）。变更驱动：提示词调优与解析容错链各自独立演进，与 lint 规则/目录
+呈现无关。
+
+【2026-12-05 rename-first（用户裁定）】那次 LLM 调用主体是**规划**
+（goal/deliverables/phases），工具选择是副产品 ⇒ 名字从「预选」归位为
+「规划」；steps 结构命名为 **phases（分阶段执行合同）**——编排器
+（运行时消费层，LangGraph 同位置）未建前，合同名不冒「编排」之名。
+本文件已叫 plan_io，语义先行归位，不再改名。
 
 ⚠ parse_plan 的 `domains` 域名校验吃 DATA_DOMAIN_TOOLS（domain_state 叶子
   导入，无环）。
@@ -22,6 +29,7 @@ from .domain_state import DATA_DOMAIN_TOOLS
 __all__ = [
     "PRESELECT_SYSTEM", "PRESELECT_PROMPT",
     "build_preselect_messages", "parse_selection", "parse_plan", "parse_skill_field",
+    "render_phases_exec_lines",
 ]
 
 
@@ -31,7 +39,7 @@ __all__ = [
 # ═══════════════════════════════════════════════════════════════════════════
 from ..prompts import load_prompt_doc as _load_prompt_doc
 
-_preselect_prompts = _load_prompt_doc("tool_preselect")
+_preselect_prompts = _load_prompt_doc("task_plan")   # 2026-12-05 rename-first：tool_preselect.yaml → task_plan.yaml（内容同源拷贝）
 PRESELECT_SYSTEM = _preselect_prompts["system"]
 PRESELECT_PROMPT = _preselect_prompts["user"]
 
@@ -206,6 +214,99 @@ def parse_selection(text: str, valid_names: Sequence[str], max_tools: int) -> Li
     return out
 
 
+def _parse_workflow(parsed, valid_names: Sequence[str]) -> Optional[dict]:
+    """结构化工作流解析 + 幻觉防线（v4 合并，2026-12-04）。
+
+    分级触发不在此处判（调用方按 deliverables/domains 数判）——解析层只容错+校验：
+      ① 每步工具名对注册表白名单（同 tools 层幻觉过滤）；
+      ② 剔除幻觉名后工具为空的步保留（目标+验收仍在，只是无工具步）；
+      ③ acceptance 缺失降级为该步 goal（终审对账判据源，不能空）；
+      ④ steps ≤5、字段截断；非 dict/无 steps/无有效步 ⇒ None（退化为扁平 plan）；
+      ⑤ channel（2026-12-04）：取数通道白名单 {"runner","direct"}，缺省/非法 ⇒
+         "direct"。runner = 执行侧用通用执行器脚本一次聚合取数（结果落盘只回
+         摘要）；direct = 对话内直接调工具。仅声明通道，不校验工具是否支持批量
+         ——判定权在预选（plan 层），执行侧按声明渲染指令。
+
+    参数口径不进机器校验：每步 tools 的参 schema 由激活后的工具定义天然提供，
+    口径(caliber)是执行书给 agent 的文字指引——"验收死、路径活"的实现面。
+    """
+    if not isinstance(parsed, dict):
+        return None
+    wf = parsed.get("workflow")
+    if not isinstance(wf, dict):
+        return None
+    steps_raw = wf.get("steps")
+    if not isinstance(steps_raw, (list, tuple)) or not steps_raw:
+        return None
+    valid = set(valid_names or ())
+    steps: List[dict] = []
+    for s in list(steps_raw)[:5]:
+        if not isinstance(s, dict):
+            continue
+        goal = str(s.get("goal") or "").strip()[:200]
+        if not goal:
+            continue                      # 无目标的步无执行意义
+        tools = [str(t).strip() for t in (s.get("tools") or [])
+                 if str(t).strip() in valid][:8]   # ① 白名单
+        acc = str(s.get("acceptance") or goal).strip()[:300] or goal   # ③
+        channel = str(s.get("channel") or "direct").strip().lower()   # ⑤
+        if channel not in ("runner", "direct"):
+            channel = "direct"
+        steps.append({
+            "goal": goal,
+            "tools": tools,
+            "caliber": str(s.get("caliber") or "").strip()[:200],
+            "acceptance": acc,
+            "channel": channel,
+        })
+    if not steps:
+        return None
+    review = [str(r).strip()[:300] for r in (wf.get("review") or [])
+             if str(r).strip()][:8]
+    return {"steps": steps, "review": review}
+
+
+def render_phases_exec_lines(wf: dict) -> List[str]:
+    """阶段合同 → 执行书文本行（qd_agent 任务规格注入用；纯函数，可单测）。
+
+    只做 plan → 文本的搬运（框架不解析业务含义）；`channel=runner` 的步附加
+    取数通道指令（通用执行器一次聚合、结果落盘只回摘要），`direct` 不附加
+    （避免噪声）。契约与 `_parse_workflow` 的输出配套（steps 含 channel 键）。
+    2026-12-05 rename-first：旧名 render_workflow_exec_lines 保留 re-export
+    （历史调用方零改，搜旧名可找到本函数）。
+    """
+    out: List[str] = []
+    for i, s in enumerate((wf or {}).get("steps") or [], 1):
+        seg = f"  步骤{i} {s.get('goal', '')}"
+        if s.get("tools"):
+            seg += f" — 工具: {','.join(s['tools'])}"
+        if s.get("channel") == "runner":
+            # 2026-12-05 双合并指令（实测痛点）：模型曾逐工具开 bash 子进程、
+            # 逐只股票各调一次——多工具合并进一次 runner 批调用（calls 数组，
+            # 一次进程跑完，省 ≈2~3s/次子进程启动）；多标的 codes 逗号分隔
+            # 一次传完（工具层支持多只；逐只会复制整条取数管道打数据源限流）。
+            seg += (" — 取数: runner（该步多对象/多工具批取：写一个 "
+                    "batch.json：{\"calls\":[{\"tool\":\"<名>\",\"args\":{\"codes\":\"<全部标的逗号分隔>\",...}},...]}"
+                    "，然后 `python -m app.agent.tools._runner @batch.json` 一次跑完；"
+                    "结果落盘 tmp/tool_output/ 每调用一文件，stdout 只回摘要，"
+                    "细节用 data JSON 脚本消费。**禁止**逐工具各开一次 runner、"
+                    "或逐只股票各调一次——多标的合一次 codes 传入）")
+        if s.get("caliber"):
+            seg += f" — 口径: {s['caliber']}"
+        seg += f" — 验收: {s.get('acceptance', '')}"
+        out.append(seg)
+    if (wf or {}).get("review"):
+        out.append("终审判据: " + "; ".join(wf["review"]))
+    return out
+
+
+# ── 2026-12-05 rename-first：旧名兼容层（「工作流」→「阶段合同」）──────────
+# 命名裁定（用户同轮拍板）：steps 结构是**静态分阶段执行合同**（phases），
+# 不是 LangGraph 式运行时编排图——引擎消费层（编排器）未建，合同名不冒名。
+# 新代码用 render_phases_exec_lines；旧名 re-export 保历史调用方，搜旧名可定位。
+render_workflow_exec_lines = render_phases_exec_lines
+
+
 def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
                *, valid_skills: Sequence[str] = ()) -> dict:
     """解析外置 plan → {"goal", "deliverables", "domains", "tools"[, "skill"]}。
@@ -248,10 +349,18 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
             domains = [str(d).strip() for d in doms
                        if str(d).strip() in _valid_doms][:16]
 
+    # ── 工作流（2026-12-04 v4 合并）：结构化执行书，分级触发 ────────────────
+    # 幻觉防线（比扁平 plan 多两层雷：步骤间依赖 + 参数口径）：
+    #   ① 每步工具名对注册表白名单（同 tools 层）；
+    #   ② 幻觉工具名整步剔除后若空 ⇒ 该步降级为"无工具步"（目标+验收仍在）；
+    #   ③ acceptance 字段缺失 ⇒ 降级为该步 goal（终审对账的判据来源，不能空）。
+    workflow = _parse_workflow(parsed, valid_names)
+
     out = {
         "goal": goal,
         "deliverables": deliverables,
         "domains": domains,
+        "workflow": workflow,
         "tools": parse_selection(text, valid_names, max_tools),
         "parsed": isinstance(parsed, dict),
     }

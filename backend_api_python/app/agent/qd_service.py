@@ -31,15 +31,31 @@ except ImportError:
     from .qd_agent import QDAgent, QDAgentConfig, bind_run_session, register_run_hooks, unregister_run_hooks, _hooks_now
 from .qd_config import is_transient_control
 from .prompts import load_prompt as _load_prompt
+from .session_names import normalize_session_id
 
 logger = logging.getLogger(__name__)
 
 
+_STOCK_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")  # A股代码（前后非数字防前缀碰瓷）
+
+
 def _relevance(query: str, text: str) -> int:
-    """粗相关度：query 的词/中文二元组在 text 中的命中数（预取防污染闸门）。"""
+    """粗相关度：query 的词/中文二元组在 text 中的命中数（预取防污染闸门）。
+
+    P0-b（2026-12-03）代码硬约束：query 含 6 位股票代码时，text 必须**完整
+    含至少一个** query 中的代码，否则直接 0 分。背景：二元组（"30""24"
+    "防守""进攻"）在无关历史里也极易凑满 2 分闸门——实测 trace 10691，含代码
+    提问时旧播报/旧结论被误注入；问某只票时，只有真正谈过同一只票的历史
+    才算相关（代码完整匹配是必要条件，不单独充分，仍需二元组 ≥2）。无代码
+    query 行为与旧版完全一致。数字边界用前后非数字断言："3003240" 不算
+    含 "300324"。"""
     q = (query or "").lower()
     t = (text or "").lower()
     if not q or not t:
+        return 0
+    codes = set(_STOCK_CODE_RE.findall(q))
+    if codes and not any(
+            re.search(r"(?<!\d)%s(?!\d)" % re.escape(c), t) for c in codes):
         return 0
     keys = {q[i:i + 2] for i in range(max(0, len(q) - 1))} | {w for w in q.split() if len(w) >= 2}
     return sum(1 for k in keys if k in t)
@@ -104,6 +120,316 @@ def _pup_inject_block(entity_code: str) -> str:
         "口径=%s，基准=决策当日。看空/中性不写此值（p_up 是涨概率，不等价于看空把握）。"
         % (code, p_txt, p_txt, src)
     )
+
+
+# ---- R4: A股硬约束板块注入块 ----
+# 制度必背"宪法"层,与 P0 第2条"经验教训"(时效性判例法)在 prefetch 中并列,语义不同。
+# 【拔插化(用户 2026-12-03)】宪法层由系统提供,与 skills/tools 解耦:
+#   · 内容外置到 prompts/market_rules.md(系统级市场常量,不依赖任何具体技能目录);
+#   · 内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
+# 与 _pup_inject_block / _tail_hint_block 完全同构:Python 算指标→若触发注一段文本,
+# fail-open 任何异常返回空串。本函数目前纯静态(制度层);后续通过 QD_MARKET_RULES_INJECT
+# 扩为"今日事实"层(调用 trading_calendar + get_limit_pool 触发涨跌停事件)。
+
+from pathlib import Path as _Path  # noqa: E402
+
+
+def _load_market_rules_text() -> str:
+    """拔插化宪法层:读 prompts/market_rules.md,缺失/失败 fail-open 回空串并 warn。"""
+    try:
+        here = _Path(__file__).resolve().parent / "prompts" / "market_rules.md"
+        txt = here.read_text(encoding="utf-8").strip()
+        if not txt:
+            logger.warning("[market_rules] prompts/market_rules.md 为空,宪法层未注入")
+            return ""
+        return txt
+    except Exception as e:
+        logger.warning("[market_rules] 宪法层加载失败(fail-open): %s", e)
+        return ""
+
+
+_MARKET_RULES_TEXT = _load_market_rules_text()
+
+
+def _market_today_facts_block() -> str:
+    """R4 完整版:今日市场事实段(制度必背宪法层的"今日层")。
+
+    调用 trading_calendar 拿日期/星期 + get_limit_pool 拿涨停池/炸板池计数,
+    触发条件(涨停 > 50 或炸板率 > 0.3)追加"事实段"——失败 fail-open 返回空串,
+    不影响静态层。炸板率分母口径定死为 zt + broken(避免除以零)。
+    """
+    try:
+        from app.utils.trading_calendar import current_data_day, is_trading_day
+        from .tools.finance.dragon_tools import get_limit_pool
+
+        date_eff = current_data_day()
+        if not is_trading_day(date_eff):
+            return ""
+        pool = get_limit_pool(date=date_eff, pool_type="all")
+        zt = int((pool.get("zt") or {}).get("count") or 0)
+        broken = int((pool.get("broken") or {}).get("count") or 0)
+        if zt + broken == 0:
+            return ""
+        broken_rate = round(broken / (zt + broken), 4) if (zt + broken) else None
+        # 触发门控:涨停 > 50 或炸板率 > 0.3 才追加事实段(不触发即保持纯静态)
+        if zt <= 50 and (broken_rate is None or broken_rate <= 0.3):
+            return ""
+        weekday_zh = "一二三四五六日"[__import__("datetime").datetime.strptime(date_eff, "%Y-%m-%d").weekday()]
+        return (
+            "\n[今日市场事实]\n"
+            f"- 交易日 {date_eff}(周{weekday_zh});涨停 {zt} 家、炸板 {broken} 家、"
+            f"炸板率 {broken_rate}。"
+            "- 该段为原生数据,非推算;结论引用时按数字纪律标注来源。"
+        )
+    except Exception as e:
+        logger.debug("[market_rules.facts] 今日事实层失败(fail-open): %s", type(e).__name__)
+        return ""
+
+
+def _market_rules_block(domain: str = "", date: str = "") -> str:
+    """R4: A股硬约束板块注入块(制度必背宪法层)。
+
+    与 _pup_inject_block / _tail_hint_block 完全同构:Python 算指标→若触发注一段文本,
+    fail-open 任何异常返回空串。
+
+    env 语义(P2-11 升级为"层选择"):
+      - 缺省/ static : 仅静态制度层(默认)
+      - full         : 静态 + 今日事实(涨停池/炸板率触发)
+      - off / 0/false: 整块关(热回滚)
+
+    触发:domain=="finance"。date 入参保留(向后兼容)但实际以 current_data_day 为准。
+    """
+    _flag = (os.getenv("QD_MARKET_RULES_INJECT") or "").strip().lower()
+    if _flag in ("0", "false", "off"):
+        return ""
+    dom = str(domain or "").strip().lower()
+    if dom != "finance":
+        return ""
+    try:
+        out = [_MARKET_RULES_TEXT]
+        if _flag in ("full", "facts", "1", "true"):
+            _facts = _market_today_facts_block()
+            if _facts:
+                out.append(_facts)
+        return "\n".join(out)
+    except Exception as e:
+        logger.debug("[market_rules] 注入失败(fail-open): %s", type(e).__name__)
+        return ""
+
+
+_PROB_CONTRACT_TEXT = (
+    "[预测概率契约]\n"
+    "- 个股/指数的涨跌判断按 T+1 / T+3 / T+5 三档分别给方向，写成"
+    "「T+1看多(把握65%)」：周期在前、方向词居中、把握度括注在后；\n"
+    "- 某档无方向写中性/证据不足/未知，不附把握度。\n"
+    "- 把握度是你对该档结论的概率估计（0~100 整数），不是行情数字。\n"
+    "- 工具返回过 T+1 上涨概率时，在结论段原样写一次「P(T+1涨)=0.62」；"
+    "- 没给就不写，禁止自拟标定分。"
+)
+
+
+# ── 金融域纪律注入块（2026-12-03 P1-A2）──────────────────────────
+# 【为什么】qd_system.txt 的用户裁定（2026-12-03）：框架系统提示词必须保持
+# **通用性**，专用领域内容一律外挂——「agent 框架保持通用、领域内容走外挂/
+# 插件」。qwd_system 原三段金融纪律（R1 排序势指令、大盘资金定性判据、输出
+# 相对强弱口径）全部迁到本注入块，按 finance 门控条件注入（与 market_rules
+# 同一触发条件：domain==finance 或含标的实体）。
+# 【与 market_rules 的分层】market_rules=制度宪法层（T+1/涨跌停，不可变制度）；
+# 本块=**域纪律层**（排序证据口径/资金定性判据/输出格式约定）——领域方法论
+# 的家，后续金融域新纪律只进本块，不回框架提示词。
+# 【回滚开关】QD_FINANCE_DISCIPLINE_INJECT=0/off/false 整块关。
+# 【拔插化 2026-12-04 / 用户批评后修正】金融域纪律是**领域方法论外挂**,按
+# domain==finance 门控注入不进通用 system 提示词——但**内容不应硬编码在框架代码里**,
+# 框架代码硬编码领域方法论会破坏整体通用性。改为读 prompts/finance_discipline.md
+# (同 market_rules.md 同款路径):内容修改只动 md 文件,代码不动;金融方法论
+# 不依赖任何具体技能/工具目录。
+def _load_finance_discipline_text() -> str:
+    """拔插化金融域纪律:读 prompts/finance_discipline.md,失败 fail-open 回空串并 warn。"""
+    try:
+        here = _Path(__file__).resolve().parent / "prompts" / "finance_discipline.md"
+        txt = here.read_text(encoding="utf-8").strip()
+        if not txt:
+            logger.warning("[finance_discipline] prompts/finance_discipline.md 为空,域纪律层未注入")
+            return ""
+        return txt
+    except Exception as e:
+        logger.warning("[finance_discipline] 域纪律层加载失败(fail-open): %s", e)
+        return ""
+
+
+_FINANCE_DISCIPLINE_TEXT = _load_finance_discipline_text()
+
+
+def _finance_discipline_block(domain: str = "") -> str:
+    """金融域纪律注入块(域纪律层,纯文本无依赖)。
+
+    与 _market_rules_block 完全同构:domain 门控 + fail-open 空串返回。
+    承接 qd_system.txt 迁出的三段金融纪律(排序势/资金定性/输出相对强弱)。
+    """
+    _flag = (os.getenv("QD_FINANCE_DISCIPLINE_INJECT") or "").strip().lower()
+    if _flag in ("0", "false", "off"):
+        return ""
+    dom = str(domain or "").strip().lower()
+    if dom != "finance":
+        return ""
+    return _FINANCE_DISCIPLINE_TEXT
+
+
+def _prob_contract_block() -> tuple[str, dict]:
+    """概率契约块(纯文本,无依赖)。
+
+    与 _market_rules_block / _pup_inject_block / _tail_hint_block 完全同构:
+    单入单出 + block_dict + fail-open 空串返回。
+    """
+    try:
+        return _PROB_CONTRACT_TEXT, {
+            "kind": "prob_contract", "injected": True,
+            "chars": len(_PROB_CONTRACT_TEXT),
+            "reason": "金融域预测类任务",
+        }
+    except Exception as e:
+        logger.debug("[prob_contract] 注入失败(fail-open): %s", type(e).__name__)
+        return "", {"kind": "prob_contract", "injected": False, "chars": 0,
+                    "reason": f"注入异常(fail-open): {type(e).__name__}"}
+
+
+def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dict]:
+    """会话记忆近史块。
+
+    相关度闸门：无关历史不注入（2026-10-01 文不对题回归:问跑马灯被旧股票记忆
+    带偏成行情跑马灯）。单一入三出：(text, block_dict, capture_item)。
+    fail-open 任何异常返回 ("",{},None)。
+    """
+    if memory is None:
+        return "", {"kind": "memory", "injected": False, "chars": 0,
+                    "reason": "memory 未构造"}, None
+    try:
+        hist = asyncio.run(memory.get_history(session_id, limit=6))
+        if not hist:
+            return "", {"kind": "memory", "injected": False, "chars": 0,
+                       "reason": "会话近史为空"}, None
+        lines = []
+        for m in hist:
+            _role = getattr(m, "role", "user")
+            _content = str(getattr(m, "content", ""))
+            if _role == "assistant":
+                lines.append(f"- {_role}: {_history_headline(_content)}")
+            else:
+                lines.append(f"- {_role}: {_clip(_content, 200)}")
+        block = "\n".join(lines)
+        score = _relevance(message, block)
+        if score < 2:
+            return "", {"kind": "memory", "injected": False, "chars": len(block),
+                        "relevance": score,
+                        "reason": f"相关度 {score} < 2 闸门丢弃"}, None
+        cap = {"kind": "memory", "text": block, "chars": len(block),
+               "source_ref": f"session:{session_id}"}
+        return "[会话记忆近史]\n" + block, {
+            "kind": "memory", "injected": True, "chars": len(block),
+            "reason": "相关度达标",
+        }, cap
+    except Exception as e:
+        return "", {"kind": "memory", "injected": False, "chars": 0,
+                    "reason": f"召回异常（fail-open）: {e}"}, None
+
+
+def _rag_block(retriever, message: str, session_id: str = "") -> tuple[str, dict, dict]:
+    """RAG 命中块（intent 信号沿用 RAG 层过滤决策，不替 RAG 做判断）。
+
+    检索器宽松路由（如聊天历史 FTS）会捞回无关文档，逐条相关度<2 丢弃。
+    fail-open 任何异常返回 ("",{},None)。
+
+    P0-b（2026-12-03）聊天历史路由两条硬约束：
+      ① **session 限定**：source=chat_history 的文档若非本 session 产物直接丢弃。
+        ChatHistoryRetriever.search 走 session=all 全库召回（实测日志 2026-12-03
+        16:23 `搜索'300324该如何防守?如何进攻?' → 3 条 (session=all)`），跨
+        session 的旧结论与本轮问题无因果，全部丢弃（不在 retrieve 层传 filter：
+        filter 会同步传给 vector/keyword 路线，其文档无 session_id 元数据会
+        被整体误杀，故在本层后过滤）。
+      ② **时间戳信封**：保留的历史条目必须带时间戳前缀并标注「非本轮数据」——
+        模型可辨新旧，且明确历史数字不得作为结论证据（数字纪律）。
+    """
+    if retriever is None:
+        return "", {"kind": "rag", "injected": False, "chars": 0,
+                    "reason": "retriever 未构造"}, None
+    try:
+        docs = asyncio.run(retriever.retrieve(message, top_k=3, intent=""))
+        if not docs:
+            return "", {"kind": "rag", "injected": False, "chars": 0,
+                        "reason": "召回为空"}, None
+        lines, kept, dropped, cross_session = [], 0, 0, 0
+        for d in docs:
+            if not isinstance(d, dict):
+                continue
+            meta = d.get("metadata") or {}
+            content = str(d.get('content', ''))
+            if str(meta.get("source") or "") == "chat_history":
+                # P0-b ①：跨 session 的聊天历史不注入
+                if str(meta.get("session_id") or "") != str(session_id or ""):
+                    cross_session += 1
+                    dropped += 1
+                    continue
+                # P0-b ②：本 session 历史条目带时间戳信封（非本轮数据声明）
+                _date = str(meta.get("date") or "").strip()
+                _stamp = _date[:16] if _date else ""
+                content = f"[历史会话·{_stamp}·非本轮数据] {content}" if _stamp \
+                    else f"[历史会话·非本轮数据] {content}"
+            sc = _relevance(message, content)
+            if sc >= 2:
+                lines.append(f"- {_clip(content, 300)}")
+                kept += 1
+            else:
+                dropped += 1
+        if not lines:
+            return "", {"kind": "rag", "injected": False, "chars": 0,
+                        "relevance": kept,
+                        "reason": (f"召回 {len(docs)} 条，弃 {dropped} 条（相关度<2"
+                                   f"+跨session {cross_session}）")}, None
+        txt = "\n".join(lines)
+        _reason = (f"召回 {len(docs)} 条，留 {kept} 条/弃 {dropped} 条（相关度<2"
+                   f"，其中跨session历史弃 {cross_session} 条）")
+        return "[参考资料]\n" + txt, {
+            "kind": "rag", "injected": True,
+            "chars": sum(len(x) for x in lines),
+            "relevance": kept,
+            "reason": _reason,
+        }, {"kind": "rag", "text": txt, "chars": sum(len(x) for x in lines),
+            "source_ref": f"rag:top{len(docs)}"}
+    except Exception as e:
+        return "", {"kind": "rag", "injected": False, "chars": 0,
+                    "reason": f"检索异常（fail-open）: {e}"}, None
+
+
+def _case_block(message: str) -> tuple[str, dict, dict]:
+    """few-shot 金例注入块（case_memory 机制）。
+
+    选例按任务类型标签加权；incorrect 硬排除、pending 降权，由 case_memory 模块保证。
+    fail-open 任何异常返回 ("",{},None)。
+    """
+    try:
+        from .utils import case_memory as _cm
+        if not _cm.case_memory_enabled():
+            return "", {"kind": "case", "injected": False, "chars": 0,
+                       "reason": "CASE_MEMORY_ENABLED=0 关闭"}, None
+        tags = _cm.classify_case_tags(message)
+        cases = _cm.retrieve_cases(message, top_k=_cm.CASE_INJECT_TOP_K,
+                                    tags=tags or None)
+        blk = _cm.format_case_injection(cases)
+        if not blk:
+            return "", {"kind": "case", "injected": False, "chars": 0,
+                       "relevance": len(cases),
+                       "reason": (f"无达标案例（相似度<阈值，宁缺毋滥；"
+                                 f"标签：{'/'.join(tags) or '未分类'}）")}, None
+        cap = {"kind": "case", "text": blk, "chars": len(blk),
+               "source_ref": f"case:n{len(cases)}"}
+        return blk, {
+            "kind": "case", "injected": True, "chars": len(blk),
+            "relevance": len(cases),
+            "reason": f"命中 {len(cases)} 条相似案例（标签：{'/'.join(tags) or '未分类'}）",
+        }, cap
+    except Exception as e:
+        return "", {"kind": "case", "injected": False, "chars": 0,
+                    "reason": f"注入异常（fail-open）: {e}"}, None
 
 
 def _capture_sha(text: str) -> str:
@@ -321,11 +647,11 @@ def _executable_skills() -> dict:
 
 
 def _canonical_skill_name(skills, name: str) -> str:
-    """显示名 → 目录名（2026-10-14）。
+    """显示名 → 目录名。
 
     `list_skills()` 返回的是 frontmatter **显示名**，与 `EXECUTABLE_SKILLS` 的键
-    （**目录名**）同口径（2026-10-14 kebab 化后两者均为连字符，如 market-screener）。
-    历史遗留里显示名（连字符）与目录名（下划线）不同口径，不归一化会让
+    （**目录名**）同口径。历史遗留里显示名（连字符）与目录名（下划线）不同口径，
+    不归一化会让 `
     `_executable_skills().get(显示名)` 恒为 None ⇒ 执行型技能永远进不了
     分发卡片分支、退化成灌方法论正文（实测注 2529 字正文而非 407 字卡片）。
     复用 adapter 既有的 display→name 映射（`skills.get()`，与 `skill_tools.run_skill`
@@ -681,19 +1007,24 @@ class QDAgentService:
                 _dom = str(_cd(message) or "").strip().lower()
             except Exception:
                 _dom = ""
+        # ── finance/entity 门内的薄块(market_rules/prob_contract/p_up/tail_hint)
+        #    2026-12-03 P1-A1 拆分:四块全部已是模块函数(单入单出+block_dict+fail-open),
+        #    这里只剩"调用+append+记录"的薄编排,可独立重试/单测。
         if _dom == "finance" or (resolve_info or {}).get("entity_code"):
-            _pc = (
-                "[预测概率契约]\n"
-                "- 个股/指数的涨跌判断按 T+1 / T+3 / T+5 三档分别给方向，写成"
-                "「T+1看多(把握65%)」：周期在前、方向词居中、把握度括注在后；"
-                "某档无方向写中性/证据不足/未知，不附把握度。\n"
-                "- 把握度是你对该档结论的概率估计（0~100 整数），不是行情数字。\n"
-                "- 工具返回过 T+1 上涨概率时，在结论段原样写一次「P(T+1涨)=0.62」；"
-                "没给就不写，禁止自拟标定分。"
-            )
-            parts.append(_pc)
-            blocks.append({"kind": "prob_contract", "injected": True, "chars": len(_pc),
-                           "reason": "金融域预测类任务"})
+            _mr = _market_rules_block(_dom)
+            if _mr:
+                parts.append(_mr)
+                blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
+                               "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
+            _fd = _finance_discipline_block(_dom)
+            if _fd:
+                parts.append(_fd)
+                blocks.append({"kind": "finance_discipline", "injected": True, "chars": len(_fd),
+                               "reason": "金融域纪律(排序势/资金定性/输出相对强弱,P1-A2外挂)"})
+            _pc, _pc_blk = _prob_contract_block()
+            if _pc:
+                parts.append(_pc)
+                blocks.append(_pc_blk)
             _ec = str((resolve_info or {}).get("entity_code") or "").strip()
             _pb = _pup_inject_block(_ec)
             if _pb:
@@ -710,89 +1041,131 @@ class QDAgentService:
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。
         # 原始 message 仅作各种匹配（技能/记忆相关度）与回落，避免被增强文本污染。
         _user_q = str((resolve_info or {}).get("effective_input") or "").strip() or message
-        # 记忆近史（相关度闸门：无关历史不注入——2026-10-01 文不对题回归，
-        # 问跑马灯被旧股票记忆带偏成行情跑马灯）
-        # ★ 2026-10-21 用户裁定（只做降级，不加警示头尾）：assistant 侧旧答案
-        #   降级成**一行标题**（_history_headline）——旧答案正文里的价格/涨跌停/
-        #   关键位全是旧时点的（实测注入的是"跌停 -9.96%"，而本轮实际 +2.83%），
-        #   与 system 数字纪律「关键锚点必须本轮复核」冲突。user 侧原样保留
-        #   （那是用户原话，无过时数字问题，且是相关度判定的依据）。
-        if self.memory is not None:
-            try:
-                hist = asyncio.run(self.memory.get_history(session_id, limit=6))
-                if hist:
-                    _lines = []
-                    for m in hist:
-                        _role = getattr(m, "role", "user")
-                        _content = str(getattr(m, "content", ""))
-                        if _role == "assistant":
-                            _lines.append(f"- {_role}: {_history_headline(_content)}")
-                        else:
-                            _lines.append(f"- {_role}: {_clip(_content, 200)}")
-                    block = "\n".join(_lines)
-                    score = _relevance(message, block)
-                    if score >= 2:
-                        parts.append("[会话记忆近史]\n" + block)
-                        capture_items.append({"kind": "memory", "text": block,
-                                              "chars": len(block),
-                                              "source_ref": f"session:{session_id}"})
-                    blocks.append({"kind": "memory", "injected": score >= 2,
-                                   "chars": len(block), "relevance": score,
-                                   "reason": "相关度达标" if score >= 2 else f"相关度 {score} < 2 闸门丢弃"})
-            except Exception as e:
-                logger.debug("[prefetch] 记忆召回失败（fail-open）: %s", e)
-                blocks.append({"kind": "memory", "injected": False, "chars": 0,
-                               "reason": f"召回异常（fail-open）: {e}"})
-        # 技能自动加载（提智点 A）：按任务关键词匹配技能，命中即注入方法论正文
-        # F1（2026-10-17）：实际注入的技能名 ⇒ 供 service 侧按**实际注入技能**补声明工具
+        # ── memory block(单一入三出,已外置 _memory_block)
+        _mem_txt, _mem_blk, _mem_cap = _memory_block(self.memory, message, session_id)
+        if _mem_txt:
+            parts.append(_mem_txt)
+        blocks.append(_mem_blk)
+        if _mem_cap:
+            capture_items.append(_mem_cap)
+        # ── skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
+        #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/force_tools/
+        #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
+        #    内联区域已与其它三块隔离,主流程可读。
         _skill_resolved = ""
         if self.skills is not None:
             try:
                 cands = self.skills.list_skills() or []
                 msg_l = message.lower()
-                keys = {k.lower() for k in message.split() if len(k) >= 2}
-                keys |= {msg_l[i:i + 2] for i in range(max(0, len(msg_l) - 1))}  # 中文二元组
-                # 范围信号来自实体解析（无 resolver 信息时 has_entity=False，
-                # 退化为"词典分 + 意图信号"，不会比原实现更差）
                 has_entity = bool((resolve_info or {}).get("entity_code"))
-                ranked = _rank_skills(cands, keys, msg_l, has_entity)
-                best = ranked[0][1] if ranked else None
-                best_score = ranked[0][0] if ranked else 0   # 阈值看原始分（无乘子）
-                # ★ skill 进预选（2026-10-17）：预选器 LLM 点名的技能作**强提示**
-                #   覆盖关键词 top-1。两个设计判据：
-                #   ① 为什么可信——7 个技能里有 3 个都声明适用"分析某只股票"
-                #      （auto-agent / auto-finance-analysis-stock / auto-stock-analyze），
-                #      关键词 top-1 在这种真歧义上只能靠词频硬挑；LLM 是看着
-                #      「技能名 + 适用场景 + 声明工具」选的，证据强一档。
-                #   ② 为什么绕过 _SKILL_INJECT_MIN——该阈值防的是**关键词弱证据**
-                #      误注大正文（2,178c 技能预览）；显式点名不属于它要防的情形。
-                #      非法名（幻觉/不在目录）⇒ 丢弃回落关键词（fail-open，与
-                #      parse_selection 的"编造名丢弃"同哲学），不静默、不猜。
+                # ── BM25 技能检索（2026-12-03，替换词典计数内核）──
+                # 语义对齐 MiMo-Code：精确名/别名高置信 + BM25 相关性 + 三段置信
+                # （auto 自动加载 / rank 排序给 agent 评估 / drop 弃）。
+                # 金融闸门保留在本层：BM25 相关 ≠ 任务属于金融域——"跑马灯"
+                # 误注入事故靠它拦截（_FINANCE_GATE 注释），adapter 不掺和域判断。
+                ranked_pairs: list = []
+                tier_of_best = ""
+                _engine_used = False
+                if hasattr(self.skills, "match_skills"):
+                    try:
+                        _bm25 = self.skills.match_skills(message, top_k=3) or []
+                        _engine_used = True
+                    except Exception:
+                        _bm25 = []
+                else:
+                    _bm25 = []
+                if _bm25:
+                    for m in _bm25:
+                        _tier = str(m.get("tier") or "")
+                        _sc = float(m.get("score") or 0.0) * 100  # 放缩到旧量纲附近
+                        if m.get("matched_by") in ("exact", "alias"):
+                            _tier = "auto"
+                        ranked_pairs.append((_sc, str(m.get("name") or "")))
+                        if not tier_of_best:
+                            tier_of_best = _tier
+                elif cands and not _engine_used:
+                    # 回落路径：仅在 adapter 无 match_skills（旧 mock/桩实现）时
+                    # 走原词典判定。引擎正常返回空（全 drop）**不回落**——drop 就是
+                    # 判定，回落会推翻引擎语义。
+                    keys = {k.lower() for k in message.split() if len(k) >= 2}
+                    keys |= {msg_l[i:i + 2] for i in range(max(0, len(msg_l) - 1))}
+                    ranked_pairs = _rank_skills(cands, keys, msg_l, has_entity)
+                _bm25_used = bool(_engine_used and _bm25)
+                best = ranked_pairs[0][1] if ranked_pairs else None
+                best_score = ranked_pairs[0][0] if ranked_pairs else 0
                 hint_used = False
                 if skill_hint:
                     _hint = str(skill_hint).strip()
                     if _hint in {c.get("name") for c in cands if isinstance(c, dict)}:
                         best, hint_used = _hint, True
+                        tier_of_best = "hint"
                     else:
                         logger.debug("[prefetch] 预选技能名不在目录，回落关键词选择: %s",
                                      _hint)
                 hit = False
-                if best and (hint_used or best_score >= _SKILL_INJECT_MIN):
-                    # 键口径 + LRU 容量上限都在 _skill_seen_for 里（D-12），
-                    # 这里不要再直接动 self._skill_seen。
-                    seen = self._skill_seen_for(session_id)
-                    # 显示名（连字符）→ 目录名（下划线）后再查执行型白名单：
-                    # 白名单键是目录名，显示名直查恒 None（见 _canonical_skill_name）。
-                    _best_canon = _canonical_skill_name(self.skills, best)
-                    if best in seen:
-                        # 已在本会话注入过：一行指针即可。
-                        # ⚠ 不写"见上方历史"：上下文压缩（阈值 _compaction_threshold）
-                        # 会改写历史，而 _skill_seen 对此不知情 ⇒ 那时"回看"是假的。
-                        # 给出 read_skill(name=...) 不带参数 = 全文（skill_tools 实测），
-                        # 模型可一句话自取，不依赖历史是否还在。
+                # 注入判据：hint 指定 / BM25 高置信（tier=auto 且过量纲阈值）/
+                # 回落路径旧阈值（词典分 ≥2）。中置信（tier=rank）不自动注入，
+                # 记 blocks 留痕由报告层观察。
+                # 金融闸门（旧跑马灯抗性，2026-12-03 同步到 BM25 通道）：BM25
+                # 相关 ≠ 任务属于金融域——非金融语境（无标的且不匹配 _FINANCE_GATE）
+                # 只 rank 不 auto，与旧体系"非金融问题只保留词典分"同语义。
+                _finance_ctx = has_entity or bool(_FINANCE_GATE.search(msg_l))
+                _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
+                              and _finance_ctx)
+                _primary_ok = bool(best) and (hint_used or _bm25_auto or
+                                              (not _engine_used and best_score >= _SKILL_INJECT_MIN))
+                seen = self._skill_seen_for(session_id)
+
+                # ── 多技能候选编排（2026-12-03，MiMo-Code skill-multi-injection
+                #    语义）。三路汇成单一候选列表（保序去重，优先级 = 意图强度）：
+                #    ① hint/高置信主技能（LLM 语义选择或 BM25 auto 段）
+                #    ② **显式点名扫描**：消息文本中出现技能目录里的完整技能名
+                #       （词边界整词匹配）。用户点名 = 明确意图，**绕过金融闸门**
+                #       （BM25 相关才需要闸门，点名不需要——"用 auto-agent 分析
+                #       我的持仓"不因任何语境而不给技能）。
+                #    ③ BM25 其余 auto 段候选（金融闸门内，语义信号弱于点名）。
+                #    MAX_AUTOLOAD（默认 3，env QD_SKILL_MAX_AUTOLOAD）预算封顶，
+                #    溢出技能并入一行名单（不注正文）。≥2 个实际注入 ⇒ 追加
+                #    多技能编排提醒（MiMo-Code: orchestration reminder）。
+                _MENTION_BOUND = r"(?<![a-z0-9_-])%s(?![a-z0-9_-])"
+                _inject_list: list = []
+                if _primary_ok and best:
+                    _inject_list.append(best)
+                for c in cands:
+                    if not isinstance(c, dict):
+                        continue
+                    _cn = str(c.get("name") or "")
+                    if (not _cn or _cn in _inject_list
+                            or not c.get("available", True)):
+                        continue
+                    try:
+                        if re.search(_MENTION_BOUND % re.escape(_cn), msg_l):
+                            _inject_list.append(_cn)
+                    except re.error:
+                        continue
+                if _bm25_used and _finance_ctx:
+                    for m in _bm25:
+                        _mn = str(m.get("name") or "")
+                        if (not _mn or _mn in _inject_list
+                                or str(m.get("tier") or "") != "auto"
+                                or (m.get("matched_by") not in ("exact", "alias")
+                                    and float(m.get("score") or 0) * 100 < _SKILL_INJECT_MIN)):
+                            continue
+                        _inject_list.append(_mn)
+                try:
+                    _max_autoload = max(1, int(os.getenv("QD_SKILL_MAX_AUTOLOAD") or 3))
+                except (TypeError, ValueError):
+                    _max_autoload = 3
+                _overflow = _inject_list[_max_autoload:]
+                _inject_list = _inject_list[:_max_autoload]
+
+                _injected_names: list = []
+                _skill_chars = 0
+                for _skill_name in _inject_list:
+                    _best_canon = _canonical_skill_name(self.skills, _skill_name)
+                    if _skill_name in seen:
                         _exec_spec = _executable_skills().get(_best_canon)
                         if _exec_spec is not None:
-                            # 指针同样点名了 run_skill ⇒ 一并激活（否则又得 search_tools）
                             force_tools.append("run_skill")
                         _ptr_tail = ("（执行型技能：重活直接派 run_skill，别读正文硬跑）"
                                      if _exec_spec is not None else "")
@@ -800,130 +1173,139 @@ class QDAgentService:
                                   "（按序执行：技能已给出⇒**先走技能流程**；"
                                   "取数工具已在工具面可**直调**，无需 search_resources）")
                         _ptr = (
-                            f"[技能指针：{best}] 正文本会话已注入过；"
-                            f"要完整正文用 read_skill(name=\"{best}\")，"
-                            f"只看某小节用 read_skill(name=\"{best}\", heading=\"…\")。{_ptr_tail}{_route}")
+                            f"[技能指针：{_skill_name}] 正文本会话已注入过；"
+                            f"要完整正文用 read_skill(name=\"{_skill_name}\"),"
+                            f"只看某小节用 read_skill(name=\"{_skill_name}\", heading=\"…\")。{_ptr_tail}{_route}")
                         parts.append(_ptr)
+                        _skill_chars += len(_ptr)
                         capture_items.append({"kind": "skill", "text": _ptr,
                                               "chars": len(_ptr),
-                                              "source_ref": f"skill:{best}:pointer"})
+                                              "source_ref": f"skill:{_skill_name}:pointer"})
+                        _injected_names.append(_skill_name)
                         hit = True
-                    else:
-                        # 2026-10-10 分叉：执行型技能不注方法论正文，只注分发卡片
-                        # （正文会诱导主对话硬跑，与 §重活分发抢方向盘；见 _dispatch_card）
-                        _spec_exec = _executable_skills().get(_best_canon)
-                        if _spec_exec is not None:
-                            blk = _dispatch_card(best, _spec_exec)
-                            parts.append(f"[技能分发卡片：{best}]\n{blk}")
-                            capture_items.append({"kind": "skill", "text": blk,
-                                                  "chars": len(blk),
-                                                  "source_ref": f"skill:{best}:dispatch"})
-                            # 卡片第一行就让模型 run_skill 派活 ⇒ 必须让它在首轮工具面里，
-                            # 否则模型要先 search_tools 发现（本次实测的额外一轮）。
-                            force_tools.append("run_skill")
-                            seen.add(best)
-                            hit = True
-                        else:
-                            body = self.skills.load_body(best) or ""
-                            if body:
-                                blk = _skill_block(best, body, self.skills)
-                                parts.append(
-                                    f"[相关技能：{best}]\n{blk}\n"
-                                    f"（按序执行：技能已给出⇒**先走技能流程**；"
-                                    f"取数工具已在工具面可**直调**，无需 search_resources）")
-                                capture_items.append({"kind": "skill", "text": blk,
-                                                      "chars": len(blk),
-                                                      "source_ref": f"skill:{best}:body"})
-                                seen.add(best)
-                                hit = True
+                        continue
+                    _spec_exec = _executable_skills().get(_best_canon)
+                    if _spec_exec is not None:
+                        blk = _dispatch_card(_skill_name, _spec_exec)
+                        parts.append(f"[技能分发卡片：{_skill_name}]\n{blk}")
+                        _skill_chars += len(blk) + len(_skill_name) + 10
+                        capture_items.append({"kind": "skill", "text": blk,
+                                              "chars": len(blk),
+                                              "source_ref": f"skill:{_skill_name}:dispatch"})
+                        force_tools.append("run_skill")
+                        seen.add(_skill_name)
+                        _injected_names.append(_skill_name)
+                        hit = True
+                        continue
+                    body = self.skills.load_body(_skill_name) or ""
+                    if not body:
+                        continue  # 空正文不算注入（不占 seen 也不标 hit）
+                    blk = _skill_block(_skill_name, body, self.skills)
+                    parts.append(
+                        f"[相关技能：{_skill_name}]\n{blk}\n"
+                        f"（按序执行：技能已给出⇒**先走技能流程**；"
+                        f"取数工具已在工具面可**直调**，无需 search_resources）")
+                    _skill_chars += len(blk) + len(_skill_name) + 30
+                    capture_items.append({"kind": "skill", "text": blk,
+                                          "chars": len(blk),
+                                          "source_ref": f"skill:{_skill_name}:body"})
+                    seen.add(_skill_name)
+                    _injected_names.append(_skill_name)
+                    hit = True
+
+                # ── 多技能编排提醒（MiMo-Code: mentioned.length >= 2 时注入
+                #    orchestration reminder）：≥2 个技能实际注入时，给一段
+                #    分工/顺序/收口约束——两技能做同一件事（重复派活的技能版）
+                #    和"都注入了但哪个都没走"是真实失败形态。
+                if len(_injected_names) >= 2:
+                    _orch = (
+                        "[多技能编排] 本轮命中 " + str(len(_injected_names)) + " 个技能："
+                        + "、".join(_injected_names) + "。先用一句话判断各技能分工与"
+                        "先后依赖（谁先谁后、谁的输出是谁的输入），没有依赖就只走最"
+                        "相关的一个；禁止用两个技能做同一件事；输出按用户原问题收口。")
+                    parts.append(_orch)
+                    _skill_chars += len(_orch)
+                    capture_items.append({"kind": "skill_orchestration", "text": _orch,
+                                          "chars": len(_orch),
+                                          "source_ref": "skill:orchestration"})
+
+                # ── rank 段一行名单（2026-12-03）：MiMo-Code「uncertain matches
+                #    ranked for the agent to assess」语义收尾。中置信候选不注
+                #    正文（防误注入），只给一行名单 + read_skill 按需路标，成本
+                #    ~几十 token；与 auto 路径同门同闸（金融语境才有），已注入过
+                #    的技能不重复列（会话内已有指针）；多技能溢出名单并入这里。
+                _rank_hint = ""
+                _rank_names: list = []
+                _rank_pool = list(_overflow)
+                if not hit and _bm25_used and _finance_ctx:
+                    for m in _bm25:
+                        _rank_pool.append(str(m.get("name") or ""))
+                for _n in _rank_pool:
+                    if (not _n or _n in seen or _n in _rank_names
+                            or _n in _inject_list):
+                        continue
+                    _rank_names.append(_n)
+                _rank_names = _rank_names[:3]
+                if _rank_names:
+                    _rank_hint = (
+                        "[技能提示] 本题可能还与以下技能相关："
+                        + "、".join(_rank_names)
+                        + "；不确定是否适用，需要时 read_skill(name=…) 查看，"
+                          "无关则忽略。不要因本提示而主动拉取技能正文。")
+                    parts.append(_rank_hint)
+                    capture_items.append({"kind": "skill_rank", "text": _rank_hint,
+                                          "chars": len(_rank_hint),
+                                          "source_ref": "skill:rank_list"})
                 _skill_resolved = best if hit else ""
                 blocks.append({"kind": "skill", "injected": hit,
-                               "chars": len(parts[-1]) if hit else 0, "relevance": best_score,
-                               "name": best or "", "hint": str(skill_hint or ""),
-                               "hint_used": hint_used, "reason":
+                               "chars": _skill_chars if hit else 0,
+                               "relevance": best_score,
+                               "name": best or "", "names": list(_injected_names),
+                               "hint": str(skill_hint or ""),
+                               "hint_used": hint_used, "tier": tier_of_best or "",
+                               "rank_hint": list(_rank_names),
+                               "reason":
                                    (f"预选指定技能 {best}（LLM 语义选择，绕过关键词阈值）"
-                                    if (hit and hint_used)
-                                    else (f"命中技能 {best}（得分 {best_score}"
-                                          f"，有标的={has_entity}）" if hit
-                                          else f"最佳候选 {best} 得分 {best_score} "
-                                               f"< {_SKILL_INJECT_MIN}，未注入"))})
+                                    if (hit and hint_used and len(_injected_names) <= 1)
+                                    else (f"多技能注入 {len(_injected_names)} 个："
+                                          f"{'、'.join(_injected_names)}（编排提醒已附）"
+                                          if len(_injected_names) >= 2
+                                    else (f"命中技能 {best}（BM25 {tier_of_best} 段 "
+                                          f"得分 {best_score:.1f}，有标的={has_entity}）"
+                                          if (hit and _bm25_used)
+                                          else (f"命中技能 {best}（词典分 {best_score}"
+                                                f"，有标的={has_entity}）" if hit
+                                          else (f"最佳候选 {best} rank 段得分 {best_score:.1f}"
+                                                f"（一行名单注入：{'、'.join(_rank_names) or '无'}）"
+                                                if (not hit and _bm25_used and tier_of_best == "rank")
+                                                else f"最佳候选 {best} 得分 {best_score} "
+                                                     f"< {_SKILL_INJECT_MIN}，未注入")))))})
             except Exception as e:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
                                "reason": f"匹配异常（fail-open）: {e}"})
-        # RAG 命中（intent 信号沿用 RAG 层过滤决策，不替 RAG 做判断）
-        if self.retriever is not None:
-            try:
-                docs = asyncio.run(self.retriever.retrieve(message, top_k=3, intent=""))
-                if docs:
-                    # 逐条相关度过滤：检索器的宽松路由（如聊天历史 FTS）会捞回
-                    # 无关文档，命中数 <2 的丢弃，防止任务被旧话题带偏
-                    lines, kept, dropped = [], 0, 0
-                    for d in docs:
-                        if not isinstance(d, dict):
-                            continue
-                        sc = _relevance(message, str(d.get('content', '')))
-                        if sc >= 2:
-                            lines.append(f"- {_clip(str(d.get('content', '')), 300)}")
-                            kept += 1
-                        else:
-                            dropped += 1
-                    if lines:
-                        parts.append("[参考资料]\n" + "\n".join(lines))
-                        capture_items.append({"kind": "rag", "text": "\n".join(lines),
-                                              "chars": sum(len(x) for x in lines),
-                                              "source_ref": f"rag:top{len(docs)}"})
-                    blocks.append({"kind": "rag", "injected": bool(lines),
-                                   "chars": sum(len(x) for x in lines),
-                                   "relevance": kept,
-                                   "reason": f"召回 {len(docs)} 条，留 {kept} 条/弃 {dropped} 条（相关度<2）"})
-            except Exception as e:
-                logger.debug("[prefetch] RAG 检索失败（fail-open）: %s", e)
-                blocks.append({"kind": "rag", "injected": False, "chars": 0,
-                               "reason": f"检索异常（fail-open）: {e}"})
-        # few-shot 金例注入（2026-10-10 接线：case_memory 机制此前 0 调用方，
-        # 「建好了电没通」）。正确性语义由 case_memory 保证：incorrect 硬排除 /
-        # pending 降权 / 失败案例只给坑不给修复路径（见其模块头注释）。
-        # 选例按任务类型标签加权（taxonomy 六类，只调序不过滤）。
-        try:
-            from .utils import case_memory as _cm
-            if _cm.case_memory_enabled():
-                _tags = _cm.classify_case_tags(message)
-                _cases = _cm.retrieve_cases(message, top_k=_cm.CASE_INJECT_TOP_K,
-                                            tags=_tags or None)
-                _blk = _cm.format_case_injection(_cases)
-                if _blk:
-                    parts.append(_blk)
-                    capture_items.append({"kind": "case", "text": _blk,
-                                          "chars": len(_blk),
-                                          "source_ref": f"case:n{len(_cases)}"})
-                blocks.append({"kind": "case", "injected": bool(_blk),
-                               "chars": len(_blk), "relevance": len(_cases),
-                               "reason": (f"命中 {len(_cases)} 条相似案例"
-                                          f"（标签：{'/'.join(_tags) or '未分类'}）"
-                                          if _blk else
-                                          f"无达标案例（相似度<阈值，宁缺毋滥；"
-                                          f"标签：{'/'.join(_tags) or '未分类'}）")})
-            else:
-                blocks.append({"kind": "case", "injected": False, "chars": 0,
-                               "reason": "CASE_MEMORY_ENABLED=0 关闭"})
-        except Exception as e:
-            logger.debug("[prefetch] 案例注入失败（fail-open）: %s", e)
-            blocks.append({"kind": "case", "injected": False, "chars": 0,
-                           "reason": f"注入异常（fail-open）: {e}"})
+        # ── rag block(单一入三出,已外置 _rag_block；P0-b 带 session_id 做跨会话过滤)
+        _rag_txt, _rag_blk, _rag_cap = _rag_block(self.retriever, message, session_id)
+        if _rag_txt:
+            parts.append(_rag_txt)
+        blocks.append(_rag_blk)
+        if _rag_cap:
+            capture_items.append(_rag_cap)
+        # ── case block(few-shot 金例,已外置 _case_block)
+        _case_txt, _case_blk, _case_cap = _case_block(message)
+        if _case_txt:
+            parts.append(_case_txt)
+        blocks.append(_case_blk)
+        if _case_cap:
+            capture_items.append(_case_cap)
         report = {
             "blocks": blocks,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
             "dropped_kinds": [b["kind"] for b in blocks if not b.get("injected")],
             "chars_total": sum(len(p) for p in parts),
             "elapsed_ms": round((_time.perf_counter() - _t0) * 1000, 2),
-            # 执行型技能卡片点名的工具（去重、保序）⇒ agent 在预选后激活（见 _run_inner）
             "skill_force_tools": list(dict.fromkeys(force_tools)),
-            # F1（2026-10-17）：实际注入正文/卡片的技能名（"" = 未注入）⇒ service 按它
-            # 补声明工具（`supplement_skill_declared`），消除"注入正文却无工具"悬空。
             "skill_resolved": _skill_resolved,
-            # P0-4（1118）：前端实际注入块的来源身份 + 脱敏摘要。
-            # 正文先 mask 再截断，不把技能全文/会话原文整段复制进 trace 与经验目录。
             "capture_items": [
                 {**{k: v for k, v in c.items() if k != "text"},
                  "text": _mask_excerpt(c.get("text") or ""),
@@ -1172,7 +1554,10 @@ class QDAgentService:
                 pass
 
     # ── 对外契约：agent.chat(message, session_id=...) ─────────
-    async def chat(self, message: str, session_id: str = "default", **kwargs):
+    async def chat(self, message: str, session_id: str = None, **kwargs):
+        # ★ P2（2026-12-03）：空/legacy 'default' 一律派生独立桶（唯一真源
+        #   session_names），避免一次性脚本/定时播报写进交互会话的历史。
+        session_id = normalize_session_id(session_id, source="adhoc")
         # A-01（2026-10-14，更正）：同会话串行化下沉到 `_run_sync`（T2 工作线程）内
         # 用 threading.Lock 实现 —— 若把锁放在此处用 asyncio.Lock，超时取消会让
         # `async with` 释放锁，孤儿 run 的 T2 线程逃逸串行化，与后续同会话 run 并发

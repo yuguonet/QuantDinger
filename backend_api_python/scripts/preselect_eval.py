@@ -5,7 +5,7 @@
   1. `pairs` JSONL（在线攒的「任务→实际调用工具」）→ held-out 双口径召回
      （`preselect_cooc.eval_heldout`，与周级脚本同一口径）；
   2. `stats` 快照 JSONL（O-7 落盘的观测计数器）→ 跨重启聚合
-     `empty_rate` / `gate_miss_rate`（`preselect_stats.aggregate_snapshots`）。
+     `empty_rate`（`preselect_stats.aggregate_snapshots`）。
 
 用法：
     python scripts/preselect_eval.py [--pairs PATH | --db] [--stats PATH]

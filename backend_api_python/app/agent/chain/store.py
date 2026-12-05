@@ -402,7 +402,13 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
                   AND status = 'ok'
                   AND COALESCE(stock_code, '') <> ''
                   AND exec_date <= %s
-                  AND NOT COALESCE(human_reviewed, FALSE)  -- [AUDIT-MASK:C2→fix 2026-09-19] 人工判定优先，自动验证不覆盖
+                  -- 【根因修复 2026-12-04】旧 `AND NOT COALESCE(human_reviewed, FALSE)`
+                  -- 是死代码:全 agent/ 内**零写入路径**(set_human_review/set_human_verdict
+                  -- 已删,只剩 del/ 备份),列恒 FALSE/NULL,过滤无效果;却让增量部署的库
+                  -- 若没 human_reviewed 列(只 docker 首跑 migrations 跑过的库才有)整条
+                  -- SQL 抛 UndefinedColumn → 返回 [] → 评估队列恒空、盘后追责闭环静默停摆。
+                  -- 去掉死过滤;若未来要接人工判定,先在 intake 补 set_human_review 写入路径
+                  -- 与 evaluator 读取侧对齐,不应只读不写。
                 ORDER BY exec_date ASC
                 LIMIT %s
             """, (cutoff, limit))

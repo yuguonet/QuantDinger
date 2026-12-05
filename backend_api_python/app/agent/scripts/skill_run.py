@@ -7,7 +7,7 @@
   3. 产物天然落文件（大结果不必挤进上下文）。
 
 用法：
-    python scripts/skill_run.py market-screener
+    python scripts/skill_run.py <技能名>
     python scripts/skill_run.py strategy-debug '{"fn": "debug_strategy", "kwargs": {"strategy": "break", "code": "600519"}}'
 
 输出（stdout，单行 JSON）：
@@ -100,11 +100,11 @@ def __getattr__(name: str) -> Any:
 #   parents: 0=scripts 1=agent 2=app 3=backend_api_python
 _OUT_DIR = Path(__file__).resolve().parents[3] / "tmp" / "skill_output"
 # ── 预览裁剪（结构化裁剪替代字符盲切）────────────────────────────────
-# 预算推导（test_skill_run_preview.py ① 号契约锁定）：market-screener run()
-# 交付 = rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+
-# report_guide/funnel/market 顶层信封 ⇒ 47000 = observation 闸 45000 + 2000
-# 信封余量，配套 skill 侧 _DEEP_BUDGET_CHARS=44500（三闸联动，改小前先过测试；
-# env `QD_SKILL_PREVIEW_LIMIT` 可调（≤0/非法回落缺省）。
+# 预算推导（test_skill_run_preview.py ① 号契约锁定）：技能 run() 交付 =
+# rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+ 顶层信封 ⇒
+# 47000 = observation 闸 45000 + 2000 信封余量，配套 skill 侧
+# _DEEP_BUDGET_CHARS=44500（三闸联动，改小前先过测试；env
+# `QD_SKILL_PREVIEW_LIMIT` 可调（≤0/非法回落缺省）。
 _PREVIEW_LIMIT = 47000
 _STR_CUT_MARK = "……【字符串过长已截断；预览已够写结论，勿读 full_path】"
 _STR_CUT_MIN = 128   # 短于此的字符串不参与截断：截了救不回预算，还白毁语义
@@ -372,8 +372,8 @@ def main() -> int:
 if __name__ == "__main__":
     _rc = main()
     # 本进程是**一次性**的：结果已写盘、已回传 stdout，之后没有任何东西需要优雅收尾。
-    # 走正常解释器退出会被第三方常驻线程拖死 —— 实测（2026-10-12，tmp/_screener_hang.py）：
-    # market-screener 的 run() 只跑 51~58s，随后进程 >10min 不退出（TDX 心跳线程是
+    # 走正常解释器退出会被第三方常驻线程拖死 —— 实测（2026-10-12）：
+    # 技能的 run() 只跑 51~58s，随后进程 >10min 不退出（TDX 心跳线程是
     # 非 daemon，threading._shutdown() 死等它），于是 run_skill 恒定表现为
     # 「超时（>600s）已中止」。流水线本身并不慢，是退出卡住制造了慢的假象。
     # 因此显式 flush 后直接 os._exit，把控制权立刻交还父进程。

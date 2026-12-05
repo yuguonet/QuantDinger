@@ -20,10 +20,10 @@ TraceCollector — Agent 执行追踪器（mimo 新系统的决策树写入侧�
 
 树形结构（skill 是 tool 的容器，tool 不包含 skill）：
   chain (根)
-  ├── skill: market-screener
+  ├── skill: <技能名>
   │   ├── tool: search_stocks
   │   └── tool: get_realtime_quote
-  ├── skill: stock_analysis
+  ├── skill: <技能名>
   │   └── tool: get_kline
   └── tool: get_market_overview    ← 无 skill 归属，直接挂 chain
 

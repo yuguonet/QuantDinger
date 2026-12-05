@@ -47,8 +47,8 @@
 （run_id 后缀 `_r{i}`，trend/diff/agreement 可直接消费），另存聚合记录
 （mean±std，落 `runs/rollouts/`，trend/diff 不读它——聚合是统计记录不是可比 run）。
 N 受 env `QD_BENCH_MAX_ROLLOUTS` 上限约束（缺省 5，非正/非法回落缺省并告警），
-超限在触服务前直接拒绝（exit 2）。每轮本身仍受 `AGENT_RUN_TOKEN_BUDGET`
-单 run 预算约束 ⇒ N 轮总成本 ≈ N × 单轮。
+超限在触服务前直接拒绝（exit 2）。每轮本体仍受步数/工具调用单 run 预算约束
+（单 run token 熔断线 2026-12-04 已删）⇒ N 轮总成本 ≈ N × 单轮（以实测为准）。
 """
 from __future__ import annotations
 
@@ -661,8 +661,8 @@ def cmd_run(args) -> int:
     cap = _max_rollouts()
     if n_roll > cap:
         print(f"[REFUSE] --num-rollouts {n_roll} 超过上限 {cap}"
-              f"（env QD_BENCH_MAX_ROLLOUTS；每轮仍受 AGENT_RUN_TOKEN_BUDGET "
-              f"单 run 预算约束，拒跑是防误触烧钱，不是失败）")
+              f"（env QD_BENCH_MAX_ROLLOUTS；每轮仍受步数/工具调用预算约束，"
+              f"token 熔断线已删、防烧钱靠本闸，拒跑不是失败）")
         return 2
     try:
         from dotenv import load_dotenv
@@ -720,8 +720,8 @@ def cmd_run(args) -> int:
                                     "run_id": base_id, "run_ids": run_ids})
         _print_rollouts(agg, run_ids)
         print(f"  聚合记录 → {path}")
-        print(f"  （每轮仍受 AGENT_RUN_TOKEN_BUDGET 单 run 预算约束；"
-              f"{n_roll} 轮总成本 ≈ {n_roll} × 单轮）")
+        print(f"  （单 run token 熔断线 2026-12-04 已删；{n_roll} 轮总成本"
+              f" ≈ {n_roll} × 单轮，以实测为准）")
     return 0
 
 

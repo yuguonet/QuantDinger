@@ -16,7 +16,6 @@
 
 升级阈值（**达到任一**才值得动手，别提前优化）：
     * empty_rate > 2%          → 域词典 `DATA_DOMAIN_TOOLS` 缺口，补词（成本最低，先做这个）
-    * empty_rate > 5%          → 闸门 `QD_PRESELECT_GATE` 关键词需放宽，把问法加到 hints
     * empty_rate > 10%         → 预选 prompt 或模型有问题，先看 Route A/B/C 哪条在漏
     * 单 domain 连续 N>=20 命中 → 该域该单独考察（可能是某个具体问法没覆盖）
 
@@ -64,13 +63,9 @@ _SAMPLE_LIMIT = 50
 # 与本模块 `_verdict` 的"<50 样本继续观测"同一立场，取 20 兼顾响应速度）。
 _WARN_MIN_SAMPLE = 20
 
-# `_LATENCY`：total / empty 是**空域率**的分子分母（只统计"本应给出工具面却没给"）；
-# gate 是"闸门有意跳过"的独立计数 —— 闲聊/代码类任务**本就不需要工具**，
-# 把它算进空域率会污染退化指标（本次事故：打招呼即 1/1=100% 告警）。
-# gate_miss（F13 2026-10-17）：闸门**漏判总次数**（含被域兜底救回的），与 gate 分开：
-#   gate      只在「跳过闸门 **且** 域兜底也空手」时 +1（空域率视角）；
-#   gate_miss 每次漏判都 +1 ⇒ 直接观测漏判率（R2/D-8 长期闭环的缺失口）。
-_LATENCY = {"total": 0, "empty": 0, "gate": 0, "gate_miss": 0}
+# `_LATENCY`：total / empty 是**空域率**的分子分母（只统计"本应给出工具面却没给"）。
+# （原 gate / gate_miss 计数随域特征闸门退役而删除，2026-12-05；空域率口径不变。）
+_LATENCY = {"total": 0, "empty": 0}
 _ROUTES: Counter = Counter()          # 触发原因 → 次数
 _DOMAINS: Counter = Counter()         # 兜底也没命中的 #domain → 次数
 _SAMPLES: Deque[Dict[str, str]] = deque(maxlen=_SAMPLE_LIMIT)
@@ -164,7 +159,7 @@ def aggregate_snapshots(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     再求和——重启前后的观测都不丢、也不重。
 
     Returns:
-        {"boots","total","empty","gate_skip","gate_miss","empty_rate","gate_miss_rate"}
+        {"boots","total","empty","empty_rate"}
     """
     last: Dict[Any, Dict[str, Any]] = {}
     for rec in records or ():
@@ -176,16 +171,11 @@ def aggregate_snapshots(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         last[key] = rec                    # 文件有序 ⇒ 后写覆盖 = 取末条
     total = sum(int(r.get("total") or 0) for r in last.values())
     empty = sum(int(r.get("empty") or 0) for r in last.values())
-    gate = sum(int(r.get("gate_skip") or 0) for r in last.values())
-    gm = sum(int(r.get("gate_miss") or 0) for r in last.values())
     return {
         "boots": len(last),
         "total": total,
         "empty": empty,
-        "gate_skip": gate,
-        "gate_miss": gm,
         "empty_rate": round(empty / total, 4) if total else 0.0,
-        "gate_miss_rate": round(gm / (total + gm), 4) if (total + gm) else 0.0,
     }
 
 
@@ -256,15 +246,6 @@ def record_empty_face(query: str = "", route: str = "", domain_count: int = 0) -
               "q": _mask_user_text(query or "")[:60]}
     _SAMPLES.append(sample)
 
-    # 闸门跳过（gate）是**有意为之**（闲聊/代码类本就无需工具），不是空域失败：
-    # 单列计数、不进 empty_rate 分母、**永不打 warning**。
-    if (route or "") == "gate":
-        _LATENCY["gate"] += 1
-        _ROUTES["gate"] += 1
-        logger.info("[preselect-gate-skip] 闸门有意跳过预选（不计空域） q=%s", sample["q"])
-        return {"gate": _LATENCY["gate"], "total": _LATENCY["total"],
-                "rate": empty_rate(), "sample": sample}
-
     _LATENCY["total"] += 1
     _LATENCY["empty"] += 1
     _ROUTES[route or "unknown"] += 1
@@ -279,31 +260,6 @@ def record_empty_face(query: str = "", route: str = "", domain_count: int = 0) -
             "rate": rate, "sample": sample}
 
 
-def record_gate_miss(query: str = "") -> Dict[str, Any]:
-    """记一次「闸门漏判」——域特征闸门没认出领域、于是跳过了那次 LLM plan。
-
-    【F13 2026-10-17】与 `record_empty_face(route="gate")` 的分工：
-      · 后者只在「跳过闸门 **且** 域兜底也空手」时计数（空域率视角，告警噪声低）；
-      · 本函数**每次漏判都计**（含被确定性快路由/域兜底救回的），给出漏判总量
-        与占比 ⇒ R2「长期漏判率」可直接观测（原实现漏判既不报警、计数器也拿不到）。
-    不计入 empty_rate 分母（漏判 ≠ 空域：兜底可能已救回）。
-    """
-    _LATENCY["gate_miss"] += 1
-    _ROUTES["gate_miss"] += 1
-    rate = gate_miss_rate()
-    q = _mask_user_text(query or "")[:60]
-    level = "warning" if (_LATENCY["gate_miss"] >= _WARN_MIN_SAMPLE and rate > 0.05) else "debug"
-    getattr(logger, level)("[preselect-gate-miss] 闸门漏判 rate=%.2f%% (%d) q=%s",
-                           rate * 100, _LATENCY["gate_miss"], q)
-    return {"gate_miss": _LATENCY["gate_miss"], "total": _LATENCY["total"], "rate": rate}
-
-
-def gate_miss_rate() -> float:
-    """漏判占「本应预选」总量的比例 0~1（分母 = 有结果 + 漏判）。"""
-    denom = _LATENCY["total"] + _LATENCY["gate_miss"]
-    return (_LATENCY["gate_miss"] / denom) if denom else 0.0
-
-
 def empty_rate() -> float:
     """空域占比 0~1。"""
     return (_LATENCY["empty"] / _LATENCY["total"]) if _LATENCY["total"] else 0.0
@@ -315,9 +271,6 @@ def report() -> Dict[str, Any]:
     return {
         "total": _LATENCY["total"],
         "empty": _LATENCY["empty"],
-        "gate_skip": _LATENCY["gate"],
-        "gate_miss": _LATENCY["gate_miss"],
-        "gate_miss_rate": round(gate_miss_rate(), 4),
         "empty_rate": round(rate, 4),
         "by_route": dict(_ROUTES.most_common()),
         "by_domain_miss": dict(_DOMAINS.most_common()),
@@ -334,8 +287,6 @@ def _verdict(rate: float) -> str:
         return "样本不足(<%d)：继续观测，别下结论" % 50
     if rate > 0.10:
         return "严重(>10%)：查预选 prompt / 模型调用本身"
-    if rate > 0.05:
-        return "偏高(>5%)：放宽 QD_PRESELECT_GATE 关键词"
     if rate > 0.02:
         return "轻微(>2%)：补 DATA_DOMAIN_TOOLS 词典"
     return "健康(<=2%)：保持现状，无需处置"
@@ -344,25 +295,23 @@ def _verdict(rate: float) -> str:
 DECISION_NOTE = """
 【达到阈值后怎么改】（按性价比从高到低）
   1. 补词典 `tool_preselect.DATA_DOMAIN_TOOLS`：零成本，先补这里。命中少了自然会漏。
-  2. 放宽闸门 `QD_PRESELECT_GATE` hints：闸门是省钱的成本闸，不是"不需要工具"的判决，
-     关键词覆盖不到会造成"本该给工具面却没给"。
-  3. 给该域加 fallback 条目：`fallback_domain_tools` 只补核心 4 个，够用即可，别贪。
-  4. 真要恢复旧系统的"整域注入"——**不要**。本系统 tool-calling 下整域 ≈15k tok/轮。
+  2. 给该域加 fallback 条目：`fallback_domain_tools` 只补核心 4 个，够用即可，别贪。
+  3. 真要恢复旧系统的"整域注入"——**不要**。本系统 tool-calling 下整域 ≈15k tok/轮。
 【禁做的事】为了让 rate 好看而放宽 intake_gate（那是 v1 的另一回事，混进来会污染样本）。
 """
 
 
 def reset() -> None:
     """清零（仅供测试）。"""
-    _LATENCY.update(total=0, empty=0, gate=0, gate_miss=0)
+    _LATENCY.update(total=0, empty=0)
     _ROUTES.clear()
     _DOMAINS.clear()
     _SAMPLES.clear()
     _PAIRS["n"] = 0
 
 
-__all__ = ["record_selected", "record_empty_face", "record_gate_miss",
-           "empty_rate", "gate_miss_rate", "report",
+__all__ = ["record_selected", "record_empty_face",
+           "empty_rate", "report",
            "reset", "DECISION_NOTE", "record_task_calls", "pairs_path",
            # O-7（2026-10-17 F23）：观测快照落盘 + 跨重启聚合
            "stats_path", "snapshot", "load_snapshots", "aggregate_snapshots"]

@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time as _time
 from typing import Any, Callable
 from abc import ABCMeta
@@ -56,7 +57,8 @@ from .trace_collector import tool_face_snapshot
 
 # ── 职责模块（详见文件头拆分表）──────────────────────────────────
 from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
-                        _compaction_threshold, is_transient_control, is_budget_wrapup)
+                        _compaction_threshold, compute_run_step_cap,
+                        is_transient_control, is_budget_wrapup)
 from .qd_hooks import _ProbeInterrupt, _hooks_now, bind_run_session, register_run_hooks, unregister_run_hooks
 from .qd_tool_face import warmup_tool_face, ToolFaceMixin
 from .qd_preselect import PreselectMixin
@@ -88,9 +90,64 @@ def _purge_transient_control(messages: list) -> int:
 # ★ 必须**以预算提示前缀开头**：它会被当作 user 消息追加进 self.messages，
 #   下一轮开头由 `_purge_transient_control` 清掉（否则残留污染下一轮）。
 # 搜索 `_budget_summary_turn` 可定位消费点。
-# 2026-10-14 外置 prompts/wrapup_summary.md（前缀「（本轮已触及成本上限」不可删）。
-from .prompts import load_prompt as _load_prompt
-_WRAPUP_SUMMARY_PROMPT = _load_prompt("wrapup_summary")
+# 2026-10-14 外置 prompts/wrapup.yaml（与 budget 路径合二为一减少冗余）；
+#   前缀「（本轮已触及成本上限」不可删。
+from .prompts import load_prompt_doc as _load_prompt_doc
+_WRAPUP_SUMMARY_PROMPT = _load_prompt_doc("wrapup")["summary"]
+
+# ── 结构化闭合核对（2026-12-04）────────────────────────────────────────
+# 【为什么】框架此前唯一的收尾校验是 grounding（数字溯源）——散文式回答
+#   （不含可溯源数字）可以直接通过。预选 LLM 产出的 deliverables 是结构化
+#   任务规格，但从未被消费。核对做成：最终文本对 deliverables 逐条做词面
+#   覆盖判定，未覆盖即续跑。判定是抽象的（通用词表+标识串），领域词零硬编码。
+_DELIVERY_CHECK_PROMPT = (
+    "（交付核对）你的上一轮回答未覆盖任务规格中的以下交付要求：{items}。"
+    "请补交付后收尾；环境描述只是铺垫，不构成任务完成。"
+)
+def _last_assistant_text(messages: list) -> str:
+    """最后一条 assistant 消息的纯文本（content 兼容 str / list-of-parts）。"""
+    for m in reversed(messages):
+        if m.get("role") == "assistant":
+            c = m.get("content")
+            if isinstance(c, list):
+                parts = []
+                for piece in c:
+                    if isinstance(piece, dict):
+                        parts.append(piece.get("text") or piece.get("content") or "")
+                    else:
+                        parts.append(str(piece))
+                return "".join(parts)
+            return c or ""
+    return ""
+
+
+# 逐条交付判定（2026-12-04 评审切片 P0-1 收尾，署名：Loomy agent）：判据
+# 迁至 utils/delivery_coverage（纯函数零重依赖，可在无 mimoagent 环境单测；
+# qd_agent 顶层 import 太重，纯函数放这里才能测）。迁出时判据**逐字不变**，
+# 改判据语义请同时改 tests/test_delivery_coverage.py。
+from .utils.delivery_coverage import (  # noqa: F401  _uncovered_deliverables 为兼容 re-export（step() 现走 delivery_verdicts 明细）
+    _uncovered_deliverables, delivery_verdicts)
+
+
+def _tool_fail_ban_enabled() -> bool:
+    """工具失败熔断开关（2026-12-05 用户拍板：默认严格，1 次失败本轮禁用）。
+
+    `QD_TOOL_FAIL_BAN=0` 回退旧行为（连败 ≥3 次提示一次）。
+    """
+    return str(os.getenv("QD_TOOL_FAIL_BAN", "1")).strip().lower() not in ("0", "false", "off")
+
+
+def _actor_calls_cap() -> int:
+    """actor 每 run 派遣上限（默认 3；0/负 = 不限）。
+
+    Run M 实测：父 1 次 actor + 父子各自 bash 螺旋 = 成倍烧预算——上限防"派了
+    收不回再派"。`QD_ACTOR_CALLS_MAX` 可调。
+    """
+    try:
+        return max(0, int((os.getenv("QD_ACTOR_CALLS_MAX") or "3").strip()))
+    except ValueError:
+        return 3
+
 
 class _CapabilityMeta(ABCMeta):
     """P2-9 能力注入表 metaclass。
@@ -111,7 +168,7 @@ class _CapabilityMeta(ABCMeta):
     """
 
     def __new__(mcs, name, bases, ns):
-        caps = tuple(ns.pop("_CAPABILITY_MIXINS", ()) or ())
+        caps = tuple(ns.get("_CAPABILITY_MIXINS", ()) or ())
         if caps:
             bases = (*caps, *bases)
         return super().__new__(mcs, name, bases, ns)
@@ -137,8 +194,30 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
     GROUNDING = GroundingMixin
     _CAPABILITY_MIXINS = (TOOLS_FACE, PRESELECT, GUARDS, BUDGET, AFTERCARE, GROUNDING)
 
-    def __init__(self, model, env, *, config_class: Callable = QDAgentConfig, **kwargs):
+    def __init__(self, model, env, *, config_class: Callable = QDAgentConfig,
+                 config=None, **kwargs):
         super().__init__(model, env, config_class=config_class, **kwargs)
+        # config 实例透传（2026-12-05 P0-1）：上游只接受 config_class(**kwargs)，
+        # 调用方拼好的实例（如 actor 子代理的 12 步封顶）无法直接传入 ⇒ 构造后
+        # 覆盖。MimocodeAgent.__init__ 已按**默认** config 建了 antihack/semaphore，
+        # 这里按新 config 重建，并摘掉拦截器列表里的旧 antihack 实例。
+        if config is not None:
+            self.config = config
+            try:
+                from mimoagent.agents.antihack import AntiHackGuard
+                old = getattr(self, "antihack", None)
+                if old is not None:
+                    try:
+                        self._action_interceptors.remove(old)
+                    except ValueError:
+                        pass
+                self.antihack = AntiHackGuard(self.config.antihack)
+                self.add_action_interceptor(self.antihack)
+                import threading as _threading
+                self.actor_semaphore = _threading.Semaphore(
+                    max(1, int(self.config.actor_max_concurrency)))
+            except Exception as e:
+                logger.warning("[config] 实例覆盖后重建 antihack/semaphore 失败(fail-open): %s", e)
         self.interrupt_switch = False  # 旧 interrupt_switch 语义兼容（message_queue 探针读取）
         # ── 成本累计量（2026-10-12 P0）──
         # 按「请求」计：_run_inner 开头归零，重试轮**不**归零（见 _account_budget）。
@@ -152,6 +231,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_tokens = 0
         self._qd_run_steps_total = 0
         self._qd_run_tool_calls = 0
+        # 工具失败熔断（2026-12-05 用户拍板：严格，1 次失败本轮禁用）：
+        # name → 失败摘要；actor 派遣计数（上限见 _actor_calls_cap）。每 run 重置。
+        self._qd_banned_tools: dict = {}
+        self._qd_actor_calls = 0
         self.trace = TraceAdapter(self.config.trace_dir or None) if self.config.trace_enabled else None
         # ── 工具分层台账（在 registry 建好后立刻快照）──
         # _defs_by_name：全量定义（按需激活时从此取）；_core_names：每轮必下发；
@@ -164,11 +247,13 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 压缩阈值兜底：dataclass default_factory 已算好，仅在显式传 None 时补。
         if not getattr(self.config, "compaction_threshold_tokens", None):
             self.config.compaction_threshold_tokens = _compaction_threshold()
-        # 累计步数上限兜底：0 → step_limit + grace（重试轮要留几步，否则一进来就死）
+        # 累计步数上限兜底（2026-12-04 修正）：显式 cap 优先；否则 step_limit>0
+        # 才推成 step_limit+grace；step_limit=0（默认）⇒ 保持 0（不限制）——
+        # 旧实现会凑出人造的 3 步上限（隐患）。推导见 qd_config.compute_run_step_cap。
         if not getattr(self.config, "run_step_cap", 0):
-            self.config.run_step_cap = (
-                max(1, int(getattr(self.config, "step_limit", 0) or 0))
-                + max(0, int(getattr(self.config, "run_step_grace", 3) or 0)))
+            self.config.run_step_cap = compute_run_step_cap(
+                getattr(self.config, "step_limit", 0),
+                getattr(self.config, "run_step_grace", 3), 0)
         self._sync_tool_tiers()
         if self.config.trading_confirm:
             self.add_action_interceptor(self._trading_confirm_guard)
@@ -189,6 +274,46 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
+        # ── 子代理墙钟自停（2026-12-05 P0-2 补全）──
+        # actor 父侧 join(180s) 超时后，子线程是 daemon 且 hooks 已 reset（拿不到
+        # 父探针）⇒ 不设 deadline 会在服务进程里继续烧（Run N：900s 超时里约 12.5
+        # 分钟无日志，正是子线程/单步 bash 在后台）。子 agent 每次工具调用前自检，
+        # 到点抛 _ProbeInterrupt（TerminatingException ⇒ 子 run 软收尾返回）。
+        _dl = getattr(self, "_qd_deadline", None)
+        if _dl is not None and _time.time() > _dl:
+            raise _ProbeInterrupt("actor 子代理超过墙钟上限，已停止")
+        # ── 工具失败熔断（2026-12-05 用户拍板：严格，1 次失败即本轮禁用）──
+        # 任一工具本轮报错 ⇒ 之后本轮不再执行它，观测如实回显"该维度未获取"，
+        # 模型被要求如实上报或改用其他工具。QD_TOOL_FAIL_BAN=0 回退旧"连败提示"。
+        # 为什么不做偶发重试：Run K 实测同一失败空转重试可烧穿整轮预算。
+        if _tool_fail_ban_enabled() and name in self._qd_banned_tools:
+            _err = self._qd_banned_tools[name]
+            if self.trace is not None:
+                try:
+                    self.trace.emit("tool_banned", tool=name, error=_err,
+                                    step=self._steps_taken, rehit=True)
+                except Exception:
+                    pass
+            return {"output": (f"[工具已熔断] {name} 本轮已失败（{_err}），不再调用。"
+                               "请如实上报该维度未获取，或改用其他工具完成剩余工作。"),
+                    "success": False,
+                    "metadata": {"tool": name, "banned": True, "error": _err}}
+        # actor 本轮派遣上限（2026-12-05）：Run M 实测父 1 次 actor + 父子各自
+        # bash 螺旋 = 成倍烧预算。超限不再执行，促使其基于已取数据收口。
+        if name == "actor":
+            self._qd_actor_calls = getattr(self, "_qd_actor_calls", 0) + 1
+            _cap = _actor_calls_cap()
+            if _cap > 0 and self._qd_actor_calls > _cap:
+                return {"output": (f"[actor 已达本轮派遣上限 {_cap} 次] 不要再派子代理——"
+                                   "基于已取到的数据直接交付，未获取的维度如实标注。"),
+                        "success": False,
+                        "metadata": {"tool": name, "actor_cap": _cap}}
+        # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：update_plan 触达
+        # 标记——案例记忆的「计划未清账」只在模型**真的维护过计划**时才记。
+        # 播种的 pending 清单在模型未触达时不构成失败信号（否则每个带工作流的
+        # run 都会背一个假坑，污染案例记忆的失败标签）。标记在 _run_inner 每轮重置。
+        if name == "update_plan":
+            self._qd_plan_touched = True
         if (self.config.tool_tier_mode == "tiered" and name in self._defs_by_name
                 and name not in self._core_names and name not in self._activated):
             self.activate_tools([name])
@@ -199,6 +324,51 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
             raise
         self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
+        # 工具失败判定（2026-12-05 修正判据）：mimo `ToolOutput.to_dict()` 只有
+        # output/success/metadata/media —— **没有 "error" 键**（旧实现判
+        # result.get("error") 实际永不命中，连败提示从未触发过）。
+        # 现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
+        _failed = isinstance(result, dict) and result.get("success", True) is False
+        if _failed:
+            _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
+            if _tool_fail_ban_enabled():
+                self._qd_banned_tools[name] = _err or "执行失败"
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("tool_banned", tool=name, error=_err or "执行失败",
+                                        step=self._steps_taken, rehit=False)
+                    except Exception:
+                        pass
+            else:
+                # 旧行为（env 回退）：同工具连败 ≥3 ⇒ 注入一次"换策略"提示
+                streak = (self._qd_tool_fail_streak.get(name, 0) + 1)
+                self._qd_tool_fail_streak[name] = streak
+                if streak >= 3 and not self._qd_tool_fail_notified.get(name, False):
+                    self._qd_tool_fail_notified[name] = True
+                    self._qd_tool_fail_streak[name] = 0
+                    self.add_message("user",
+                        f"（工具连败提示）工具 {name} 已连续失败 3 次。"
+                        "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
+                        "同一失败反复重试不会得到不同结果。")
+        # bash 螺旋断路器（2026-12-05 实测病灶）：父循环自己也能进 grep/cat
+        # 螺旋——实测「明天买什么股」#13-#21 连续 9 次 bash（读源码/翻目录/cat
+        # 全文），#21 单步输入 22k→54k，21 步 truncated。actor 子代理有墙钟
+        # 超时，父循环此前只有步数上限（无过程保护）。连续 bash ≥4 ⇒ 注入
+        # "停止探索"指令：阈值 4 给足 write batch.json + runner 批调用 + 读
+        # 输出摘要的合法前奏；非 bash 工具调用即清零。每轮至多一次。
+        if name == "bash":
+            streak = (getattr(self, "_qd_bash_streak", 0) + 1)
+            self._qd_bash_streak = streak
+            if (streak >= 4 and not getattr(self, "_qd_bash_spiral_notified", False)):
+                self._qd_bash_spiral_notified = True
+                self._qd_bash_streak = 0
+                self.add_message("user",
+                    "（bash 螺旋断路）已连续 4 次 bash 调用——停止读源码、"
+                    "翻目录、cat 全文（那会把上下文滚到上限）。用**已取到的"
+                    "数据**直接给出结论交付；数据不够就在结论里如实标注"
+                    "「该维度未获取」，不要再开新的探索。")
+        else:
+            self._qd_bash_streak = 0
         return result
 
     def after_step(self) -> None:
@@ -284,7 +454,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         for check in _hooks_now().get("step_checks") or ():
             check(None)
         try:
-            return super().step()
+            result = super().step()
         except Exception as e:
             if self.trace is not None:
                 try:
@@ -292,6 +462,40 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 except Exception:
                     pass
             raise
+        # 结构化闭合核对（2026-12-04）：模型输出无工具调用（即将 Idle 收工）前，
+        # 把最终文本与**本轮任务规格**（预选 LLM 产出的 deliverables）做覆盖对账——
+        # 框架此前缺的就是这次对账。参照物是结构化的（不是事后撞正则），
+        # 未覆盖 ⇒ 注入续跑指令再走一轮（每轮至多一次）。
+        # P0-1 收尾（2026-12-04 评审切片，署名：Loomy agent）：逐条判定明细落
+        # `delivery_check` trace——续跑前后各落一次（第二次 = 续跑后的最终状态），
+        # 覆盖率可按 run 聚合进 evaluator。
+        if result is None:
+            spec = getattr(self, "_qd_task_spec", None)
+            if spec and spec.get("deliverables"):
+                verdicts = delivery_verdicts(
+                    _last_assistant_text(self.messages), spec["deliverables"])
+                uncovered = [v["deliverable"] for v in verdicts
+                             if v["verdict"] == "missing"]
+                if verdicts and self.trace is not None:
+                    try:
+                        self.trace.emit(
+                            "delivery_check",
+                            total=len(verdicts),
+                            covered=sum(1 for v in verdicts
+                                        if v["verdict"] == "covered"),
+                            uncovered=[str(u)[:60] for u in uncovered[:12]],
+                            continuation=bool(uncovered)
+                            and not getattr(self, "_qd_continuation_used", False),
+                        )
+                    except Exception:
+                        pass
+                if uncovered and not getattr(self, "_qd_continuation_used", False):
+                    self._qd_continuation_used = True
+                    self._qd_uncovered = uncovered   # 留给收尾写案例记忆
+                    self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
+                        items="；".join(uncovered)))
+                    return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
+        return result
 
     # ── run：数字溯源门（闭环②）+ 轨迹 ─────────────────────────
     def run(self, task: str | dict, **kwargs) -> tuple[str, str]:
@@ -325,14 +529,84 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_tokens = 0
         self._qd_run_steps_total = 0
         self._qd_run_tool_calls = 0
+        self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置）
+        self._qd_actor_calls = 0        # actor 本轮派遣计数（每 run 重置）
         self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
+        self._qd_task_spec = None      # 任务规格搬运（2026-12-04）：预选产出的 goal/deliverables
+        self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
+        self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
+        self._qd_plan_touched = False   # P0-2：update_plan 是否被模型用过（每轮重置）
+        self._qd_tool_fail_streak: dict = {}     # 同工具连续失败计数（每轮重置）
+        self._qd_tool_fail_notified: dict = {}    # 本轮已提示过的工具（防反复骚扰）
+        self._qd_bash_streak = 0                  # bash 螺旋断路器（每轮重置）
+        self._qd_bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
         if not self._preselect_prerun_done():   # skill 进预选（2026-10-17）：service 已预跑 reset+预选（技能提示必须先于 prefetch）⇒ 跳过；这里再 reset 会清掉预选激活成果
             self.reset_run_activation()     # P2-c：按 run 清空按需层激活（防跨 run schema 泄漏）
             # 工具预选：必须在 tool_map / tool_availability 渲染**之前**跑，
             # 否则地图里看不到刚被点名激活的工具，模型会以为还得先去 search。
             self.last_preselect_report = self._maybe_preselect_tools(task)
+        # 任务规格搬运（2026-12-04）：预选的 plan（goal/deliverables）此前只被 trace
+        # 留痕即死，执行循环从未见过结构化任务规格——模型只能每步重读原始问法自理解。
+        # 框架只做搬运：交付物内容全部来自预选 LLM（可拔插层），框架不解析其中含义。
+        _rep = self.last_preselect_report or {}
+        _goal = str(_rep.get("goal") or "").strip()
+        _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
+        _wf = _rep.get("workflow") or None
+        if _goal or _dels or _wf:
+            self._qd_task_spec = {"goal": _goal, "deliverables": _dels, "workflow": _wf}
+            lines = []
+            if _goal:
+                lines.append(f"goal={_goal}")
+            if _dels:
+                lines.append("交付要求（交付时须逐条覆盖）：")
+                lines += [f"  {i}. {d}" for i, d in enumerate(_dels, 1)]
+            # v4 合并（2026-12-04）：分阶段执行合同（phases，旧名 workflow）。
+            # 步骤顺序=建议（执行中可 update_plan 调整并留痕），每步验收=硬
+            # （终审逐条核对）。2026-12-05 rename-first：结构名从「工作流」归位
+            # 「phases 合同」——运行时编排器（消费此合同、按 channel 派活）未建，
+            # 合同名不冒「编排」之名；trace/JSON 键名 workflow 不动（数据 schema）。
+            if _wf and _wf.get("steps"):
+                self.current_plan = [
+                    {"step": i, "goal": s.get("goal", ""),
+                     "acceptance": s.get("acceptance", ""),
+                     "status": "pending"}
+                    for i, s in enumerate(_wf["steps"], 1)]
+                lines.append("【当次任务阶段合同】（步骤顺序是建议可按数据实况调整；"
+                             "每步验收是硬判据，终审逐条核对；channel=runner 的步"
+                             "按指令走通用执行器，不要逐个直接调工具）")
+                # P2-c 派遣纪律（2026-12-05，实验层）：多标的批量取证派 actor 子代理，
+                # 父循环只收结论做汇总——父上下文不随逐票取数膨胀（账本：E 桶每步
+                # ~29k 复利、21 步全员 truncated）。纪律随任务规格下发（system 会话级
+                # 冻结，F9），零引擎改动；可证伪口径：actor 调用次数（现 0）与 E/D 桶
+                # steps 分布。模型不照做 ⇒ 升级 a/b（channel 代码通路/phase 工具分批）。
+                lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
+                             "（runner 的 batch.json 或一条完整命令），把它放进 actor 的"
+                             "prompt（自包含：目标+代码段+期望输出形状），让子代理**只执行**"
+                             "并回报成功/部分失败/中断；父循环只收结论做汇总。"
+                             "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
+                             "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
+                             "多工具合进一次 runner 批调用（@batch.json）。"
+                             "【子任务契约】子代理内工具连败 2 次即停、如实回报错误，"
+                             "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
+                             "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
+                             "一律由你（主 agent）决定。")
+                # 2026-12-04：渲染抽到 plan_io.render_phases_exec_lines（纯函数可单测），
+                # channel 字段决定是否附加 runner 取数指令（plan 层声明，执行侧照做）。
+                from .preselect.plan_io import render_phases_exec_lines
+                lines += render_phases_exec_lines(_wf)
+                # P2-c（2026-12-05）：带 phases 合同的重任务就地激活 actor——它在按需层
+                # （qd_config.on_demand_tools 默认含 actor），预选器盲于执行书点不到它，
+                # 模型第一步就得 search 发现（白花一轮）。此处以 named 优先级激活，
+                # 纪律才真正可用；无 phases 的轻任务不激活（省 0.8k/轮 schema）。
+                try:
+                    _act = self.activate_tools(["actor"], source="named")
+                    self.last_preselect_report["phases_actor_activated"] = bool(
+                        _act.get("activated") or _act.get("already"))
+                except Exception as e:
+                    logger.debug("[phases] actor 激活失败(fail-open): %s", e)
+            self.add_message("user", "（任务规格·本轮）\n" + "\n".join(lines))
         if self.trace is not None:
             try:
                 self.trace.emit("tool_preselect", **self.last_preselect_report)
@@ -381,7 +655,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         elif msg_text in ("", "Empty assistant response"):
             # 只归零**步数**：轻推轮给独立预算，不跟主轮抢。
             # 成本计数器（_qd_run_tokens/_qd_run_steps_total/_qd_run_tool_calls）**不动** ——
-            # 累计步数仍受 run_step_cap 约束，成本仍受 AGENT_RUN_TOKEN_BUDGET 约束。
+            # 累计步数仍受 run_step_cap 约束，工具调用仍受 AGENT_RUN_TOOL_CALL_BUDGET
+            # 约束（单 run token 熔断线 2026-12-04 已删，token 仅观测不构成闸）。
             self._steps_taken = 0
             status, message = super().run("请用文字直接给出本轮结论（不要再调用工具）。")
             if not (message or "").strip():

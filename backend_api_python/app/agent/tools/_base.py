@@ -38,7 +38,9 @@
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
@@ -128,6 +130,14 @@ class ToolResult:
         data = self.output
         if not isinstance(data, (dict, list)):
             return str(data)
+
+        # 输出格式开关（2026-12-05 用户拍板）：默认**结构化 JSON**——调试/核对友好
+        # （任何键名/嵌套都保留，主 agent 能认）；`QD_TOOL_OUTPUT_TSV=1` 恢复旧的
+        # "TSV 压缩"（省 token，生产建议开启）。原 TSV 压缩会把 dict-of-records
+        # 压成无名 TSV（外层键名丢失），调试时难以辨识。
+        if str(os.getenv("QD_TOOL_OUTPUT_TSV", "0")).strip().lower() in (
+                "0", "false", "off"):
+            return json.dumps(data, ensure_ascii=False, indent=2, default=str)
 
         # 先剥 null/空（无信息量）并截断超长列表，再选最省表达。
         cleaned = _strip_nulls(data)

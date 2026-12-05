@@ -16,23 +16,6 @@ from ...utils.md_format import _batch_execute, _to_md
 # ── 指数行情 / 市场概览 ──────────────────────────────────────
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "agent_get_kline": PreselectMeta(domains=(("kline", 0),)),
-    "batch_valuation_compare": PreselectMeta(domains=(("valuation", 0),)),
-    "get_capital_summary": PreselectMeta(domains=(("market", 4), ("capital", 0),)),
-    "get_market_overview": PreselectMeta(domains=(("screen", 5), ("market", 0),),
-                                         index_route=2),
-    "get_order_book": PreselectMeta(domains=(("volume", 1),)),
-    "get_realtime_quote": PreselectMeta(domains=(("quote", 0),)),
-    "get_stock_info": PreselectMeta(domains=(("valuation", 1),)),
-}
-
 def _get_market_indices() -> dict:
     """指数行情：返回上证/深证/创业板/科创/北证五大指数的价格、涨跌幅、成交量。
 
@@ -499,14 +482,14 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
         if not result.get("roe") or not result.get("eps") or not result.get("bvps"):
             try:
                 def _fin_fetch():
-                    from app.utils.cn_stock_info import _sina_finance
-                    return _sina_finance(sym) or {}
+                    from app.utils.cn_stock_info import get_cn_stock_info
+                    return get_cn_stock_info(sym) or {}
                 _rpool = ThreadPoolExecutor(max_workers=1)
                 try:
                     _fin = _rpool.submit(_fin_fetch).result(timeout=4)
                 finally:
                     _rpool.shutdown(wait=False)
-                if _fin:
+                if _fin and not _fin.get("error"):
                     result.setdefault("roe", _fin.get("roe"))
                     result.setdefault("eps", _fin.get("eps"))
                     result.setdefault("bvps", _fin.get("bvps"))

@@ -221,20 +221,33 @@ class AftercareMixin:
         if not plan:
             return
         try:
-            residue = [p.get("step", "") for p in plan
-                       if isinstance(p, dict) and p.get("status") in ("in_progress", "pending")]
-            if residue:
-                if str(status or "") in _ABNORMAL_RUN_STATUS:
+            items = [p for p in plan if isinstance(p, dict)]
+            residue = [p.get("step", "") for p in items
+                       if p.get("status") in ("in_progress", "pending")]
+            if str(status or "") in _ABNORMAL_RUN_STATUS:
+                if residue:
                     logger.warning(
                         "[plan-lint] run 异常收尾(status=%s)且计划未清账（%d 项）: %s",
                         status, len(residue), residue[:5])
-                else:
-                    logger.debug(
-                        "[plan-lint] 正常收尾仍有计划残留（%d 项，非异常·不告警）", len(residue))
-                if self.trace is not None:
-                    self.trace.emit("plan_lint", residue=residue[:10],
-                                    status=str(status or ""),
-                                    plan_explanation=getattr(self, "plan_explanation", ""))
+            else:
+                # v4（2026-12-04）：正常收尾也落覆盖率——计划闭环从"装饰品"变可聚合
+                # 指标（P0-2）。done/total + 残留进 trace，evaluator 可按流程聚合。
+                # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：终态判定用
+                # **排除法**——mimo update_plan 的完成态词表按上游实现（"done"/
+                # "completed" 均可能出现），只认非 in_progress/pending 为已完成，
+                # 两种词表都稳，不与上游约定耦合。
+                done = sum(1 for p in items
+                           if p.get("status") not in ("in_progress", "pending"))
+                logger.debug("[plan-lint] 正常收尾 plan 覆盖率 %d/%d（残留 %d）",
+                             done, len(items), len(residue))
+            if self.trace is not None:
+                _done_n = sum(1 for p in items
+                              if p.get("status") not in ("in_progress", "pending"))
+                self.trace.emit("plan_lint", residue=residue[:10],
+                                status=str(status or ""),
+                                coverage=(f"{_done_n}/{len(items)}"
+                                          if items else "0/0"),
+                                plan_explanation=getattr(self, "plan_explanation", ""))
         except Exception:
             pass
 
@@ -439,11 +452,17 @@ class AftercareMixin:
             if status in ("truncated", "LimitsExceeded", "empty", "budget_wrapped"):
                 failures.append("run 未正常收尾（status=%s）" % status)
             try:
-                residue = [p.get("step", "") for p in (getattr(self, "current_plan", None) or [])
-                           if isinstance(p, dict)
-                           and p.get("status") in ("in_progress", "pending")]
-                if residue:
-                    failures.append("计划未清账：" + "、".join(str(s) for s in residue[:3]))
+                # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：模型没用过
+                # update_plan ⇒ 播种的 pending 清单**不构成**「计划未清账」——
+                # 假坑会污染案例记忆的失败标签（v4 起每轮带工作流的 run 都播种
+                # current_plan，无触达闸则全部背坑）。触达标记在 execute_action
+                # 置位（模型调 update_plan 即 True）、_run_inner 每轮重置。
+                if getattr(self, "_qd_plan_touched", False):
+                    residue = [p.get("step", "") for p in (getattr(self, "current_plan", None) or [])
+                               if isinstance(p, dict)
+                               and p.get("status") in ("in_progress", "pending")]
+                    if residue:
+                        failures.append("计划未清账：" + "、".join(str(s) for s in residue[:3]))
             except Exception:
                 pass
             errs = [str(e)[:80] for e in (getattr(self, "tool_call_errors", None) or [])
@@ -474,6 +493,10 @@ class AftercareMixin:
                 cost=cost,
                 confidence=getattr(root, "confidence", None),
                 evidence=_ev if isinstance(_ev, dict) else None,
+                # 2026-12-04：任务规格与闭合核对结果随案例入库——
+                # 下一轮同类任务召回时能看到"上次承诺了什么、漏了什么"。
+                task_spec=getattr(self, "_qd_task_spec", None),
+                uncovered=list(getattr(self, "_qd_uncovered", None) or []),
             )
         except Exception as e:
             logger.debug("[case-memory] 案例落库跳过(fail-open): %s: %s",

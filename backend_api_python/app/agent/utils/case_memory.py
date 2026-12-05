@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS qd_agent_cases (
     plan_digest  JSONB DEFAULT '[]',
     outcome      JSONB DEFAULT '{"label": "pending", "t_plus_n": null, "confidence": null}',
     failure_modes JSONB DEFAULT '[]',
+    task_spec     JSONB DEFAULT '{}',   -- 预选任务规格 {goal, deliverables}（2026-12-04）
+    uncovered     JSONB DEFAULT '[]',   -- 闭合核对未覆盖的 deliverable（2026-12-04）
     cost         JSONB DEFAULT '{}',
     embedding    JSONB,
     created_at   TIMESTAMP DEFAULT NOW(),
@@ -175,6 +177,10 @@ def _ensure_schema(cur, conn) -> None:
     if _schema_ok:
         return
     cur.execute(_DDL)
+    # 存量表补列（additive，幂等）：CREATE IF NOT EXISTS 不动旧表，
+    # 2026-12-04 新增 task_spec/uncovered 两列时旧表也必须补齐。
+    cur.execute("ALTER TABLE qd_agent_cases ADD COLUMN IF NOT EXISTS task_spec JSONB DEFAULT '{}'")
+    cur.execute("ALTER TABLE qd_agent_cases ADD COLUMN IF NOT EXISTS uncovered JSONB DEFAULT '[]'")
     conn.commit()  # DDL 必须提交：连接是共享连接池的，不提交其他连接看不到这表
     _schema_ok = True
 
@@ -251,7 +257,9 @@ def record_case(task_summary: str, *, root_id: Optional[int] = None, level: str 
                 failure_modes: Optional[List[str]] = None,
                 cost: Optional[dict] = None,
                 confidence: Optional[float] = None,
-                evidence: Optional[dict] = None) -> Optional[str]:
+                evidence: Optional[dict] = None,
+                task_spec: Optional[dict] = None,
+                uncovered: Optional[List[str]] = None) -> Optional[str]:
     """落一条案例（finalize 后置钩子调用；fail-open）。
 
     outcome.label 恒以 `pending` 开局——correct/incorrect 由 T+N 回测经
@@ -283,13 +291,15 @@ def record_case(task_summary: str, *, root_id: Optional[int] = None, level: str 
             _ensure_schema(cur, conn)
             cur.execute(
                 "INSERT INTO qd_agent_cases (case_id, root_id, task_summary, level, tags,"
-                " plan_digest, outcome, failure_modes, cost, embedding)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING case_id",
+                " plan_digest, outcome, failure_modes, task_spec, uncovered, cost, embedding)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING case_id",
                 (case_id, root_id, summary, str(level or "")[:4],
                  json.dumps(list(tags or []), ensure_ascii=False),
                  json.dumps(list(plan_digest or []), ensure_ascii=False, default=str),
                  json.dumps(outcome, ensure_ascii=False),
                  json.dumps(list(failure_modes or []), ensure_ascii=False),
+                 json.dumps(dict(task_spec or {}), ensure_ascii=False, default=str),
+                 json.dumps(list(uncovered or []), ensure_ascii=False),
                  json.dumps(dict(cost or {}), ensure_ascii=False, default=str),
                  json.dumps(emb) if emb else None))
             cur.close()
@@ -357,7 +367,7 @@ def retrieve_cases(query: str, top_k: int = 3,
             _ensure_schema(cur, conn)
             cur.execute(
                 "SELECT case_id, task_summary, tags, plan_digest, outcome, failure_modes,"
-                " embedding, created_at FROM qd_agent_cases"
+                " task_spec, uncovered, embedding, created_at FROM qd_agent_cases"
                 " ORDER BY created_at DESC LIMIT %s", (CASE_SCAN_LIMIT,))
             rows = cur.fetchall()
             cur.close()
@@ -414,10 +424,15 @@ def retrieve_cases(query: str, top_k: int = 3,
             weight *= 1.2
         digest = digest if isinstance(digest, list) else json.loads(digest or "[]")
         fmode = fmode if isinstance(fmode, list) else json.loads(fmode or "[]")
+        spec = row["task_spec"]
+        spec = spec if isinstance(spec, dict) else json.loads(spec or "{}")
+        unc = row["uncovered"]
+        unc = unc if isinstance(unc, list) else json.loads(unc or "[]")
         scored.append({
             "case_id": case_id, "task_summary": summary, "plan_digest": digest,
             "outcome": outcome, "failure_modes": fmode, "sim": round(sim, 4),
             "score": round(sim * weight, 4), "label": label,
+            "task_spec": spec, "uncovered": unc,
             "_created": str(created_at or ""),
         })
 
@@ -512,11 +527,14 @@ def format_case_injection(cases: Sequence[dict],
         label = str((c.get("outcome") or {}).get("label") or "pending")
         summary = str(c.get("task_summary") or "")[:60]
         fmode = [str(f)[:60] for f in (c.get("failure_modes") or [])][:2]
+        unc = [str(u)[:60] for u in (c.get("uncovered") or []) if str(u or "").strip()][:2]
         if label == "incorrect":
             # 失败案例：只给坑，绝不附修复路径
             line = '- 任务"%s"：校验错误，此路不通。' % summary
             if fmode:
                 line += "失败坑：" + "；".join(fmode)
+            if unc:
+                line += "当时未交付：" + "；".join(unc)
             lines.append(line)
             if with_checklist:
                 lines.extend(_checklist_lines((c.get("outcome") or {}).get("evidence")))
@@ -527,6 +545,10 @@ def format_case_injection(cases: Sequence[dict],
             line += "工具链骨架（候选，非处方）：" + " → ".join(tools[:6]) + "。"
         if fmode:
             line += "坑：" + "；".join(fmode) + "。"
+        if unc:
+            # 2026-12-04：同类任务上次的未覆盖交付要求——召回时提醒"上次漏过什么"，
+            # 而不是只给工具链骨架。
+            line += "当时未交付：" + "；".join(unc) + "。"
         lines.append(line)
         if with_checklist:
             lines.extend(_checklist_lines((c.get("outcome") or {}).get("evidence")))

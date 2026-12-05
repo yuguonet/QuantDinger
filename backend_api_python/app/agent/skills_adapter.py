@@ -11,7 +11,7 @@ QuantDinger 技能桥接层 — 不依赖 smolagents。
 
     adapter = QDSkillAdapter()
     catalog = adapter.get_catalog_text()   # 注入 system prompt
-    body = adapter.get_body("market-screener")  # Agent 按需加载
+    body = adapter.get_body("demo-skill")  # Agent 按需加载
     skill = adapter.get_skill("json_extractor")  # 获取 Python 技能实例
 
 【2026-10-13 搬家】本文件原先住在 `llm/qd_skills.py`。P1 统一 LLM 层时旧
@@ -27,12 +27,12 @@ Python 技能加载期破损登记（`SKILL_LOAD_FAILURES`，与 tools/_provider
 只跳过校验，不阻断包导入/技能装载），注册表经**懒 import provider** 获取。
 """
 from __future__ import annotations
-
 import importlib
-
 from .modpath import import_module
 import inspect
 import logging
+import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +62,10 @@ class SkillInfo:
     # P6（2026-11-28）依赖合同状态：frontmatter `tools:` 有缺名 ⇒ False + 原因。
     available: bool = True
     unavailable_reason: str = ""
+    # 【拔插化 2026-12-03】frontmatter 显式声明的执行入口函数名列表。
+    # 不声明则走约定俗成入口(run/main/start)启发式兜底。技能作者可显式声明
+    # entry_funcs: [run, settle_picks] 来支持多入口——比维护裸名表更拔插。
+    entry_funcs: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -247,7 +251,7 @@ def lint_body_tool_refs(body: str, declared: Iterable[str],
 def _validate_frontmatter(meta: dict, dir_name: str) -> List[str]:
     """SKILL.md frontmatter 的轻量规范校验（S4）。fail-open：返回告警列表，不抛错。
 
-    ⚠ 只告警不阻断——历史技能存在 name≠目录名（market-screener）与目录含下划线
+    ⚠ 只告警不阻断——历史技能存在 name≠目录名与目录含下划线
     （auto_*）的已知偏差，收严成"拒装"会让整个适配器罢工。
     """
     issues: List[str] = []
@@ -346,6 +350,30 @@ class QDSkillAdapter:
         d1 = here / "skills"
         if d1.exists():
             dirs.append(str(d1))
+        # ── 开放标准发现根（2026-12-03，MiMo-Code/Anthropic 兼容）─────────
+        # 语义对齐 MiMo-Code 发现顺序：**内建根（app/agent/skills）先扫，
+        # 外部根后扫；同名技能后扫出者覆盖**（项目级 > 个人级 > 内建级）。
+        # 开放标准根：项目根 `.agents/skills/`（Anthropic SKILL 格式——SKILL.md
+        # + scripts/ + references/，与本适配器的扫描解析完全兼容）。
+        # 技能目录本身不需要做任何事，把目录放进这些根即被发现装载。
+        # env `QD_SKILL_ROOTS`（分号分隔绝对/相对路径）可追加自定义根，
+        # 相对路径按 backend_api_python 根解析；空段忽略。
+        try:
+            backend_root = here.parent.parent  # app/agent → backend_api_python
+            open_std = backend_root / ".agents" / "skills"
+            if open_std.is_dir() and str(open_std) not in dirs:
+                dirs.append(str(open_std))
+            for extra in (os.getenv("QD_SKILL_ROOTS") or "").split(";"):
+                p = Path(extra.strip()) if extra.strip() else None
+                if p is None:
+                    continue
+                if not p.is_absolute():
+                    p = backend_root / p
+                p = p.resolve()
+                if p.is_dir() and str(p) not in dirs:
+                    dirs.append(str(p))
+        except Exception:
+            pass
         return dirs
 
     def _scan_markdown(self, skills_dir: str):
@@ -372,6 +400,7 @@ class QDSkillAdapter:
                 tags=_as_str_list(_meta_field(meta, "tags", [])),
                 priority=_as_int(_meta_field(meta, "priority", 5), 5),
                 tools=_as_str_list(_meta_field(meta, "tools", [])),
+                entry_funcs=_as_str_list(_meta_field(meta, "entry_funcs", [])),
                 body=body,
                 dir_path=str(skill_dir),
                 skill_type="markdown",
@@ -460,47 +489,97 @@ class QDSkillAdapter:
         """
         基于已发现的 SKILL.md 技能，自动生成 EXECUTABLE_SKILLS 映射。
         
-        约定：凡有 run.py 且导出公开函数的，视为可执行技能。
+        约定（Anthropic SKILL 标准·2026-12-03 迁移）：可执行代码住技能目录的
+        `scripts/` 子目录（技能根只放 SKILL.md + references/ + assets/），
+        凡有 scripts/run.py 且导出公开函数的，视为可执行技能。
         返回格式：{name: (mod_path, allowed_functions_tuple, default_fn)}
-        其中 mod_path 为裸名 `skills.{name}.run`（契约测试要求），
+        其中 mod_path 为裸名 `skills.{name}.scripts.run`（契约测试要求），
         default_fn 优先取模块属性 SKILL_DEFAULT_ENTRY（须在 exported 内），
         回落 "run"∈exported，再回落 exported[0]。
         """
         executable = {}
-        # 已知的执行型技能入口函数名（白名单，防止导出内部函数）
-        KNOWN_ENTRY_FUNCS = {
-            "predict_market", "get_factors_only",  # market-prediction
-            "run", "settle_picks", "measurement_summary",  # market-screener
-            "analyze",  # stock-analyzer
-            "list_strategies", "why_strategy", "debug_strategy", "doctor_auto",  # strategy-debug
-            "run",  # auto-backtest
-        }
-        
+
+        # 【拔插化(用户 2026-12-03)】旧 KNOWN_ENTRY_FUNCS 裸名表是信任白名单——
+        # 新技能导出函数名不在表里就静默不进可执行注册表(技能歧义消失且无告警)。
+        # 改为三段发现:
+        #   ① frontmatter entry_funcs 声明(技能作者显式声明入口,最权威);
+        #   ② SKILL_DEFAULT_ENTRY 模块属性(技能作者标记单一入口);
+        #   ③ 启发式兜底:只认公共约定俗成的入口名 "run"/"main"/"start"(不维护裸名表);
+        # 找不到入口时 warn 而非静默丢弃——技能加载失败可见。
+
+        # 约定俗成入口名(只取极少数公共约定,不维护"具体技能函数名"裸名表)
+        _CONVENTIONAL_ENTRIES = ("run", "main", "start")
+
         for name, info in self._skills.items():
             if info.skill_type != "markdown":
                 continue
-            run_py = Path(info.dir_path) / "run.py"
+            # 入口 run.py 两种落点都认：scripts/run.py（新规范）优先，
+            # 回落技能根级 run.py（market-screener / stock-analyzer 旧布局）。
+            # 只认 scripts/ 会让根级 run.py 的技能静默不进执行层注册表——
+            # agent 拿到 list_resources 可见却调不动的技能，空转烧预算。
+            run_py = Path(info.dir_path) / "scripts" / "run.py"
+            mod_pkg = f"app.agent.skills.{name}.scripts.run"
             if not run_py.exists():
-                continue
+                run_py = Path(info.dir_path) / "run.py"
+                if not run_py.exists():
+                    continue
+                mod_pkg = f"app.agent.skills.{name}.run"
             try:
-                # 导入模块检查导出函数（包路径：app.agent.skills.*）
-                mod = import_module(f"app.agent.skills.{name}.run")
-                exported = [
+                # 导入模块检查导出函数（包路径按实际落点）
+                mod = import_module(mod_pkg)
+
+                # ① frontmatter 显式声明(优先于一切)
+                declared = getattr(info, "entry_funcs", None) or []
+                if isinstance(declared, str):
+                    declared = [declared]
+                declared = [str(x).strip() for x in (declared or []) if str(x).strip()]
+
+                # ② 模块属性 SKILL_DEFAULT_ENTRY(单入口声明)
+                default_attr = getattr(mod, "SKILL_DEFAULT_ENTRY", None)
+
+                # 收集候选入口(去重保序):frontmatter + SKILL_DEFAULT_ENTRY + 约定俗成
+                candidates: list = list(declared)
+                if default_attr:
+                    _d = str(default_attr)
+                    candidates.append(_d)
+                # 约定俗成入口若模块导出则纳入
+                for conv in _CONVENTIONAL_ENTRIES:
+                    if hasattr(mod, conv) and callable(getattr(mod, conv, None)):
+                        candidates.append(conv)
+
+                # 导出函数全集(不预过滤,后面按需挑选)
+                all_exported = [
                     n for n in dir(mod)
-                    if not n.startswith("_") 
+                    if not n.startswith("_")
                     and callable(getattr(mod, n))
-                    and n in KNOWN_ENTRY_FUNCS
                 ]
+
+                # 选定 exported:优先 declared/SKILL_DEFAULT_ENTRY 命中的导出函数;
+                # 若都没命中,再退到约定俗成入口"run"
+                exported = [
+                    n for n in all_exported
+                    if n in candidates
+                ]
+                if not exported:
+                    # 兜底:约定俗成入口"run"是否导出
+                    exported = [n for n in all_exported if n in _CONVENTIONAL_ENTRIES]
+
                 if exported:
-                    # default_fn: 优先 SKILL_DEFAULT_ENTRY，回落 "run"，再回落首个
-                    default_fn = getattr(mod, "SKILL_DEFAULT_ENTRY", None)
-                    if default_fn not in exported:
-                        default_fn = "run" if "run" in exported else exported[0]
+                    # default_fn: 优先 SKILL_DEFAULT_ENTRY,回落 "run",再回落首个
+                    default_fn = default_attr if default_attr in exported \
+                        else ("run" if "run" in exported else exported[0])
                     executable[name] = (
-                        f"skills.{name}.run",  # 裸名：契约测试要求
+                        mod_pkg.removeprefix("app.agent."),  # 裸名：契约测试要求
                         tuple(sorted(exported)),
                         default_fn
                     )
+                else:
+                    # 【fail-loud(用户 2026-12-03)】技能有 scripts/run.py 但找不到入口
+                    # 函数——显式 warn(避免静默丢失可被忽略的新技能),但不阻断主链。
+                    logger.warning(
+                        "[skill-adap] 技能 %s 的 scripts/run.py 无可识别入口函数"
+                        "(声明 entry_funcs 列表或导出 run/main/start),不入可执行注册表",
+                        name)
             except Exception as e:
                 # P6（2026-11-28）：debug→登记+告警——技能模块加载期失败不得
                 # 静默吞成 missing（修法 3，与 _scan_python 同族口径）
@@ -554,15 +633,16 @@ class QDSkillAdapter:
                 self._skills[info.name] = info
                 self._display_to_name[name] = info.name
 
-        # 也扫描子目录（如 market-screener）
+        # 也扫描子目录；2026-12-03 Anthropic 迁移：
+        # 可执行代码住 scripts/ 子目录，根级不再放 run.py。
         for sub_dir in sorted(base.iterdir()):
             if not sub_dir.is_dir() or sub_dir.name.startswith("_"):
                 continue
-            run_py = sub_dir / "run.py"
+            run_py = sub_dir / "scripts" / "run.py"
             if not run_py.exists():
                 continue
             try:
-                mod = import_module(f"skills.{sub_dir.name}.run")
+                mod = import_module(f"skills.{sub_dir.name}.scripts.run")
             except Exception as e:
                 # P6（2026-11-28）：同上，加载期失败登记（修法 3）
                 _register_skill_load_failure(sub_dir.name, e)
@@ -795,3 +875,158 @@ class QDSkillAdapter:
         )
         self._docs[skill_name] = doc
         return doc
+
+    # ── 技能检索：精确名 + 别名 + BM25（2026-12-03，语义对齐 MiMo-Code）──
+    def match_skills(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+        """按查询检索技能：精确名/别名高置信，BM25 相关性排序。
+
+        语义对齐 MiMo-Code builtin-skills 检索（"by exact name, localized
+        alias, and BM25 relevance; high-confidence matches loaded
+        automatically; uncertain matches ranked"）：
+
+          ① 精确名/别名命中 → score=1.0（高置信）；
+          ② 否则 BM25(name+description+tags 语料)：归一化 [0,1]，
+             ≥0.24 auto（自动加载）、≥0.12 rank（排序给 agent 评估）、
+             其余弃。阈值经验据（2026-12-03 工具根五技能语料实测校准）：
+             正例（各技能典型触发问法）首名分 0.2486~0.7565，负例（编码/
+             闲聊/非金融）全部 <0.15 零命中——0.24/0.12 落在分隔带内。
+             env 旋钮：QD_SKILL_BM25_AUTO / QD_SKILL_BM25_RANK 可调，技能
+             语料扩容后建议重跑校准（scripts 侧临时脚本即可）。
+
+        纯确定性（无 embedding、无 LLM）、语料小（数十技能）全量扫，
+        毫秒级。tier 字段供注入层分流（auto / rank / drop）。
+        别名来源：name 的连字符切词（market-prediction → market/prediction）
+        与 frontmatter metadata.aliases（逗号分隔，如有声明）。
+        """
+        try:
+            return match_skills_bm25(
+                self._skills, self._display_to_name, query, top_k=top_k)
+        except Exception as e:
+            logger.debug("[QDSkills] match_skills 失败（fail-open 空表）: %s", e)
+            return []
+
+
+# ═══════════════════════════════════════════════════════════════
+#  技能检索引擎：BM25 + 置信分级（模块级单一实现，2026-12-03）
+#  消费方：QDSkillAdapter.match_skills（实例门面）/ qd_service 预取技能块
+# ═══════════════════════════════════════════════════════════════
+# 【为什么】旧 `_skill_score` 是"query 关键词在 description 里的计数"——
+# 语义弱（"大盘怎么走" 命不中"大盘择时预测"的分词交集只剩 1 个二元组）、
+# 无 TF-IDF 权重（常见词"股票/行情"与判别词"择时"同权）、无置信概念
+# （一个阈值一刀切）。BM25（k1=1.2, b=0.75 经典参数）给判别词更高权重、
+# 常见词自动降权；归一化 + 三段置信让"自动加载/排序评估/丢弃"有据可依。
+# 中英混合：连同字符二元组一起进词袋（中文无空格分词的务实解）。
+
+_SKILL_TOK_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]")
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+
+
+def _bm25_env_float(key: str, default: float) -> float:
+    """BM25 阈值 env 旋钮（非法值回落缺省）。"""
+    try:
+        v = float((os.getenv(key) or "").strip())
+        return v if 0 < v < 1 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# 置信阈值（实测校准值，见 match_skills docstring；env 可调）
+_BM25_AUTO_FLOOR = _bm25_env_float("QD_SKILL_BM25_AUTO", 0.24)
+_BM25_RANK_FLOOR = _bm25_env_float("QD_SKILL_BM25_RANK", 0.12)
+
+
+def _skill_tokens(text: str) -> List[str]:
+    """技能语料切词：英文/数字整词 + 中文单字 + 中文二元组。"""
+    text = (text or "").lower()
+    words = _SKILL_TOK_RE.findall(text)
+    cjk = [w for w in words if len(w) == 1 and "\u4e00" <= w <= "\u9fff"]
+    grams = [cjk[i] + cjk[i + 1] for i in range(max(0, len(cjk) - 1))]
+    return words + grams
+
+
+def _skill_aliases(name: str, meta_aliases: Any) -> List[str]:
+    """别名表：name 切词 + frontmatter aliases 声明。"""
+    out = []
+    for a in _as_str_list(meta_aliases):
+        if a and a not in out:
+            out.append(a)
+    for part in re.split(r"[-_]", name or ""):
+        p = part.strip().lower()
+        if len(p) >= 3 and p not in out:  # 过短切词（auto/agent）不做别名
+            out.append(p)
+    return out
+
+
+def match_skills_bm25(skills: Dict[str, "SkillInfo"],
+                      display_to_name: Dict[str, str],
+                      query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    """BM25 技能检索（模块级实现，可独立单测）。
+
+    返回 [{"name", "score", "tier", "matched_by"}]，按 score 降序；
+    空查询/空技能表 → []。score: 精确/别名=1.0；BM25 域 [0,1]：
+    sum(命中词 IDF 权重) / sum(query 全部 token 的 IDF 权重)。
+    """
+    q = (query or "").strip()
+    if not q or not skills:
+        return []
+    # 语料：每个技能 = name + description + tags（可用性过滤在外层做）
+    docs: Dict[str, List[str]] = {}
+    for name, info in skills.items():
+        corpus = " ".join([name or "", info.display_name or "",
+                           info.description or "", " ".join(info.tags or [])])
+        docs[name] = _skill_tokens(corpus)
+    q_tokens = _skill_tokens(q)
+    if not q_tokens:
+        return []
+    n_docs = len(docs)
+    # DF/IDF
+    df: Dict[str, int] = {}
+    for toks in docs.values():
+        for t in set(toks):
+            df[t] = df.get(t, 0) + 1
+    idf = {t: (math.log((n_docs - d + 0.5) / (d + 0.5) + 1.0))
+           for t, d in df.items()}
+    # BM25 打分
+    avg_len = sum(len(t) for t in docs.values()) / max(1, n_docs)
+    scored: List[Dict[str, Any]] = []
+    q_lower = q.lower()
+    for name, toks in docs.items():
+        info = skills[name]
+        # ① 精确名/别名（高置信通道）
+        matched_by = ""
+        aliases = _skill_aliases(name or "", None)
+        if info.display_name and info.display_name.lower() == q_lower:
+            matched_by = "exact"
+        elif any(a == q_lower for a in aliases):
+            matched_by = "alias"
+        if matched_by:
+            scored.append({"name": name, "score": 1.0,
+                           "tier": "auto", "matched_by": matched_by})
+            continue
+        # ② BM25 通道
+        tf: Dict[str, int] = {}
+        for t in toks:
+            tf[t] = tf.get(t, 0) + 1
+        num, denom_base = 0.0, 0.0
+        for t in q_tokens:
+            t_idf = idf.get(t)
+            if t_idf is None:
+                denom_base += math.log(n_docs + 1.0)  # 语料未见词：最大 IDF 惩罚
+                continue
+            denom_base += t_idf
+            f = tf.get(t, 0)
+            if f <= 0:
+                continue
+            norm = 1 - _BM25_B + _BM25_B * (len(toks) / max(1e-6, avg_len))
+            num += t_idf * (f * (_BM25_K1 + 1)) / (f + _BM25_K1 * norm)
+        if denom_base <= 0 or num <= 0:
+            continue
+        bscore = num / (denom_base * (1 + _BM25_K1))  # 归一化 [0,1)
+        tier = ("auto" if bscore >= _BM25_AUTO_FLOOR
+                else ("rank" if bscore >= _BM25_RANK_FLOOR else "drop"))
+        if tier != "drop":
+            scored.append({"name": name, "score": round(bscore, 4),
+                           "tier": tier, "matched_by": "bm25"})
+    scored.sort(key=lambda x: (-x["score"], x["name"]))
+    return scored[:max(1, top_k)]

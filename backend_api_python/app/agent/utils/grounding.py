@@ -112,6 +112,38 @@ def check_banned_phrases(text: str) -> list:
             if phrase_is_asserted(text or "", phrase)]
 
 
+# ── P0-a（2026-12-03）：非法来源标签审计 ──────────────────────────
+# 【为什么】check_grounding 是**比例式**判定（孤立数值 ≥4 且可溯源率 <30%/50%
+# 才拒收）：答复里绝大多数数字来自本轮工具时，个别从会话记忆混入的数字永远
+# 漏网。实测 trace 10691：「GBDT 粗筛名次 186/200（来源：会话记忆）」——把
+# 记忆块内容当数据源写进结论并顺利通过比例式溯源门。
+# 【口径】数字纪律（qd_system.txt §数字纪律）：数字只有两个合法来源——本轮
+# 工具输出（标注来源工具名）/ 对本轮工具数字的计算（给出算式）。历史数字
+# 可引用但须标注**来源轮次与数据时点**。「来源：会话记忆 / RAG / 参考资料」
+# 这类标注既非合法工具来源、也非合规的历史引用格式 → 逐处命中即违规，
+# 不依赖总量比例。
+# 【误伤面】合法来源是工具名（如 get_realtime_quote / run_skill 等），均不在
+# 非法标签清单内；历史引用合规格式是「第 N 轮 + 时点」，也不命中。
+# 消费方：qd_grounding._grounding_violation（结论门）；评测/测试可直接调用。
+_ILLEGAL_SOURCE_RE = re.compile(
+    r"来源[：:]\s*(?:会话记忆|历史记忆|会话历史|历史会话|聊天记忆|记忆|RAG|参考资料|历史参考)"
+)
+
+
+def check_illegal_sources(text: str) -> list:
+    """返回结论文本中以非法来源标注的数字来源清单（去重、保持出现顺序）。
+
+    命中即违反数字纪律：历史会话/记忆内容不得作为结论证据。
+    空列表 = 通过。
+    """
+    out: list = []
+    for m in _ILLEGAL_SOURCE_RE.finditer(text or ""):
+        tag = m.group(0).strip()
+        if tag not in out:
+            out.append(tag)
+    return out
+
+
 def _to_float(s: str) -> float:
     try:
         return float(s)

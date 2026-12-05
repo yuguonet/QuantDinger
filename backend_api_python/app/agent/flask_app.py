@@ -107,7 +107,15 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
     import os as _os
     import time as _time
     _t0 = _time.monotonic()
-    _hard_limit = timeout + float(_os.getenv("SSE_HARD_TIMEOUT_EXTRA", "600"))
+    # 【fail-safe 2026-12-03】非数字 env 会让 float() 在生成器内抛错,
+    # Flask Response 对生成器内异常返回 500 可接受但不友好。统一 fail-safe。
+    try:
+        _extra = float((_os.getenv("SSE_HARD_TIMEOUT_EXTRA") or "600").strip() or "600")
+    except (TypeError, ValueError):
+        logger.warning("[SSE] SSE_HARD_TIMEOUT_EXTRA 非数字(%r),回落 600",
+                       _os.getenv("SSE_HARD_TIMEOUT_EXTRA"))
+        _extra = 600.0
+    _hard_limit = timeout + _extra
 
     ticks = 0
     while True:

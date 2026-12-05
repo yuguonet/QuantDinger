@@ -3712,4 +3712,127 @@ edge 所在。40~50% 成功率不是链路问题，是 claim 判定口径与模�
   （2026-12-02 起新行）。
 - judge（阶段B）开启时 LLM 判定的仍是主窗口 verdict；排序型 note 已进 payload 供 judge 参考。
 
+---
+
+## 附录 BB · 2026-12-03 分析质量治理批次：污染闸门 + 提示词瘦身 + 技能体系外置 + 同轮去重 + 写侧 session 分桶（用户裁定逐批推进）
+
+> 出处：用户提出「同一模型下 300324 分析质量差」的三个假设（①上下文污染 ②内部提示词
+> 污染 ③系统设计不合理），查证后全部成立并按优先级修复；随后用户裁定按 P0→P1→
+> Anthropic 标准化→MiMo 技能机制→P2 顺序逐批落地。本附录是**全批次收口登记**。
+> 纪律：同附录 Z——正文历史数字不擅改，本附录为唯一登记处。
+
+### 1 诊断结论（修复依据，全部有证据）
+
+三假设权重排序：**上下文污染最大、提示词污染次之、系统设计是放大器**。
+
+| 根因 | 铁证 |
+|---|---|
+| 记忆/RAG 污染 | trace 10691（14:46 轮）输出出现「GBDT 粗筛名次 186/200（来源：会话记忆）」——数字只允许「本轮工具输出/本轮计算」，该来源非法。链路：`qd_agent_messages` 表 `session=default` 大杂烩（交互问答 + market-screener 定时播报 + 自选股操作同桶）→ `ChatHistoryRetriever` 以 `session_id=None` 全库 OR 分词召回（日志实锤 `session=all` 召回 3 条）→ `_relevance` 二元组闸门形同虚设 |
+| grounding 机制盲区 | 原 `check_grounding` 是**比例式**判定（≥4 个数值且溯源率 <30%/50% 才拦）⇒ **单点污染数字永远漏网**（trace 10691 的污染数字只有 1~2 个，闸门根本不看它） |
+| 提示词污染 | `qd_system.txt` 84 行/6,625 字金融域硬纪律使输出模板化；「历史数字可引用须标注来源」与「价格/均线必须本轮复核」自相矛盾 |
+| 编排层放大 | trace 10691 一轮问答重复派 market-screener 3 次、烧 235,358 token/116 秒；对照 16:23 收盘轮（10706）仅 5 工具/5.8 万 token/13 秒反而更聚焦 ⇒ 护栏缺失是放大器不是根因 |
+
+附（写侧分桶的数据证据，P2 立项依据）：`qd_agent_messages` 中 `session_id='default'`
+**累计 357 条**（2026-11-13 起持续新增，最近一条 2026-12-03 20:30），内容三类混装——
+定时播报（「现在买什么股?」每 5 分钟一条）、自选股操作、交互问答（「300324 该如何
+防守」）。根因：`message_queue.submit()` / CLI / `run_agent()` / `chat()` 四入口默认
+会话名同为 `'default'`，独立短进程播报（日志证据：每条播报前都有「MQ 已启动 4 个
+worker」）与交互问答写进同一历史桶。
+
+### 2 落地清单（八批，生产码）
+
+| 批次 | 文件（锚=函数/模块名） | 内容 |
+|---|---|---|
+| **P0-a 数字纪律硬校验** | `utils/grounding.py::check_illegal_sources`、`qd_grounding.py::_grounding_violation` | 新增「非法来源」逐处命中即违规（「来源：会话记忆/记忆/RAG/参考资料」等），**前置**于原比例式溯源闸门；单点污染数字不再漏网。根因是比例式判定对单点污染结构性失明 |
+| **P0-b 检索收紧** | `qd_service.py::_relevance`、`_rag_block`、`rag/retriever.py::ChatHistoryRetriever.retrieve` | ① query 含 6 位股票代码时要求 text 完整含同一代码，否则 0 分（数字边界防前缀碰瓷）；② `_rag_block` 对 `source=chat_history` 非本 session 文档**直接丢弃**，保留者加时间戳信封 `[历史会话·时点·非本轮数据]`；③ 补 `retrieve` 的 `intent` 参数签名兼容（预存缺陷：单路部署形态下会 TypeError 静默 fail-open） |
+| **P1-A2 提示词瘦身+金融纪律外挂** | `prompts/qd_system.txt`、`qd_service.py::_finance_discipline_block` | 84 行/6,625 字 → 60 行/2,032 字；三段金融纪律迁入 `_finance_discipline_block`（finance 门控注入 + `QD_FINANCE_DISCIPLINE_INJECT` 回滚开关）；「历史数字可引用」与「必须本轮复核」矛盾条款合并为单一口径 |
+| **P1-A3 重活分发瘦身** | `prompts/qd_system.txt` §重活分发、`prompts/dispatch_card.md`、`run_skill` docstring | §重活分发 13→6 行；空/非空结果纪律迁入 `run_skill` 工具 docstring + `dispatch_card.md` 自持（框架通用性裁定：技能怎么运行是 SKILL.md 内部事务） |
+| **Anthropic 技能标准化** | `skills/auto-backtest|market-prediction|strategy-debug` | 代码 `git mv` 至 `scripts/`（SKILL.md + scripts/ + references/ 渐进披露），`skill_run.py` 注册裸名改 `skills.{name}.scripts.run`，`utils/prescan.py` 同步 |
+| **MiMo 技能机制** | `skills_adapter.py::_default_dirs`、`match_skills_bm25`；`qd_service.py` 技能块 | ① 发现根加 `.agents/skills` + `QD_SKILL_ROOTS`（同名后扫出者覆盖）；② BM25 三段置信 auto≥0.24/rank≥0.12/drop（实测校准）；③ rank 段一行名单不注正文；④ 多技能编排：显式点名扫描（绕金融闸门）+ `MAX_AUTOLOAD=3`（`QD_SKILL_MAX_AUTOLOAD`）+ ≥2 注入附 `[多技能编排]` 分工提醒；⑤ skill-creator 拷至 `.agents/skills/`（自带 validator PASS）。规格真源 `docs/compose/spec/skill-multi-injection.md` |
+| **P1 同轮去重护栏** | `tools/exec_tools.py::_skill_dispatch_registry`/`_dispatch_key`/`_dedup_reply`, `run_skill` | 同一 run 内**同名同参**二次派发直接短路回上次结果（附 `dedup_notice`），不建作业目录、不起子进程；失败也纳入去重（话术指向改参/排查）；状态挂 `qd_hooks` **每轮**钩子字典（run 重建即清零，不跨轮残留）；无活动 run（脚本直连/单测）降级 no-op。去重键对参数做规范化（JSON 键序/空白无关，空参 ≡ `{}`），同名异参照常执行 |
+| **P2 写侧 session 分桶** | `session_names.py`（**新文件，唯一真源**）；`message_queue.py::submit`、`qd_service.py::chat`、`agent.py::run_agent`、`cli.py` | 空/None/legacy `'default'` → 派生独立桶 `adhoc:<uuid12>`；`cron:<job_id>`/`user:<ns>:<sid>` 显式桶原样保留；CLI 默认改**进程级** `cli:<pid>`（同进程多轮共享、跨进程隔离）。四入口签名默认值全部改为 None 并过 `normalize_session_id`。**历史 357 条 default 行不迁移**：读取侧已有 session 过滤闸门（P0-b），且不再有新写入 |
+
+### 3 守卫与回归
+
+- 新增守卫（`scripts/qd_smoke.py`）：**test_46**（13 断言，P0 污染闸门）、**test_47**
+  （14 断言，技能发现根 + BM25 分级）、**test_48**（多技能编排四判据）、**test_49**
+  （12 断言，同轮去重：no-op 降级/键规范化/同参短路复用 job_dir/异参放行/失败短路/
+  注销清零）、**test_50**（5 断言，session 分桶：派生独立/显式透传/四入口签名防回退/
+  cli 进程级）。
+- 真实 DB 端到端（P0-b）：全库召回 3 条，保留 2 条当日 300324 诊断（带信封），跨日
+  旧分析（现价 73.58）被代码硬约束拦掉；跨 session 场景 3 条全拦零注入。
+- 对照实验（P0 修复时）：逆向恢复改前状态跑基线 vs 改后，6 个 FAIL 逐条一致、
+  零新增失败。
+- **收口基线（2026-12-03 晚全量）**：`qd_smoke --with-env` **353/361 · 6 failed ·
+  2 skipped**（50 个 test 函数）。⚠️ 与 §9 所记 2026-10-22 基线「259 项/40 函数」
+  之间是口径沿革（38~50 函数各批增量），不可直接比大小。**6 个 failed 与 8 批改动
+  无关**，根因是 `skills/market-screener`/`skills/stock-analyzer` 目录在工作副本处于
+  删除态（`git status` 显示 D，rar 归档留在目录里）而 test_32/33 等技能断言依赖磁盘
+  目录——见 §5 待办②。
+- 技能链 pytest（6 文件）：88 passed。
+
+### 4 env 新增
+
+`QD_FINANCE_DISCIPLINE_INJECT`（默认 1=注入金融纪律块；0=回滚开关）、
+`QD_SKILL_ROOTS`（附加技能根，分号分隔）、`QD_SKILL_MAX_AUTOLOAD`（多技能点名单
+注入上限，默认 3）。
+
+### 5 已知边界与待办（登记不动）
+
+1. **后端未重启**：八批改动全在源码、debugpy 启动的旧进程缓存旧模块**不热加载**——
+   不重启不生效（与 2026-12-02 eltdx 收盘双通道同坑）。重启后首个交易日 15:01
+   auction_close_1501 才走新逻辑。
+2. **market-screener / stock-analyzer 目录裁定**：工作副本 D 状态待用户确认是故意
+   重构（正式登记 + 摘除依赖断言）还是误删需恢复；6 个预存 FAIL 的唯一根因。
+3. **RAG hybrid（FTS+pgvector 双路）**：用户裁定**先不改**。前置事实已查：PG 18 只装
+   `pg_trgm`（`vector` 扩展不可用，需管理员安装）；`.env` 无 `EMBEDDING_*` 配置
+   （embedding 未启用）。
+4. **分析质量三支柱方向**（用户裁定**暂不做**，结论留档）：「RAG citation + T+n 可
+   复现计算 + 不可变审计」经代码核对后修正为落地顺序
+   **P0 审计拆分（append-only+哈希链；现 `qd_agent_traces` 会被评测 UPDATE、回测
+   审计 jsonl 有 TTL 真删）→ P1 证据对象与引用契约（现 `_rag_block` 裁 300 字纯文本
+   丢弃 doc_id/as_of，引用锚点不存在）→ P2 时点数据快照+重放（现 `_repro_meta` 记
+   录但 seed 空/temperature 0.1/模型别名漂移，实时工具结果无 as-of 落档）→ P3 检索
+   citation（语料定为文档/技能 references，勿拿聊天历史当主战场）**。
+5. **P1 去重护栏的一个取舍**：失败结果也纳入去重——同名同参失败重试不会变好；若
+   需「失败放行一次」的语义再调 `_dedup_reply` 分支即可。
+
+### 6．补登三笔：R1 两轮演进 + R3 输出契约（2026-12-03 深夜～12-04 凌晨）
+
+> R1 根因定案（用户点破「preselect 选择了工具没有同步调用，是编排或代码 bug」）：
+> mimo 框架无 bug——`agents/default.py::_run_tool_calls` 对同一步多 tool_calls 用
+> ThreadPoolExecutor 并行（`tool_parallel_workers=8`，trace LLM#2/#3 已证明模型可
+> 一步多发）。断链在中间编排层：`qd_preselect` 的唯一消费 `activate_tools(selected)`
+> **只放行 schema、零执行**——preselect 花一次 LLM 调用选对的工具集，答案被扔掉一
+> 半；执行权全交主对话模型，后程退化一步一工具串行，15 步 × 每步重发 ~20k ⇒
+> 220k 熔断。R3 前置诊断同轮给出：根因链 = 预算记账按请求全量累加（第 14 步恰好
+> 烧穿 200k）+ 软收尾 prompt「不要展开新的取数」令分析阶段被挤掉（模型只能交
+> 「初步结论+4 项待补取」）+ 分析方法论在 qd_system.txt 瘦身时被裁掉未外挂。
+
+| 笔 | 裁定/内容 | 状态 |
+|---|---|---|
+| **R1 v1 提出即撤回** | 用户裁定：`_FINANCE_INTAKE_TEXT` 硬编码工具名清单**不可行**——工具面一变静默腐烂、每类任务手写清单不可扩展 | 已干净撤回（qd_service 三处 + test_51 同步删除，基线复原 353/361）。撤回当日顺带发现：被删的 stock-analyzer SKILL.md 精确预言了 22:30 trace 的事故（「不要在主对话逐个取数工具拼答案」），判定病灶是**缺技能载体**而非缺清单 |
+| **R1 v2 落地**（preselect 选中即执行） | ① `PreselectMeta` 加 `preexec`/`preexec_params` 字段（声明随工具文件走，无中央清单，承接 2026-11-28 解耦方案）；② 7 只读取数工具打标：get_realtime_quote/agent_get_kline/technical_analysis/get_chip_distribution/get_fund_flow/get_stock_sector_info/get_dragon_tiger；③ 新文件 `qd_preexec.py`：ThreadPoolExecutor 并行代跑、整体 deadline 20s（**逐 future 收割**：`result(timeout=max(0,remain))`，deadline 到时已完成者照收——实施中修复的收割顺序 bug；`shutdown(wait=False, cancel_futures=True)` 防 join 慢线程）、单结果 2200c 截断、失败如实披露、fail-soft；④ `qd_service` 在 `preselect_prerun` 后接线（**有标的才代跑**），`_prefetch` 新增 `preexec` 块（ran/timeout/elapsed_ms 进 trace）；⑤ test_51（11 断言），含**签名守卫**：构造器输出 ⊆ 工具签名且覆盖必填参（签名漂移当场炸，防腐烂） | ✅ 见下方验证 |
+| **R1 v2 验证（2026-12-03 23:31 同题重放）** | preexec 代跑 5 工具 2.18s；模型学会一步并行（LLM#3 单步 6 工具）；run **5 步 LLM / 67.9k token**（修复前 15 步 / 236k，**-71%**）；收尾 **Idle**（修复前 budget_wrapped）；claims 10（前 5）。附录 BB §1 表格同列「慢工具超时」问题已由并行收割自然消化，tail_scores 仍未标 preexec（137s 超 deadline，白标不标） | ✅ |
+| **R3 落地后即撤回（2026-12-04 凌晨，用户裁定）** | 曾落地：`_FINANCE_ACTION_TEXT` + `_finance_action_block`（首行结论/阶梯三元组/盈亏比<2/仓位档位/禁区/情景表/禁自拟概率，开关 QD_FINANCE_ACTION_INJECT）+ test_52。交付后用户裁定**回退**，全部干干净净移除（qd_service 常量+函数+接线、test_52 及注册）；本行保留登记作历史。当日的「证据密度够、决策密度不够」诊断结论仍有效，待新方案裁定 | 🚫 已撤回 |
+
+- **R3 回归口径**（因并行改造链污染全量，改隔离验证）：落地时 test_46/47/48/50/51/52
+  六守卫单 64 断言全绿；**撤回后**同集合（去 test_52）复跑验证零残留。
+- **⚠ 并行改造链（用户本人，2026-12-03 23:44～12-04 00:08）**：skills_adapter（技能
+  入口三段发现：frontmatter `entry_funcs`/`SKILL_DEFAULT_ENTRY`/约定俗成
+  run|main|start，删 `KNOWN_ENTRY_FUNCS` 裸名白名单）、`_FINANCE_DISCIPLINE_TEXT`
+  拔插化（去 get_tail_scores/get_market_flow_state 硬编码工具名，改
+  search_resources 动态发现）、rag/retriever、postgres_fts、agent.py、qd_config、
+  flask_app、chain/evaluator|claims|store。**该链引起的测试断言漂移**（全量从 6
+  failed 涨到 11）：test_49③④（strategy-debug 入口只剩 debug_strategy）、
+  test_41 R1-②b（discipline 文本锚点）、test_42 OPENAI_MAX_TOKENS 双源计数、
+  「执行型技能真实跑通/执行型命中→分发卡片」两处技能链路的。**跟进修测属该链
+  收口后的活，本次不动**（避免与进行中的改造互相覆盖）。
+- **遗留待办追加**：① tail_scores 当日缓存（收盘后口径不变，137s 慢工具的根治）；
+  ② 普通工具同轮去重（非 run_skill 系）待接管方案；③ R2 熔断收尾文案改写
+  （wrapup_budget_hint.md「把已取到的交出来」→「用已取数据完成完整分析」）——
+  R1 v2 后预算基本烧不穿了，优先级降；④ 全部改动（含 R1 v2）**需重启后端**才
+  生效；⑤ 「证据密度够、决策密度不够」的输出结构问题在 R3 撤回后**悬置**，
+  载体方案（提示词外挂 vs 技能化）待用户重新裁定。
+
 > AI生成

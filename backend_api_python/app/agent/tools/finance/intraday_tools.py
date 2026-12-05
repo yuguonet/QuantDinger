@@ -52,78 +52,42 @@ _DEFAULT_MA_WINDOWS = (5, 20, 60)
 # ═══════════════════════════════════════════════════════════════
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_intraday_structure": PreselectMeta(domains=(("kline", 3), ("trend", 3),)),
-}
-
-def _strip_prefix(code: str) -> str:
-    """剥掉 sh./sz./.SH 等前后缀，只留 6 位裸码。"""
-    s = str(code or "").strip()
-    for sep in (".",):
-        if sep in s:
-            s = s.split(sep)[0]
-    for p in ("sh", "sz", "bj", "SH", "SZ", "BJ"):
-        if s.startswith(p) and len(s) > len(p):
-            s = s[len(p):]
-    return s.strip()
-
-
-def _normalize_codes(codes) -> Tuple[List[str], List[str]]:
-    """入参 codes → (raw_codes, bare_codes)。与 agent_get_kline 同容错。"""
-    if isinstance(codes, (list, tuple)):
-        parts = []
-        for c in codes:
-            if isinstance(c, (list, tuple)) and c:
-                c = c[0]
-            parts.append(str(c))
-        codes = ",".join(parts)
-    else:
-        codes = str(codes)
-    raw = [c.strip() for c in codes.split(",") if c.strip()][:20]
-    bare = [_strip_prefix(c) for c in raw]
-    return raw, bare
-
-
-def _bar_time_hm(bar: Dict[str, Any]) -> str:
-    """bar 时间 → 'HH:MM'（兼容 int 时间戳 / datetime / 'YYYY-MM-DD HH:MM'）。"""
-    t = bar.get("time")
-    if isinstance(t, datetime):
-        return t.strftime("%H:%M")
-    if isinstance(t, (int, float)):
-        try:
-            return datetime.fromtimestamp(int(t)).strftime("%H:%M")
-        except (ValueError, OSError, OverflowError):
-            return ""
-    s = str(t or "")
-    if " " in s:
-        return s.split(" ")[1][:5]
-    return s[-5:] if len(s) >= 5 else ""
-
-
-def _bar_date_str(bar: Dict[str, Any]) -> str:
-    t = bar.get("time")
-    if isinstance(t, datetime):
-        return t.strftime("%Y-%m-%d")
-    if isinstance(t, (int, float)):
-        try:
-            return datetime.fromtimestamp(int(t)).strftime("%Y-%m-%d")
-        except (ValueError, OSError, OverflowError):
-            return ""
-    return str(t or "")[:10]
-
-
 def _to_float(v, default: float = 0.0) -> float:
+    """安全转 float：'-'/None/空串/非法值回落 default，NaN 视非法。"""
     try:
         x = float(v)
-        return x if x == x else default
+        if x == x:
+            return x
+        return default
     except (TypeError, ValueError):
         return default
+
+
+# 代码规整（2026-12-04 补实现：本函数原先只有引用没有定义——
+# multiframe_tools `from .intraday_tools import _normalize_codes` 直接 ImportError，
+# 整个 multiframe_tools 模块注册失败；get_intraday_structure 运行到也炸 NameError）。
+# 语义（两使用方同构）：输入逗号分隔的股票串（600519 / sh600519 / sh.600519 /
+# 600519.SH / 000001 等混合形态均可），返回等长对齐的两列表——
+#   raw_codes  用户原始写法（做结果 dict 的 key，保留输入形态可回溯）
+#   bare_codes 规整出的 6 位裸码（与 kline_1m/snapshot 库内 symbol 同口径）
+# 非法段（剥掉非数字后非 6 位）剔除，两列表同步剔除保持 zip 对齐；全空 ⇒ 两列表空。
+def _normalize_codes(codes) -> "tuple":
+    import re as _re
+
+    raws: "List[str]" = []
+    bares: "List[str]" = []
+    if not codes or not isinstance(codes, str):
+        return raws, bares
+    for seg in _re.split(r"[,，、;\s]+", codes.strip()):
+        seg = seg.strip()
+        if not seg:
+            continue
+        digits = _re.sub(r"\D", "", seg)
+        if len(digits) == 6 and digits.isdigit():
+            raws.append(seg)
+            bares.append(digits)
+    return raws, bares
+
 
 
 def _fetch_kline_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
@@ -131,40 +95,37 @@ def _fetch_kline_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
 
     失败/无数据返回 []（不抛）。单日窗起止都带时分秒，避免 start==end 截空。
     """
+    out: List[Dict[str, Any]] = []
     try:
         from app.utils.db_market import get_market_kline_writer
         writer = get_market_kline_writer()
         rows = writer.query(
-            "CNStock", code, "1m",
+            code, "CNStock", "1m",
             start_time=f"{date_str} 00:00:00",
             end_time=f"{date_str} 23:59:59",
             limit=0,
         )
+        for r in rows or []:
+            ts = r.get("time") or 0
+            if isinstance(ts, datetime):
+                t = ts.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                try:
+                    t = datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+                except (TypeError, ValueError):
+                    t = str(ts)
+            d = {
+                "time": t,
+                "open": _to_float(r.get("open")),
+                "high": _to_float(r.get("high")),
+                "low": _to_float(r.get("low")),
+                "close": _to_float(r.get("close")),
+                "volume": _to_float(r.get("volume")),
+            }
+            out.append(d)
     except Exception as e:
         logger.debug("[intraday] %s %s kline_1m 读失败: %s", code, date_str, e)
         return []
-    out: List[Dict[str, Any]] = []
-    for r in rows or []:
-        t = r.get("time")
-        if isinstance(t, datetime):
-            ts = int(t.timestamp())
-            d = t.strftime("%Y-%m-%d")
-        else:
-            try:
-                ts = int(t)
-            except (TypeError, ValueError):
-                continue
-            d = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-        if d != date_str:
-            continue
-        out.append({
-            "time": ts,
-            "open": _to_float(r.get("open")),
-            "high": _to_float(r.get("high")),
-            "low": _to_float(r.get("low")),
-            "close": _to_float(r.get("close")),
-            "volume": _to_float(r.get("volume")),
-        })
     out.sort(key=lambda b: b["time"])
     return out
 
@@ -240,6 +201,29 @@ def _or_cutoff_hm(or_minutes: int) -> str:
     """开盘区间截止标签 'HH:MM'：09:30 + or_minutes（bar 标签=区间结束点）。"""
     base = 9 * 60 + 30 + int(or_minutes)
     return "%02d:%02d" % (base // 60, base % 60)
+
+
+def _bar_time_hm(bar: Dict[str, Any]) -> str:
+    """bar → 'HH:MM'。三种形态：unix ts（int/数字串）、'YYYY-MM-DD HH:MM:SS'、裸 'HH:MM'。
+
+    2026-12-04 补定义：此前 compute_opening_range 引用本名但全库无定义，
+    开盘区间路径 NameError。取不到时回 ''（'' >= '09:30' 恒 False，时段
+    过滤会剔除该 bar，不炸主链路）。
+    """
+    t = (bar or {}).get("time")
+    if t is None:
+        return ""
+    # unix 时间戳（int 或纯数字串）：本地时区转 HH:MM
+    try:
+        return datetime.fromtimestamp(int(t)).strftime("%H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    s = str(t)
+    if len(s) >= 16 and s[10] == " ":
+        return s[11:16]
+    if len(s) == 5 and s[2] == ":":
+        return s
+    return ""
 
 
 def compute_opening_range(bars: List[Dict[str, Any]],

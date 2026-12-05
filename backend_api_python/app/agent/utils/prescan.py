@@ -17,9 +17,7 @@ import inspect
 import re
 from pathlib import Path
 
-from app.utils.logger import get_logger
-
-logger = get_logger(__name__)
+from ..log import logger
 
 _SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 
@@ -57,38 +55,46 @@ def _sig_str(fn) -> str:
 
 
 def prescan_skill_funcs(module_name: str) -> list:
-    """静态解析 skills/<module>/run.py：公开函数的签名+文档（不 import，无副作用）。
+    """静态解析 skills/<module>/{run.py,scripts/run.py}：公开函数签名+文档。
+
+    2026-12-03 Anthropic SKILL 迁移：可执行代码优先在 scripts/run.py
+    （标准布局），根级 run.py（legacy 布局）回落兼容。
 
     Returns:
         [{"name", "sig", "doc", "ret"}]，解析失败返回 []
     """
-    path = _SKILLS_DIR / module_name / "run.py"
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.debug("[prescan] %s 解析失败: %s", path, e)
-        return []
-    out = []
-    for node in tree.body:
-        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+    for rel in (("scripts", "run.py"), ("run.py",)):
+        path = _SKILLS_DIR / module_name / Path(*rel)
+        if not path.exists():
             continue
-        # 签名（ast 层面提取，等价 inspect 但无需 import）
         try:
-            sig = ast.unparse(node.args)
-            sig = f"{node.name}({sig})"
-        except Exception:
-            sig = node.name + "(…)"
-        doc = ""
-        if (node.body and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)):
-            doc = node.body[0].value.value.strip().split("\n")[0][:80]
-        ret = ""
-        ret_node = next((n for n in node.body if isinstance(n, ast.Return)), None)
-        if ret_node and ret_node.value is not None:
-            ret = ast.unparse(ret_node.value)[:60]
-        out.append({"name": node.name, "sig": sig, "doc": doc, "ret": ret})
-    return out
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.debug("[prescan] %s 解析失败: %s", path, e)
+            continue
+        out = []
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+                continue
+            # 签名（ast 层面提取，等价 inspect 但无需 import）
+            try:
+                sig = ast.unparse(node.args)
+                sig = f"{node.name}({sig})"
+            except Exception:
+                sig = node.name + "(…)"
+            doc = ""
+            if (node.body and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)):
+                doc = node.body[0].value.value.strip().split("\n")[0][:80]
+            ret = ""
+            ret_node = next((n for n in node.body if isinstance(n, ast.Return)), None)
+            if ret_node and ret_node.value is not None:
+                ret = ast.unparse(ret_node.value)[:60]
+            out.append({"name": node.name, "sig": sig, "doc": doc, "ret": ret})
+        if out:
+            return out
+    return []
 
 
 # ═══════════════════════════════════════════════════════════════

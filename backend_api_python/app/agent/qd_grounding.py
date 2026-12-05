@@ -12,8 +12,63 @@
 """
 from __future__ import annotations
 
+import logging
+import os
 import time as _time
-from typing import Optional
+from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+# ── P1-6 证据审查回合(2026-12-03)─────────────────────────────────
+# 【为什么】主循环单轮 ReAct,论据不足时模型仍给结论 —— grounding 门只能
+#   拦"数字不可溯源/禁用承诺",拦不住"证据强度不足以支撑结论"。R3 根因:
+#   无多步推理/自审机制。本回合在 grounding 通过**之后**追加一次轻量反问:
+#   给每条工具语料打证据强度标签,让模型自报"结论最依赖哪几条、最弱哪条、
+#   是否需要暂不判断"。**不改 grounding 本身**,只是多一道软门。
+#
+# 【默认关(QD_EVIDENCE_REVIEW 显式 =1 才开)】理由:增量成本 1 次 LLM 调用
+#   (200 token 上下文,no_tools 轻量),但收益**未知**——必须先用 traces
+#   抽 100 条 run 做"开关 vs 关"的离线对比,统计"结论保守率"与"claim 偏离
+#   强度"差异,再上线。env 默认关避免未知收益直接上线。
+#
+# 【fail-open 纪律】任何异常(模型调用失败 / 解析失败 / 输出为空) ⇒ 静默
+#   跳过让 original status/message 原样返回,不阻塞主链。
+_EVIDENCE_REVIEW_ENV_KEY = "QD_EVIDENCE_REVIEW"
+_EVIDENCE_REVIEW_PROMPT = (
+    "【证据强度自审回合·P1-6】\n"
+    "请对照**本轮结论**与**本轮工具语料**,以 **100 字内** 回答(不要调用工具、"
+    "不要重写结论,只回答):\n"
+    "① 结论最依赖的 1~3 条证据(各一句话标来源工具名);\n"
+    "② 哪一条最弱 / 哪一条缺失口径;\n"
+    "③ 是否需要暂不判断(置信度 < 0.5 / 证据链 < 2 条) ⇒ 回答「暂不判断:理由」;\n"
+    "④ 否则答「结论可交付」。\n"
+    "【结论】:{answer}\n"
+    "【本轮工具语料·截取】:{corpus_head}\n"
+)
+
+
+def evidence_review_enabled() -> bool:
+    """QD_EVIDENCE_REVIEW 开关:仅显式 =1/true/on 才开,其他/缺省都关。"""
+    v = (os.getenv(_EVIDENCE_REVIEW_ENV_KEY) or "").strip().lower()
+    return v in ("1", "true", "on", "yes")
+
+
+def _evidence_review_block(answer: str, corpus: str,
+                            *, head_chars: int = 1500) -> Tuple[str, str]:
+    """生成证据审查回合用 messages 与轻量 prompt(模块函数,可单测)。
+
+    返回 `(messages, prompt_text)` —— 调用方决定怎么消费(直接 model.query
+    / 走 super().run 两种皆可,本实现走 model.query 轻量路径)。
+    """
+    corpus_head = (corpus or "")[:head_chars]
+    prompt = _EVIDENCE_REVIEW_PROMPT.format(
+        answer=(answer or "")[:2000], corpus_head=corpus_head)
+    # 走 system 引导(工具不挂载),不污染主循环 messages
+    messages = [
+        {"role": "system", "content": "你只做证据强度自审回合(不调用工具、不重写结论),严格遵守上面 ①②③④ 格式。"},
+        {"role": "user", "content": prompt},
+    ]
+    return messages, prompt
 
 
 class GroundingMixin:
@@ -97,6 +152,53 @@ class GroundingMixin:
             return "grounding_failed", message
         return status, message
 
+    def _run_evidence_review_call(self, answer: str, corpus: str) -> str:
+        """P1-6 证据审查回合(2026-12-03):grounding 通过后追加一次轻量反问。
+
+        实现要点:
+          · 走 model.query(messages) **不带 tools kw** —— 跟 _budget_summary_turn
+            同款轻量路径,但**不**走 get_model_query_kwargs(no_tools=True)(那个
+            受 DefaultAgent 覆写为 (tools, tool_choice=auto) 固定返回,接受 no_tools
+            kw 会 TypeError——_budget_summary_turn 里那行其实是预先存在的潜在 bug,
+            不修也不影响主链因为该路径只 budget wrap 才触发;P1-6 干脆绕开)。
+          · max_tokens=400:200 字正文 + 200 字冗余。**显式 thinking=off**——
+            Xing4.1 是推理模型,.env 已配 QD_LLM_THINKING=off;从 llm.py complete
+            走会经 _with_thinking_default 注入,但 model.query 直接调用不经
+            complete ⇒ 必须在这里手动注入 thinking={"type":"disabled"} 否则
+            200~400 token 全耗在 reasoning 上正文为空(2026-12-03 实测验证)。
+          · 失败 fail-open:模型调用抛异常 / 输出为空 ⇒ 返回 ""(让上层跳过追加)。
+
+        返回:模型的反证文本(可能是"暂不判断:…"或"结论可交付");"" = 跳过。
+        """
+        if not evidence_review_enabled():
+            return ""
+        if not (answer or "").strip():
+            return ""
+        messages, _prompt = _evidence_review_block(answer, corpus)
+        try:
+            # 走 llm.complete():thinking 默认注入在 llm.get_model() 内部生效
+            # (.env QD_LLM_THINKING=off 时自动 thinking={"type":"disabled"});
+            # max_tokens=400 给正文 + reasoning 冗余(实测 Xing4.1 reasoning
+            # 116~139 token 起步,加正文 200 token 冗余够用)。
+            from .llm import complete as _complete
+            resp = _complete(messages, max_tokens=400, timeout=60.0)
+            content = getattr(resp, "content", "") or ""
+            if not content.strip():
+                # 兜底:complete 走 model_kwargs thinking 兜底若 .env 缺省未注入,
+                # reasoning 把 max_tokens 吃光正文为空 ⇒ 显式 forcing disabled 再调
+                # 一次(只一次,避免无限递归)
+                resp2 = _complete(messages, max_tokens=400, timeout=60.0,
+                                  thinking={"type": "disabled"})
+                content = getattr(resp2, "content", "") or ""
+            return str(content).strip()
+        except Exception as e:
+            try:
+                logger.warning("[evidence-review] 反问轮失败(fail-open): %s: %s",
+                               type(e).__name__, e)
+            except Exception:
+                pass
+            return ""
+
     # ── 溯源分时埋点（QD_GROUND_TIMING=1 / 2026-10-16）──────────────
     # 用户实测：复杂问题答案段 95 秒、期间零工具调用 ⇒ 需分辨
     # "规则判定慢" 还是 "重写轮（super().run 带全上下文）慢"。
@@ -112,15 +214,30 @@ class GroundingMixin:
 
     @staticmethod
     def _grounding_violation(text: str, corpus: str) -> Optional[str]:
-        """返回 None = 通过；返回 str = 违规，内容是给模型的整改指引。"""
+        """返回 None = 通过；返回 str = 违规，内容是给模型的整改指引。
+
+        P0-a（2026-12-03）：先查**非法来源标签**（历史会话/记忆数字不得作为
+        结论证据），再走比例式数值溯源。非法来源逐处命中即违规、不依赖总量
+        比例——弥补 check_grounding 比例式判定对单点污染数字的漏放
+        （实测 trace 10691「186/200（来源：会话记忆）」过门）。
+        """
         try:
-            from .utils.grounding import check_grounding
+            from .utils.grounding import check_grounding, check_illegal_sources
         except ImportError:
             try:
-                from .utils.grounding import check_grounding
+                from .utils.grounding import check_grounding, check_illegal_sources
             except ImportError:
                 return None
         try:
+            illegal = check_illegal_sources(text)
+            if illegal:
+                return (
+                    "结论把历史会话/记忆内容当成了数据来源（命中：" + "、".join(illegal) + "）。"
+                    "数字纪律：数字只有两个合法来源——本轮工具输出（标注来源工具名），"
+                    "或对本轮工具数字的计算（给出算式）。历史会话里的数字不得作为结论证据："
+                    "需要该数据请本轮用工具复核；取不到就写\"未获取\"并说明缺失口径。"
+                    "请重写结论，删除所有以记忆/历史会话为来源的数字。"
+                )
             ok, guide = check_grounding(text, corpus)
             return None if ok else guide
         except Exception:

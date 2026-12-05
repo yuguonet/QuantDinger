@@ -59,40 +59,30 @@ _LONG_WIN = 20
 # ═══════════════════════════════════════════════════════════════
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
+def _trading_minute_index(ts) -> int:
+    """unix 时间戳 → 0..239（**首根标签 09:31 = 0**，午休归 11:30 槽）。非法 -1。
 
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_multiframe_direction": PreselectMeta(domains=(("kline", 4), ("trend", 4),)),
-}
-
-def _trading_minute_index(ts: int) -> int:
-    """unix 时间戳 → 0..239（09:30 起，午休归 11:30 槽）。非法 -1。
-
-    与 `market_cn.auto.core.data.hub._trading_minute_index` 同口径，此处不
-    跨层 import（tools 不依赖 auto 策略层）；口径改动两处要对齐。
+    2026-12-04 修正：旧口径把开盘时刻 09:30（无 bar，标签=区间结束点）当 0，
+    全部索引偏 1——30 根连续 1m 分 5m 桶出 7 桶而非 6 桶，且午休槽落在
+    120 与 docstring「0..239」矛盾。契约（test_v52 钉死）：09:31→0、
+    09:44→13、11:30 与 11:31 同归 119 槽、13:01→120、15:00→239。
     """
     try:
         hm = datetime.fromtimestamp(int(ts)).strftime("%H:%M")
-        h, m = int(hm[:2]), int(hm[3:5])
-        minutes = h * 60 + m
-        if minutes <= 570:          # ≤09:30
-            return 0
-        if 570 < minutes <= 690:    # 09:31-11:30
-            return minutes - 571
-        if 690 < minutes <= 780:    # 11:31-13:00 午休
-            return 119
-        if 780 < minutes <= 900:    # 13:01-15:00
-            return 120 + (minutes - 781)
-        return 239
+        h, m = hm.split(":")
+        minutes = int(h) * 60 + int(m)
     except Exception:
         return -1
+    if minutes < 9 * 60 + 31:          # 09:30 时刻无 1m bar（标签=区间结束点）
+        return -1
+    if minutes < 11 * 60 + 30:         # 09:31..11:29 → 0..118
+        return minutes - (9 * 60 + 31)
+    if minutes < 13 * 60:              # 午休 11:30..12:59 归 11:30 标签槽 119
+        return 119
+    return minutes - (13 * 60) + 119    # 13:01..15:00 → 120..239
 
 
-def resample_trading(bars: List[Dict[str, Any]], step: int) -> List[Dict[str, Any]]:
+def resample_trading(bars: List[Dict[str, Any]], step: int = 1) -> List[Dict[str, Any]]:
     """1m → step 分钟 K 线（按交易分钟 // step 分桶，午休不裂开）。"""
     step = max(1, int(step))
     buckets: Dict[int, List[Dict[str, Any]]] = {}
@@ -108,14 +98,14 @@ def resample_trading(bars: List[Dict[str, Any]], step: int) -> List[Dict[str, An
         buckets.setdefault(idx // step, []).append(b)
     out: List[Dict[str, Any]] = []
     for k in sorted(buckets):
-        chunk = sorted(buckets[k], key=lambda x: int(x.get("time") or 0))
+        chunk = sorted(buckets[k], key=lambda x: str(x.get("time", "")))
         out.append({
             "time": chunk[-1].get("time"),
             "open": _to_float(chunk[0].get("open")),
-            "high": max(_to_float(x.get("high")) for x in chunk),
-            "low": min(_to_float(x.get("low")) for x in chunk),
+            "high": max(_to_float(b.get("high")) for b in chunk) if chunk else 0.0,
+            "low": min(_to_float(b.get("low")) for b in chunk) if chunk else 0.0,
             "close": _to_float(chunk[-1].get("close")),
-            "volume": sum(_to_float(x.get("volume")) for x in chunk),
+            "volume": sum(_to_float(b.get("volume")) for b in chunk),
         })
     return out
 

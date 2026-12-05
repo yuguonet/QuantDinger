@@ -43,41 +43,20 @@ logger = logging.getLogger(__name__)
 
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "search_knowledge": PreselectMeta(domains=(("knowledge", 0),)),
-}
-
-def _run_sync(coro, timeout: float = 20.0):
-    """把异步检索器的 await 结果同步化（见头部设计点；超时/异常由调用方 fail-open）。"""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result(timeout=timeout)
-
-
 def _search_analysis_memory(query: str, count: int):
     """来源①：qd_analysis_memory 历史分析结论（PG FTS，只读）。返回 (rows, note)。"""
-    dsn = (os.getenv("DATABASE_URL", "") or "").strip()
+    dsn = os.getenv("DATABASE_URL", "").strip()
     if not dsn:
         return [], "历史结论库未配置（DATABASE_URL 缺失）"
     try:
-        from ...rag.postgres_fts import PostgresFTSRetriever
+        from rag.postgres_fts import PostgresFTSRetriever
         retr = PostgresFTSRetriever(dsn=dsn, top_k=max(1, count))
-        docs = _run_sync(retr.retrieve(query, top_k=max(1, count))) or []
+        docs = _run_sync(retr.retrieve(query, top_k=count))
         out = []
-        for d in docs:
+        for d in docs or []:
             out.append({
                 "source": "analysis_memory",
-                "symbol": str(d.get("metadata", {}).get("symbol", "") or d.get("symbol", "")),
+                "symbol": str(d.get("symbol", "") or d.get("symbol", "")),
                 "content": str(d.get("content") or d.get("summary") or "")[:400],
                 "date": str(d.get("metadata", {}).get("created_at", "") or "")[:10],
                 "score": d.get("score"),

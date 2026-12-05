@@ -2,10 +2,15 @@
 """
 成本硬预算 + 校验环计数器面板（提智方案 阶段 0.9，原则 7「校验环必须自证在工作」）。
 
-三条预算线（超限优雅收尾：已完成的阶段产物交出去，不硬崩）：
-  ① 单 run token 预算 —— AGENT_RUN_TOKEN_BUDGET（默认 200_000）
-  ② 单 run 工具调用预算 —— AGENT_RUN_TOOL_CALL_BUDGET（默认 60）
-  ③ 单用户日 token 配额 —— AGENT_DAY_TOKEN_QUOTA（默认 2_000_000，按 user/session 记账）
+两条预算线（超限优雅收尾：已完成的阶段产物交出去，不硬崩）：
+  ① 单 run 工具调用预算 —— AGENT_RUN_TOOL_CALL_BUDGET（默认 60）
+  ② 单用户日 token 配额 —— AGENT_DAY_TOKEN_QUOTA（默认 2_000_000，按 user/session 记账）
+
+【2026-12-04 用户裁定：删除原「单 run token 预算（AGENT_RUN_TOKEN_BUDGET，默认
+200_000）」熔断线】该线按单轮问答量级标定（正常盘面 run 约 5~40K），多阶段大
+任务每步 input 复利（~10k+/步）在 11~21 步处命中 200k 即被软收尾成半成品——
+运行账本 2026-10~12 实测 48 例 budget_wrapped 中 46 例爆此线（coverage 常见 3/5）。
+token 此后仅作观测记账（qd_agent._qd_run_tokens → trace），不再构成闸。
 
 设计取舍：
 - 阈值全部走 env（可覆盖），代码内零硬编码；默认值取「足够跑完正常任务、能拦住
@@ -28,11 +33,7 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-# ── 三条预算线（env 可覆盖）──
-def run_token_budget() -> int:
-    return max(1000, _int_env("AGENT_RUN_TOKEN_BUDGET", 200_000))
-
-
+# ── 两条预算线（env 可覆盖）；2026-12-04 删除单 run token 线（用户裁定）──
 def run_tool_call_budget() -> int:
     return max(1, _int_env("AGENT_RUN_TOOL_CALL_BUDGET", 60))
 
@@ -82,11 +83,11 @@ def reset_day_usage() -> None:
     _DAY_USAGE.clear()
 
 
-def check_budget(*, run_tokens: int = 0, tool_calls: int = 0,
-                 day_tokens: int = 0) -> Optional[str]:
-    """返回超限原因字符串（None=未超限）。按 ①→②→③ 顺序判，取首个命中。"""
-    if run_tokens and run_tokens > run_token_budget():
-        return "run_token:%d/%d" % (run_tokens, run_token_budget())
+def check_budget(*, tool_calls: int = 0, day_tokens: int = 0) -> Optional[str]:
+    """返回超限原因字符串（None=未超限）。按 ①→② 顺序判，取首个命中。
+
+    原 run_tokens 参数与判定已于 2026-12-04 删除（见模块头注释）；token 转纯观测。
+    """
     if tool_calls and tool_calls > run_tool_call_budget():
         return "run_tool_calls:%d/%d" % (tool_calls, run_tool_call_budget())
     if day_tokens and day_tokens > day_token_quota():
@@ -100,12 +101,12 @@ def budget_wrapup_hint(reason: str) -> str:
     2026-10-12：本模块此前**零消费方**，提示语还停在 smolagents 时代
     （让模型调 `final_answer(...)`）——mimoagent 执行核没有这个工具，照抄会
     诱导模型去调一个不存在的工具。改为框架中立的"直接给文字结论"。
-    2026-10-14：文案外置 prompts/wrapup_budget_hint.md；前缀
-    「（本轮已触及成本上限：」是 `qd_config.TRANSIENT_CONTROL_MARKERS` 约定，
+    2026-10-14：文案外置 prompts/wrapup.yaml（与模型收尾指令合二为一减少冗余）；
+    前缀「（本轮已触及成本上限：」是 `qd_config.TRANSIENT_CONTROL_MARKERS` 约定，
     **不可改**（改了瞬态清理/熔断识别会失效）。
     """
-    from ..prompts import load_prompt
-    return load_prompt("wrapup_budget_hint").format(reason=reason)
+    from ..prompts import load_prompt_doc
+    return load_prompt_doc("wrapup")["budget_hint"].format(reason=reason)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

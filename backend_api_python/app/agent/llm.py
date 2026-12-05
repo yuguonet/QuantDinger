@@ -553,7 +553,6 @@ def set_profile_sink(adapter) -> None:
 def _resolve_profile_sink():
     """惰性解析 trace 落点（仅 `QD_LLM_PROFILE_TRACE=1` 时）。
 
-    【为什么不从 QDAgent 注入】`qd_agent.py` 有 ≤420 行守卫，注入块把它顶超；
     而 `TraceAdapter()` 默认就写 `app/agent/traces/qd_agent_runs.jsonl`
     —— 与 agent 的默认路径**同一个文件**，本模块自行构造即可对齐。
     `QD_TRACE_DIR` 可覆盖目录（与 config.trace_dir 同义）。

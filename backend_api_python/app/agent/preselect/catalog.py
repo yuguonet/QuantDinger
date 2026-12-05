@@ -20,7 +20,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..log import logger
 from .domain_state import (
-    DATA_DOMAIN_TOOLS, _PREFERRED, detect_domains, single_target_anchor,
+    DATA_DOMAIN_TOOLS, detect_domains,
 )
 from .plan_io import _PRESELECT_FIXED_CHARS
 
@@ -409,8 +409,8 @@ def _preselect_skill_tools_max() -> int:
     """技能声明工具的补位**下限基数**（`QD_PRESELECT_SKILL_TOOLS_MAX`，默认 4）。
 
     【F6（2026-10-17）：由"上限"改判为"下限基数"】`_merge_skill_declared` 的
-    room = `max(本值, 该技能声明数)` —— 技能声明工具是「方法论合同」（market-screener
-    12 个、auto-stock-analyze 15 个），**不再按固定值截断**，本值只保证其声明量
+    room = `max(本值, 该技能声明数)` —— 技能声明工具是「方法论合同」（部分技能
+    12~15 个），**不再按固定值截断**，本值只保证其声明量
     不足时的最小 room。整体仍受 `QD_MAX_ACTIVE_TOOLS` 硬闸约束（F6 已从 12 抬至 20，
     正是为容纳"点名 ≤8 + 技能声明 ≤15"）；真正的淘汰优先级由批 3 的 F24 优先级栈接管。
     """

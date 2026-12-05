@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from .preselect import build_catalog_grouped, build_preselect_messages, parse_plan, lint_selection, apply_lint, get_tool_index, has_domain_hint, capability_domain, fallback_domain_tools, fast_route_tools, detect_domains, shrink_catalog, _preselect_catalog_limit, single_target_default_tools
+from .preselect import build_catalog_grouped, build_preselect_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, detect_domains, shrink_catalog, _preselect_catalog_limit, single_target_default_tools
 # 2026-10-17 skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
 # QD_PRESELECT_SKILL_TOOLS_MAX），关停时整段不出现（见 _preselect_skill_on）
 # 2026-10-19 阶段3：Top-K 渐进披露为单一入口（QD_PRESELECT_SKILL_TOPK ≤0 时
@@ -37,7 +37,6 @@ from .preselect import (build_skill_catalog, build_skill_catalog_topk,
                         preselect_catalog_chars)
 # 2026-10-17 F14（E3）：O-14 分级目录的触发条件改判 schema 总字符数
 from .preselect import tier_catalog_enabled
-from .preselect import guard_index_technical_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +47,6 @@ _PHASE_IDLE = "idle"
 _PHASE_PRIMED = "primed"
 _PHASE_RUNNING = "running"
 
-# 【2026-10-19 阶段3 职责切分】`PRESELECT_DOMAIN_CN` / `preselect_additions` 已迁至
-# `preselect` 包（预选域词汇表属于预选管线知识，不属于 mixin 编排；qd_preselect
-# 因此守住了 ≤600 行单职责预算，见 tests/test_v6_qd_agent_split）。消费方
-# （qd_tool_face / tests/test_v17c）改为从 `app.agent.preselect` 导入。
 
 
 class PreselectMixin:
@@ -246,55 +241,14 @@ class PreselectMixin:
         # 三级分级：**域内优先于能力层**。
         # 能力层（capabilities/ 准入函数）是兜底：目录里排在域内之后并明确标注
         # "仅当域内无覆盖时才选"；即便模型仍选了它，lint 的 R0 也会让位裁掉。
-        # ★ 提到闸门之前：闸门拦下时也要有候选集可供**域兜底**（纯名单计算，零成本）。
+        # ★ 域特征闸门已退役（2026-12-05 用户裁定：简洁性优先，宁可每问多付一次
+        #   预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧域兜底在
+        #   一级域化后恒空手（detect_domains 恒 []），漏判即落回裸必选层。
+        #   退役登记见 preselect/domain_state.py 四。
         cap_domain = capability_domain()
         cap_names = [n for n in on_demand if self._tool_domain(n) == cap_domain]
         dom_names = [n for n in on_demand if n not in set(cap_names)]
         report["capability_candidates"] = len(cap_names)
-
-        # ★ 域特征闸门：纯字符串匹配，成本≈0。命中才值得发那次 3k-token 的目录。
-        #   （没有它，天气类问题会被硬塞 8 个股票工具，token +136%。详见
-        #    tool_preselect.has_domain_hint 的注释。）设 QD_PRESELECT_GATE=0 可关闭闸门。
-        # 【F13 2026-10-17】闸门（成本闸）**移到快路由之后**：漏判时只跳 LLM plan，
-        #   仍先走零成本确定性快路由；并把"漏判"落盘进 preselect_stats ⇒ 长期漏判率
-        #   可测。原实现在此处直接 return，既跳过了确定性快路由、也不留痕（R2/D-8）。
-        #   闸门只是「省不省那次 LLM」的判决，**不是**"这任务不需要工具"：
-        #   关键词没覆盖到的金融问法（如"帮我看看大盘"）同样需要工具面，交给收口兜底。
-        gate_miss = bool(self.config.preselect_gate) and not has_domain_hint(
-            query, self.config.preselect_hints)
-
-        # ★★ 确定性快路由（2026-10-16 T5）：单标的 + 单域意图 ⇒ 直接给工具组，
-        #    跳过这次 LLM 与 ≈3k 目录。判据全部确定性（见 fast_route_tools），
-        #    未命中一律 fail-open 落回原路径，语义与不接这一段完全一致。
-        fast_names, fast_why = fast_route_tools(query, dom_names)
-        report["fast_route"] = {"hit": bool(fast_names), "why": fast_why}
-        if fast_names:
-            fast_names = guard_index_technical_analysis(fast_names, query, on_demand)
-            act = self.activate_tools(fast_names, source="preselect")
-            report["selected"] = list(act.get("activated", [])) + list(act.get("already", []))
-            report["unknown"] = list(act.get("unknown", []))
-            if report["selected"]:
-                report["reason"] = "ok(快路由:%s)" % fast_why
-                try:
-                    from .preselect import record_selected
-                    record_selected("fast_route")
-                except Exception:
-                    pass
-                return report
-            report["reason"] = "快路由候选激活未命中(unknown=%s)，回落 LLM 预选" % (
-                report["unknown"] or "—")
-
-        # 闸门漏判：快路由未兜住 ⇒ 只跳 LLM plan（省 ≈3k 目录），仍走域兜底。
-        if gate_miss:
-            report["gate_miss"] = True
-            report["reason"] = "无领域特征，跳过 LLM 预选(闸门)，仅确定性兜底"
-            try:
-                from .preselect import record_gate_miss
-                record_gate_miss(query)
-            except Exception as e:
-                logger.debug("[preselect] gate_miss 落盘跳过(fail-open): %s: %s",
-                             type(e).__name__, e)
-            return self._finish_preselect(report, query, dom_names)
 
         # ── 差距 K（共现权重排序）：分数 = 启发式 × 权重 ─────────────────
         # 周级离线攒「任务→实际调用工具」对算共现（preselect/preselect_cooc.py），
@@ -425,11 +379,22 @@ class PreselectMixin:
 
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
+        # v4 合并（2026-12-04）：结构化工作流（分级触发由 LLM 按 prompt 契约自选：
+        # deliverables≥2 或跨域 ⇒ workflow 对象；否则 null）。解析+幻觉防线已在
+        # parse_plan；这里只搬运进 report，由 qd_agent 渲染执行书 + 建 current_plan。
+        report["workflow"] = plan.get("workflow") or None
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账
         # "哪些是模型判断、哪些是技能要求"，混在一起会把补位算成模型的功劳。
         report["llm_selected"] = list(selected)
+        # 工作流步骤点名的工具并入激活集（步骤工具 ⊆ 白名单已在 parse_plan 校验；
+        # llm_selected 已冻结不受污染）
+        _wf_steps = (report["workflow"] or {}).get("steps") or []
+        _step_tools = {t for s in _wf_steps for t in (s.get("tools") or [])}
+        if _step_tools - set(selected):
+            selected = list(selected) + [t for t in sorted(_step_tools)
+                                        if t not in selected][:8]
         # ★ 技能声明工具补位（2026-10-17）：排在"模型未点名"判空**之前**——
         #   声明工具是方法论合同，模型判了"纯问答"也不该断链路。
         report["skill"] = plan.get("skill") or ""
@@ -481,9 +446,6 @@ class PreselectMixin:
             logger.warning("[preselect] lint 异常(fail-open): %s", e)
             report["lint_error"] = f"{type(e).__name__}: {e}"
 
-        if selected:
-            selected = guard_index_technical_analysis(selected, query, valid)
-
         if not selected:
             report["reason"] = "lint 判定整体误判，已作废(回退 search_tools)"
             return self._finish_preselect(report, query, valid, plan=plan)
@@ -502,8 +464,6 @@ class PreselectMixin:
         """
         reason = str(report.get("reason") or "")
         low = reason.lower()
-        if "闸门" in reason or "gate" in low:
-            return "gate"                    # 关键词没覆盖到 ⇒ 该放宽 hints
         if "未点名" in reason or "no_pick" in low:
             return "no_pick"                 # 模型觉得是纯问答
         if "作废" in reason or "void" in low:
@@ -537,7 +497,7 @@ class PreselectMixin:
         `plan_domain_empty_degraded`（warning + trace）。本系统改成先**量化**：
         走这里 ≠ 一定是缺陷 —— 天气/写代码这类本来就不该给工具面，只有当
         空域占比真的抬头时才值得救。所以先计数 + 告警，判据与升级阈值写死在
-        `preselect/preselect_stats.py`（含 >2% 补词典 / >5% 放宽闸门 / >10% 查 prompt）。
+        `preselect/preselect_stats.py`（含 >2% 补词典 / >10% 查 prompt）。
         ★ 日志 keyword：`preselect-empty-face`（观察期请 grep 这个而不是肉眼盯日志）。
         """
         if report.get("selected"):
@@ -569,7 +529,6 @@ class PreselectMixin:
             except Exception:
                 pass
             return report
-        fb = guard_index_technical_analysis(fb, query, names)
         act = self.activate_tools(fb, source="fallback")
         got = list(act.get("activated", [])) + list(act.get("already", []))
         if not got:

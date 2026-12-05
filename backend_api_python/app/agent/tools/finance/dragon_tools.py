@@ -12,17 +12,6 @@ from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_dragon_tiger": PreselectMeta(domains=(("dragon", 0),)),
-    "get_hot_rank": PreselectMeta(domains=(("screen", 3),)),
-    "get_limit_pool": PreselectMeta(domains=(("screen", 1),)),
-}
 
 def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
                      detail: bool = False) -> dict:

@@ -4,6 +4,10 @@
 从 `qd_agent.py` 拆出（2026-10-13 P3 拆分）。挂在 `after_step`（埋点之前）——
 超预算必须**立刻**终止，不能再往下走。
 
+【2026-12-04 用户裁定】单 run token 熔断线删除：check_budget 不再收 run_tokens；
+_qd_run_tokens 记账保留（进 trace budget_exceeded/run 复盘），但不再构成闸。
+活着的闸：AGENT_RUN_TOOL_CALL_BUDGET（工具调用）+ run_step_cap（累计步数）。
+
 【为什么成本计数器不能跟着 `_steps_taken` 归零】
 那两处归零（`_run_inner` 的空回复轻推轮 / grounding 重写轮）本意是"给重试轮
 独立步数预算"，否则主轮耗尽后重试一进来就 `LimitsExceeded`。若成本也跟着归零，
@@ -69,8 +73,7 @@ class BudgetMixin:
             from .utils.budget import check_budget, budget_wrapup_hint
         except Exception:
             return  # 预算模块不可用时静默退化（fail-open，同本仓红线）
-        reason = check_budget(run_tokens=self._qd_run_tokens,
-                              tool_calls=self._qd_run_tool_calls)
+        reason = check_budget(tool_calls=self._qd_run_tool_calls)
         if reason is None and self.config.run_step_cap > 0 \
                 and self._qd_run_steps_total >= self.config.run_step_cap:
             reason = "run_steps:%d/%d" % (self._qd_run_steps_total, self.config.run_step_cap)

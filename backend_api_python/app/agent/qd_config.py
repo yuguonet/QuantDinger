@@ -11,8 +11,9 @@
     金融工具走 FnToolAdapter 且**没有自我限流** ⇒ 继承 0 = 放弃唯一字符闸门。
   · `compaction_context_window` —— mimo 默认 1_000_000，而我们的窗口是十万级
     ⇒ 压缩提示永远不会出现。且**不能**拿 OPENAI_MAX_TOKENS 当窗口（量纲不同）。
-  · `run_token_budget` / `run_step_cap` —— 光有 step_limit 不够：步数便宜、
-    上下文贵（实测一轮 15 次调用烧 40 万 token 且零产出）。
+  · `run_step_cap` —— 光有 step_limit 不够。原同段还有 run_token_budget，但
+    2026-12-04 用户裁定删除单 run token 熔断线（多阶段大任务在真实阈值处被掐成
+    半成品），该字段随之移除；token 只保留观测记账。
 """
 from __future__ import annotations
 
@@ -211,6 +212,8 @@ TRANSIENT_CONTROL_MARKERS = (
     "（本轮已触及成本上限：",       # utils/budget.budget_wrapup_hint（成本熔断）
     "（本轮达到步数上限被截断",     # qd_agent._run_inner 步数耗尽兜底文案
     "（模型未返回文字内容",         # qd_agent._run_inner 空回复兜底文案
+    "（交付核对）",                 # qd_agent.step() 结构化闭合核对续跑 prompt（2026-12-04）
+    "（工具连败提示）",             # qd_agent.execute_action 同工具连续失败提示（2026-12-04）
     "请用文字直接给出本轮结论",     # qd_agent._run_inner 空回复轻推 prompt
     "【数字溯源拦截】",             # qd_agent._run_inner 溯源重写 prompt
     "【结论合规拦截】",             # qd_grounding._run_grounding_gate 合规重写 prompt
@@ -244,6 +247,48 @@ def is_budget_wrapup(text: Any) -> bool:
     禁用工具的纯文字收尾），而不是简单丢弃。
     """
     return str(text or "").strip().startswith(_BUDGET_WRAPUP_PREFIX)
+
+
+def _safe_env_int(key: str, default: int) -> int:
+    """【fail-safe 2026-12-03】env 数字解析无 ValueError 兜底时,一笔误写会让配置
+    构造期直接抛错、整个 agent 包 import 失败。统一走本 helper(与 _context_window
+    同款):非数字/空值回落默认,不抛错。"""
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logger.warning("[env] %s 非整数(%r),回落 %d", key, raw, default)
+        return default
+
+
+def _safe_env_float(key: str, default: float) -> float:
+    """【fail-safe 2026-12-03】env 浮点解析的 fail-safe 版本(同 _safe_env_int)。"""
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logger.warning("[env] %s 非浮点(%r),回落 %f", key, raw, default)
+        return default
+
+
+def compute_run_step_cap(step_limit: int, grace: int, explicit: int = 0) -> int:
+    """累计步数上限推导（纯函数，单测友好）。
+
+    规则（2026-12-04 修正）：显式 QD_RUN_STEP_CAP > 0 优先；否则仅当
+    step_limit > 0 时取 step_limit + grace；step_limit 也为 0 ⇒ 返回 0
+    （不限制）。旧实现无条件 `max(1, step_limit) + grace`，在默认
+    step_limit=0 时会凑出一个人造的 3 步上限——那是隐患，不是设计。
+    """
+    if explicit and int(explicit) > 0:
+        return int(explicit)
+    sl = max(0, int(step_limit or 0))
+    if sl <= 0:
+        return 0
+    return sl + max(0, int(grace or 0))
 
 
 def _context_window() -> int:
@@ -286,10 +331,7 @@ def _compaction_threshold() -> Optional[int]:
             return max(2048, int(raw))
         except ValueError:
             logger.warning("[ctx] QD_COMPACT_THRESHOLD 非整数，忽略: %r", raw)
-    try:
-        ratio = float(os.getenv("QD_COMPACT_RATIO", "0.55"))
-    except ValueError:
-        ratio = 0.55
+    ratio = _safe_env_float("QD_COMPACT_RATIO", 0.55)
     return max(2048, int(_context_window() * min(max(ratio, 0.1), 0.95)))
 
 
@@ -309,10 +351,7 @@ def _turn_compact_threshold() -> int:
             return max(0, v)
         except ValueError:
             logger.warning("[ctx] QD_TURN_COMPACT_THRESHOLD 非整数，忽略: %r", raw_thr)
-    try:
-        ratio = float(os.getenv("QD_TURN_COMPACT_RATIO", "0.30"))
-    except ValueError:
-        ratio = 0.30
+    ratio = _safe_env_float("QD_TURN_COMPACT_RATIO", 0.30)
     ratio = min(max(ratio, 0.05), 0.95)
     return max(0, int(_context_window() * ratio))
 
@@ -333,11 +372,14 @@ class QDAgentConfig(MimocodeAgentConfig):
     system_template: str = field(default_factory=_load_system_template)
     instance_template: str = "Your task: {{task}}"
     # 原版核心 7 件 + compact（模型自主上下文压缩，长程任务关键）
-    # + actor（并行子代理，多线索分析；并发受 actor_max_concurrency 约束）
+    # ★ 2026-12-05：**不再配置 mimo 内置 actor**——同名会占住注册表（registry.register
+    #   同名即抛），使 qd_tool_face 的项目版 actor（纯执行子代理，见 tools/_actor_tool.py）
+    #   永不注册（实锤：模型此前一直调到 mimo ActorTool，子代理工具面 preset、不可控）。
+    #   去掉后 qd_tool_face 的 `if "actor" not in registry` 成立 ⇒ 注册项目版。
     # F15b：核心工具名经 upstream_compat 取（上游改名 → 告警，不再静默空表）
     tools: List[Any] = field(
         default_factory=lambda: [{"tool": n} for n in core_tool_names()]
-        + [{"tool": "compact"}, {"tool": "actor"}])
+        + [{"tool": "compact"}])
     # AntiHackGuard 默认开启（上线安全；误杀时可临时 enabled=False 回退）
     antihack: Any = field(default_factory=lambda: AntiHackConfig(enabled=True))
     # 提智点 D：压缩摘要金融化（保数字/来源/结论/未完事项）
@@ -358,20 +400,32 @@ class QDAgentConfig(MimocodeAgentConfig):
     # MimocodeAgent 是 super() 调用后再拼 <context_usage> 页脚，故本值有效。
     # 设 QD_MAX_OBSERVATION_CHARS=0 可退回上游行为。
     max_observation_length: int = field(
-        default_factory=lambda: int(os.getenv("QD_MAX_OBSERVATION_CHARS", "45000")))
-    # ── 成本硬预算（2026-10-12 P0 修复）────────────────────────────────────
-    # 光有 step_limit 一个刹车不够：**步数便宜、上下文贵**。实测「明天买什么股」
-    # 一轮 15 次调用、累计 ≈40 万 token、上下文每轮 ~29k tokens（其中工具 schema
-    # 就占 ~22k），且**零产出**——21 步的步数预算对 token 毫无约束力。
-    # 阈值沿用 utils/budget.py 既有 env（该模块此前零消费方），不另起一套口径。
-    run_token_budget: int = field(
-        default_factory=lambda: int(os.getenv("AGENT_RUN_TOKEN_BUDGET", "200000")))
+        default_factory=lambda: _safe_env_int("QD_MAX_OBSERVATION_CHARS", 45000))
+    # ── 成本硬预算（2026-10-12 引入；2026-12-04 用户裁定删 token 线）────────────────────────────────────
+    # 原为两条：run_token_budget（单 run token，默认 200k）+ run_tool_call_budget。
+    # token 线按单轮问答量级标定，多阶段大任务（5 项计划、每步 input 复利）实测
+    # 在 11~21 步命中即被软收尾成半成品（账本 2026-10~12：48 例 budget_wrapped
+    # 中 46 例爆 token 线）——2026-12-04 用户裁定删除该字段与 utils/budget 对应
+    # 判定（同日删除），token 转纯观测记账。
+    # 工具调用线保留：失控复读最廉价的闸（默认 60）；阈值沿用 utils/budget.py env。
+    # 【fail-safe 2026-12-03】env 数字解析无 ValueError 兜底时,一笔误写会让
+    # 配置构造期直接抛错、整个 agent 包 import 失败。走 _safe_int helper(与
+    # _context_window 同款纪律):非数字回落默认,不抛错。
+    # fail-safe helper 见模块 _safe_env_int / _safe_env_float（2026-12-03 新增）。
     run_tool_call_budget: int = field(
-        default_factory=lambda: int(os.getenv("AGENT_RUN_TOOL_CALL_BUDGET", "60")))
+        default_factory=lambda: _safe_env_int("AGENT_RUN_TOOL_CALL_BUDGET", 60))
+    # ── 单轮步数上限（2026-12-04 用户拍板：步数配置进 env）───────────────
+    # 语义：**单个 run（一轮请求）内 agent 的 step 上限**。上游 base.py 默认 0 =
+    #   不限制（`0 < step_limit <= steps_taken` 才拦）；本项目历史上靠 token/工具
+    #   预算兜底，没有可调的单轮步数闸——「明天买什么股」类任务曾跑到 15 步。
+    #   QD_STEP_LIMIT 精确控制（与旧 CodeAgent 路径 MAX_TOOL_ROUNDS 同源语义）。
+    #   默认 0 = 保持既有行为（不新增硬停），设为正数才生效。
+    step_limit: int = field(default_factory=lambda: _safe_env_int("QD_STEP_LIMIT", 0))
     # 整个请求（含空回复轻推轮 + 溯源重写轮）的**累计步数**上限。
-    # 0 = 自动取 step_limit + run_step_grace（给重试轮留几步，不让它们瞬死）。
-    run_step_cap: int = field(default_factory=lambda: int(os.getenv("QD_RUN_STEP_CAP", "0")))
-    run_step_grace: int = field(default_factory=lambda: int(os.getenv("QD_RUN_STEP_GRACE", "3")))
+    # 0 = 自动取 step_limit + run_step_grace（给重试轮留几步，不让它们瞬死）；
+    # step_limit 也为 0 ⇒ 保持 0（不限制）——不拿 grace 单独凑出一个人造上限。
+    run_step_cap: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_CAP", 0))
+    run_step_grace: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_GRACE", 3))
     # 闭环③：交易人工确认闸（interceptor；函数内 confirm 硬闸保留）
     trading_confirm: bool = True
     # 危险面守卫
@@ -390,7 +444,17 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   容量治理与优先级（点名 > 声明补位 > 域兜底）已由 F24 优先级栈实现
     #   （qd_tool_face._ACTIVATION_SOURCE_RANK，回退旋钮 QD_ACTIVATE_PRIORITY=0）。
     max_active_domain_tools: int = field(
-        default_factory=lambda: int(os.getenv("QD_MAX_ACTIVE_TOOLS", "20")))
+        default_factory=lambda: _safe_env_int("QD_MAX_ACTIVE_TOOLS", 20))
+    # ── 工具并行度（2026-12-04 A 方案）────────────────────────────────────
+    # mimo 原版 `DefaultAgent._run_tool_calls` 用 ThreadPoolExecutor 并行执行同一
+    # step 的多个 tool_calls，默认 workers=8；上游注释只管"别打爆推理服务"，
+    # **不管数据源**。本项目金融工具多为**重工具**（内部再 fan-out 5-6 次行情/
+    # K线/筹码请求）：实测 4 个 technical_analysis 并行 = 20+ 路并发打同一批
+    # 接口 ⇒ zzshare/tencent/sohu 限流失败、个股数据缺失（2026-12-04 会话日志）。
+    # 默认降到 4：不同工具的独立取证仍并行，同批重工具的并发风暴收敛。
+    # 0/1 ⇒ 串行（排查数据源限流时用）；QD_TOOL_PARALLEL_WORKERS 可调。
+    tool_parallel_workers: int = field(
+        default_factory=lambda: max(0, _safe_env_int("QD_TOOL_PARALLEL_WORKERS", 4)))
     # 额外强制进必注入层的工具名（例：高频金融工具，避免每次都要激活一轮）
     extra_core_tools: List[str] = field(default_factory=lambda: [
         n.strip() for n in os.getenv("QD_EXTRA_CORE_TOOLS", "").split(",") if n.strip()])
@@ -406,7 +470,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #     ③ system_template 的"重活分发"小节直接点名 run_skill，模型知道名字。
     # 【2026-10-16 T2】默认再追加 7 个**原生编码工具**（task/edit/read/write/glob/grep）：
     #   现场 trace 的 30 次工具调用里，这 6 类**一次都没出现**（业务走域工具 + 技能
-    #   流水线 run_skill）；8 个 SKILL.md 对它们零引用，market-screener/run.py 甚至
+    #   流水线 run_skill）；8 个 SKILL.md 对它们零引用，相关技能甚至
     #   明写"禁止在技能内二次调用"。21 个必注入工具实测 12,486 tokens/轮，原生
     #   agentic 家族占 9,673（77.5%）⇒ 移出后每轮 ≈5.6k。
     #   【不是删能力】工具仍在注册表、仍由执行器执行；地图（tool_map）用中文列出
@@ -433,17 +497,11 @@ class QDAgentConfig(MimocodeAgentConfig):
         not in ("0", "false", "no", "off"))
     # 单次预选最多点名几个工具（太大 ⇒ 分了等于没分；太小 ⇒ 还要补发现轮）
     preselect_max_tools: int = field(
-        default_factory=lambda: int(os.getenv("QD_PRESELECT_MAX", "8")))
-    # 域特征闸门：问题里没有领域特征（股票代码/金融词）就**根本不预选**。
-    # 关掉它（QD_PRESELECT_GATE=0）= 每个问题都发一次 3k-token 目录，实测会把
-    # 天气类任务拖到 +136%。
-    preselect_gate: bool = field(
-        default_factory=lambda: os.getenv("QD_PRESELECT_GATE", "1").strip().lower()
-        not in ("0", "false", "no", "off"))
-    # 闸门词表覆盖（默认见 tool_preselect._DEFAULT_HINTS）
-    preselect_hints: Optional[List[str]] = field(default_factory=lambda: (
-        [w.strip() for w in os.getenv("QD_PRESELECT_HINTS", "").split(",") if w.strip()]
-        or None))
+        default_factory=lambda: _safe_env_int("QD_PRESELECT_MAX", 8))
+    # ★ 域特征闸门（preselect_gate / preselect_hints，env QD_PRESELECT_GATE /
+    #   QD_PRESELECT_HINTS）已退役（2026-12-05 用户裁定：简洁性优先，宁可每问
+    #   多付一次预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧
+    #   域兜底在一级域化后恒空手。退役登记见 preselect/domain_state.py 四。
     # ── 上下文预算（2026-10-01 实测修复 / 同日二次修正）────────
     # mimo 的 `compaction_context_window` 默认 **1_000_000**，而我们的模型窗口是
     # 十万级 ⇒ `<context_usage>` 页脚的分母永远是 1M、`context_usage_warn_fraction=0.8`

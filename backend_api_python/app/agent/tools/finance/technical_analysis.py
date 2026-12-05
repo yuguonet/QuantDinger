@@ -2,26 +2,48 @@
 """技术面综合分析 — 五维加权评分（趋势+指标+量价+形态+筹码），含流通盘修正。
 
 本文件只暴露 technical_analysis() 作为标准 tool。
-内部辅助函数（_call_tools / _algo_analyze）以下划线开头，不注册。
+内部辅助函数（_call_tools / _algo_analyze / _analyze_batch）以下划线开头，不注册。
 具体的分析工具（_analyze_trend 等）在 analysis_tools.py 中定义。
+
+【批量入口（2026-12-04 B 方案，署名：Loomy agent）】codes 支持逗号/空格分隔的多只，
+一次调用内部"行情一次批量预取 + 逐只串行分析"。为什么：实测 4 个并行
+technical_analysis = 20+ 路并发打同一批数据源（每个调用内部再 fan-out 5-6 次）
+⇒ zzshare/tencent/sohu 限流、个股数据缺失。批量入口把并行粒度从工具层收回到
+调用内，行情只发 1 批请求；其余维度是本地库快查，串行总耗时反而更短且稳定。
 """
 from __future__ import annotations
+
+import re
 
 from ...log import logger
 from typing import Any, Dict, List
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
+#: 单次批量上限：防一次调用把预算/数据源打满（超出截断并回报 truncated_from）。
+_BATCH_MAX = 12
+#: 代码分隔符：逗号（中英）/顿号/分号（中英）/空白
+_CODE_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "technical_analysis": PreselectMeta(domains=(("kline", 2), ("trend", 0), ("volume", 0),),
-                                        stock_only=True),
-}
 
-def _call_tools(stock_code: str) -> Dict[str, Any]:
+def _parse_codes(codes: Any) -> List[str]:
+    """把 codes 入参解析成代码列表（去重保序）。
+
+    兼容：单串 "600519"；逗号/中文逗号/顿号/分号/空白分隔的多只；
+    list/tuple 入参（模型偶尔直接给数组，schema 层未必拦得住）。
+    解析结果 ≤1 只时调用方走**原单只路径**（返回结构逐字不变，向后兼容红线）。
+    """
+    if isinstance(codes, (list, tuple)):
+        raw = [str(c) for c in codes]
+    else:
+        raw = _CODE_SPLIT_RE.split(str(codes or ""))
+    out: List[str] = []
+    for c in raw:
+        c = str(c).strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _call_tools(stock_code: str, quote: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """调用 analysis_tools 中的分析算法（同包内规范实现，非工具包装层）+ basicinfo，返回结果字典。
 
     说明：_analyze_trend 等是 tools/finance 包内的规范实现本身（其底层 _fetch_ohlcv/_calc_* 在
@@ -50,16 +72,21 @@ def _call_tools(stock_code: str) -> Dict[str, Any]:
             results[name] = {"error": str(e)}
 
     # 实时行情：直接走底层数据源（get_realtime_quote 工具即此封装），避免 import 工具包装层
-    try:
-        ds = _get_ds("CNStock")
-        tickers = ds.get_tickers([stock_code]) or []
-        ticker_map = {t.get("symbol"): t for t in tickers}
-        t = ticker_map.get(stock_code) or (tickers[0] if tickers else None)
-        results["realtime_quote"] = (
-            {"stock_code": stock_code, "market": "CNStock", **t} if t else {}
-        )
-    except Exception as e:
-        results["realtime_quote"] = {"error": str(e)}
+    # 批量路径（2026-12-04）：行情由 _analyze_batch 一次预取后注入，避免 N 只股票
+    # 各拉一次 5 源行情造成并发风暴；quote 缺失（预取失败/该只未回）退回单只拉取。
+    if quote is not None:
+        results["realtime_quote"] = {"stock_code": stock_code, "market": "CNStock", **quote}
+    else:
+        try:
+            ds = _get_ds("CNStock")
+            tickers = ds.get_tickers([stock_code]) or []
+            ticker_map = {t.get("symbol"): t for t in tickers}
+            t = ticker_map.get(stock_code) or (tickers[0] if tickers else None)
+            results["realtime_quote"] = (
+                {"stock_code": stock_code, "market": "CNStock", **t} if t else {}
+            )
+        except Exception as e:
+            results["realtime_quote"] = {"error": str(e)}
 
     try:
         stock_db = get_stock_basic_db()
@@ -466,9 +493,48 @@ def _algo_analyze(
         "trend_strength_grade": trend_strength_grade,
     }
     return _r
+def _analyze_batch(codes: List[str]) -> dict:
+    """批量路径（2026-12-04）：行情一次批量预取 + 逐只串行分析（单只管道不变）。
+
+    【为什么串行】并行粒度提到"工具层复制整条管道"会把 5 源行情并发打爆
+    （2026-12-04 实测 4 个调用 20+ 路并发 ⇒ zzshare/tencent/sohu 限流失败、
+    个股数据缺失）。行情预取 1 批 + 其余本地库快查，串行更快更稳。
+    【fail-open】行情批量预取失败 ⇒ 逐只回退单拉（与单只路径同判据）。
+    """
+    used = codes[:_BATCH_MAX]
+    qmap: Dict[str, Any] = {}
+    try:
+        from ._analysis_utils import _get_ds          # 与 _call_tools 同款延迟导入
+        ds = _get_ds("CNStock")
+        qmap = {t.get("symbol"): t for t in (ds.get_tickers(used) or [])}
+    except Exception as e:
+        logger.warning("[technical_analysis] 批量行情预取失败(fail-open，逐只回退): %s", e)
+    results: Dict[str, Any] = {}
+    failed: List[str] = []
+    for code in used:
+        try:
+            results[code] = _algo_analyze(code, _call_tools(code, quote=qmap.get(code)))
+        except Exception as e:
+            logger.warning("[technical_analysis] 批量分析单只失败 %s: %s: %s",
+                           code, type(e).__name__, e)
+            results[code] = {"error": str(e), "retriable": True}
+            failed.append(code)
+    out: Dict[str, Any] = {"mode": "batch", "count": len(used), "codes": used,
+                           "results": results, "failed": failed}
+    if len(codes) > _BATCH_MAX:
+        out["truncated_from"] = len(codes)
+    return out
+
+
 def technical_analysis(codes: str) -> dict:
     """技术面综合评分：聚合趋势/指标/量价/形态/筹码/流通盘六维分析，加权输出 0-100 分。
-    需要单股深度分析时用此工具。
+    支持单股深度分析，也支持**多只一次批量评分**——候选清单优先一次传完，不要逐只调用。
+
+    ⚠️ **多只一次传完**（2026-12-04）：codes 支持逗号/空格分隔的多只
+    （如 "600519,000858,002304"，≤12 只）。逐个调用本工具会复制整条取数
+    管道（每个调用内部再 fan-out 5-6 次数据源）⇒ 数据源限流、整轮变慢；
+    多只一次传，行情只发一批请求。单只返回与旧版逐字一致；多只返回
+    {"mode":"batch","count","codes","results":{code:单只报告},"failed":[...]}。
 
     ⚠️ 评分口径：本分数是六维加权（score_model=tech6_weighted），「趋势」维取自复合
     共振分析。与 bull_bear_research 的五维加权（bb5_weighted）是两套不同模型，同股
@@ -478,15 +544,17 @@ def technical_analysis(codes: str) -> dict:
       · 日线+15m+5m 方向与一致/冲突 → `get_multiframe_direction`
 
     Args:
-        codes: 股票代码（6位数字），如 "600519"
+        codes: 股票代码（6位数字），支持逗号/空格分隔的**多只**（≤12），如 "600519,000858"
 
     Returns:
-        dict — 综合评分报告。核心键: score(0-100), direction(bullish|bearish|neutral),
-        confidence(high|medium|low), factors(list[dict: {"name","value","score"}]),
-        analysis(str), hit_rate(float|None), missing_data(list[str]),
-        falsifiable_conditions(str), ma_alignment, vol_price_divergence。
-        ⚠ factors 是 list，取值 r["factors"] 后按 f["name"] 过滤（.get() 会报错）；
-        失败 → {"error": str, "retriable": bool}。
+        dict — 单只：综合评分报告（核心键: score(0-100), direction(bullish|bearish|neutral),
+        confidence(high|medium|low), factors(list[dict: {"name","value","score"}])...）；
+        多只：{"mode":"batch", "results": {code: 单只报告}}。失败 → {"error": str, "retriable": bool}。
+        ⚠ factors 是 list，取值 r["factors"] 后按 f["name"] 过滤（.get() 会报错）。
     """
-    tool_results = _call_tools(codes)
-    return _algo_analyze(codes, tool_results)
+    parsed = _parse_codes(codes)
+    if len(parsed) <= 1:
+        _code = codes if isinstance(codes, str) else (parsed[0] if parsed else "")
+        tool_results = _call_tools(_code)
+        return _algo_analyze(_code, tool_results)
+    return _analyze_batch(parsed)

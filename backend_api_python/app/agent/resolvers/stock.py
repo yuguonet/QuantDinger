@@ -96,8 +96,9 @@ def _expand_stock_query(user_input: str, entities: list[dict]) -> str:
 #   → 直接反问用户（qd_service 的 clarify 分支 **不进 agent**、不跑预选、0 次工具调用）。
 # 与本文档头部"只在有把握时才扩写"同一立场：**解析器不该对明显不是股票问题的输入表态**。
 #
-# ⚠ 刻意**不复用** preselect 的 `_CODE_HINT_RE`：那个太宽（含"脚本/代码/写个/改一下"），
-#   会把「分析 600519 的代码实现」这类真股票请求误挡。这里只挡"**动文件**"的强信号。
+# ⚠ 刻意**不复用**预选侧旧 `_CODE_HINT_RE`（2026-12-05 已随域特征闸门退役）：
+#   那个太宽（含"脚本/代码/写个/改一下"），会把「分析 600519 的代码实现」这类
+#   真股票请求误挡。这里只挡"**动文件**"的强信号。
 _CODE_PATH_RE = re.compile(
     r"\b[\w\-./\\]+\.(?:py|js|ts|tsx|jsx|vue|md|json|ya?ml|toml|ini|cfg|sql|sh|ps1|bat)\b"
     r"|(?:backend_api_python|QuantDinger-Vue|app/agent|app[\\/]routes)"

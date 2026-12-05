@@ -13,19 +13,6 @@ from typing import Any, Dict, List, Literal
 from ...utils.md_format import _batch_execute, _to_md
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_hot_sectors": PreselectMeta(domains=(("sector", 1),)),
-    "get_sector_board": PreselectMeta(domains=(("sector", 0),)),
-    "get_sector_stocks": PreselectMeta(domains=(("sector", 2),)),
-    "get_stock_sector_info": PreselectMeta(domains=(("sector", 4),)),
-}
-
 def _to_float(val, default=0.0) -> float:
     """安全转 float，处理 '-' 等异常值。"""
     if val is None:
@@ -373,26 +360,82 @@ def _resolve_board_code(name_or_code: str) -> str:
             return mapping[name_or_code]
     logger.warning("_resolve_board_code: 未找到 '%s' 对应 BK 代码", name_or_code)
     return name_or_code
-def get_sector_stocks(board_code: str = "", board_name: str = "", limit: int = 10) -> dict:
+#: 批量板块上限（防一次调用把数据源打满；超出截断并回报 truncated_from）
+_BATCH_MAX = 8
+#: 板块分隔符：逗号（中英）/顿号/分号（中英）/空白
+_BOARD_SPLIT_RE = re.compile(r"[,，、;；\s]+")
+
+
+def _split_boards(text: Any) -> List[str]:
+    """把 boards 入参解析成板块列表（代码或名称混用，去重保序）。"""
+    if isinstance(text, (list, tuple)):
+        raw = [str(b) for b in text]
+    else:
+        raw = _BOARD_SPLIT_RE.split(str(text or ""))
+    out: List[str] = []
+    for b in raw:
+        b = str(b).strip()
+        if b and b not in out:
+            out.append(b)
+    return out
+
+
+def get_sector_stocks(board_code: str = "", board_name: str = "", limit: int = 10,
+                      boards: str = "") -> dict:
     """获取板块内强势个股列表。
 
+    ⚠️ **多板块优先一次传完**（2026-12-04）：boards 支持逗号/顿号/空格分隔的
+    代码或名称混用（如 "BK0475,酿酒,软件开发"，≤8 个），一次调用内部串行取完。
+    逐个板块调用会重复打同一数据源（实测「明天买什么股」逐板块 48 次、单步 95s、
+    预算烧爆）。单板块返回与旧版一致（**裸列表**）；多板块返回
+    {"mode":"batch","count","results":{板块:列表},"failed":[...]}。
+
     Returns:
-        list: 板块内个股列表，元素 {code, name, price, change_pct, amount, turnover, is_limit_up}；
+        单板块: list — 元素 {code, name, price, change_pct, amount, turnover, is_limit_up}；
         无数据/解析失败 → []（**裸列表**，非 dict）。
+        多板块: dict — 见上（单个板块失败只进 failed，不拖垮整批）。
 
     Args:
-        board_code: 板块代码（如 BK0475），与 board_name 二选一
-        board_name: 板块名称（如 '玻璃行业'），与 board_code 二选一
-        limit: 返回数量，默认10
+        board_code: 板块代码（如 BK0475），与 board_name 二选一（单板块路径）
+        board_name: 板块名称（如 '玻璃行业'），与 board_code 二选一（单板块路径）
+        limit: 每个板块返回数量，默认10
+        boards: 批量板块清单（代码/名称混用，分隔符见上）；给了它走批量路径
     """
-    try:
-        resolved = board_code or _resolve_board_code(board_name)
-        from app.market_cn.china_market import get_sector_stocks as _get
-        result = _get(board_code=resolved, limit=limit)
-        if isinstance(result, dict) and result.get("code") == 1:
-            return result.get("data", [])
-        logger.warning("get_sector_stocks(%s) 返回异常: %s", resolved, result)
-        return []
-    except Exception as e:
-        logger.warning("get_sector_stocks(%s) failed: %s", board_code or board_name, e)
-        return []
+    parsed = _split_boards(boards)
+    if not parsed:
+        # —— 原单板块路径：逐字保持旧行为（裸列表）——
+        try:
+            resolved = board_code or _resolve_board_code(board_name)
+            from app.market_cn.china_market import get_sector_stocks as _get
+            result = _get(board_code=resolved, limit=limit)
+            if isinstance(result, dict) and result.get("code") == 1:
+                return result.get("data", [])
+            logger.warning("get_sector_stocks(%s) 返回异常: %s", resolved, result)
+            return []
+        except Exception as e:
+            logger.warning("get_sector_stocks(%s) failed: %s", board_code or board_name, e)
+            return []
+    # —— 批量路径：串行逐板块（失败隔离），一次调用返回全部 ——
+    from app.market_cn.china_market import get_sector_stocks as _get
+    used = parsed[:_BATCH_MAX]
+    results: Dict[str, Any] = {}
+    failed: List[str] = []
+    for b in used:
+        try:
+            code = b if b.isalnum() else _resolve_board_code(b)
+            result = _get(board_code=code, limit=limit)
+            if isinstance(result, dict) and result.get("code") == 1:
+                results[b] = result.get("data", [])
+            else:
+                logger.warning("get_sector_stocks(%s) 返回异常: %s", code, result)
+                results[b] = []
+                failed.append(b)
+        except Exception as e:
+            logger.warning("get_sector_stocks(%s) failed: %s", b, e)
+            results[b] = {"error": str(e)}
+            failed.append(b)
+    out: Dict[str, Any] = {"mode": "batch", "count": len(used), "boards": used,
+                           "results": results, "failed": failed}
+    if len(parsed) > _BATCH_MAX:
+        out["truncated_from"] = len(parsed)
+    return out

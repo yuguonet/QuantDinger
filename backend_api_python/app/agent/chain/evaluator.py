@@ -66,6 +66,33 @@ def _get_hold_days(timeframe: str) -> int:
 def _maturity_date(exec_date: date, hold_days: int) -> Optional[date]:
     """Return the exact maturity date after ``hold_days`` trading days."""
     return nth_trading_day(exec_date, hold_days)
+
+
+# 【根因修复 2026-12-04】`_get_factor_half_life` 调用点存在(evaluator.py:672)但
+# 全库无定义 → 任何带 factors 的 trace 进来即 NameError,被外层 except 吞掉导致
+# 整笔权重回滚冻死。本函数补齐:默认全局半衰期,env 配 QD_FACTOR_HALF_LIFE_DAYS 可覆盖;
+# 未来若按因子名分档,在此映射表扩展即可——调用契约不变。
+_FACTOR_HALF_LIFE_DEFAULT_DAYS = 30
+
+
+def _get_factor_half_life(factor_name: str) -> int:
+    """因子半衰期(自然日,用于 weighted_correct/total 的指数衰减权重)。
+
+    当前实现:全局默认(env 可配)。factor_name 入参保留是为了未来按因子名
+    分档(不同因子衰减节奏不同)——调用方无需改动,本函数内扩映射表即可。
+    """
+    raw = (os.getenv("QD_FACTOR_HALF_LIFE_DAYS") or "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            logger.warning("[factor-half-life] QD_FACTOR_HALF_LIFE_DAYS=%r 非正整数,回落到 %d",
+                           raw, _FACTOR_HALF_LIFE_DEFAULT_DAYS)
+    return _FACTOR_HALF_LIFE_DEFAULT_DAYS
+
+
 # ═══════════════════════════════════════════════════════════════
 # 实际行情获取
 # ═══════════════════════════════════════════════════════════════

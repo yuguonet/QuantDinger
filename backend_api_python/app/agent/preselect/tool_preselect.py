@@ -51,7 +51,8 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..utils.text_match import names_in_text
-from .domain_lexicon import DOMAIN_KEYWORDS
+# ★ 2026-12-04 一级域化：domain_lexicon 已废（从 tool_preselect 入口 import
+#  即破；这里不再 import，域从 provider._domains 派生）。
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +62,10 @@ logger = logging.getLogger(__name__)
 # **外部调用面零变化**：历史名字全部 re-export 在此，`from .tool_preselect
 # import X` 与 `T.X` 访问照旧（v9 基线逐键对拍即以此为契约）。
 from .domain_state import (  # noqa: F401
-    DATA_DOMAINS, DATA_DOMAIN_TOOLS, MIN_FACE, MISSELECT_RATIO,
-    _INDEX_ONLY, _INDEX_ONLY_TOOLS, _INDEX_ROUTE, _PREFERRED, _STOCK_ONLY,
-    _DEFAULT_HINTS, check_domain_dict, detect_domains, has_domain_hint, init_domain_tables,
+    DATA_DOMAINS, DATA_DOMAIN_TOOLS, DOMAIN_LABELS, MIN_FACE, MISSELECT_RATIO,
+    _PREFERRED,
+    check_domain_dict, detect_domains,
+    init_domain_labels, init_domain_tables,
     single_target_anchor, _stock_codes_in,
 )
 from .tool_index import (  # noqa: F401
@@ -87,18 +89,16 @@ from .catalog import (  # noqa: F401
 __all__ = [
     "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE",
     "detect_domains", "names_in_text", "build_tool_index", "index_candidates",
-    "build_catalog", "build_catalog_grouped", "has_domain_hint",
+    "build_catalog", "build_catalog_grouped",
     "build_preselect_messages", "parse_selection", "parse_plan",
     "LintReport", "lint_selection", "apply_lint",
     "capability_domain", "CAP_SECTION_NOTE", "fallback_domain_tools",
     # T5 确定性快路由
-    "fast_route_tools", "single_target_anchor", "_FAST_ROUTE_DOMAINS",
+    "single_target_anchor",
     "shrink_catalog", "_preselect_catalog_limit",
     # F14（E3）：O-14 分级触发改判 schema 总字符数
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
     "single_target_default_tools", "_SINGLE_STOCK_DOMAINS",
-    "_INDEX_ONLY", "_INDEX_ONLY_TOOLS", "_STOCK_ONLY", "INDEX_CODES",
-    "guard_index_technical_analysis",
 ]
 
 # ★ 本模块是「工具预选的管线」，不是工具面本身（2026-10-01）
@@ -150,106 +150,13 @@ def fallback_domain_tools(text: str, available_names: Iterable[str],
     return out[:limit], doms
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  二·补 确定性快路由（2026-10-16 T5）
+#  二·补 确定性拦截名单退役登记（2026-12-04 清理）
 # ═══════════════════════════════════════════════════════════════════════════
-# 动机：闸门只判"要不要花这次 LLM"，但**每次都给**仍要花 1 次模型调用 + ≈3k
-#   目录 token。凡"单标的 + 单域意图"这种词典能定的场景，没必要劳 LLM ——
-#   正是 `qd_preselect` docstring 那条"确定性校正优先：能被词典/索引查出来的
-#   不劳 LLM"的直接落地。
-#
-# 【为什么只放行这些域】它们是"看某一只"的**明确**意图；而 sector/fundflow/
-#   screen/market/capital/knowledge 等常出现在**多标的或全市场**语境
-#   （"今天主力资金流入哪些板块"），一旦按单标的收紧反而会漏工具 ⇒ 交给 LLM。
-#
-# 【为什么把 resolve_stock 前置】域首选工具（如 get_realtime_quote）要求代码入参，
-#   而用户给的是名称（"贵州茅台"）⇒ 先解析再取数，与人工走法一致。
-_FAST_ROUTE_DOMAINS: Tuple[str, ...] = (
-    "quote", "kline", "trend", "chip", "volume", "valuation", "dragon", "capital",
-)
-_FAST_ROUTE_MAX: int = 4
-# 单标的（个股）路径不该捎带"指数/ETF 专用"工具：它们只在市场级问法里有用
-# （实测 "600519 现价" 原先会带上 get_index_quote，白挂一份 schema）。
-# ★ P2（2026-11-28）：旧 _FAST_ROUTE_INDEX_ONLY 名单已死——改为工具侧
-#   `PreselectMeta.index_only` 标记派生（模块头 `_INDEX_ONLY`），新指数工具
-#   在自己文件里标 index_only=True 即可，不再在此登记。（历史条目 index_fflow
-#   本就未注册、不在任何域候选里，死条目无需迁葬。）
-
-# ── 防误用（2026-11-28）：指数代码不得走个股技术分析 ──────────────────────
-# 实测事故：用户问「分析未来几天大盘走势」时 LLM 把 000001 当股票代码喂给
-# `technical_analysis`，取到平安银行个股（收盘 12.23），而真正需要的是上证指数
-# （约 3606）；399006 也取到 2026-10-14 的陈旧个股数据。
-# `technical_analysis` 的入参注释明确只接受 6 位股票代码（如 600519），其底层
-# 走个股日线/筹码/基本面源；指数代码必须改走 get_index_quote / get_index_kline /
-# run_skill(market-prediction)。此处在**路由层**对显式指数代码做兜底防护：
-# ① 从注册表白名单缓存 index code（与 market_cn.index.INDEX_CODES 同源）；
-# ② 对指数代码剔除个股工具，并把指数专用工具插到候选最前（快路由/Lint 共用）。
-# ★ P2（2026-11-28）：名单位置全部改为 PreselectMeta 标记派生——
-#   stock_only 决定剔除；index_route 序位决定插入顺序（front=前置/否则尾插），
-#   本函数不再出现任何工具名（解耦方案 §3.6）。
-INDEX_CODES: frozenset = frozenset({
-    "000001", "399001", "399006", "000300", "000905", "000852",
-    "000016", "000688", "899050", "399303", "399005",
-})
-
-
-def guard_index_technical_analysis(
-    tools: Sequence[str],
-    text: str,
-    available_names: Optional[Iterable[str]] = None,
-) -> List[str]:
-    """对显式指数代码剔除个股专用工具，并前置/尾插指数语境工具。
-
-    【契约】纯确定性、无 LLM/无网络；输入合法工具序列，返回新列表（不改入参）。
-    只作用于**文本里出现指数代码**的场景（INDEX_CODES）；个股代码（600519）
-    和其它工具完全放行。指数代码若同时被识别为股票（如 000001 平安银行），
-    仍按指数语义处理——用户显式写 6 位指数代码时，宁可少给个股技术面，也不能
-    再拿平安银行冒充上证指数。
-    """
-    out = [t for t in (tools or ())]
-    if not any(code in str(text or "") for code in INDEX_CODES):
-        return out
-    avail = set(available_names or ())
-    kept = [t for t in out if t not in _STOCK_ONLY]
-    for t in _INDEX_ONLY_TOOLS:              # 已按 index_route 序位排好
-        if t in avail and t not in kept:
-            front = _INDEX_ROUTE.get(t, (-1, False))[1]
-            kept.insert(0 if front else len(kept), t)
-    # 若指数语境工具都不在注册表（测试合成场景），至少把误用工具拿掉
-    return kept or [t for t in out if t not in _STOCK_ONLY]
-
-
-def fast_route_tools(text: str, available_names: Iterable[str]) -> Tuple[List[str], str]:
-    """确定性快路由：命中则返回 (工具名列表, 理由)，未命中返回 ([], 理由)。
-
-    判据见模块注释；**纯字符串/词典计算，零 LLM、零网络**。
-    """
-    kind, anchors, names = single_target_anchor(text)
-    if not kind:
-        return [], "非单一标的" if anchors else "无标的锚点"
-    doms = detect_domains(text)
-    if len(doms) != 1:
-        return [], ("无域命中" if not doms else "多域命中(%d)" % len(doms))
-    dom = doms[0]
-    if dom not in _FAST_ROUTE_DOMAINS:
-        return [], "域未纳入快路由(%s)" % dom
-    avail = set(available_names or ())
-    if not avail:
-        return [], "无可用候选"
-    out: List[str] = []
-    # 名称锚点：必须先解析代码，否则取数工具拿不到入参
-    if "name" in kind and "resolve_stock" in avail:
-        out.append("resolve_stock")
-    for t in DATA_DOMAIN_TOOLS.get(dom, ()):
-        if t not in avail or t in out:
-            continue
-        if t in _INDEX_ONLY:               # P2：index_only 标记派生（原名单已删）
-            continue                     # 指数专用：单标的路径不捎带
-        out.append(t)
-        if len(out) >= _FAST_ROUTE_MAX:
-            break
-    if not out:
-        return [], "域首选不在按需层(%s)" % dom
-    return out[:_FAST_ROUTE_MAX], "ok:%s/%s" % (dom, kind)
+# 旧「确定性快路由」（_FAST_ROUTE_DOMAINS / fast_route_tools）已删除：一级域化后
+# `detect_domains` 恒返回 [] ⇒ 它恒返回"无域命中"（功能休眠），留着只是死分支。
+# 指数治理表与 guard 亦已整体退役——docstring 已说清口径（technical_analysis
+# 入参只收股票代码；get_index_quote 写明指数入口），预选 LLM 看全域目录自判。
+# 仍保留的 `single_target_anchor` 是通用锚点识别（供目录保底等使用），非快路由。
 
 def _near_dup(a: str, b: str) -> bool:
     """近重名判定（让位用）——复用能力层实现，失败退化为同名判定。"""
@@ -269,8 +176,7 @@ def _near_dup(a: str, b: str) -> bool:
 # knowledge——那些是多标的或非取数语境（"分析大盘"不会走单标的路径）。
 # 可用 QD_PRESELECT_SINGLE_DOMAINS 覆盖（逗号分隔）。
 _SINGLE_STOCK_DOMAINS: Tuple[str, ...] = (
-    "quote", "kline", "trend", "fundflow", "valuation",
-    "chip", "volume", "dragon", "intel", "capital",
+    "finance",   # 2026-12-04 一级域化：原 10 个子域整体并入 finance
 )
 
 
@@ -308,16 +214,12 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
 # 不属于 qd_preselect 的 mixin 编排职责；qd_preselect 因此守住 ≤600 行单职责
 # 预算（tests/test_v6_qd_agent_split）。纯函数 + 常量，零行为变化。
 
-#: 预选补充域 → 模型面中文标签（2026-10-17 审计 T3）：lint 覆盖补位加进来的
-#: 工具，工具地图里必须带原因，否则模型不知道"为什么多出一个没点过的工具"，
-#: 实测导致预选 deliverables 要的估值口径被白白放着（报告留"未获取 PE/PB"）。
-PRESELECT_DOMAIN_CN = {
-    "kline": "K线/走势", "trend": "技术面/趋势", "fundflow": "资金流",
-    "sector": "板块/行业", "screen": "选股/筛选", "valuation": "估值/基本面",
-    "chip": "筹码", "volume": "量能", "market": "大盘/市场",
-    "dragon": "龙虎榜", "strategy": "策略/回测", "intel": "情报/新闻",
-    "capital": "两融/资本面", "knowledge": "知识库",
-}
+#: 预选补充域 → 模型面中文标签。**派生别名**（2026-12-04 约束清理）：内容来自
+#: `tools/<域>/__init__` docstring（domain_state.init_domain_labels 原地填充），
+#: 本模块不再维护任何域名/标签字面表——旧版 14 条细粒度域硬编码表在一级域化后
+#: 已整表失配（全 miss、显示英文域名），属死代码（约束第 5/13 条）。
+#: ⚠ 对象身份与 DOMAIN_LABELS 相同：不要 `= dict(...)` 复制（会切断原地更新）。
+PRESELECT_DOMAIN_CN = DOMAIN_LABELS
 
 
 def preselect_additions(report: dict) -> dict:

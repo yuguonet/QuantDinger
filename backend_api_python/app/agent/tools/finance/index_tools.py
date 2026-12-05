@@ -16,39 +16,6 @@ from .._base import as_code_envelope
 
 
 
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_index_kline": PreselectMeta(domains=(("kline", 1), ("market", 3),),
-                                     index_only=True, index_route=1,
-                                     index_route_front=True),
-    "get_index_quote": PreselectMeta(domains=(("quote", 1), ("market", 1),),
-                                     index_only=True, index_route=0,
-                                     index_route_front=True),
-}
-
-def _norm_codes(codes: Union[str, List[str], None]) -> List[str]:
-    if codes is None:
-        return []
-    if isinstance(codes, (list, tuple)):
-        out = [str(c).strip() for c in codes if str(c).strip()]
-    else:
-        out = [c.strip() for c in str(codes).split(",") if c.strip()]
-    # 指数代码常见 6 位；去掉 sh/sz 前缀
-    cleaned = []
-    for c in out:
-        c = c.replace("SH", "").replace("SZ", "").replace("sh", "").replace("sz", "").replace(".", "")
-        if c.isdigit():
-            cleaned.append(c.zfill(6) if len(c) < 6 else c)
-        else:
-            cleaned.append(c)
-    return cleaned[:12]
-
-
 def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
                     days: int = 60) -> Dict[str, Any]:
     """指数/ETF 行情统一入口：五大指数快照、指定指数实时、ETF 行情与指数日线。

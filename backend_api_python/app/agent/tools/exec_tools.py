@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -31,18 +32,11 @@ from ..log import logger
 #  activate_tools（原 tool_discovery.py）
 # ═══════════════════════════════════════════════════════════
 
-# ── 预选元数据（解耦方案 P2，2026-11-28）──────────────────────────
-# run_skill 不属任何数据域，但参与指数语境路由（index_route，尾插组）。
-# 详见《工具面预选解耦方案_20261128.md》§3.6。
-from ._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "run_skill": PreselectMeta(index_route=4),
-}
-
-
 def _agent_of(_context: Any):
-    return (_context or {}).get("agent") if isinstance(_context, dict) else None
+    """从执行上下文取当前 agent（_context 为 dict 时取 "agent" 键）。"""
+    if isinstance(_context, dict):
+        return _context.get("agent")
+    return None
 
 
 def activate_tools(names: str, _context: Any = None) -> str:
@@ -175,16 +169,89 @@ def _write_manifest(job: Path, **fields) -> None:
         logger.warning("[run_skill] manifest 写入失败（%s）：%s", job, e)
 
 
+# ═══════════════════════════════════════════════════════════
+#  同轮同名同参去重（P1，2026-12-03）
+# ═══════════════════════════════════════════════════════════
+
+#: 派发登记锁：同 run 内并发工具调用的写保护；跨 run 串行，开销可忽略。
+_DISPATCH_LOCK = threading.Lock()
+
+
+def _skill_dispatch_registry() -> "Dict[str, Dict[str, Any]] | None":
+    """本轮（run）已派发技能登记表 —— 同轮同名同参去重的状态载体。
+
+    挂在 `qd_hooks` 的**每轮**钩子字典上：`register_run_hooks` 每次 run 重建该字典、
+    run 结束 `unregister_run_hooks` 整条清除 ⇒ 天然轮级作用域，不跨轮/跨会话残留。
+    无活动 run（脚本直连、单测、后台任务）⇒ 返回 None，去重降级为 no-op（fail-open，
+    这些场景本就允许反复直调）。
+    """
+    try:
+        from ..qd_hooks import _hooks_now
+    except Exception:
+        return None
+    hooks = _hooks_now()
+    if not hooks:                       # 未绑定 ⇒ 空字典字面量，写进去即丢，索性 no-op
+        return None
+    with _DISPATCH_LOCK:
+        reg = hooks.get("skill_dispatches")
+        if reg is None:
+            reg = {}
+            hooks["skill_dispatches"] = reg
+        return reg
+
+
+def _dispatch_key(name: str, arguments: str) -> str:
+    """去重键：技能名 + **规范化**参数（JSON 键序/空白无关；空参 ≡ {}）。
+
+    参数非合法 JSON 时按原文比对（子进程会自行报错，这里不做语义猜测）。
+    """
+    raw = (arguments or "").strip()
+    if not raw:
+        canon = "{}"
+    else:
+        try:
+            canon = json.dumps(json.loads(raw), sort_keys=True,
+                               ensure_ascii=False, separators=(",", ":"))
+        except (ValueError, TypeError):
+            canon = raw
+    return f"{name}\x00{canon}"
+
+
+def _dedup_reply(prev: Dict[str, Any]) -> Dict[str, Any]:
+    """短路回**上次结果**：不重跑子进程，只加一条去重说明（成功/失败话术不同）。"""
+    out = dict(prev)
+    if prev.get("ok") is True:
+        out["dedup_notice"] = (
+            "本轮已用完全相同的参数派发过该技能，这里直接回**上次结果**"
+            "（未重新执行，job_dir 同上）。证据已在上次返回体里——"
+            "直接据此写结论，勿再重派同名同参。")
+    else:
+        out["dedup_notice"] = (
+            "本轮已用完全相同的参数派发过该技能且**未成功**，这里直接回**上次失败**"
+            "（未重新执行）。同名同参重试不会改变结果——请改变参数"
+            "（如换时间窗/条件）或先排查前置；仍无法推进就如实说明。")
+    return out
+
+
 def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
-    """执行执行型技能流水线（market-screener / strategy-debug），返回结论预览。
+    """执行执行型技能流水线，返回结论预览。
     批量任务（全市场扫描、策略诊断等）用本工具，不要在主对话里逐步跑取数。
 
     ★ 2026-10-23：**写结论只用 result 预览**。看到 full_path / preview_note
     **不要**去 read / grep / activate_tools 挖全量 —— 预览已按整条目裁好，
     足够写结论；full_path 仅供人工复盘。工具调用到此为止，下一动作=写结论。
 
+    ★ 空结果也是结论：返回的分析清单为空时，空本身就是答案——直接交付
+    （说清清单为空与口径），至多换条件**再调一次本工具**，仍空即收尾；
+    **禁止**回退主对话逐项取数重跑。
+    ★ 非空时证据即已齐：返回体若带 report_guide 等结果指引，按它直接写结论
+    （补取≤1 轮且走本工具）；跑完**禁止**再用其他工具重验。
+
+    ★ 同轮同名同参去重（2026-12-03）：同一轮内对同一技能用完全相同参数重复派发
+    会被短路，直接回上次结果（附 dedup_notice），**不再起子进程**——别把重派当验证。
+
     Args:
-        name: 技能名（market-screener / strategy-debug）
+        name: 技能名（如市场筛选/策略诊断类执行型技能）
         arguments: JSON 字符串，可含 fn（调用哪个入口，默认 run/debug_strategy）
                    与 kwargs（传给入口的参数）；无参可传空
 
@@ -194,11 +261,10 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
         或 {"error": ..., "job_dir": ...}。预览按**整条目**裁剪（合法 JSON）；
         被裁时多带 preview_note。next_action 是硬路标：预览即证据终点。
     """
-    # 名称归一化（2026-10-12）：SKILL.md frontmatter 的 name 用连字符
-    # （market-screener / strategy-debug），而 skill_run.py 的执行注册表键是**目录名**
-    # 下划线（market-screener / strategy-debug），且那边是精确匹配、不做归一化。
-    # 模型从 list_resources() / [相关技能：xxx] 拿到的是**显示名**，不经归一化直达子进程
-    # 会恒定返回「未知技能。可执行: ['market-screener', 'strategy-debug']」。
+    # 名称归一化：SKILL.md frontmatter 的 name 是**显示名**（连字符），而
+    # skill_run.py 的执行注册表键是**目录名**（连字符），且那边是精确匹配、
+    # 不做归一化。模型从 list_resources() / [相关技能：xxx] 拿到的是**显示名**，
+    # 不经归一化直达子进程会恒定返回「未知技能」。
     # 注册表是唯一事实源（QDSkillAdapter.get 已有 display_name → 目录名映射），
     # 这里复用它，不再另写一份字符串替换。
     try:
@@ -207,6 +273,26 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
             name = _info.name
     except Exception:
         pass
+
+    # ── 同轮同名同参去重（P1，2026-12-03）─────────────────────────────
+    # 回放：trace 10691 一轮内同一技能重复派 3 次、烧 235k token，
+    # 编排层护栏未拦住 ⇒ 执行层兜底：同一 run 内同名同参二次派发直接短路回
+    # 上次结果，不再建作业目录、不再起子进程。状态挂每轮钩子字典，跨轮自然清零。
+    _reg = _skill_dispatch_registry()
+    _key = None
+    if _reg is not None:
+        _key = _dispatch_key(name, arguments)
+        _prev = _reg.get(_key)
+        if _prev is not None:
+            logger.info("[run_skill] 同轮去重命中（未重跑）: %s", name)
+            return _dedup_reply(_prev)
+
+    def _remember(result: Dict[str, Any]) -> Dict[str, Any]:
+        """登记本次结果供同轮去重；无活动 run 时纯透传。"""
+        if _reg is not None and _key is not None:
+            with _DISPATCH_LOCK:
+                _reg[_key] = dict(result)
+        return result
 
     runner = Path(__file__).resolve().parent.parent / "scripts" / "skill_run.py"
     backend_root = Path(__file__).resolve().parents[3]
@@ -231,36 +317,36 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
     except subprocess.TimeoutExpired:
         _write_manifest(job, name=name, state="timeout", timeout_s=timeout_s,
                         error=f"墙钟 {timeout_s}s 到，已杀树")
-        return {"error": f"skill_run 超时（>{timeout_s}s）已中止: {name}",
-                "job_dir": str(job)}
+        return _remember({"error": f"skill_run 超时（>{timeout_s}s）已中止: {name}",
+                          "job_dir": str(job)})
     except JobStalled as e:
         _write_manifest(job, name=name, state="stalled", timeout_s=timeout_s,
                         error=str(e))
-        return {"error": f"skill_run 停滞判死: {e}", "job_dir": str(job)}
+        return _remember({"error": f"skill_run 停滞判死: {e}", "job_dir": str(job)})
     except Exception as e:
         _write_manifest(job, name=name, state="failed", timeout_s=timeout_s,
                         error=f"{type(e).__name__}: {e}")
-        return {"error": f"skill_run 启动失败: {e}", "job_dir": str(job)}
+        return _remember({"error": f"skill_run 启动失败: {e}", "job_dir": str(job)})
 
     lines = (out or "").strip().splitlines()
     payload = lines[-1] if lines else ""
     if not payload:
         _write_manifest(job, name=name, state="failed", timeout_s=timeout_s,
                         error=f"rc={rc}，stderr 尾: {(err or '')[-300:]}")
-        return {"error": f"skill_run 无输出（rc={rc}）: {(err or '')[-500:]}",
-                "job_dir": str(job)}
+        return _remember({"error": f"skill_run 无输出（rc={rc}）: {(err or '')[-500:]}",
+                          "job_dir": str(job)})
     try:
         data = json.loads(payload)
     except json.JSONDecodeError:
         _write_manifest(job, name=name, state="failed", timeout_s=timeout_s,
                         error=f"rc={rc}，输出非 JSON: {payload[:200]}")
-        return {"error": f"skill_run 输出非 JSON（rc={rc}）: {payload[:500]}",
-                "job_dir": str(job)}
+        return _remember({"error": f"skill_run 输出非 JSON（rc={rc}）: {payload[:500]}",
+                          "job_dir": str(job)})
     if not isinstance(data, dict):
         _write_manifest(job, name=name, state="failed", timeout_s=timeout_s,
                         error=f"rc={rc}，输出不是对象: {payload[:200]}")
-        return {"error": f"skill_run 输出不是 JSON 对象（rc={rc}）: {payload[:500]}",
-                "job_dir": str(job)}
+        return _remember({"error": f"skill_run 输出不是 JSON 对象（rc={rc}）: {payload[:500]}",
+                          "job_dir": str(job)})
     if rc != 0 and data.get("ok") is not False:
         # 与 F26-D2 之前逐字一致：rc≠0 但 stdout 没给明确 ok=False 时补 rc 归因
         data.setdefault("error", f"rc={rc}")
@@ -269,7 +355,7 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
                     ok=bool(data.get("ok")),
                     elapsed_s=data.get("elapsed_s"))
     data.setdefault("job_dir", str(job))
-    return data
+    return _remember(data)
 
 
 # ═══════════════════════════════════════════════════════════

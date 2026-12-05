@@ -31,12 +31,20 @@ from mimoagent.tools.base import BaseTool, ToolOutput
 class FnToolAdapter(BaseTool):
     """裸函数 → mimoagent BaseTool 薄壳。"""
 
-    def __init__(self, func: Callable, *, domain: str = "common", config: dict | None = None):
+    def __init__(self, func: Callable, *, domain: str = "common", config: dict | None = None,
+                 name: str | None = None):
         super().__init__(config)
         self._func = func
         self._domain = domain
         self._schema = func_to_openai_schema(func)
         # func_to_openai_schema 返回 OpenAI 完整信封 {"type":"function","function":{...}}
+        # 注册名覆盖（2026-12-05）：函数名（如 actor_run）与提示词契约名（actor）不一致
+        # 时，允许注册名对齐——模型只认契约名，函数名留作历史兼容（search 旧名可定位）。
+        if name:
+            if "function" in self._schema:
+                self._schema["function"] = {**self._schema["function"], "name": str(name)}
+            else:
+                self._schema = {**self._schema, "name": str(name)}
         self._fn = self._schema.get("function") or self._schema
         sig = inspect.signature(func)
         self._params = list(sig.parameters)
@@ -88,10 +96,23 @@ class FnToolAdapter(BaseTool):
                 success=False,
                 metadata=metadata,
             )
-        return self._to_output(result, metadata)
+        return self._to_output(result, metadata, getattr(self, "capture_raw", False))
 
     @staticmethod
-    def _to_output(result: Any, metadata: dict) -> ToolOutput:
+    def _to_output(result: Any, metadata: dict, capture_raw: bool = False) -> ToolOutput:
+        extra = {}
+        if capture_raw:
+            # 结构化快照（2026-12-04，runner 专用）：脚本化取数需要机器可读产物。
+            # 只在本进程内由 `_runner` 置位；主循环默认 False ⇒ metadata/观测零变化，
+            # 不会让每次工具调用的 trace 膨胀。
+            try:
+                import json as _json
+                raw = result.output if isinstance(result, ToolResult) else result
+                metadata = {**metadata, "qd_raw_json": _json.dumps(
+                    raw if isinstance(raw, (dict, list)) else {"value": raw},
+                    ensure_ascii=False, default=str)}
+            except Exception:
+                pass
         extra = {}
         if isinstance(result, ToolResult):
             text = result.to_str()

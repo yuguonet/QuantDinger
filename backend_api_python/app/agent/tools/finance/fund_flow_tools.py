@@ -15,20 +15,6 @@ from ...utils.md_format import _batch_execute, _to_md
 
 _STOCK_FLOW_CALIBER = "价格方向净额近似（按涨跌方向分配成交额；非真实主力/机构资金分类）"
 
-
-
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_fund_flow": PreselectMeta(domains=(("fundflow", 0),)),
-    "get_fund_flow_daily": PreselectMeta(domains=(("fundflow", 1),)),
-    "get_sector_fund_flow": PreselectMeta(domains=(("fundflow", 2), ("sector", 3),)),
-}
-
 def _mark_stock_flow_caliber(result: dict) -> dict:
     """Make the stock-level proxy caliber explicit alongside legacy main_net names."""
     if isinstance(result, dict) and "error" not in result:

@@ -35,10 +35,9 @@ from .tool_preselect import (
     LintReport, apply_lint, build_catalog, build_catalog_grouped,
     build_preselect_messages, build_tool_index, capability_domain,
     check_domain_dict, detect_domains, fallback_domain_tools,
-    fast_route_tools, get_tool_index, has_domain_hint, index_candidates,
+    get_tool_index, index_candidates,
     lint_selection, names_in_text, parse_plan, parse_selection,
     single_target_anchor,
-    guard_index_technical_analysis, INDEX_CODES, _INDEX_ONLY_TOOLS,
     # 2026-10-17 目录预过滤（shrink_catalog 写好两年无人调，接线时补公开导出）
     shrink_catalog, _preselect_catalog_limit, single_target_default_tools,
     # 2026-10-17 F14（E3）：O-14 分级触发改判 schema 总字符数
@@ -60,7 +59,7 @@ from .preselect_cooc import (
     eval_heldout,
 )
 from .preselect_stats import (
-    empty_rate, gate_miss_rate, pairs_path, record_empty_face, record_gate_miss,
+    empty_rate, pairs_path, record_empty_face,
     record_selected, record_task_calls, report, reset,
     # F23（2026-10-17）：观测快照落盘 + 跨重启聚合（O-7）
     stats_path, snapshot, load_snapshots, aggregate_snapshots,
@@ -76,10 +75,9 @@ __all__ = [
     "LintReport", "apply_lint", "build_catalog", "build_catalog_grouped",
     "build_preselect_messages", "build_tool_index", "capability_domain",
     "check_domain_dict", "detect_domains", "fallback_domain_tools",
-    "fast_route_tools", "get_tool_index", "has_domain_hint", "index_candidates",
+    "get_tool_index", "index_candidates",
     "lint_selection", "names_in_text", "parse_plan", "parse_selection",
     "single_target_anchor",
-    "guard_index_technical_analysis", "INDEX_CODES", "_INDEX_ONLY_TOOLS",
     # 目录预过滤（2026-10-17 接线）
     "shrink_catalog", "_preselect_catalog_limit", "single_target_default_tools",
     # O-14 分级触发（2026-10-17 F14/E3：改判 schema 总字符数）
@@ -101,25 +99,32 @@ __all__ = [
     # F23（2026-10-17）：held-out 双口径评估（口径单一真源）
     "eval_heldout",
     # 观测计数器
-    "empty_rate", "gate_miss_rate", "pairs_path", "record_empty_face",
-    "record_gate_miss", "record_selected",
+    "empty_rate", "pairs_path", "record_empty_face",
+    "record_selected",
     "record_task_calls", "report", "reset",
     # F23（2026-10-17）：观测快照落盘 + 跨重启聚合（O-7）
     "stats_path", "snapshot", "load_snapshots", "aggregate_snapshots",
 ]
 
 
-# ── 装配（唯一装配点，解耦方案 P1，2026-11-28）──────────────────────────
-# 域→候选表从工具注册表派生：输入 = 各工具模块的 PRESELECT_META（provider
-# 注册期收集）。工具名只住工具自己的文件；本函数是**唯一**把"工具面"接到
-# "预选管线"的地方（方案 §八 装配单点）。
+# ── 装配（唯一装配点）─────────────────────────────────────────────────
+# 域→候选表从工具注册表派生（2026-12-04 一级域化）：tool_domain_map 来自
+# provider.get_domain()（域名 = tools/<子目录> 目录名），域从目录派生不靠词表。
 # fail-open：装配失败只告警，表为空 ⇒ 预选整体退化为 search_tools 老路，
 # 绝不因预选装配阻断包导入/丢工具。
 def _assemble_domain_tables() -> None:
     try:
         from . import tool_preselect as _tp
+        from . import tool_groups as _tg
         from ..tools._provider import ToolProvider as _TP
-        _tp.init_domain_tables(_TP.get_or_build().all_preselect_meta())
+        provider = _TP.get_or_build()
+        _tp.init_domain_tables(
+            {n: provider.get_domain(n) for n in provider.get_functions()},
+        )
+        # 2026-12-04 约束清理：域中文标签唯一事实源 = tools/<域>/__init__ docstring
+        # （约束第 5 条：拔插 + 扫描+docstring）；同一批装配，避免消费方读到空标签。
+        _tp.init_domain_labels()
+        _tg.init_group_desc()
     except Exception:  # noqa: BLE001 —— fail-open 是合同，不是疏漏
         import logging as _logging
         _logging.getLogger(__name__).exception(

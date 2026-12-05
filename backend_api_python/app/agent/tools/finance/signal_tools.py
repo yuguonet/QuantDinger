@@ -7,17 +7,6 @@
 from __future__ import annotations
 
 from ._em_utils import em_datacenter
-
-# ── 预选元数据（解耦方案 P1，2026-11-28）───────────────────────────
-# 工具名只住本文件；域→候选表由注册表派生（preselect/domain_builder）。
-# domains=(域, 域内候选序位)：0=该域首选（lint R1 补位用），序位即候选顺序。
-# 改名/增删工具时同步本表——加载期有校验，陈旧会告警，不再静默。
-from .._preselect_meta import PreselectMeta  # noqa: E402
-
-PRESELECT_META: Dict[str, PreselectMeta] = {
-    "get_hot_stocks_with_reason": PreselectMeta(domains=(("screen", 2),)),
-}
-
 def _strip_prefix(s):
     from app.data_sources.normalizer import strip_market_prefix
     return strip_market_prefix(s)
@@ -159,14 +148,31 @@ def _get_stock_concept_blocks(codes: str) -> dict:
         return {"error": "codes 不能为空", "retriable": False}
 
     def _one(stock_code: str) -> dict:
-        from app.data_sources.coord_index import coordinate
+        from app.market_cn.eastmoney_search import _em_get
 
         code = _strip_prefix(stock_code)
+        market_code = 1 if code.startswith("6") else 0
+        params = {
+            "fltt": "2", "invt": "2",
+            "secid": f"{market_code}.{code}",
+            "spt": "3", "pi": "0", "pz": "200", "po": "1",
+            "fields": "f12,f14,f3,f128",
+        }
+        headers = {"User-Agent": _UA, "Referer": "https://quote.eastmoney.com/"}
         try:
-            out = coordinate("stock_boards", code=code)
-            boards = [b for b in ((out.get("data") or {}).get("rows") or []) if isinstance(b, dict)]
-            if not out.get("ok"):
-                return {"stock_code": code, "error": out.get("error") or "板块归属取数失败"}
+            r = _em_get("https://push2.eastmoney.com/api/qt/slist/get",
+                         params=params, headers=headers, timeout=15)
+            d = r.json()
+            diff = (d.get("data") or {}).get("diff") or {}
+            items = diff.values() if isinstance(diff, dict) else diff
+            boards = []
+            for it in items:
+                boards.append({
+                    "name": it.get("f14", ""),
+                    "code": it.get("f12", ""),
+                    "change_pct": it.get("f3", ""),
+                    "lead_stock": it.get("f128", ""),
+                })
             return {
                 "stock_code": code,
                 "total": len(boards),
