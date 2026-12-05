@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 from . import mimo_boot
 
 from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+from mimoagent.agents.base import FormatError
 from .audit.trace_adapter import TraceAdapter
 # 工具面快照（T1/T2 埋点）：纯计算函数，写 trace 仍走 trace.emit
 from .trace_collector import tool_face_snapshot
@@ -137,14 +138,10 @@ def _tool_fail_ban_enabled() -> bool:
     return str(os.getenv("QD_TOOL_FAIL_BAN", "1")).strip().lower() not in ("0", "false", "off")
 
 
-def _actor_calls_cap() -> int:
-    """actor 每 run 派遣上限（默认 3；0/负 = 不限）。
-
-    Run M 实测：父 1 次 actor + 父子各自 bash 螺旋 = 成倍烧预算——上限防"派了
-    收不回再派"。`QD_ACTOR_CALLS_MAX` 可调。
-    """
+def _plan_rounds_cap() -> int:
+    """plan 轮次上限（默认 3；QD_PLAN_ROUNDS 可调；<=0 视为 1）。"""
     try:
-        return max(0, int((os.getenv("QD_ACTOR_CALLS_MAX") or "3").strip()))
+        return max(1, int((os.getenv("QD_PLAN_ROUNDS") or "3").strip()))
     except ValueError:
         return 3
 
@@ -198,7 +195,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                  config=None, **kwargs):
         super().__init__(model, env, config_class=config_class, **kwargs)
         # config 实例透传（2026-12-05 P0-1）：上游只接受 config_class(**kwargs)，
-        # 调用方拼好的实例（如 actor 子代理的 12 步封顶）无法直接传入 ⇒ 构造后
+        # 调用方拼好的实例无法直接传入 ⇒ 构造后
         # 覆盖。MimocodeAgent.__init__ 已按**默认** config 建了 antihack/semaphore，
         # 这里按新 config 重建，并摘掉拦截器列表里的旧 antihack 实例。
         if config is not None:
@@ -232,9 +229,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_steps_total = 0
         self._qd_run_tool_calls = 0
         # 工具失败熔断（2026-12-05 用户拍板：严格，1 次失败本轮禁用）：
-        # name → 失败摘要；actor 派遣计数（上限见 _actor_calls_cap）。每 run 重置。
+        # name → 失败摘要。每 run 重置。
         self._qd_banned_tools: dict = {}
-        self._qd_actor_calls = 0
         self.trace = TraceAdapter(self.config.trace_dir or None) if self.config.trace_enabled else None
         # ── 工具分层台账（在 registry 建好后立刻快照）──
         # _defs_by_name：全量定义（按需激活时从此取）；_core_names：每轮必下发；
@@ -274,14 +270,6 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
-        # ── 子代理墙钟自停（2026-12-05 P0-2 补全）──
-        # actor 父侧 join(180s) 超时后，子线程是 daemon 且 hooks 已 reset（拿不到
-        # 父探针）⇒ 不设 deadline 会在服务进程里继续烧（Run N：900s 超时里约 12.5
-        # 分钟无日志，正是子线程/单步 bash 在后台）。子 agent 每次工具调用前自检，
-        # 到点抛 _ProbeInterrupt（TerminatingException ⇒ 子 run 软收尾返回）。
-        _dl = getattr(self, "_qd_deadline", None)
-        if _dl is not None and _time.time() > _dl:
-            raise _ProbeInterrupt("actor 子代理超过墙钟上限，已停止")
         # ── 工具失败熔断（2026-12-05 用户拍板：严格，1 次失败即本轮禁用）──
         # 任一工具本轮报错 ⇒ 之后本轮不再执行它，观测如实回显"该维度未获取"，
         # 模型被要求如实上报或改用其他工具。QD_TOOL_FAIL_BAN=0 回退旧"连败提示"。
@@ -298,16 +286,6 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                                "请如实上报该维度未获取，或改用其他工具完成剩余工作。"),
                     "success": False,
                     "metadata": {"tool": name, "banned": True, "error": _err}}
-        # actor 本轮派遣上限（2026-12-05）：Run M 实测父 1 次 actor + 父子各自
-        # bash 螺旋 = 成倍烧预算。超限不再执行，促使其基于已取数据收口。
-        if name == "actor":
-            self._qd_actor_calls = getattr(self, "_qd_actor_calls", 0) + 1
-            _cap = _actor_calls_cap()
-            if _cap > 0 and self._qd_actor_calls > _cap:
-                return {"output": (f"[actor 已达本轮派遣上限 {_cap} 次] 不要再派子代理——"
-                                   "基于已取到的数据直接交付，未获取的维度如实标注。"),
-                        "success": False,
-                        "metadata": {"tool": name, "actor_cap": _cap}}
         # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：update_plan 触达
         # 标记——案例记忆的「计划未清账」只在模型**真的维护过计划**时才记。
         # 播种的 pending 清单在模型未触达时不构成失败信号（否则每个带工作流的
@@ -352,8 +330,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                         "同一失败反复重试不会得到不同结果。")
         # bash 螺旋断路器（2026-12-05 实测病灶）：父循环自己也能进 grep/cat
         # 螺旋——实测「明天买什么股」#13-#21 连续 9 次 bash（读源码/翻目录/cat
-        # 全文），#21 单步输入 22k→54k，21 步 truncated。actor 子代理有墙钟
-        # 超时，父循环此前只有步数上限（无过程保护）。连续 bash ≥4 ⇒ 注入
+        # 全文），#21 单步输入 22k→54k，21 步 truncated。父循环此前只有步数
+        # 上限（无过程保护）。连续 bash ≥4 ⇒ 注入
         # "停止探索"指令：阈值 4 给足 write batch.json + runner 批调用 + 读
         # 输出摘要的合法前奏；非 bash 工具调用即清零。每轮至多一次。
         if name == "bash":
@@ -370,6 +348,73 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         else:
             self._qd_bash_streak = 0
         return result
+
+    # ── 参数级失败熔断（2026-12-05 write 螺旋病灶）────────────────────────
+    def _parse_tool_call(self, call):
+        """mimo 的 schema 校验在此抛 FormatError —— 在 execute_action **之前**，
+        故 execute_action 里的工具失败熔断看不到参数级失败（实测「明天买什么股」
+        write 60+ 次螺旋：filePath 大小写 / content 传 dict，每次都是校验错误，
+        熔断台账全盲）。这里补登记：同工具参数连败 2 次 ⇒ 进熔断台账 + 注入
+        纠正指令；首败只给一次修正机会（与 bash 断路器"给足合法前奏"同哲学）。
+        """
+        try:
+            return super()._parse_tool_call(call)
+        except FormatError as e:
+            self._qd_on_format_error(call, e)
+            raise                                   # mimo 流程照旧（观测回填教学信号）
+
+    def _qd_on_format_error(self, call, exc) -> None:
+        """FormatError → 台账登记 + 纠正指令（不改 mimo 的上抛语义）。
+
+        【根因·2026-12-05】按需层工具（如 write）的 schema **不在**模型上下文里
+        （T2 降级），模型凭训练先验编造参数名（实测 filePath 驼峰 / content 传
+        dict）→ 校验失败 → 回填观测只有一行短错误、上下文里始终没有正确 schema
+        ⇒ 模型无法修正，连发 60+ 次烧穿步数。故首败就把**正确 schema** 注入
+        纠正指令——熔断止损，schema 注入给可修正性。
+        """
+        # call 是 OpenAI 信封 {"id","type","function":{"name","arguments"}}，
+        # 不是 action dict {"tool","params"}（DefaultAgent._parse_tool_call 里解包）。
+        fn = (call or {}).get("function") or {}
+        name = str(fn.get("name") or (call or {}).get("tool") or "")
+        if not name:
+            return
+        streak = getattr(self, "_qd_format_streak", None) or {}
+        n = int(streak.get(name, 0)) + 1
+        streak[name] = n
+        self._qd_format_streak = streak
+        head = f"（参数熔断）工具 {name} 参数非法（第 {n} 次）：{exc}"
+        # 首败即给正确 schema（根因修复：按需层模型看不到 schema，只能凭先验编造）
+        schema_bits = self._qd_render_params(name)
+        if schema_bits:
+            head += f"——正确参数：{schema_bits}。"
+        if n >= 2 and _tool_fail_ban_enabled():
+            self._qd_banned_tools[name] = str(exc)[:200]
+            head += "该工具本轮已熔断，不要再重试。"
+            if self.trace is not None:
+                try:
+                    self.trace.emit("tool_banned", tool=name, error=str(exc),
+                                    step=self._steps_taken, rehit=False)
+                except Exception:
+                    pass
+        else:
+            head += "请按正确参数重试一次；仍失败将熔断。"
+        self.add_message("user", head)
+
+    def _qd_render_params(self, name: str) -> str:
+        """按需层工具的正确参数清单（首败纠正指令用；取不到返回空串）。"""
+        try:
+            tool = self.tool_registry.get(name)
+            params = tool.get_function_parameters() or {}
+        except Exception:
+            return ""
+        props = params.get("properties") or {}
+        if not props:
+            return ""
+        bits = []
+        for pname, pdef in props.items():
+            ptype = str((pdef or {}).get("type") or "any")
+            bits.append(f"{pname}: {ptype}")
+        return ", ".join(bits)
 
     def after_step(self) -> None:
         super().after_step()
@@ -503,8 +548,53 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if hooks:
             hooks["active_agent"] = self
         try:
-            return self._run_inner(task, **kwargs)
+            # ── plan ↔ execute 循环（2026-12-05 用户拍板）──
+            # 正常：plan_next=finish ⇒ 一轮出结果；plan_next=continue ⇒ 带摘要回炉
+            # 继续规划；执行错误/未完成 ⇒ 无条件回炉（由 plan 决定继续/重做/放弃）。
+            # 上限 QD_PLAN_ROUNDS（默认 3）。老路径（无 plan）⇒ next 缺省 finish，行为不变。
+            self._replan_hint = ""       # 每条消息只带本轮产生的回炉摘要（防跨消息残留）
+            # 自适应步数预算（2026-12-05）：显式 QD_STEP_LIMIT（>0）优先；否则由
+            # `_run_inner` 按 phases 数设 3×phase+2（上限 24），run 结束恢复原值。
+            self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
+            _cap = _plan_rounds_cap()
+            _round = 0
+            status, message = "empty", ""
+            while True:
+                _round += 1
+                status, message = self._run_inner(task, **kwargs)
+                _rep = self.last_preselect_report or {}
+                _next = str(_rep.get("plan_next") or "finish")
+                _failed = status not in ("Idle",)
+                if _next == "abort":
+                    break
+                if not _failed and _next == "finish":
+                    break
+                if _round >= _cap:
+                    break
+                # 回炉（渐进式 plan）：带完成摘要/错误，让预选层重新规划。
+                self._preselect_prerun = False
+                self._replan_hint = (
+                    f"第{_round}轮状态={status}；plan_next={_next}；"
+                    f"plan_reason={_rep.get('plan_reason') or ''}\n"
+                    f"上一轮结论摘要：{(message or '')[:1500]}")
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("plan_replan", round=_round, status=status,
+                                        plan_next=_next)
+                    except Exception:
+                        pass
+            # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
+            try:
+                self.trace.emit("tool_face_final", **tool_face_snapshot(self))
+            except Exception:
+                pass
+            self._spawn_tail(message, status, self.trace)
+            return status, message
         finally:
+            try:
+                self.config.step_limit = int(getattr(self, "_qd_step_limit_orig", 0) or 0)
+            except Exception:
+                pass
             if hooks and hooks.get("active_agent") is self:
                 hooks.pop("active_agent", None)
 
@@ -530,7 +620,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_steps_total = 0
         self._qd_run_tool_calls = 0
         self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置）
-        self._qd_actor_calls = 0        # actor 本轮派遣计数（每 run 重置）
+        self._qd_format_streak = {}     # 参数级失败连败计数（每 run 重置）
         self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
@@ -573,22 +663,27 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                      "acceptance": s.get("acceptance", ""),
                      "status": "pending"}
                     for i, s in enumerate(_wf["steps"], 1)]
+                # 自适应步数预算（2026-12-05 用户拍板方案 1）：仅在未显式配置
+                # QD_STEP_LIMIT（原始值 0）时生效 —— 父本轮预算 = 3×phase+2
+                # （2 phase→8 步、5 phase→17 步，上限 24）。回炉轮重新 plan 后重算。
+                if int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
+                    self.config.step_limit = min(24, 3 * len(_wf["steps"]) + 2)
                 lines.append("【当次任务阶段合同】（步骤顺序是建议可按数据实况调整；"
                              "每步验收是硬判据，终审逐条核对；channel=runner 的步"
                              "按指令走通用执行器，不要逐个直接调工具）")
-                # P2-c 派遣纪律（2026-12-05，实验层）：多标的批量取证派 actor 子代理，
+                # 批量取证纪律（2026-12-05，实验层）：多标的批量取证走 runner 批执行，
                 # 父循环只收结论做汇总——父上下文不随逐票取数膨胀（账本：E 桶每步
                 # ~29k 复利、21 步全员 truncated）。纪律随任务规格下发（system 会话级
-                # 冻结，F9），零引擎改动；可证伪口径：actor 调用次数（现 0）与 E/D 桶
+                # 冻结，F9），零引擎改动；可证伪口径：runner 批调用次数与 E/D 桶
                 # steps 分布。模型不照做 ⇒ 升级 a/b（channel 代码通路/phase 工具分批）。
                 lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
-                             "（runner 的 batch.json 或一条完整命令），把它放进 actor 的"
-                             "prompt（自包含：目标+代码段+期望输出形状），让子代理**只执行**"
-                             "并回报成功/部分失败/中断；父循环只收结论做汇总。"
+                             "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
+                             "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
+                             "父循环只收结论做汇总。"
                              "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
                              "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
                              "多工具合进一次 runner 批调用（@batch.json）。"
-                             "【子任务契约】子代理内工具连败 2 次即停、如实回报错误，"
+                             "【子任务契约】批内单工具连败 2 次即停、如实回报错误，"
                              "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
                              "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
                              "一律由你（主 agent）决定。")
@@ -596,16 +691,15 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # channel 字段决定是否附加 runner 取数指令（plan 层声明，执行侧照做）。
                 from .preselect.plan_io import render_phases_exec_lines
                 lines += render_phases_exec_lines(_wf)
-                # P2-c（2026-12-05）：带 phases 合同的重任务就地激活 actor——它在按需层
-                # （qd_config.on_demand_tools 默认含 actor），预选器盲于执行书点不到它，
-                # 模型第一步就得 search 发现（白花一轮）。此处以 named 优先级激活，
-                # 纪律才真正可用；无 phases 的轻任务不激活（省 0.8k/轮 schema）。
-                try:
-                    _act = self.activate_tools(["actor"], source="named")
-                    self.last_preselect_report["phases_actor_activated"] = bool(
-                        _act.get("activated") or _act.get("already"))
-                except Exception as e:
-                    logger.debug("[phases] actor 激活失败(fail-open): %s", e)
+                # 渐进式 plan（2026-12-05）：next=continue 时告诉执行侧"先收口"；
+                # next=abort 时禁止继续取数、直接出结果并报错。finish 不注入（默认）。
+                _pn = str(_rep.get("plan_next") or "finish")
+                if _pn == "continue":
+                    lines.append("（本阶段完成后先收口：这是渐进式计划的当前阶段，"
+                                 "结论会返回规划器决定下一步；未获取维度如实标注。）")
+                elif _pn == "abort":
+                    lines.append("（规划器已判定无法完成：不要继续取数，直接出结果并"
+                                 "如实说明缺什么、为什么缺。）")
             self.add_message("user", "（任务规格·本轮）\n" + "\n".join(lines))
         if self.trace is not None:
             try:
@@ -614,7 +708,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 pass
         # 技能卡片 ↔ 工具激活解耦（2026-10-14）：prefetch 注入执行型技能时，分发卡片
         # 点名 `run_skill`，但它是按需工具、预选看的是剥掉注入后的原始问题 ⇒ 预选不点它
-        # ⇒ 模型要白花一轮 `search_tools` 才发现（实测 trace step1）。这里把卡片点名的
+        # ⇒ 模型要白花一轮 `search_resources` 才发现（实测 trace step1）。这里把卡片点名的
         # 工具在**预选之后**以 declared 优先级激活（F24：高于预选/域兜底，不被顶掉），且必须在
         # tool_map / tool_availability 渲染之前 —— 否则地图里看不到，又得去 search。
         _force = list(getattr(self, "prefetch_force_tools", None) or [])
@@ -696,12 +790,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
 
         # ① 结果先出：收尾链转后台（C3P 实测 80~155s，原先用户干等）；细节见
         #   `qd_aftercare._spawn_tail`，QD_TAIL_ASYNC=0 回退同步。
-        _tf = self.trace
-        try:
-            self.trace.emit("tool_face_final", **tool_face_snapshot(self))
-        except Exception:
-            pass
-        self._spawn_tail(message, status, _tf)
+        # ★ 2026-12-05：收尾移到 `run()` 的 plan 循环**之后**（多轮 run 只收尾一次，
+        #   否则每轮回炉都会重复写案例/决策树）。
         return status, message
 
     def trace_prefetch(self, report: dict) -> None:

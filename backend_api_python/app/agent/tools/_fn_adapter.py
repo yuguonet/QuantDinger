@@ -38,8 +38,8 @@ class FnToolAdapter(BaseTool):
         self._domain = domain
         self._schema = func_to_openai_schema(func)
         # func_to_openai_schema 返回 OpenAI 完整信封 {"type":"function","function":{...}}
-        # 注册名覆盖（2026-12-05）：函数名（如 actor_run）与提示词契约名（actor）不一致
-        # 时，允许注册名对齐——模型只认契约名，函数名留作历史兼容（search 旧名可定位）。
+        # 注册名覆盖（2026-12-05）：函数名与提示词契约名不一致时，允许注册名
+        # 对齐——模型只认契约名，函数名留作历史兼容（search 旧名可定位）。
         if name:
             if "function" in self._schema:
                 self._schema["function"] = {**self._schema["function"], "name": str(name)}

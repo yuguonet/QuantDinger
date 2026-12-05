@@ -348,8 +348,8 @@ def _worker_loop():
             elif isinstance(e, asyncio.TimeoutError):
                 # 墙钟超时（2026-12-05 P0-2）：`wait_for` 超时在 py3.11+ 是内置
                 # TimeoutError —— 旧实现落进 else 分支把异常塞回 future，调用方
-                # （CLI/前端）直接吃 traceback 崩（Run M 实测：actor 阻塞 + 子代理
-                # 未封顶 → 整轮 8 分钟 → TimeoutError 崩栈）。改为与"超时取消"
+                # （CLI/前端）直接吃 traceback 崩（Run M 实测：子代理未封顶
+                # → 整轮 8 分钟 → TimeoutError 崩栈）。改为与"超时取消"
                 # 同款软收尾：置停止位让孤儿 run 自停，给调用方可读的中止说明。
                 logger.warning("[MQ] Worker 墙钟超时（%ss），软收尾中止本轮",
                                task.get("timeout"))

@@ -178,7 +178,8 @@ def extract_frontmatter_tools(skmd: str) -> List[str]:
     return [t.strip().strip("'\"") for t in raw.split(",") if t.strip()]
 
 
-_META_TOOLS_DEFAULT = ("list_tools", "search_tools", "format_result",
+_META_TOOLS_DEFAULT = ("list_resources", "search_resources", "list_tools",
+                       "search_tools", "format_result",
                        "final_answer", "python_interpreter", "web_search")
 
 

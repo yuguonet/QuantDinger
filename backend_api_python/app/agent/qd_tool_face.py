@@ -9,7 +9,7 @@
 故切成两层：
   · 必注入层（core）：mimo 原生工具 + domain ∈ {common, meta}，每轮都下发；
   · 按需层（on_demand）：子域金融/知识工具，默认**不下发**，靠预选或
-    search_tools→activate_tools 激活后才进本轮 schema。
+    search_resources→activate_tools 激活后才进本轮 schema。
 
 【三条易错点，都踩过】
   1. 元工具（web_search / format_result）在 `tools/_base.py` 的 `_MUST_HAVE` 名单里
@@ -21,7 +21,7 @@
      见过名字/网关透传）。原版抛 ToolException(Unknown tool) 让它卡住重试；
      `execute_action` 里就地激活放行 —— 多花一步 schema，好过整轮死胡同。
   3. 工具地图必须**明确告诉模型"已激活的可以直接调"**。首版没写已激活段，地图里
-     按需层一律标"需先 search_tools" ⇒ 模型照旧走三轮发现，预选白做
+     按需层一律标"需先 search_resources" ⇒ 模型照旧走三轮发现，预选白做
      （实测 stock_screen 发现轮一次没少、token 反而 +21%）。
 """
 from __future__ import annotations
@@ -46,12 +46,12 @@ logger = logging.getLogger(__name__)
 
 
 # ── F24 激活来源优先级（序数越大越晚淘汰）─────────────────────────────
-#  【为什么】淘汰点全仓唯一（下方 `activate_tools`），原为纯 FIFO：`search_tools`
-#  中途检索自动激活的 top-N（`tool_discovery`，source="auto"）会把模型**刚点名**
+#  【为什么】淘汰点全仓唯一（下方 `activate_tools`），原为纯 FIFO：`search_resources`
+#  中途检索自动激活的 top-N（统一发现层，source="auto"）会把模型**刚点名**
 #  的工具从 `_activated` 挤掉 ⇒ 点名不生效 = 降智。
 #  顺序：模型点名 > 技能卡片/声明补位 > 预选 > 域兜底 > 自动检索。
 _ACTIVATION_SOURCE_RANK = {
-    "auto": 0,       # search_tools 自动激活（栈底，最先被淘汰）
+    "auto": 0,       # search_resources 自动激活（栈底，最先被淘汰）
     "fallback": 1,   # 预选域兜底
     "preselect": 2,  # LLM 预选 / 确定性快路由
     "declared": 3,   # 技能卡片声明的 force 工具
@@ -262,7 +262,7 @@ class ToolFaceMixin:
         return m
 
     def activate_tools(self, names: List[str], *, source: str = "named") -> dict:
-        """激活按需层工具（模型经 activate_tools / search_tools 调用）。
+        """激活按需层工具（模型经 activate_tools / search_resources 调用）。
 
         返回 {"activated","already","unknown","disabled","active_total","cap"}。
         超容量时按 **来源优先级** 淘汰（F24）：序数小者先淘汰，同序数退回 FIFO（早插先淘汰）。
@@ -327,7 +327,7 @@ class ToolFaceMixin:
     #    "适配场景"必须写清用途，而不是罗列工具名。
     #  ★ 名单在加载时刻生成，不硬编码任何文件名/命令。
     #  ⚠ 名单长度：原生 coding 组仅 8 个，全列；大域（finance 37 / capability 40）
-    #    沿用"例：…"口径省 token，精确检索交给 search_tools。
+    #    沿用"例：…"口径省 token，精确检索交给 search_resources。
     # P3（2026-11-28）：与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
     # （constants.CODING_NATIVE_TOOL_LABELS）——本属性是**同对象引用**，勿重建。
     _DEFERRED_NATIVE_LABELS = CODING_NATIVE_TOOL_LABELS
@@ -428,22 +428,6 @@ class ToolFaceMixin:
                 registry.register(UpdatePlanTool({}))
         except Exception:
             pass
-        # 子 agent 委派（2026-12-04）：QD 本地 actor —— 建 QDAgent 子 agent，
-        # 经 ToolFaceMixin 重建同样工具面（金融工具照常可用）。mimoagent 原生
-        # actor 建的是 MimocodeAgent，工具面不继承父 ⇒ 派金融子任务会拿不到工具。
-        # 不进 provider 扫描（框架级元工具，避免落金融域分级）。
-        try:
-            from .tools._actor_tool import actor_run
-            if "actor" not in registry.list_tools():
-                # FnToolAdapter 用模块级导入（本文件第 36 行）——函数内再 import
-                # 会让 Python 把 FnToolAdapter 标记为整个函数的局部名，前段
-                # 第 411 行的使用点触发 UnboundLocalError（2026-12-04 实测）。
-                # name="actor"（2026-12-05）：函数名 actor_run 与提示词契约名 actor
-                # 不一致——此前模型按提示调 actor 永远落到 mimo 内置版；注册名对齐
-                # 后，契约名与实现名归一到项目版（纯执行子代理）。
-                registry.register(FnToolAdapter(actor_run, domain="meta", name="actor"))
-        except Exception as _e:
-            logger.warning("[tool_face] actor 工具注册失败(fail-open): %s", _e)
         return registry
 
     def _collect_tool_functions(self) -> list:
@@ -474,7 +458,7 @@ class ToolFaceMixin:
         能力层长期空转（叠加 admission.json 本就不在仓库里，等于双重死代码）。
         分级口径要求"域内工具 + 能力层工具"一起筛选，能力层必须先能注册：
         注册后 domain=capability ∉ CORE_TOOL_DOMAINS ⇒ 自动落在按需层，由预选
-        或 search_tools 激活，且 lint R0 保证它让位于域内同功能工具。
+        或 search_resources 激活，且 lint R0 保证它让位于域内同功能工具。
 
         ★ 准入清单为空 ⇒ 注册 0 个，零副作用；`QD_CAPABILITIES=0` 可彻底关闭。
 
@@ -535,7 +519,7 @@ class ToolFaceMixin:
                      "  " + ", ".join(self._core_names)]
             # ★ 已激活段（2026-10-01 补）：工具预选把按需工具提前激活进本轮 schema 后，
             #   必须**明确告诉模型"这些已可直接调用"**。首版没写这一段，地图里按需层
-            #   仍一律标注"需先 search_tools 检索、activate_tools 激活" ⇒ 模型照旧走
+            #   仍一律标注"需先 search_resources 检索、activate_tools 激活" ⇒ 模型照旧走
             #   三轮发现，预选白做（实测 stock_screen 发现轮一次没少、token 反而 +21%）。
             activated = [n for n in getattr(self, "_activated", [])
                          if n not in self._core_names]
@@ -569,9 +553,14 @@ class ToolFaceMixin:
                 coding_names = sorted(n for n in self._deferred_names()
                                       if n in self._DEFERRED_NATIVE_LABELS)
                 if coding_names:
+                    # ★ 2026-12-05 参数签名进地图（write 螺旋根因修复）：按需层
+                    #   工具的 schema 不在上下文里，模型凭训练先验编造参数名
+                    #   （实测 filePath 驼峰 / bash 缺 description，连发 60+ 次
+                    #   烧穿步数；失败后注入 schema 也教不会——必须调用前可见）。
+                    #   签名只取参数名+类型（≈40 字符/工具），不注入完整 schema。
                     lines.append(f"  - coding（{len(coding_names)} 个）"
                                  f"{self._deferred_group_desc('coding')}："
-                                 f"{', '.join(coding_names)}")
+                                 f"{', '.join(self._deferred_with_sigs(coding_names))}")
                 for dom, names in sorted(groups.items()):
                     if dom == "native":
                         continue                 # 原生工具已并入 coding 组
@@ -588,12 +577,40 @@ class ToolFaceMixin:
                                       if n not in self._DEFERRED_NATIVE_LABELS
                                       and self._tool_domain(n) in ("", "native"))
                 if other_native:
-                    lines.append("  - native-其他: " + ", ".join(other_native))
+                    lines.append("  - native-其他: "
+                                 + ", ".join(self._deferred_with_sigs(other_native)))
             else:
                 lines.append("（本会话无按需层工具）")
             return "\n".join(lines)
         except Exception:
             return ""
+
+    def _deferred_with_sigs(self, names: List[str]) -> List[str]:
+        """按需工具名单 + 参数签名（2026-12-05 write 螺旋根因修复）：
+        `n(file_path: string, content: string)`——模型调用前就能看到正确
+        参数形状，不必凭先验编造（实测 filePath 驼峰 / bash 缺 description）。
+        取不到签名的工具退回纯名字（fail-open）。"""
+        out = []
+        for n in names:
+            sig = self._param_sig(n)
+            out.append(f"{n}({sig})" if sig else n)
+        return out
+
+    def _param_sig(self, name: str) -> str:
+        """单工具参数签名（参数名: 类型，逗号分隔；上限 8 个防地图膨胀）。"""
+        try:
+            tool = self.tool_registry.get(name)
+            params = tool.get_function_parameters() or {}
+        except Exception:
+            return ""
+        props = params.get("properties") or {}
+        if not props:
+            return ""
+        bits = []
+        for pname, pdef in list(props.items())[:8]:
+            ptype = str((pdef or {}).get("type") or "any")
+            bits.append(f"{pname}: {ptype}")
+        return ", ".join(bits)
 
     def _tool_availability_text(self) -> str:
         """工具可用性（启动期探测 + 服务级事实）——写进系统提示，防模型被放鸽子。"""

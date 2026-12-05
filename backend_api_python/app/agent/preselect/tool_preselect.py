@@ -396,7 +396,7 @@ def lint_selection(
                 rep.pruned = list(selected or [])
                 rep.warnings.append(
                     "R4b 预选整体误判：%d/%d 个工具与 plan 零相关（正文/词典/索引均未命中）"
-                    " → 全部作废，回退 search_tools 老路" % (len(pruned), len(face)))
+                    " → 全部作废，回退 search_resources 老路" % (len(pruned), len(face)))
             elif remain >= MIN_FACE:
                 rep.pruned = pruned
                 rep.warnings.append(

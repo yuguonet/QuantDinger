@@ -197,5 +197,5 @@ def prescan_tools(provider, limit: int = 60, per_item: int = 140,
         lines.append(line[:per_item])
     if hidden > 0:
         lines.append(f"  …另有 {hidden} 个工具与本次需求相关度较低未列出"
-                     f"（确需时可用 list_tools/search_tools 查询全量）")
+                     f"（确需时可用 search_resources 查询全量）")
     return "\n".join(lines)

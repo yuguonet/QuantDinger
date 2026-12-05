@@ -319,7 +319,7 @@ def main() -> int:
                 "error": f"未知参数: {sorted(unknown)}",
                 "hint": f"请只用: {allowed}；一键入口 arguments='{{\"fn\":\"{fn_name}\"}}' 或 arguments=''（全默认）",
                 "report_guide": {
-                    "STEPS": "按 hint 重试 run_skill 一次即可；禁止 read_skill / search_tools / get_market_overview",
+                    "STEPS": "按 hint 重试 run_skill 一次即可；禁止 read_skill / search_resources / get_market_overview",
                     "priority": "支撑与弱转强/强转弱 ≫ 涨跌幅",
                 },
             }, ensure_ascii=False))

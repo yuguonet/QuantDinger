@@ -440,7 +440,7 @@ def test_6_native_mimo_capabilities():
     env = get_environment({"environment_class": "local", "cwd": tmp})
     agent = QDAgent(model, env, tool_functions=[get_demo_quotes])  # 原版工具全家桶默认开启
     names = agent.tool_registry.list_tools()
-    check("原版工具挂载齐全", {"bash", "read", "write", "edit", "grep", "glob", "task", "compact", "actor"} <= set(names), str(names))
+    check("原版工具挂载齐全", {"bash", "read", "write", "edit", "grep", "glob", "task", "compact"} <= set(names), str(names))
     check("AntiHackGuard 已启用", getattr(getattr(agent, "antihack", None), "config", None) is not None and agent.antihack.config.enabled is True)
     status, result = agent.run("帮我建个文件并看看内容")
     check("原版 write 工具生效", (Path(tmp) / "demo.txt").read_text() == "hello qd")

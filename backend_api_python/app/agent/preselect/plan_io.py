@@ -334,6 +334,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
 
     goal, deliverables = "", []
     domains: List[str] = []
+    plan_next, plan_reason = "finish", ""
     if isinstance(parsed, dict):
         goal = str(parsed.get("goal") or parsed.get("task") or "")[:600]
         dv = parsed.get("deliverables")
@@ -348,6 +349,13 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
             _valid_doms = set(DATA_DOMAIN_TOOLS)
             domains = [str(d).strip() for d in doms
                        if str(d).strip() in _valid_doms][:16]
+        # next/reason（2026-12-05，渐进式 plan）：finish=执行完可直接出结果；
+        # continue=执行完带结果回来继续规划；abort=放弃并报错出结果。
+        # 白名单外/缺失 ⇒ finish（与旧行为一致，v9 基线语义不变）。
+        _n = str(parsed.get("next") or "").strip().lower()
+        if _n in ("finish", "continue", "abort"):
+            plan_next = _n
+        plan_reason = str(parsed.get("reason") or "")[:200]
 
     # ── 工作流（2026-12-04 v4 合并）：结构化执行书，分级触发 ────────────────
     # 幻觉防线（比扁平 plan 多两层雷：步骤间依赖 + 参数口径）：
@@ -362,6 +370,8 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         "domains": domains,
         "workflow": workflow,
         "tools": parse_selection(text, valid_names, max_tools),
+        "next": plan_next,
+        "reason": plan_reason,
         "parsed": isinstance(parsed, dict),
     }
     if valid_skills:

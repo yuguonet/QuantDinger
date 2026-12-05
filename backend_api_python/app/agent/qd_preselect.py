@@ -23,7 +23,6 @@
 模型会被历史记忆带偏（问天气却点名 7 个股票工具 ⇒ token +136%）。
 """
 from __future__ import annotations
-
 import logging
 from typing import List, Optional
 
@@ -46,7 +45,6 @@ logger = logging.getLogger(__name__)
 _PHASE_IDLE = "idle"
 _PHASE_PRIMED = "primed"
 _PHASE_RUNNING = "running"
-
 
 
 class PreselectMixin:
@@ -347,6 +345,12 @@ class PreselectMixin:
         except Exception as e:
             logger.debug("[preselect] 权重提示跳过(fail-open): %s: %s",
                          type(e).__name__, e)
+        # 回炉提示（2026-12-05 渐进式 plan）：上一轮状态/结论摘要进 plan 的 history 槽，
+        # 让规划器"接着做"而不是从零重规划。
+        _rh = str(getattr(self, "_replan_hint", "") or "")
+        if _rh:
+            hist_hint = (_rh + ("\n" + hist_hint if hist_hint else ""))[:1500]
+            report["replan_hint"] = _rh[:300]
         report["weight_hint"] = hist_hint[:400]
         try:
             # 纯文本回合（不带 tools），与 mimo 压缩摘要同范式：
@@ -383,6 +387,10 @@ class PreselectMixin:
         # deliverables≥2 或跨域 ⇒ workflow 对象；否则 null）。解析+幻觉防线已在
         # parse_plan；这里只搬运进 report，由 qd_agent 渲染执行书 + 建 current_plan。
         report["workflow"] = plan.get("workflow") or None
+        # 渐进式 plan（2026-12-05）：finish=执行完直接出结果；continue=执行完回炉
+        # 继续规划；abort=放弃并报错。由 qd_agent.run 的外层循环消费。
+        report["plan_next"] = str(plan.get("next") or "finish")
+        report["plan_reason"] = str(plan.get("reason") or "")
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账
@@ -447,7 +455,7 @@ class PreselectMixin:
             report["lint_error"] = f"{type(e).__name__}: {e}"
 
         if not selected:
-            report["reason"] = "lint 判定整体误判，已作废(回退 search_tools)"
+            report["reason"] = "lint 判定整体误判，已作废(回退 search_resources)"
             return self._finish_preselect(report, query, valid, plan=plan)
         act = self.activate_tools(selected, source="preselect")
         report["selected"] = list(act.get("activated", [])) + list(act.get("already", []))

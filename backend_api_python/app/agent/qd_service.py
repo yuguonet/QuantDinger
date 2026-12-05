@@ -987,8 +987,8 @@ class QDAgentService:
         capture_items: list[dict] = []
         # 执行型技能注入时卡片点名的工具（2026-10-14 解耦修复）：卡片让模型用
         # `run_skill` 派活，但 `run_skill` 是**按需工具**（QD_ON_DEMAND_TOOLS 默认
-        # `actor,run_skill`），而预选看的是剥掉注入后的**用户原始问题**、看不到技能
-        # ⇒ 预选不会点它 ⇒ 模型要白花一轮 `search_tools` 才发现（实测 trace step1）。
+        # 含它），而预选看的是剥掉注入后的**用户原始问题**、看不到技能
+        # ⇒ 预选不会点它 ⇒ 模型要白花一轮 `search_resources` 才发现（实测 trace step1）。
         # 这里收集卡片点名的工具，经 report 传给 agent 在预选后就地激活。
         force_tools: list[str] = []
         # 实体解析结果（2026-10-01）：标的/领域/时间口径进上下文。

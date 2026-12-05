@@ -71,7 +71,7 @@ def _tool_connect_defaults() -> "list":
     """
     return [w.strip() for w in
             (os.getenv("QD_ON_DEMAND_TOOLS")
-             or "actor,run_skill,task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
+             or "run_skill,task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
 
 
 def _flag_tool_connect_invalid(item: str) -> None:
@@ -372,10 +372,6 @@ class QDAgentConfig(MimocodeAgentConfig):
     system_template: str = field(default_factory=_load_system_template)
     instance_template: str = "Your task: {{task}}"
     # 原版核心 7 件 + compact（模型自主上下文压缩，长程任务关键）
-    # ★ 2026-12-05：**不再配置 mimo 内置 actor**——同名会占住注册表（registry.register
-    #   同名即抛），使 qd_tool_face 的项目版 actor（纯执行子代理，见 tools/_actor_tool.py）
-    #   永不注册（实锤：模型此前一直调到 mimo ActorTool，子代理工具面 preset、不可控）。
-    #   去掉后 qd_tool_face 的 `if "actor" not in registry` 成立 ⇒ 注册项目版。
     # F15b：核心工具名经 upstream_compat 取（上游改名 → 告警，不再静默空表）
     tools: List[Any] = field(
         default_factory=lambda: [{"tool": n} for n in core_tool_names()]
@@ -459,10 +455,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     extra_core_tools: List[str] = field(default_factory=lambda: [
         n.strip() for n in os.getenv("QD_EXTRA_CORE_TOOLS", "").split(",") if n.strip()])
     # 反向旋钮：把本来必注入的工具**降级**为按需（token 再压缩用）。
-    # 默认降级 actor + run_skill：
-    #   · actor（≈0.8k tokens/轮）是并行子代理，单线任务用不到；mimo 上游
-    #     MIMOCODE_CORE_TOOL_NAMES 本就**不含** actor/compact，它们是我们自己补挂的。
-    #     compact 是长上下文压缩手段，必须常驻。
+    # 默认降级 run_skill：
     #   · run_skill（≈0.3k/轮，2026-10-02 新增）只服务"全市场扫描/策略诊断"这类批量
     #     流水线，命中率极低 ⇒ 每轮白挂不划算。降级后仍拿得到，三条兜底：
     #     ① 分层 fail-open（execute_action）：未激活直调就地激活放行；
@@ -481,17 +474,17 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   38%（单工具最贵）且现场零调用 ⇒ 已并入本名册按需化。技能脚本调试若真需要，
     #   走三入口（地图/list_tools/search_tools）点名或 execute_action 直调 fail-open。
     #   compact 与会话收尾相关，常驻（不降级）。
-    #   【怎么回退】QD_ON_DEMAND_TOOLS="actor,run_skill" 即恢复 T2 前的行为；
+    #   【怎么回退】QD_ON_DEMAND_TOOLS="run_skill" 即恢复 T2 前的行为；
     #   要单独把 bash 放回必注入层，用不含 bash 的名册覆盖即可（非 FnToolAdapter
     #   在 resident 分支恒必注入，见 qd_tool_face._partition_tools）。
     on_demand_tools: List[str] = field(default_factory=_tool_connect_defaults)
     # ── 工具预选（2026-10-01）───────────────────────────────────
-    # 分层后模型要靠 search_tools→list_tools→activate_tools 三轮才能摸到一个按需
+    # 分层后模型要靠 search_resources→activate_tools 才能摸到一个按需
     # 工具（实测 21 次调用里 13 次是发现轮）。这里在 run 前用 **1 次轻量 LLM** 把
     # "预计要用的工具"从极简目录里点名出来，直接激活进首轮 ⇒ 21 次 → 1+3~4 次。
     # 比静态白名单 QD_EXTRA_CORE_TOOLS 强的点：跨领域自适应（写跑马灯不会白挂
     # 金融工具），而静态白名单换领域就失效。
-    # ★ 纯 fail-open：预选失败/选空一律退回 search_tools 老路，绝不丢工具。
+    # ★ 纯 fail-open：预选失败/选空一律退回 search_resources 老路，绝不丢工具。
     tool_preselect: bool = field(
         default_factory=lambda: os.getenv("QD_TOOL_PRESELECT", "1").strip().lower()
         not in ("0", "false", "no", "off"))
