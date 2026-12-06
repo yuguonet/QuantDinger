@@ -118,9 +118,12 @@ def fit_score_map(skill_name: str) -> Dict:
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
+            # skill 名在 qd_agent_traces.name 列（layer='skill'）；本表无 skill_name 列。
+            # skill 层 correct 由 store.update_skill_verify 回填，与 tracing 同口径扫描。
             cur.execute("""
                 SELECT score, correct FROM qd_agent_traces
-                WHERE skill_name = %s AND score IS NOT NULL AND correct IS NOT NULL
+                WHERE layer = 'skill' AND name = %s
+                  AND score IS NOT NULL AND correct IS NOT NULL
                   AND score >= 0 AND score <= 100
             """, (skill_name,))
             rows = cur.fetchall()
