@@ -15,6 +15,11 @@ from ...utils.md_format import _batch_execute, _to_md
 
 _STOCK_FLOW_CALIBER = "价格方向净额近似（按涨跌方向分配成交额；非真实主力/机构资金分类）"
 
+# 行业资金流合法时间维度（与 app.market_cn.index.get_sector_fund_flow 支持集对齐）。
+# 在本层显式校验：index 层对非法值只 WARNING 回落「今日」、且回包仍顶着原参数名，
+# 会让下游把「今日」数据当成别的时间维度 → 口径错配。这里提前拒绝，返回明确错误。
+_SECTOR_FLOW_INDICATORS = ("今日", "3日", "5日", "10日")
+
 def _mark_stock_flow_caliber(result: dict) -> dict:
     """Make the stock-level proxy caliber explicit alongside legacy main_net names."""
     if isinstance(result, dict) and "error" not in result:
@@ -25,10 +30,12 @@ def _mark_stock_flow_caliber(result: dict) -> dict:
 
 
 def _fund_flow_stock_realtime(codes: str) -> dict:
-    """个股当日「价格方向净额」+ 5日/20日累计（本地派生，非主力资金口径）。
+    """个股当日「价格方向净额」摘要 + 5日/20日累计（本地派生，非主力资金口径）。
 
-    返回字段同 tape.get_fund_flow_realtime（total_main_net / main_pct / data），
-    再并入 daily 的 recent_5d/20d_main_net 与 recent_5d/20d_net_ratio。
+    仅交付摘要字段（code / points / total_main_net / total_amount / main_pct /
+    recent_5d/20d_*）。tape.get_fund_flow_realtime 返回的分钟级 `data` 序列在此
+    **裁剪掉**：单只 100+ 分钟点、多只即上千点，直调多只会把上下文撑爆触发压缩。
+    需要分钟级结构分析请用 fetch_day_1m / get_intraday_structure，不要在本工具取。
     口径见 get_fund_flow_daily：比较强度用 main_pct / net_ratio，不用绝对金额。
     私有函数不注册（_ 前缀），仅供 get_fund_flow(scope="stock") 分发。
     """
@@ -54,6 +61,8 @@ def _fund_flow_stock_realtime(codes: str) -> dict:
                 except Exception as e:
                     logger.debug("_fund_flow_stock_realtime(%s) daily 汇总失败: %s", code, e)
                 rt = _mark_stock_flow_caliber(rt)
+                # 裁剪分钟级 data 序列：stock 口径只交付摘要，避免多只直调时上下文爆炸。
+                rt.pop("data", None)
             results[code] = rt
         except Exception as e:
             results[code] = {"error": str(e)}
@@ -117,6 +126,7 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
         信封格式（scope 决定结构）：
         stock       → {"count": N, "data": {CODE: {caliber, approx, total_main_net, main_pct,
                         recent_5d_main_net, recent_5d_net_ratio, ...}}}
+                      （无分钟级 data 字段；需要分钟序列请用 fetch_day_1m/get_intraday_structure）
         stock_daily → {"count": N, "data": {CODE: {caliber, approx,
                         data:[{date, main_net, net_ratio,...}]}}}
         market      → {"source","main_net","in_net","out_net",...}
@@ -152,17 +162,22 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
     return {"error": f"scope 无效: {scope!r}，可选 stock|stock_daily|market|sector|concept",
             "retriable": False}
 def get_sector_fund_flow(indicator: str = "今日") -> dict:
-    """行业资金流向：返回各行业板块主力资金净流入排名。
+    """行业资金流向：返回各行业板块资金净流入排名。
 
     与 `get_fund_flow(scope="sector")` 同源（后者只是把 sectors 键改名为 boards
     的同一份数据），两者不可当作独立数据源做交叉验证或取交集。
 
     Returns:
         dict: {indicator, count, sectors:[{name,change_pct,main_net,...}]}。行业列表在 sf['sectors']（list）；异常含 error。
+        indicator 非法（不在 今日|3日|5日|10日）→ {"error":..., "retriable":True}，不做静默回落。
 
     Args:
-        indicator: 时间维度，可选 "今日" "5日" "10日"
+        indicator: 时间维度，可选 "今日" "3日" "5日" "10日"
     """
+    indicator = (indicator or "今日").strip()
+    if indicator not in _SECTOR_FLOW_INDICATORS:
+        return {"error": f"indicator 非法: {indicator!r}，可选 {'|'.join(_SECTOR_FLOW_INDICATORS)}",
+                "retriable": True}
     from app.market_cn.index import get_sector_fund_flow as _get
     try:
         data = _get(indicator=indicator)

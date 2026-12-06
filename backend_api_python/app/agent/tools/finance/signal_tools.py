@@ -30,15 +30,22 @@ def _resolve_data_date(requested: str) -> tuple[str, str]:
 
     数据源（10jqka 等）对未收盘日期的请求返回**最近收盘日**的数据但响应不含真实日期，
     旧代码把请求日期当数据日期返回 → 模型把昨日收盘数据当成今日实时（盘前'今日涨停'幻觉）。
-    规则：请求日期是交易日且已过 15:00 → 原样；否则回落到最近已收盘交易日。
+    规则：交易日盘中/收盘后 → 今日；非交易日或开盘前 → 回落上一交易日。
     返回 (data_date, market_state)：market_state ∈ {closed_today, intraday, pre_open, non_trading_day}
     """
     import os as _os
     from datetime import datetime as _dt
     try:
-        from app.utils.trading_calendar import is_trading_day
+        from app.utils.trading_calendar import is_trading_day, prev_trading_day
     except Exception:
+        from datetime import timedelta as _td
         is_trading_day = lambda d: _dt.strptime(d, '%Y-%m-%d').weekday() < 5
+        def prev_trading_day(d):
+            x = _dt.strptime(d, '%Y-%m-%d')
+            while True:
+                x -= _td(days=1)
+                if x.weekday() < 5:
+                    return x.strftime('%Y-%m-%d')
 
     today = _dt.now().strftime('%Y-%m-%d')
     if requested != today:
@@ -46,13 +53,16 @@ def _resolve_data_date(requested: str) -> tuple[str, str]:
         return requested, ('trading_day' if is_trading_day(requested) else 'non_trading_day')
     # 请求的就是今天
     if not is_trading_day(today):
-        return requested, 'non_trading_day'
+        # 非交易日：数据源返回最近收盘日数据，data_date 必须回落到上一交易日，
+        # 不能把请求日（周末/节假日）当数据日返回，否则模型把旧收盘数据当当日实时。
+        return prev_trading_day(today), 'non_trading_day'
     now = _dt.now()
     if now.hour >= 15:
         return today, 'closed_today'
     if 9 <= now.hour < 15:
         return today, 'intraday'
-    return today, 'pre_open'  # 开盘前（<9:00）：当日数据未产生，数据源会给最近收盘日
+    # 开盘前（<9:00）：当日数据未产生，数据源给最近收盘日 → 回落上一交易日
+    return prev_trading_day(today), 'pre_open'
 
 
 def get_hot_stocks_with_reason(date: str = "") -> dict:

@@ -376,9 +376,17 @@ class QDAgentConfig(MimocodeAgentConfig):
     instance_template: str = "Your task: {{task}}"
     # 原版核心 7 件 + compact（模型自主上下文压缩，长程任务关键）
     # F15b：核心工具名经 upstream_compat 取（上游改名 → 告警，不再静默空表）
+    # ★ bash 超时余量（2026-12-06）：mimo 默认 timeout=30s / max_timeout=300s，
+    #   而 runner 批执行（`python -m ..._runner @<batch>`）冷启动 ≈5s + 多工具取数，
+    #   30s 上限偏紧；且模型常自行压小 timeout 把批执行打断（2.txt exit 124）。
+    #   经 mimo 官方 config 面抬高默认与封顶（不替换工具实例、不改上游代码）：
+    #   默认 120s、封顶 900s，与父 agent 墙钟 QD_AGENT_WALL=900s 对齐。
     tools: List[Any] = field(
-        default_factory=lambda: [{"tool": n} for n in core_tool_names()]
-        + [{"tool": "compact"}])
+        default_factory=lambda: [
+            ({"tool": n, "config": {"timeout": 120, "max_timeout": 900}}
+             if n == "bash" else {"tool": n})
+            for n in core_tool_names()
+        ] + [{"tool": "compact"}])
     # AntiHackGuard 默认开启（上线安全；误杀时可临时 enabled=False 回退）
     antihack: Any = field(default_factory=lambda: AntiHackConfig(enabled=True))
     # 提智点 D：压缩摘要金融化（保数字/来源/结论/未完事项）

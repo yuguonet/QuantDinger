@@ -23,11 +23,12 @@ LLM 工具调用同一条适配路径（同 schema 校验、同幻觉参数容�
 观测日志：`tmp/tool_output/runner_log.jsonl`（逐次追加，供跨轮追责）。
 落盘的是 `ToolOutput.output`（与 LLM 观测逐字同格式）。
 
-【批模式】batch.json = {"calls":[{"tool":"get_fund_flow","args":{"codes":"600519,000858"}},
-{"tool":"technical_analysis","args":{"codes":"600519,000858"}},...]}——**一次进程跑完
-多个工具调用**（省逐工具的子进程启动 ≈2~3s/次）；每调用独立落盘、独立 ok，
-任一失败不中断后续。多标的 codes 传逗号分隔**一次传完**（工具层支持多只，
-逐只调用会复制整条取数管道打数据源限流）。
+【批模式】batch.json 入参宽容三种顶层形态：
+  {"calls":[{"tool":"get_fund_flow","args":{"codes":"600519,000858"}}, ...]}、
+  {"tasks":[...]}、以及裸数组 `[{"tool":..., "params":{...}}, ...]`（计划示例写法）；
+  单条元素键名 `args` / `params` 均可。**一次进程跑完多个工具调用**（省逐工具子进程
+  启动 ≈2~3s/次）；每调用独立落盘、独立 ok，任一失败不中断后续。多标的 codes 传逗号
+  分隔**一次传完**（工具层支持多只，逐只调用会复制整条取数管道打数据源限流）。
 
 【与防线的关系】runner 是"多对象取数"的首选路径；单对象小结果直接调工具
 依旧合理。步间压缩（qd_budgeting）与同参数重复提醒（qd_agent）保留为兜底
@@ -100,6 +101,89 @@ class FnToolAdapterLazy:
         return self._real().execute(params)
 
 
+# digest 摘要封顶：每条记录取有限「标量短字段」，总记录数/总字符双封顶。
+# 目的：让 stdout 直接带够汇总用的关键字段，模型不必再开 bash 回读 JSON
+#（2026-12-06 2.txt 实测：批执行跑通后模型连开 3~4 次 bash 分文件读 JSON，
+# 触发 bash 螺旋断路，多花 3 步）。通用结构识别，不绑任何领域/字段名。
+_DIGEST_MAX_RECORDS = 40
+_DIGEST_MAX_FIELDS = 10
+_DIGEST_MAX_CHARS = 4000
+
+
+def _digest_records(raw_json: Optional[str], *, max_records: int = _DIGEST_MAX_RECORDS,
+                    max_fields: int = _DIGEST_MAX_FIELDS,
+                    max_chars: int = _DIGEST_MAX_CHARS) -> str:
+    """结构化 JSON → 精简「关键字段摘要」（供 stdout 直接汇总，免回读文件）。
+
+    结构识别（通用、不绑领域）：优先把顶层 records 容器取出——`results`/`data`/
+    `boards`/`stocks`/`rows`/`items` 键下的 dict-of-dict 或 list-of-dict；否则顶层
+    本身是 dict-of-dict 或 list。每条记录只取「标量短字段」（数值/布尔/≤24 字短串；
+    跳过 None、dict/list、长文本），最多 max_fields 个；总记录数与总字符封顶。
+    无法识别为结构化记录 → 返回空串（调用方回退到 preview）。
+    """
+    if not raw_json:
+        return ""
+    try:
+        obj = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return ""
+
+    def _records(o):
+        if isinstance(o, list):
+            return [(None, r) for r in o if isinstance(r, dict)]
+        if isinstance(o, dict):
+            for key in ("results", "data", "boards", "stocks", "rows", "items"):
+                v = o.get(key)
+                if isinstance(v, dict) and v and all(isinstance(x, dict) for x in v.values()):
+                    return [(k, x) for k, x in v.items()]
+                if isinstance(v, list) and v and isinstance(v[0], dict):
+                    return [(None, x) for x in v]
+            vals = [x for x in o.values() if isinstance(x, dict)]
+            if vals and len(vals) == len(o):        # 顶层即 dict-of-dict
+                return [(k, x) for k, x in o.items()]
+            return [(None, o)]                       # 单条记录
+        return []
+
+    recs = _records(obj)
+    if not recs:
+        return ""
+
+    def _rid(rid, rec):
+        if rid is not None:
+            return str(rid)
+        for k in ("code", "symbol", "stock_code", "name", "date", "board"):
+            v = rec.get(k)
+            if isinstance(v, (str, int)) and not isinstance(v, bool):
+                return str(v)
+        return ""
+
+    out, used = [], 0
+    for rid, rec in recs:
+        if len(out) >= max_records:
+            out.append(f"…（共 {len(recs)} 条，摘要已截断；完整字段见落盘文件）")
+            break
+        parts, n = [], 0
+        for k, v in rec.items():
+            if n >= max_fields:
+                break
+            if isinstance(v, bool):
+                parts.append(f"{k}={str(v).lower()}"); n += 1
+            elif isinstance(v, (int, float)):
+                parts.append(f"{k}={v}"); n += 1
+            elif isinstance(v, str) and 0 < len(v) <= 24:
+                parts.append(f"{k}={v}"); n += 1
+        if not parts:
+            continue
+        rid_s = _rid(rid, rec)
+        line = (f"{rid_s}  " if rid_s else "") + " ".join(parts)
+        if used + len(line) + 1 > max_chars:
+            out.append("…（摘要超长，已截断；完整字段见落盘文件）")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
 def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
              provider=None, out_dir: Optional[str] = None,
              limit: int = DEFAULT_PREVIEW_CHARS) -> Dict[str, Any]:
@@ -107,7 +191,8 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
 
     Returns:
         {"ok": bool, "tool": str, "elapsed_ms": int, "bytes": int,
-         "out_file": str|None, "summary_lines": [str, ...], "error": str?}
+         "out_file": str|None, "digest": str, "summary_lines": [str, ...], "error": str?}
+        digest 为结构化 JSON 的关键字段摘要（一记录一行，供 stdout 直接汇总）。
     """
     adapter, err = resolve_adapter(name, provider=provider)
     if err:
@@ -128,6 +213,7 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
     ok = bool(getattr(out, "success", True))
     meta = dict(getattr(out, "metadata", {}) or {})
     raw_json = meta.get("qd_raw_json")
+    digest = _digest_records(raw_json)
 
     out_dir_p = Path(out_dir) if out_dir else Path(DEFAULT_OUT_DIR)
     out_dir_p.mkdir(parents=True, exist_ok=True)
@@ -173,16 +259,20 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
             "如需生效请核对工具参数名（当前按默认参数执行）")
     if data_path is not None:
         summary_lines.append(f"[runner] data={data_path}（结构化 JSON，脚本消费首选）")
+    if digest:
+        # 关键字段已在 stdout：据此直接汇总即可，避免再开 bash 回读 JSON（省步数/上下文）
+        summary_lines.append(f"[runner] digest<<\n{digest}\n>>")
     summary_lines += [
         f"[runner] preview<<\n{preview}{tail}\n>>",
         # 读取纪律（ 实测：模型 runner 用对了，但 cat/read 全文把省下的
         # 上下文又搬回去；且猜文本格式反复重试）。产物读取方式在**工具自身输出面**
         # 声明（约束第 5 条：权威面=扫描+docstring/工具输出，不塞提示词文件）。
-        "[runner] 读取提示：脚本消费用 data 那个 JSON（python -c \"import json;...\"）；"
-        "文本细节用 grep/head 过滤——**不要 cat/read 全文**（全文进上下文会吃掉 runner 省下的预算）。",
+        ("[runner] 读取提示：上面的 digest 已含关键字段，**据此汇总即可、不要再回读文件**；"
+         "确需某字段明细时用 grep/head 过滤单个 data= 文件，**不要 cat/read 全文**。"),
     ]
     res = {"ok": ok, "tool": name, "elapsed_ms": elapsed_ms,
            "bytes": len(text.encode("utf-8")), "out_file": str(fpath),
+           "digest": digest,
            "summary_lines": summary_lines}
     if meta.get("dropped_params"):
         res["dropped_params"] = meta["dropped_params"]   # 幻觉参数留痕（与对话内调用同口径）
@@ -202,7 +292,9 @@ def _run_batch(calls: list, provider=None, out_dir: Optional[str] = None,
     stdout 只回一份合并摘要。
 
     calls 元素形态宽容（与单模式入参宽容同源）：
-      {"tool": str, "args": dict} / {"tool": str, **顶层参数} / [tool, params]；
+      {"tool": str, "args": dict} / {"tool": str, "params": dict} /
+      {"tool": str, **顶层参数} / [tool, params]；
+    顶层本身可为 {"calls":[...]} / {"tasks":[...]} / 裸数组（main 分流）；
     任一调用失败不中断后续（逐条独立 ok 标记）。
     """
     results = []
@@ -211,9 +303,11 @@ def _run_batch(calls: list, provider=None, out_dir: Optional[str] = None,
         try:
             if isinstance(call, dict):
                 tool = str(call.get("tool") or call.get("name") or "").strip()
-                inner = call.get("args")
+                # 键名宽容：args（runner 原生）/ params（计划示例常见写法）都接受
+                inner = call.get("args") if "args" in call else call.get("params")
                 params = dict(inner) if isinstance(inner, dict) else \
-                    {k: v for k, v in call.items() if k not in ("tool", "name")}
+                    {k: v for k, v in call.items()
+                     if k not in ("tool", "name", "args", "params")}
             elif isinstance(call, (list, tuple)) and len(call) >= 2:
                 tool = str(call[0]).strip()
                 params = dict(call[1]) if isinstance(call[1], dict) else {}
@@ -241,6 +335,12 @@ def _run_batch(calls: list, provider=None, out_dir: Optional[str] = None,
             summary_lines.append(f"    {saved}")
         if data:
             summary_lines.append(f"    {data}")
+        digest = r.get("digest")
+        if digest:
+            # 每调用直接带关键字段（一记录一行），模型无需再开 bash 读 JSON
+            summary_lines.append("    digest<<")
+            summary_lines += ["      " + ln for ln in digest.splitlines()]
+            summary_lines.append("    >>")
     return {"ok": ok_n == len(results) and bool(results), "batch": True,
             "results": results, "summary_lines": summary_lines}
 
@@ -286,22 +386,37 @@ def main(argv=None) -> int:
             params = json.loads(Path(raw_params[1:]).read_text(encoding="utf-8-sig"))
         else:
             params = json.loads(raw_params) if raw_params else {}
-        if not isinstance(params, dict):
-            params = {"_raw": params}
     except json.JSONDecodeError as e:
         print(f"[runner] 参数 JSON 解析失败: {e}", file=sys.stderr)
         return 2
 
-    # 批模式：{"calls":[{tool,args},...]} 一次进程跑多工具
-    # 触发判据：顶层只带 calls 键且是 list ⇒ 批；单模式其余行为零改动。
-    # 实测痛点：模型对 channel=runner 步逐工具开 bash 子进程（3 工具=3 次启动
-    # +3 个参数文件），批模式一次进程跑完，每调用独立落盘同单模式文件名规范。
-    if isinstance(params.get("calls"), (list, tuple)) and "tool" not in params:
-        batch = _run_batch(list(params["calls"]), provider=provider,
+    # 批模式（2026-12-05；2026-12-06 兼容计划示例的裸数组/params 键）：
+    #   入参形态：{"calls":[{tool,args},...]} / {"tasks":[...]} / 直接裸数组 [...]
+    #   单条元素：{"tool":..,"args":{..}} 或 {"tool":..,"params":{..}} 均可。
+    #   一次性进程跑完，逐调用独立落盘（同单模式文件名规范）。
+    # 【为什么补裸数组】计划提示词【多标的批量取证】示例写的是 `[{"tool":..,"params":..}]`
+    #   的裸数组；旧实现只认 {"calls":[...]}，于是模型照示例写的 batch.json 被当成
+    #   “单工具、空名” ⇒ 恒失败（2026-12-06 2.txt 复现）。这里对齐示例形态。
+    if isinstance(params, list):
+        batch_calls = list(params)
+    elif isinstance(params, dict) and "tool" not in params:
+        if isinstance(params.get("calls"), (list, tuple)):
+            batch_calls = list(params["calls"])
+        elif isinstance(params.get("tasks"), (list, tuple)):
+            batch_calls = list(params["tasks"])
+        else:
+            batch_calls = None
+    else:
+        batch_calls = None
+    if batch_calls is not None:
+        batch = _run_batch(batch_calls, provider=provider,
                            out_dir=args.out_dir, limit=args.limit)
         for line in batch.get("summary_lines", []):
             print(line)
         return 0 if batch.get("ok") else 1
+
+    if not isinstance(params, dict):
+        params = {"_raw": params}
 
     # 入参形态宽容：模型天然把参数写成 LLM tool_call 形态
     # {"tool":"x","args":{...}}（实测 run K 因此被当"幻觉参数"丢弃、默认参数执行、
@@ -310,9 +425,10 @@ def main(argv=None) -> int:
     #   ② 文件自带 {"tool":...,"args":{...}}（tool 可省略）或 {"tool":..., <顶层参数>}
     if isinstance(params.get("tool"), str):
         file_tool = str(params["tool"]).strip()
-        inner = params.get("args")
+        # 键名宽容：args（runner 原生）/ params（计划示例写法）都接受
+        inner = params.get("args") if "args" in params else params.get("params")
         params = dict(inner) if isinstance(inner, dict) else \
-            {k: v for k, v in params.items() if k != "tool"}
+            {k: v for k, v in params.items() if k not in ("tool", "args", "params")}
         if not args.tool:
             args.tool = file_tool
         elif args.tool != file_tool:

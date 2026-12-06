@@ -391,11 +391,15 @@ class MarketDBManager:
         db_name = _market_db_name(resolved)
 
         if self.market_db_exists(market):
-            logger.info(f"市场数据库已存在: {db_name}")
             # 只在首次需要时初始化 schema（表+VIEW），后续写入跳过
             if resolved not in self._schema_initialized:
                 self._init_market_schema(resolved)
                 self._schema_initialized.add(resolved)
+                logger.info(f"市场数据库已存在: {db_name}")
+            else:
+                # 已就绪的幂等重入（逐 code 调用 ensure_market_db 会高频命中）：
+                # 降为 DEBUG，避免刷屏（2026-12-06：批取数刷出数十行同报文）。
+                logger.debug(f"市场数据库已存在（已初始化，跳过）: {db_name}")
             return True
 
         conn = self._admin_conn()
