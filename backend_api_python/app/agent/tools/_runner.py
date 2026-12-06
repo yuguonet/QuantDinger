@@ -39,7 +39,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -108,6 +110,31 @@ class FnToolAdapterLazy:
 _DIGEST_MAX_RECORDS = 40
 _DIGEST_MAX_FIELDS = 10
 _DIGEST_MAX_CHARS = 4000
+# 顶层标量凑不够 max_fields 时，向下钻探嵌套 dict 的最大层数。
+# 覆盖 get_capital_summary 这类「单记录、关键字段全在 summary.margin/block_trade 里」
+# 的结构：只取顶层会得空摘要 → 模型被迫 cat 全文（2026-12-06 单股 run 实证）。
+_DIGEST_NESTED_DEPTH = 2
+
+
+def _is_digest_scalar(v: Any) -> bool:
+    """digest 采不采集该值：布尔/数值/≤24 字短串（跳过 None、dict/list、长文本）。"""
+    return (isinstance(v, bool)
+            or isinstance(v, (int, float))
+            or (isinstance(v, str) and 0 < len(v) <= 24))
+
+
+def _fmt_kv(k: str, v: Any) -> str:
+    return f"{k}={str(v).lower() if isinstance(v, bool) else v}"
+
+
+def _iter_nested_leaves(d: dict, *, max_depth: int, _depth: int = 0, _prefix: str = ""):
+    """在嵌套 dict 内递归取标量叶子，键名用点号串起（如 summary.margin.rz_balance_yi）。"""
+    for k, v in d.items():
+        if _is_digest_scalar(v):
+            yield f"{_prefix}{k}", v
+        elif isinstance(v, dict) and _depth < max_depth:
+            yield from _iter_nested_leaves(v, max_depth=max_depth,
+                                           _depth=_depth + 1, _prefix=f"{_prefix}{k}.")
 
 
 def _digest_records(raw_json: Optional[str], *, max_records: int = _DIGEST_MAX_RECORDS,
@@ -117,8 +144,12 @@ def _digest_records(raw_json: Optional[str], *, max_records: int = _DIGEST_MAX_R
 
     结构识别（通用、不绑领域）：优先把顶层 records 容器取出——`results`/`data`/
     `boards`/`stocks`/`rows`/`items` 键下的 dict-of-dict 或 list-of-dict；否则顶层
-    本身是 dict-of-dict 或 list。每条记录只取「标量短字段」（数值/布尔/≤24 字短串；
-    跳过 None、dict/list、长文本），最多 max_fields 个；总记录数与总字符封顶。
+    本身是 dict-of-dict 或 list。
+    字段采集两遍制（保证不退步）：
+      ① 先取顶层「标量短字段」（数值/布尔/≤24字短串）——与旧行为逐字一致；
+      ② 顶层凑不够 max_fields 时，才下钻嵌套 dict 取叶子（键名点号串接），
+         专门救 get_capital_summary 这类「关键字段全在 summary.* 里」的单记录结构。
+    跳过 None、list、长文本；总记录数与总字符封顶。
     无法识别为结构化记录 → 返回空串（调用方回退到 preview）。
     """
     if not raw_json:
@@ -163,15 +194,22 @@ def _digest_records(raw_json: Optional[str], *, max_records: int = _DIGEST_MAX_R
             out.append(f"…（共 {len(recs)} 条，摘要已截断；完整字段见落盘文件）")
             break
         parts, n = [], 0
+        # ① 顶层标量：与旧行为逐字一致（嵌套叶子不得挤占顶层关键字段 → 不倒退回退）
         for k, v in rec.items():
             if n >= max_fields:
                 break
-            if isinstance(v, bool):
-                parts.append(f"{k}={str(v).lower()}"); n += 1
-            elif isinstance(v, (int, float)):
-                parts.append(f"{k}={v}"); n += 1
-            elif isinstance(v, str) and 0 < len(v) <= 24:
-                parts.append(f"{k}={v}"); n += 1
+            if _is_digest_scalar(v):
+                parts.append(_fmt_kv(k, v)); n += 1
+        # ② 顶层不足时，下钻嵌套 dict 取叶子（救 get_capital_summary 这类单记录嵌套结构）
+        if n < max_fields:
+            for k, v in rec.items():
+                if n >= max_fields:
+                    break
+                if isinstance(v, dict):
+                    for lk, lv in _iter_nested_leaves(v, max_depth=_DIGEST_NESTED_DEPTH):
+                        if n >= max_fields:
+                            break
+                        parts.append(_fmt_kv(lk, lv)); n += 1
         if not parts:
             continue
         rid_s = _rid(rid, rec)
@@ -345,6 +383,57 @@ def _run_batch(calls: list, provider=None, out_dir: Optional[str] = None,
             "results": results, "summary_lines": summary_lines}
 
 
+def _read_params_text(raw_params: str) -> str:
+    """读取 runner 参数文本（支持 `@文件`），并做 Windows POSIX 绝对路径回退。
+
+    model 常把 batch.json 由 git-bash 写到 POSIX 绝对路径（如 /tmp/agent_work/batch.json），
+    而 runner 是原生 Windows Python，`Path("/tmp/...")` 会解析成当前盘 `\\tmp\\...`、未必
+    等于 bash 那边写的真实目录 → 旧版 read_text 抛 FileNotFoundError 直接崩栈（2026-12-06
+    单股 run 实证）。这里按「原样 → cwd 相对 → TEMP 映射」逐个候选尝试，全部失败才抛
+    OSError（由调用方转成干净错误，不再出 Traceback）。
+    """
+    if not raw_params or not raw_params.startswith("@"):
+        return raw_params
+    p = raw_params[1:]
+    candidates = [p]
+    if os.name == "nt" and p.startswith("/"):
+        candidates.append(p.lstrip("/"))                 # 相对 cwd
+        tail = p[len("/tmp/"):] if p.startswith("/tmp/") else os.path.basename(p)
+        candidates.append(os.path.join(tempfile.gettempdir(), tail))  # git-bash /tmp ≈ TEMP
+    last = None
+    for c in candidates:
+        try:
+            return Path(c).read_text(encoding="utf-8-sig")
+        except OSError as e:
+            last = e
+    raise FileNotFoundError(f"{p}（已尝试: {candidates}）") from last
+
+
+def _parse_concat_json_objects(text: str) -> list:
+    """把「多个 JSON 对象并列」的文本解析为对象列表——宽容计划示例的非法写法。
+
+    合法 JSON（对象/数组/{"calls":...}）走 json.loads 正常路径；只有 loads 失败
+    （典型是 `{..}\\n{..}\\n{..}` 这种对象逐行并列、外层没有数组括号）才回退到这里，
+    用 raw_decode 逐个吃掉对象。解析不出 → 返回 []（调用方按原错误处理）。
+    """
+    if not text or not text.strip():
+        return []
+    dec = json.JSONDecoder()
+    idx, n, out = 0, len(text), []
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n,":   # 跳过空白与对象间逗号
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end = dec.raw_decode(text, idx)
+        except ValueError:
+            return []
+        out.append(obj)
+        idx = end
+    return out
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="app.agent.tools._runner",
@@ -381,12 +470,23 @@ def main(argv=None) -> int:
         args.params, args.tool = args.tool, ""
     raw_params = (args.params or "").strip()
     try:
-        if raw_params.startswith("@"):
-            # utf-8-sig：兼容带 BOM 的参数文件（Windows 记事本/PowerShell 写出常见）
-            params = json.loads(Path(raw_params[1:]).read_text(encoding="utf-8-sig"))
-        else:
-            params = json.loads(raw_params) if raw_params else {}
+        raw_text = _read_params_text(raw_params)   # 支持 @文件 + Windows /tmp 回退，失败不崩栈
+    except OSError as e:
+        print(f"[runner] 参数文件读取失败: {e}——若为 /tmp 等 POSIX 绝对路径，"
+              "请改用相对路径 tmp/... 或确认文件确实存在", file=sys.stderr)
+        return 2
+    try:
+        params = json.loads(raw_text) if raw_text.strip() else {}
     except json.JSONDecodeError as e:
+        # 宽容：计划示例/模型可能把多个对象逐行并列写进 batch.json（{..}\n{..}，非法数组）。
+        # 回退逐个对象解析成列表 → 当批处理；解析不出才按原错误返回（不退步已验证形态）。
+        objs = _parse_concat_json_objects(raw_text)
+        if len(objs) >= 1 and all(isinstance(o, (dict, list, tuple)) for o in objs):
+            batch = _run_batch(objs, provider=provider,
+                               out_dir=args.out_dir, limit=args.limit)
+            for line in batch.get("summary_lines", []):
+                print(line)
+            return 0 if batch.get("ok") else 1
         print(f"[runner] 参数 JSON 解析失败: {e}", file=sys.stderr)
         return 2
 
