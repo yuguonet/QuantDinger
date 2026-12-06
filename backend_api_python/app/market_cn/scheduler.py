@@ -983,35 +983,9 @@ def _save_tail_recall_daily():
         logger.warning("[tail_recall_daily] 失败(忽略): %s: %s", type(e).__name__, e)
 
 
-def _plan_cooc_weekly():
-    """周级重建「工具预选共现权重」（闭环补线 A2，默认周五盘后）。
-
-    补的是断掉的中段：在线攒对（`plan_stats.record_task_calls` → JSONL）与
-    qd_agent_traces 历史都在写，读侧 `qd_plan.rank_candidates` 也在读，但中间的
-    `plan_cooc.build_weights` 此前**只有手动 CLI**（scripts/plan_eval.py /
-    plan_cooc.__main__）能触发 ⇒ 不手动跑，共现排序永远吃冷启动/旧快照。
-    本任务把「合并两路配对 → build_weights → 原子落盘」接进调度（复用
-    `plan_cooc.build_and_save_weights`，读侧 get_weights 按 mtime 立即生效）。
-
-    - 开关 `QD_PRESELECT_COOC_SCHED`（默认 1 启用；=0 关闭）；
-    - 仅配置的星期几真跑（`QD_PRESELECT_COOC_DOW`，默认 4=周五）；其余交易日
-      no-op，返回 None（scheduler 视为成功并标记当日完成，不重复触发）；
-    - fail-open：异常记 warning 不抛（读侧本就 fail-open 退化，不拖累其他盘后任务）。
-    """
-    if (os.getenv("QD_PRESELECT_COOC_SCHED", "1") or "1").strip() != "1":
-        return None
-    try:
-        dow = int(os.getenv("QD_PRESELECT_COOC_DOW", "4") or 4)
-    except ValueError:
-        dow = 4
-    if datetime.now().weekday() != dow:          # 0=周一 … 4=周五 … 6=周日
-        return None
-    try:
-        from app.agent.plan.plan_cooc import build_and_save_weights
-        logger.info("[plan_cooc_weekly] %s", build_and_save_weights())
-    except Exception as e:
-        logger.warning("[plan_cooc_weekly] 失败(忽略): %s: %s", type(e).__name__, e)
-    return None
+# 周级共现权重重建（plan_cooc）已迁入 agent 内部盘后维护链
+# （app/agent/chain/maintenance.py 的 weekly job，由 EvalWorker 触发）；
+# scheduler 不再直接依赖 agent 内部实现（约束#1：外部不反向依赖 agent 内部）。
 
 
 def _auction_job(tag: str, fetch_close: bool):
@@ -1078,10 +1052,8 @@ TASKS = [
     # P0-A tail_recall 诊断回填 (2026-11-23, §4.3 轮子层归因): 17:30 —— 晚于 17:20 分数落库;
     # 标签成熟才回填(跳过未成熟日); 默认关闭(QD_TAIL_RECALL_ENABLED=1 才跑)。
     Task("tail_recall_daily", _save_tail_recall_daily, interval=86400, trading_only=False, once_per_day=True, trigger_hour=17, trigger_minute=30),
-    # 预选共现权重周级重建（闭环补线 A2）：默认周五 17:40 —— 晚于日线定稿 + tail_* 数据任务，
-    # 且周五收盘后是最新一周调用留痕的收口点。开关 QD_PRESELECT_COOC_SCHED（默认 1）、
-    # 星期 QD_PRESELECT_COOC_DOW（默认 4=周五）；非配置星期五 no-op，幂等复用 qd_scheduler_done。
-    Task("plan_cooc_weekly", _plan_cooc_weekly, interval=86400, trading_only=False, once_per_day=True, trigger_hour=17, trigger_minute=40),
+    # 周级共现权重重建已迁入 agent 内部盘后维护链（chain/maintenance.py 的 weekly job，
+    # 由 EvalWorker 触发），本处不再注册 Task（避免双重触发 + 外部依赖 agent 内部）。
     # eltdx 集合竞价落库 (2026-12-03 用户拍板三拍): 09:25 开盘快照
     # + 15:01 收盘定稿(close_*)。三拍全幂等 UPSERT; 15:01 拍须落在 _is_trading_time
     # 窗口右端 1501 内, 10s 轮询在该分钟内必有触发机会。
