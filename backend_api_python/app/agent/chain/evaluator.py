@@ -984,6 +984,9 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
         logger.error("[AutoEval] 追责判定失败(不影响旧链路): %s", e)
         result["accountability"] = {"error": str(e)}
 
+    #  统计层切片挖掘（②）已移入维护链 `chain/maintenance.py` 的 daily job（stat_mining）；
+    #  auto_evaluate 保持纯 T+N 评估：evaluate_pending → resolve_due_claims → weight_feed → report。
+
     #  追责 → 权重（闭环补头）
     # 上面判定出的 resolutions 此前**没有任何代码喂回权重表**，追责只是审计账本。
     # 本步按 domain 聚合命中率慢调写 qd_agent_weights(layer='domain')，由
@@ -1335,41 +1338,38 @@ def _eval_pipeline_enabled() -> bool:
     return (os.getenv("QD_POST_PIPELINE", "0") or "0").strip() == "1"
 
 
-def _run_eval_cycle(mode: str = "normal", v5_hook=None) -> dict:
-    """跑一次完整评估闭环：auto_evaluate → v5 采集 → 技能酿造 → 健康落盘。
+def _run_eval_cycle(mode: str = "normal") -> dict:
+    """跑一次完整评估闭环：盘后维护入口(auto_evaluate + stat_mining + v5采集 + 技能酿造 + plan_cooc) → 健康落盘。
 
     旧常驻 worker 与一次性 dispatch worker 共用此执行体（避免两处重复）。
-    v5_hook：由调用方注入 v5 采集钩子（默认 run_v5_collection）——保留各 worker 入口
-    对钩子的显式调用结构（源码守卫 test_worker_source_calls_the_hook 定位 _worker 体）。
+    v5 采集 / 技能酿造自 2026-12-06 起由 chain/maintenance.py 的 daily job 驱动（本函数只管触发维护入口）。
     失败不抛出、记入 _worker_health，健康探针可诊断；返回运行摘要。
     """
     import time as _time
     _worker_health["total_runs"] += 1
     _worker_health["last_run_at"] = _time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-        result = auto_evaluate(days_old=1)
+        # 总维护入口：auto_evaluate(daily) + plan_cooc(weekly,ISO周幂等) + 未来周期 job。
+        # 逐 job fail-soft（在 maintenance 内）——此处的 except 仅兜维护器自身异常/评估失败。
+        from .maintenance import run_post_market_maintenance
+        _maint = run_post_market_maintenance()
+        result = _maint.get("auto_evaluate") or {}
+        if result.get("error"):
+            raise RuntimeError(result["error"])   # eval 失败沿用原健康语义(计失败)
         evaluated = result.get("evaluation", {}).get("evaluated", 0)
         _worker_health["consecutive_failures"] = 0
         _worker_health["total_successes"] += 1
         _worker_health["last_success_at"] = _worker_health["last_run_at"]
         _worker_health["last_error"] = None
-        logger.info("[EvalWorker] 盘后验证完成: %d 条已评估", evaluated)
+        logger.info("[EvalWorker] 盘后验证完成: %d 条已评估 (维护:%s)",
+                    evaluated, sorted(_maint.keys()))
     except Exception as e:
         _worker_health["consecutive_failures"] += 1
         _worker_health["total_failures"] += 1
         _worker_health["last_error"] = str(e)
         logger.warning("[EvalWorker] 盘后验证失败: %s", e)
 
-    (v5_hook or run_v5_collection)()
-
-    try:
-        from .skill_brewer import brew_skills, refresh_skill_adapter
-        _brewed = brew_skills(trigger="auto")
-        if any(r.get("status") == "brewed" for r in _brewed):
-            refresh_skill_adapter()
-    except Exception as e:
-        logger.warning("[EvalWorker] 技能酿造跳过: %s", e)
-
+    # v5 采集 / 技能酿造已移入 maintenance.JOBS（v5_collection / skill_brew daily job）。
     _persist_worker_health({"event": "run", "catchup": mode})
     return {
         "status": "ok" if _worker_health["last_error"] is None else "error",
@@ -1539,7 +1539,7 @@ def start_eval_worker():
             if _eval_stop.is_set():
                 break
 
-            _run_eval_cycle(mode, v5_hook=run_v5_collection)
+            _run_eval_cycle(mode)
 
     _eval_thread = threading.Thread(target=_worker, daemon=True, name="eval-worker")
     _eval_thread.start()

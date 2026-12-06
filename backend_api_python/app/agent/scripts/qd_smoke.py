@@ -2653,7 +2653,8 @@ def test_41_r1_tail_scores_wiring_and_r4_market_rules():
 
     # R1-② 金融域纪律迁移守卫( ):qd_system.txt **不再**含排序势
     # 指令(框架通用性裁定:领域内容走注入块外挂);_finance_discipline_block 承接,
-    # 含 get_tail_scores/候选池全市场分位/资金定性判据/输出相对强弱三段。
+    # 按拔插架构用 search_resources 关键词动态发现工具(不硬编码工具名,见
+    # prompts/finance_discipline.md 末【真源】),故守卫**关键词契约**而非字面工具名。
     try:
         _sys_txt = (_agent / "prompts" / "qd_system.txt").read_text(encoding="utf-8")
         check("R1-② qd_system.txt 已迁出排序势指令(P1-A2 通用化)",
@@ -2662,10 +2663,10 @@ def test_41_r1_tail_scores_wiring_and_r4_market_rules():
         from app.agent.qd_service import _finance_discipline_block
         _fd = _finance_discipline_block(domain="finance")
         _fd_off = _finance_discipline_block(domain="other")
-        check("R1-②b _finance_discipline_block 承接三段金融纪律",
-              "get_tail_scores" in _fd and "候选池全市场分位" in _fd
-              and "get_market_flow_state" in _fd and "top decile" in _fd
-              and "横截面相对分位" in _fd,
+        check("R1-②b _finance_discipline_block 承接三段金融纪律(动态发现关键词契约)",
+              "排序势指令(R1)" in _fd and "候选池全市场分位" in _fd
+              and "粗筛" in _fd and "rotation" in _fd and "guide" in _fd
+              and "top decile" in _fd and "横截面相对分位" in _fd,
               _fd[:200])
         check("R1-②c finance 门控正确(other 域空)",
               bool(_fd) and not _fd_off, f"finance={len(_fd)} other={len(_fd_off)}")

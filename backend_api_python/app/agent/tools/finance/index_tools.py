@@ -15,6 +15,29 @@ from typing import Any, Dict, List, Optional, Union
 from .._base import as_code_envelope
 
 
+def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
+    """代码归一 → 6 位裸码列表（兼容 '600519' / 'sh600519' / '600519.SH' / 逗号/中文逗号/空格分隔）。
+
+    ★ 2026-12-06 补实现：本函数此前**只有引用没有定义**——get_index_quote / get_index_kline
+    一调用即 `NameError: _norm_codes`，被 context_frame 指数源 fail-open 吞成 None ⇒
+    regime/vol_bucket 空 ⇒ condition_key 退化 unknown（② 统计层因此零可用切片）。
+    语义与 intraday_tools._normalize_codes 同口径（剥非数字取 6 位裸码），此处返回单列表。
+    str 或 list 均可入参；非 6 位段剔除。
+    """
+    import re as _re
+    if codes is None:
+        return []
+    if isinstance(codes, (list, tuple)):
+        raw = ",".join(str(c) for c in codes)
+    else:
+        raw = str(codes)
+    out: List[str] = []
+    for seg in _re.split(r"[,，、;\s]+", raw.strip()):
+        digits = _re.sub(r"\D", "", seg)
+        if len(digits) == 6:
+            out.append(digits)
+    return out
+
 
 def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
                     days: int = 60) -> Dict[str, Any]:
