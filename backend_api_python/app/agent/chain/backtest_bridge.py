@@ -99,13 +99,13 @@ import yaml
 from ..exec.job_runner import kill_tree
 from ..log import logger
 
-#: backend 根（backtest_cli 要求 cwd=backend_api_python；parents[3]=chain←agent←app←backend）
+#backend 根（backtest_cli 要求 cwd=backend_api_python；parents[3]=chain←agent←app←backend）
 _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
 ENV_OVERLAY_DIR = "QD_STRATEGY_YAML_OVERLAY_DIR"
 CLI_MODULE = "app.market_cn.auto.backtest_cli"
 
-#: 模块级别名（测试 monkeypatch B.Popen 的接缝；直接调 subprocess.Popen 会绕过替身）
+#模块级别名（测试 monkeypatch B.Popen 的接缝；直接调 subprocess.Popen 会绕过替身）
 Popen = subprocess.Popen
 
 
@@ -122,14 +122,14 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-#: 预算钳制（§5.7 ②）：env 可调，缺省保证「工具路径分钟级、技能路径十分钟级」
+#预算钳制（§5.7 ②）：env 可调，缺省保证「工具路径分钟级、技能路径十分钟级」
 MAX_DAYS = _env_int("QD_BT_MAX_DAYS", 365)
 MAX_CODES = _env_int("QD_BT_MAX_CODES", 50)
 TIMEOUT_S = _env_int("QD_BT_TIMEOUT", 900)
 MAX_CONCURRENT = _env_int("QD_BT_MAX_CONCURRENT", 1)
 JOB_TTL_DAYS = _env_int("QD_BT_JOB_TTL_DAYS", 7)
-#: 二段回收 TTL（2026-10-15 P2-⑭）：runs/ 审计行与 _del/ 归档区各自的保留期。
-#: 禁硬编码——与 JOB_TTL_DAYS 同款 env 可调（GC 只删桥自己产物根下的数据）。
+#二段回收 TTL（-⑭）：runs/ 审计行与 _del/ 归档区各自的保留期。
+#禁硬编码——与 JOB_TTL_DAYS 同款 env 可调（GC 只删桥自己产物根下的数据）。
 RUNS_TTL_DAYS = _env_int("QD_BT_RUNS_TTL_DAYS", 30)
 DEL_TTL_DAYS = _env_int("QD_BT_DEL_TTL_DAYS", 30)
 
@@ -142,9 +142,7 @@ class BridgeBusy(BridgeError):
     """并发预算已满（QD_BT_MAX_CONCURRENT）。"""
 
 
-# ================================================================
 # 预算 / 并发 / 守卫
-# ================================================================
 
 def _check_budget(days: int, codes_n: int) -> int:
     """days 上限 MAX_DAYS；scope=codes 时代码数上限 MAX_CODES（全盘走技能 scope=all）。"""
@@ -183,9 +181,7 @@ def _to_positive_float(value, name: str) -> float:
     return v
 
 
-# ================================================================
 # 载体规整单源（工具面/技能面共用，批次C质量审查 I4）
-# ================================================================
 
 def parse_carrier(*, proposal_json: str = "", strategy_py: str = "",
                   strategy_yaml: str = "", strategy_key: str = "",
@@ -218,7 +214,7 @@ def parse_carrier(*, proposal_json: str = "", strategy_py: str = "",
     消息不同故留调用方）与 BridgeBusy 前置的错误归一。
     """
     code_list = [c for c in str(codes or "").replace(",", " ").split() if c]
-    # ⑪（P2）：str.isdigit() 对全角数字（"１２３"）也返回 True，全角码会一路穿透到
+    # ⑪：str.isdigit() 对全角数字（"１２３"）也返回 True，全角码会一路穿透到
     # CLI 取数层才炸——单源规整处就要求 ASCII 数字（isascii() Python 3.7+）。
     bad = [c for c in code_list if not (c.isascii() and c.isdigit())]
     if bad:
@@ -301,9 +297,7 @@ def _assert_guards(job: Path) -> None:
         raise BridgeError("作业目录不得位于活策略树内（QD_BT_ROOT 配置错误）")
 
 
-# ================================================================
 # 载体物化（原则②；活树全程只读）
-# ================================================================
 
 def _live_yaml_path(key: str) -> Path:
     """活策略树 yaml 路径（只读引用；测试唯一接缝——monkeypatch 这里）。"""
@@ -391,9 +385,7 @@ def _overlay_digest(overlay: Path) -> tuple:
     return files, _sha16(json.dumps(files, sort_keys=True).encode("utf-8"))
 
 
-# ================================================================
 # 子进程执行（原则①③；改进 C/H/I）
-# ================================================================
 
 def _kill_tree(proc: subprocess.Popen) -> None:
     """杀整棵进程树。
@@ -450,9 +442,7 @@ def _run_backtest_cli(job: Path, *, key: str, days: int, codes: Optional[list],
     return json.loads(report_path.read_text(encoding="utf-8"))
 
 
-# ================================================================
 # 主入口 / 审计 / GC
-# ================================================================
 
 def run_backtest_job(*, carrier: dict, scope: str = "codes",
                      codes: Optional[list] = None, days: int = 120,
@@ -488,7 +478,7 @@ def run_backtest_job(*, carrier: dict, scope: str = "codes",
         if not pkey or any(s in pkey for s in ("/", "\\", "..")):
             raise BridgeError(f"proposal.strategy 非法: {pkey!r}")
     if kind == "existing":
-        # C1 修正（2026-10-15 批次B质量审查）：key 的单一事实源是 carrier["key"]，
+        # C1 修正（批次B质量审查）：key 的单一事实源是 carrier["key"]，
         # strategy_key 参数仅作回退——此前误用参数默认 ""，existing 作业生产必败。
         ekey = str(carrier.get("key") or strategy_key or "")
         if not ekey or any(s in ekey for s in ("/", "\\", "..")):
@@ -532,7 +522,7 @@ def run_backtest_job(*, carrier: dict, scope: str = "codes",
             if not live_yaml.is_file():
                 raise BridgeError(f"策略 {strategy_key!r} 的活 yaml 不存在")
             key = strategy_key
-            # ⑧（P1）：existing 档 overlay 恒空（活 yaml 不落 overlay，活树全程只读）
+            # ⑧：existing 档 overlay 恒空（活 yaml 不落 overlay，活树全程只读）
             # ⇒ overlay_digest 对它是 sha256("{}") 常数、无证据力。活 yaml 内容 sha
             # 直接入 manifest = 不落 overlay 也有物证（改进 B 最小证据集对齐双档）。
             manifest["live_yaml_digest"] = _sha16(live_yaml.read_bytes())
@@ -579,7 +569,7 @@ def run_backtest_job(*, carrier: dict, scope: str = "codes",
             encoding="utf-8")
         _append_jsonl(summary)
     except OSError as e:
-        # ①（P1）：终态落盘失败（磁盘满/权限/路径过长）不逃逸——降级诚实 failed
+        # ①：终态落盘失败（磁盘满/权限/路径过长）不逃逸——降级诚实 failed
         # 摘要返回（ok=False+error；stats 保留为已算出的事实，不粉饰）。manifest
         # 可能停留 running：由 _manifest_is_stale（ts+timeout_s+60s）判死兜底，
         # 不存在静默——返回值自带 error。
@@ -728,9 +718,7 @@ def _gc_del(del_root: Path, now: float) -> list:
     return removed
 
 
-# ================================================================
 # svc 泳道（Task 8，改进 J/K/L/M）：指标/脚本策略链桥
-# ================================================================
 
 SVC_CLI_MODULE = "app.agent.scripts.backtest_svc_cli"
 
@@ -821,7 +809,7 @@ def run_svc_backtest_job(*, carrier: dict, symbol: str, start_date: str,
         raise BridgeError(f"user_id 必须是整数: {user_id!r}") from None
     if strategy_config is not None and not isinstance(strategy_config, dict):
         raise BridgeError(f"strategy_config 必须是 dict: {type(strategy_config).__name__}")
-    # ⑰-svc（P1）：initial_capital 归一（None=不写键=引擎默认）；svc_strategy 载体
+    # ⑰-svc：initial_capital 归一（None=不写键=引擎默认）；svc_strategy 载体
     # 的 resolver 不透写本金（CLI override 只含 symbol/timeframe）⇒ 诚实拒绝。
     if initial_capital is not None:
         initial_capital = _to_positive_float(initial_capital, "initial_capital")
@@ -931,7 +919,7 @@ def run_svc_backtest_job(*, carrier: dict, symbol: str, start_date: str,
             encoding="utf-8")
         _append_jsonl(summary)
     except OSError as e:
-        # ①（P1）：同 auto 泳道——终态落盘失败降级诚实 failed 摘要返回，
+        # ①：同 auto 泳道——终态落盘失败降级诚实 failed 摘要返回，
         # summary_metrics 保留为已算出的事实；manifest 停留 running 由判死兜底。
         summary = {**summary, "ok": False,
                    "error": f"终态落盘失败: {type(e).__name__}: {e}"}

@@ -25,9 +25,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 
-# ═══════════════════════════════════════════════════════════════
 # 枚举
-# ═══════════════════════════════════════════════════════════════
 
 class Layer(str, Enum):
     """评估树层级。"""
@@ -60,9 +58,7 @@ class Direction(str, Enum):
     NEUTRAL = "neutral"
 
 
-# ═══════════════════════════════════════════════════════════════
 # 因子项（Skill 层输出的评分明细）
-# ═══════════════════════════════════════════════════════════════
 
 @dataclass
 class FactorItem:
@@ -90,9 +86,7 @@ class FactorItem:
         )
 
 
-# ═══════════════════════════════════════════════════════════════
 # SkillReport — Skill 层标准化输出
-# ═══════════════════════════════════════════════════════════════
 
 @dataclass
 class SkillReport:
@@ -148,18 +142,16 @@ class SkillReport:
         )
 
 
-# ═══════════════════════════════════════════════════════════════
 # EvalNode — 评估树节点（qd_evaluations 表的一行）
-# ═══════════════════════════════════════════════════════════════
 
-# ★ 序列化契约锚点（T8 / F22 A，2026-10-18；上游对照见
+# ★ 序列化契约锚点（T8 / F22 A，；上游对照见
 #   tmp/F22_harness口径对照方案_20261018.md §1.2）。
 #   上游 harness `save_traj` 落盘带 `trajectory_format: "mimoagent"` 标识序列化
 #   形态；本仓 to_dict 此前无任何格式/版本标识 ⇒ 外来字典反序列化时认不出
 #   形状，schema 演进也没有锚点（T4 round-trip 只保证"当时"稳定）。
 # 口径：
-#   · trajectory_format = 序列化**形态家族**标识（我们的轨迹是什么形状）；
-#   · schema_version    = to_dict **形状版本**，不兼容变更时 +1（不是数据版本；
+#   trajectory_format = 序列化**形态家族**标识（我们的轨迹是什么形状）；
+#   schema_version    = to_dict **形状版本**，不兼容变更时 +1（不是数据版本；
 #     同一进程所有节点共享同一形状 ⇒ 格式级常量而非实例字段）。
 # from_dict 兼容策略：缺键 = T8 以前的 dump，按当前版解析；外来 format /
 # 更高 version / 非 int version 一律 ValueError fail-loud（禁兜底，与
@@ -199,14 +191,14 @@ class EvalNode:
     factors: List[FactorItem] = field(default_factory=list)
     output_data: Dict[str, Any] = field(default_factory=dict)
     analysis: str = ""                 # 分析文字（内容主体）
-    plan: str = ""                     # smolagents 最终规划
+    plan: str = ""                     # 外部 plan 产出的规划正文
 
     # 运行元数据（run 级，只写根节点；设计文档 §8.3：这四列此前有 DDL 无写入）
     session_id: str = ""
     user_query: str = ""
     model: str = ""
     total_tokens: Optional[int] = None
-    # 【F10 埋点，2026-10-17】命中前缀缓存（prompt prefix cache）的 input token 数。
+    # （F10 埋点）命中前缀缓存（prompt prefix cache）的 input token 数。
     # 数据源：网关回填 `usage.prompt_tokens_details.cached_tokens` → mimo
     # `token_stats.cache_read_tokens`（实测 tmp/llm_probe/** 大量非零，网关确实回填）。
     # 口径：它**含在** total_tokens 之内（不是增量）。用途=对账「总 token 里有多少
@@ -252,7 +244,7 @@ class EvalNode:
         elif self.stock_name is not None:
             self.stock_name = str(self.stock_name).strip()
 
-    # ── 便捷属性 ──
+    # 便捷属性
 
     @property
     def skill_reports(self) -> List["EvalNode"]:
@@ -289,7 +281,7 @@ class EvalNode:
         self.children.append(child)
 
 
-    # ── 序列化 ──
+    # 序列化
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -394,18 +386,15 @@ class EvalNode:
         )
 
 
-# ═══════════════════════════════════════════════════════════════
 # 判定计分（verdict → 分数）—— 全链**单一真源**
-# ═══════════════════════════════════════════════════════════════
-# ★ 2026-10-14 从 `chain/weight_feed.py` 上移到本文件。
-#   为什么必须上移：verdict 计分出现**第二个消费方** —— P3 条件校准要按 claim 的
+# ★  从 `chain/weight_feed.py` 上移到本文件。
+#   为什么必须上移：verdict 计分出现**第二个消费方** ——  条件校准要按 claim 的
 #   判定算「该格实际胜率」（`chain/calib_feed.py`）。两处各写一份必然分叉，而
-#   weight_feed 已因此踩过一次：2026-10-13 只改 `_VERDICT_SCORE` 却漏掉 SQL 的
+#   weight_feed 已因此踩过一次： 只改 `_VERDICT_SCORE` 却漏掉 SQL 的
 #   verdict IN 列表 ⇒ delisted 根本进不了聚合，前面两处改动全白做。
 #   ⇒ 真源放这里，`weight_feed` / `calib_feed` 都来取，谁都不许另立一套。
-#
-# · partial 折半；undecidable / data_missing **不在白名单**（是常量污染，不是"半票"）；
-# · delisted 不是「不知道」，而是**确定的最差结果** ⇒ 必须计入且按 0.0。
+# partial 折半；undecidable / data_missing **不在白名单**（是常量污染，不是"半票"）；
+# delisted 不是「不知道」，而是**确定的最差结果** ⇒ 必须计入且按 0.0。
 
 # 进聚合的 verdict 白名单 —— Python 与 SQL 共用同一份，禁止在 SQL 里硬编码
 COUNTED_VERDICTS: tuple = ("hit", "partial", "miss", "delisted")
@@ -415,9 +404,7 @@ VERDICT_SCORE: Dict[str, float] = {"hit": 1.0, "partial": 0.5,
                                    "miss": 0.0, "delisted": 0.0}
 
 
-# ═══════════════════════════════════════════════════════════════
 # 辅助函数
-# ═══════════════════════════════════════════════════════════════
 
 # 否决阈值
 VETO_SCORE: float = -1000.0

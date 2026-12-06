@@ -17,9 +17,7 @@ from ._screener_config import (
 )
 from ...utils.md_format import _to_md
 
-# ══════════════════════════════════════════════════════════════
 #  东方财富 API 调用 (正本: eastmoney_search.py)
-# ══════════════════════════════════════════════════════════════
 
 def _em_search(keyword: str, page_size: int = 100) -> List[Dict[str, Any]]:
     """东财搜索封装，返回股票列表或空列表。"""
@@ -86,9 +84,7 @@ def _parse_stock_item(item: Dict[str, Any]) -> Dict[str, Any]:
         "total_market_cap": item.get("TOEAL_MARKET_VALUE") or item.get("TOTAL_MARKET_CAP"),
     }
 
-# ══════════════════════════════════════════════════════════════
 #  核心选股工具
-# ══════════════════════════════════════════════════════════════
 
 def search_stocks(
     query: str = "",
@@ -126,7 +122,7 @@ def search_stocks(
     if market and market != "全部" and market in MARKET_FILTER_MAP:
         search_keyword = f"{market} {search_keyword}"
 
-    # ── eastmoney / auto 模式 ──
+    # eastmoney / auto 模式
     if source in ("eastmoney", "auto"):
         raw = _call_eastmoney_api(search_keyword, page_size=top_n)
         if str(raw.get("code")) == "100":
@@ -147,9 +143,7 @@ def search_stocks(
 
     return {"error": f"未知数据源: {source}", "retriable": False}
 
-# ══════════════════════════════════════════════════════════════
 #  筛选条件转换（原 screener_filters.py）
-# ══════════════════════════════════════════════════════════════
 
 def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     """条件转关键词：将 filters 字典转为自然语言查询字符串，供 search_stocks 使用。
@@ -163,7 +157,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     import re
     parts: List[str] = []
 
-    # ── 基本面：估值 ──
+    # 基本面：估值
     pe_min = filters.get("pe_min")
     pe_max = filters.get("pe_max")
     if pe_min is not None or pe_max is not None:
@@ -179,7 +173,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     if filters.get("sale_gpr_min") is not None and filters["sale_gpr_min"] > -50:
         parts.append(f"毛利率不低于{filters['sale_gpr_min']}%")
 
-    # ── 基本面：成长 checkbox ──
+    # 基本面：成长 checkbox
     growth_map = {
         "netprofit_yoy_ratio": "净利增长>15%",
         "toi_yoy_ratio": "营收增长>15%",
@@ -194,7 +188,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k == "per_netcash_operate":
             parts.append("经营现金流为正")
 
-    # ── 技术面：均线突破 ──
+    # 技术面：均线突破
     ma_map = {
         "breakup_ma_5days": "突破5日线", "breakup_ma_10days": "突破10日线",
         "breakup_ma_20days": "突破20日线", "breakup_ma_60days": "突破60日线",
@@ -204,7 +198,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k in ma_map:
             parts.append(ma_map[k])
 
-    # ── 技术面：技术指标 ──
+    # 技术面：技术指标
     tech_map = {
         "macd_golden_fork": "MACD金叉", "kdj_golden_fork": "KDJ金叉",
         "break_through": "突破形态", "upper_large_volume": "放量上涨",
@@ -214,7 +208,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k in tech_map:
             parts.append(tech_map[k])
 
-    # ── 经典K线形态 ──
+    # 经典K线形态
     k_classic_map = {
         "one_dayang_line": "大阳线", "two_dayang_lines": "两阳夹一阴",
         "rise_sun": "阳包阴", "morning_star": "早晨之星",
@@ -245,7 +239,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k == "limit_down":
             parts.append("一字跌停")
 
-    # ── 资金面 ──
+    # 资金面
     flow_map = {
         "low_funds_inflow": "主力资金净流入", "high_funds_outflow": "主力资金净流出",
         "netinflow_3days": "近3日资金净流入", "netinflow_5days": "近5日资金净流入",
@@ -266,7 +260,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k in inst_map:
             parts.append(inst_map[k])
 
-    # ── 行情指标 ──
+    # 行情指标
     if filters.get("mi_volume_ratio_min") is not None and filters["mi_volume_ratio_min"] > 0:
         parts.append(f"量比≥{filters['mi_volume_ratio_min']}")
     if filters.get("mi_turnover_rate_min") is not None and filters["mi_turnover_rate_min"] > 0:
@@ -288,7 +282,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     if concepts:
         parts.append(f"涉及概念({', '.join(concepts)})")
 
-    # ── 新增基本面 ──
+    # 新增基本面
     ps_min, ps_max = filters.get("ps_min"), filters.get("ps_max")
     if ps_min is not None or ps_max is not None:
         parts.append(f"市销率{ps_min or 0}~{ps_max or '∞'}")
@@ -342,7 +336,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     if hn_min is not None or hn_max is not None:
         parts.append(f"股东数{hn_min or 0}~{hn_max or '∞'}")
 
-    # ── 技术指标补充 ──
+    # 技术指标补充
     for k in filters.get("ma_30_break", []):
         if k == "breakup_ma_30days":
             parts.append("突破30日线")
@@ -376,7 +370,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
         if k == "restore_justice":
             parts.append("复权")
 
-    # ── 资金面数值 ──
+    # 资金面数值
     if filters.get("net_inflow_min") is not None:
         parts.append(f"净流入≥{filters['net_inflow_min']}")
     if filters.get("ddx_min") is not None:
@@ -395,7 +389,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     if cty_min is not None or cty_max is not None:
         parts.append(f"年度涨幅{cty_min if cty_min is not None else '-∞'}~{cty_max if cty_max is not None else '∞'}%")
 
-    # ── 机构/股东 ──
+    # 机构/股东
     if filters.get("holder_change_3m_min") is not None:
         parts.append(f"3月持股变动≥{filters['holder_change_3m_min']}%")
     if filters.get("executive_change_3m_min") is not None:
@@ -411,7 +405,7 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     if filters.get("allcorp_qfii_ratio_min") is not None:
         parts.append(f"QFII持股≥{filters['allcorp_qfii_ratio_min']}%")
 
-    # ── 新高新低 ──
+    # 新高新低
     hl_map = {
         "now_newhigh": "当前新高", "now_newlow": "当前新低",
         "high_recent_3days": "3天新高", "high_recent_5days": "5天新高",
@@ -506,7 +500,5 @@ def get_screener_presets() -> dict:
             "也可直接用自然语言描述",
         ],
     }
-# ══════════════════════════════════════════════════════════════
 #  工具声明
-# ══════════════════════════════════════════════════════════════
 

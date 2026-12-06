@@ -35,22 +35,22 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
-#: 排序器版本（写入事件；复现实验按版本还原口径）
+#排序器版本（写入事件；复现实验按版本还原口径）
 RANKER_VERSION = "lexical-topk-v1"
-#: 候选索引版本（阶段 2 类型化索引首版）
+#候选索引版本（阶段 2 类型化索引首版）
 INDEX_VERSION = "candidate-v1"
-#: 统计策略版本（随统计结果存档；改权重公式必须升版本）
+#统计策略版本（随统计结果存档；改权重公式必须升版本）
 POLICY_VERSION = "feedback-v1"
 
-# ── 标签口径（§6.3）────────────────────────────────────────────
-#: 计样本的成熟标签（correct/partial/incorrect）
+# 标签口径（§6.3）
+#计样本的成熟标签（correct/partial/incorrect）
 SAMPLE_LABELS = ("correct", "partial", "incorrect")
-#: 排除态：落 excluded_counts，**不计失败**（§6.3.3/§14.2）
+#排除态：落 excluded_counts，**不计失败**（§6.3.3/§14.2）
 EXCLUDED_LABELS = ("pending", "undecidable", "data_missing",
                    "interrupted", "infra_failure", "unattributable")
 ALL_LABELS = SAMPLE_LABELS + EXCLUDED_LABELS
 
-#: 漏斗六阶段（§14.2：分开统计；零曝光/曝光未选中不是负向样本）
+#漏斗六阶段（§14.2：分开统计；零曝光/曝光未选中不是负向样本）
 FUNNEL_STAGES = ("eligible_but_not_exposed", "exposed_not_selected",
                  "selected_not_injected", "injected_not_executed",
                  "executed_pending", "executed_labeled")
@@ -99,7 +99,7 @@ def query_fingerprint(query: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
 
 
-# ── DB 薄层（fail-soft；函数内惰性 import 便于测试注入）──────────
+# DB 薄层（fail-soft；函数内惰性 import 便于测试注入）
 
 def _db():
     from app.utils.db import get_db_connection
@@ -114,7 +114,7 @@ def _log_debug(msg: str, *args) -> None:
         pass
 
 
-# ── 事件写入（§6.2）────────────────────────────────────────────
+# 事件写入（§6.2）
 
 def record_selection(*, request_id: str, session_id: str, query: str,
                      candidates: Sequence[dict], selected_skill_id: str = "",
@@ -219,7 +219,7 @@ def mark_run_outcome(event_id: str, *, trace_root_id: Optional[int] = None,
         return False
 
 
-# ── 标签成熟与归因（§6.3）──────────────────────────────────────
+# 标签成熟与归因（§6.3）
 
 def finalize_label(event_id: str, label: str, *,
                    exclusion_reason: str = "") -> bool:
@@ -312,7 +312,7 @@ def ingest_trace_labels(trace_root_id: Optional[int], skill_name: str,
         return False
 
 
-# ── 版本级聚合（§6.4：幂等 + 分离）─────────────────────────────
+# 版本级聚合（§6.4：幂等 + 分离）
 
 def _shrink_weight(correct: int, partial: int, incorrect: int,
                    threshold: int) -> tuple:
@@ -427,7 +427,7 @@ def aggregate_feedback(*, skill_id: Optional[str] = None) -> Dict[str, dict]:
     return out
 
 
-# ── 唯一读取口（§6.5；阶段 5 才接入排序）────────────────────────
+# 唯一读取口（§6.5；阶段 5 才接入排序）
 
 _CACHE: Dict[tuple, tuple] = {}
 _CACHE_LOCK = threading.Lock()
@@ -526,7 +526,7 @@ def feedback_snapshot(*, limit: int = 50) -> List[dict]:
         return []
 
 
-# ── 漏斗（§14.2：六阶段分开统计）────────────────────────────────
+# 漏斗（§14.2：六阶段分开统计）
 
 def funnel_report(*, since_days: int = 7, limit: int = 5000) -> Dict[str, Any]:
     """候选曝光漏斗（影子）：六阶段 + 排除原因，**零曝光/未选中不计负向**。

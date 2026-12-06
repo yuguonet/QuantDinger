@@ -47,9 +47,7 @@ _VALID_OR_MINUTES = {5, 10, 15, 30}
 _DEFAULT_MA_WINDOWS = (5, 20, 60)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  取数：单日 1m（kline_1m 优先，snapshot 兜底当日）
-# ═══════════════════════════════════════════════════════════════
 
 
 def _to_float(v, default: float = 0.0) -> float:
@@ -63,7 +61,7 @@ def _to_float(v, default: float = 0.0) -> float:
         return default
 
 
-# 代码规整（2026-12-04 补实现：本函数原先只有引用没有定义——
+# 代码规整（ 补实现：本函数原先只有引用没有定义——
 # multiframe_tools `from .intraday_tools import _normalize_codes` 直接 ImportError，
 # 整个 multiframe_tools 模块注册失败；get_intraday_structure 运行到也炸 NameError）。
 # 语义（两使用方同构）：输入逗号分隔的股票串（600519 / sh600519 / sh.600519 /
@@ -161,9 +159,7 @@ def fetch_day_1m(code: str, date_str: str) -> Dict[str, Any]:
     return {"bars": [], "source": "", "date": date_str}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  纯计算（无 IO，可单测）
-# ═══════════════════════════════════════════════════════════════
 
 def compute_vwap(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
     """量加权均价（典型价近似）+ 现价相对位置。
@@ -348,9 +344,7 @@ def _day_context(bars: List[Dict[str, Any]], date_str: str) -> Dict[str, Any]:
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 #  工具入口
-# ═══════════════════════════════════════════════════════════════
 
 def _is_forming(date_str: str, source: str) -> bool:
     """当日 bar 是否未走完（盘中 / 仍靠 snapshot 合成）。"""

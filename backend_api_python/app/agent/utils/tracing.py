@@ -25,16 +25,16 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# 意图动词 → 兜底归类（2026-09-14）。
+# 意图动词 → 兜底归类。
 # domain/noun 当前无独立来源，set_intent 只接 verb，缺省位恒落 unknown，
 # 导致链名退化成 unknown+verb+unknown：既无法按链聚合/回测，又让 unknown+screen+unknown
 # 这类空链（无 stock_code）污染决策树。这里按 verb 兜底归类到已知域，使 stock 任务
 # 可被正确归类（finance 域，参与回测统计）；归类失败的（chat/general/cron 等）仍落 unknown。
-# 2026-09-21 注记：本表兜底仅限**金融语境**的 verb（选股/分析/对比/金融数据查询）。
+#  注记：本表兜底仅限**金融语境**的 verb（选股/分析/对比/金融数据查询）。
 # 非金融任务（天气/新闻/生活查询）由意图分类器标 task_type=general，
 # general 不在此表 → domain/noun 兜底 unknown → finish 防毒丸逻辑跳过入库。
 # 若意图分类器仍把非金融任务标成 query，链名会错记 finance+query+stock（污染酿造候选）。
-# 2026-09-25：verb→(domain,noun) 已抽到 domain_registry / tools/<domain>/domain_meta.py，
+# verb→(domain,noun) 已抽到 domain_registry / tools/<domain>/domain_meta.py，
 # 核心不再写死 finance/stock；新领域在 domain_meta 登记即可参与追溯归类。
 from .mask import mask_user_text as _mask_user_text
 from ..domain_registry import classify_verb as _classify_verb
@@ -58,7 +58,7 @@ def _max_chars() -> int:
 # 而不是按进程 CWD。旧实现直接用 `Path(env)`，同一份配置会因启动位置不同写到两个文件：
 #   CLI（cwd=backend_api_python/）              → backend_api_python/traces/agent_runs.jsonl
 #   Flask（cwd=backend_api_python/app/agent）   → app/agent/traces/agent_runs.jsonl
-# 排查时很容易读到另一个文件里的陈旧 run（2026-09-20 实际踩坑：E2E 新 run 写在
+# 排查时很容易读到另一个文件里的陈旧 run（ 实际踩坑：E2E 新 run 写在
 # backend_api_python/traces/，核对脚本却读 app/agent/traces/ 的 6 小时前旧 run）。
 _AGENT_DIR = Path(__file__).resolve().parent.parent  # utils/ → agent/
 _DEFAULT_TRACE_FILE = "traces/agent_runs.jsonl"
@@ -93,8 +93,8 @@ def _jsonl_enabled() -> bool:
     )
 
 
-# ── 评测侧车出口（2026-09-24 提智 · E1 评测集取数通道）────────────────────
-# 背景：`evals/runner.py --live`（⚠ 2026-10-14 核实：该 runner 已移除，仓库内无
+# 评测侧车出口（提智 ·E1 评测集取数通道）
+# 背景：`evals/runner.py --live`（⚠  核实：该 runner 已移除，仓库内无
 #        evals/ 目录，此处为历史背景描述）此前只能从 CLI stdout 正则回收工具名，
 # 拿不到 route（意图路由）与工具观测语料 ⇒ 用例里声明的 `expect_route` 恒判失败、
 # `min_grounding_rate` 恒被跳过（"声明了没接线"的判分项，基线失真）。
@@ -139,14 +139,9 @@ def _truncate(value: Any, limit: Optional[int] = None) -> Any:
     return value
 
 
-# 【2026-10-13 P1】原 `messages_to_dict` / `llm_response_to_dict` 两个转换函数删除：
-# 它们把旧的 `ChatMessage` / `LLMResponse` 转成 dict，而统一出口之后消息**本来就是**
-# OpenAI 原生 dict、结果直接带 dict 语义，转换层纯属空转；且实测全项目零调用。
-# 旧 llm/ 包随之退役，`from llm.base import ...` 一并去掉。
+# 消息本来就是 OpenAI 原生 dict、结果直接带 dict 语义，无需转换层。
 
-# ═══════════════════════════════════════════════════════════════
 #  结构化字段提取（从 final_answer 提取 score/direction/action 等）
-# ═══════════════════════════════════════════════════════════════
 
 def _extract_from_json(answer: str) -> dict:
     """从 Agent 输出的 JSON 中提取字段。返回空 dict 表示未命中。"""
@@ -166,7 +161,7 @@ def _extract_score(answer: str) -> Optional[float]:
     return None
 
 
-# 方向/动作关键词的否定语境过滤（2026-09-24 提智阶段 0.10，审计 B4）：
+# 方向/动作关键词的否定语境过滤（提智阶段 0.10，审计 B4）：
 # 旧口径"关键词命中即定方向"会把「不建议买入」判成 bullish、风险提示里的「卖出」
 # 判成 bearish——标注噪声以"数据"身份进入 T+N correct 与权重/酿造原料（B4）。
 # 现只做**否定过滤**（命中词紧邻否定修饰则丢弃该命中），不做反向推断
@@ -251,9 +246,7 @@ def _extract_stock_from_answer(answer: str) -> tuple[str, str]:
     return extracted.get("stock_code", ""), extracted.get("stock_name", "")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  AgentTraceRecorder
-# ═══════════════════════════════════════════════════════════════
 
 # 纳入 prompt_sha 的文件后缀（扫描 `app/agent/prompts/` 时用）
 _PROMPT_SUFFIXES = (".txt", ".yaml", ".yml", ".md")
@@ -277,7 +270,7 @@ def _repro_meta(tool_manifest=None) -> dict:
 
     prompts = Path(__file__).resolve().parent.parent / "prompts"
 
-    # ★ 2026-10-13 修 G10（v5 P1-4）：原实现**硬编码 5 个文件名**，其中
+    # ★  修 G10：原实现**硬编码 5 个文件名**，其中
     #   `plan_system.txt` / `code_agent.yaml` / `intent_classifier.txt` 早已删除
     #   ⇒ `prompt_sha` 恒为 3/5 `"missing"` —— **静默降级**，复盘时对不上版本，
     #   而这正是 `_repro_meta` 存在的唯一理由（回答"这单结论是哪套配置给出的"）。
@@ -337,7 +330,7 @@ class AgentTraceRecorder:
         self.trace_id = str(uuid.uuid4())
         self.agent_type = agent_type
         self.session_id = session_id
-        # ★ A-04（2026-10-14）：用户输入**在入口处**就脱敏，一次覆盖全部出口 ——
+        # ★ A-04：用户输入**在入口处**就脱敏，一次覆盖全部出口 ——
         #   run_start 事件（`agent_runs.jsonl` / `qd_agent_runs.jsonl` 的
         #   `user_input`）以及 finish() 写的两处 DB 列
         #   （`input_params.user_query` :703 与 `user_query` :711）都取自
@@ -348,7 +341,7 @@ class AgentTraceRecorder:
         self.events: list[dict] = []
         self.metadata = metadata or {}
 
-        # ── 上下文（由节点通过 set_* / add_* 设置）──
+        # 上下文（由节点通过 set_* / add_* 设置）
         self.stock_code: str = ""
         self.stock_name: str = ""
         self.domain: str = ""
@@ -363,7 +356,7 @@ class AgentTraceRecorder:
         # 原始 CodeAgent 输出缓存（LLM 格式化前），供结构化字段提取
         self._raw_agent_output: str = ""
 
-        # run 级运行元数据（2026-09-17，设计文档 §8.3）：qd_agent_traces 的
+        # run 级运行元数据（设计文档 §8.3）：qd_agent_traces 的
         # session_id / user_query / model / total_tokens / plan 五列此前要么缺 DDL、
         # 要么有 DDL 无写入，这里负责采集，finish() 时随根节点落库。
         self._model: str = ""
@@ -390,7 +383,7 @@ class AgentTraceRecorder:
             },
         )
 
-    # ── 事件追加 ──────────────────────────────────────────────
+    # 事件追加
 
     def record(self, event_type: str, payload: Optional[dict] = None):
         payload = payload or {}
@@ -434,7 +427,7 @@ class AgentTraceRecorder:
         except Exception:
             pass
 
-    # ── 上下文设置（由 nodes 调用）────────────────────────────
+    # 上下文设置（由 nodes 调用）
 
     def set_stock(self, code: str = "", name: str = ""):
         """设置标的信息。"""
@@ -491,7 +484,7 @@ class AgentTraceRecorder:
             "error": error or "",
         })
 
-    # ── 结束 + 双写 ──────────────────────────────────────────
+    # 结束 + 双写
 
     def finish(self, final_answer: Optional[str] = None, status: str = "success",
                response: Optional[dict] = None) -> Optional[int]:
@@ -510,7 +503,7 @@ class AgentTraceRecorder:
         （status='failed' + error），不进回测统计（query_pending_verify 只取 status='ok'）。
         """
         # 幂等保护：finalize_node 与 _chat_plan_graph 会对同一次 run 各调一次 finish，
-        # 重复执行会双写 JSONL + 双写 qd_agent_traces（审计 P1-3）。第二次调用直接返回首写结果。
+        # 重复执行会双写 JSONL + 双写 qd_agent_traces（审计）。第二次调用直接返回首写结果。
         if self._finished:
             return self._finished_root_id
         self._finished = True
@@ -545,8 +538,8 @@ class AgentTraceRecorder:
 
         # 写 qd_agent_traces。结构化字段提取源：优先 CodeAgent 原始输出（execute_node 在
         # LLM 格式化之前传入 finish），没有时回退 response.content —— 不再用格式化
-        # 后的文本做 regex 提取，避免 LLM 版式变化污染 score/direction（审计 P1-3）。
-        # 2026-09-24（提智阶段 0.10，审计 A6）：错误 run 也落根节点——旧实现只在
+        # 后的文本做 regex 提取，避免 LLM 版式变化污染 score/direction（审计）。
+        # （提智阶段 0.10，审计 A6）：错误 run 也落根节点——旧实现只在
         # `final_answer and status == "success"` 时写库，fail() docstring 承诺的
         # "留一条带错误信息的根节点（供排查）"零兑现，排查"某天为什么没分析"DB 是空白。
         if status == "success":
@@ -585,7 +578,7 @@ class AgentTraceRecorder:
             response={"error": str(error)[:500]},
         )
 
-    # ── JSONL 输出 ────────────────────────────────────────────
+    # JSONL 输出
 
     def _write_jsonl(self):
         try:
@@ -607,7 +600,7 @@ class AgentTraceRecorder:
         with trace_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(_mask(record), ensure_ascii=False) + "\n")
 
-    # ── 评测侧车输出（E1 评测集取数）───────────────────────────
+    # 评测侧车输出（E1 评测集取数）
 
     def _write_eval_dump(self) -> None:
         """把判分所需的三件套追加一行到 AGENT_EVAL_DUMP（未设置则直接返回）。
@@ -649,7 +642,7 @@ class AgentTraceRecorder:
             # 附属出口失败不影响主链，但必须发声（不许静默降级）
             logger.warning("[Trace] 评测侧车写入失败 %s: %s", path, e)
 
-    # ── qd_agent_traces 输出 ────────────────────────────────────────
+    # qd_agent_traces 输出
 
     def _write_qd_agent_traces(self, final_answer: str, status: str = "ok",
                          error: str = "") -> Optional[int]:
@@ -681,17 +674,17 @@ class AgentTraceRecorder:
 
             # 构建根节点
             # chain_name 用真实 intent 三元组；缺省段填 unknown 而非统一 "agent"，
-            # 否则按 chain 聚合/匹配（负面反馈、统计）全部失效（审计 P1-5）。
-            # 归类优先（2026-09-14）：domain/noun 无独立来源、恒落 unknown，导致
+            # 否则按 chain 聚合/匹配（负面反馈、统计）全部失效（审计）。
+            # 归类优先：domain/noun 无独立来源、恒落 unknown，导致
             # unknown+screen+unknown 等空链既无法按链聚合/回测，又污染决策树。按 verb
             # 兜底归类（选股/分析等 stock 任务归入 finance 域），使其可被正确归类。
-            # 2026-09-19（重设计 V1）：domain/noun 兜底解耦——domain 可由 plan_node
+            # （重设计）：domain/noun 兜底解耦——domain 可由 plan_node
             # 补写（set_intent(domain=...)），noun 缺失时无论 domain 来源如何都按
             # verb 归类补齐；否则 domain 有值会抑制 noun 兜底，链名残留 unknown 段。
             _cls = _classify_verb(self.intent_verb)
             if not self.domain and _cls:
                 self.domain = _cls.get("domain", "")
-            # 实体防泄漏（2026-09-30，技能通用性修复）：noun 槽若被股票代码等实体
+            # 实体防泄漏（技能通用性修复）：noun 槽若被股票代码等实体
             # 标识占据（历史链名 stock+analyze+600929 即此病），先剥离再走 verb
             # 归类兜底——否则 chain 键按标的分裂，酿造会为每只股票各产一个 skill。
             noun = _strip_entity(self.intent_noun)
@@ -743,7 +736,7 @@ class AgentTraceRecorder:
             # direction/score 等评估字段必须回填：evaluator 的权重聚合按
             # layer='skill' AND correct IS NOT NULL 扫描，而 update_skill_verify
             # 对 direction 为空的行直接跳过 → skill 行 correct 永远 NULL，
-            # qd_agent_weights 永远不会被更新（审计 P0-1 断点B）。
+            # qd_agent_weights 永远不会被更新（审计  断点B）。
             # 无独立技能报告时继承根节点决策（同源、可解释），与根节点自证等价。
             if self._skill_name:
                 skill_node = EvalNode(

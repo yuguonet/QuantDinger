@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""preselect/candidate_index.py — 统一类型化候选索引（2026-10-19，实施方案阶段 2）。
+"""plan/candidate_index.py — 统一类型化候选索引（2026-10-19，实施方案阶段 2）。
 
 对应 `tmp/skill_system_rework_implementation_plan_20261018.md` §3：
   · 技能（skills_adapter）与工具（tool_provider）统一为 `Candidate` 抽象，但
@@ -11,10 +11,10 @@
   · 检索信号（§5.2 首版）：名称/描述/tags 词面 + 分面，确定性、零 LLM、
     零 embedding；语义增强留待阶段 6 按数据决定。
 
-本模块提供索引与排序框架，由 `tool_preselect.build_skill_catalog_topk`
-（阶段 3 单一入口）消费；Top-K/回退/字符预算开关见该函数与 qd_preselect。
+本模块提供索引与排序框架，由 `tool_plan.build_skill_catalog_topk`
+（阶段 3 单一入口）消费；Top-K/回退/字符预算开关见该函数与 qd_plan。
 
-2026-10-19 阶段 3 增量（`build_skill_catalog_topk` 在 tool_preselect 消费本模块）：
+2026-10-19 阶段 3 增量（`build_skill_catalog_topk` 在 tool_plan 消费本模块）：
   · `rank_skills_scored`：eligible 技能按词面分排序（不截断），供 Top-K 常规位与
     探索位共用同一排序真源；
   · `select_explore`（§14.2）：受限探索位——候选 = eligible 且 TTL 内新发布
@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..chain import skill_registry as sr
 from ..log import logger
 
-# ── 配置（阈值走 env，工程红线）────────────────────────────────
+# 配置（阈值走 env，工程红线）
 
 _TOPK_DEFAULT = 4        # §15.2：3 常规位 + 1 探索位（探索位阶段 3 落地）
 _TOPM_DEFAULT = 8        # §15.2：工具 Top-M 沿用 QD_PRESELECT_MAX 当前默认 8
@@ -87,7 +87,7 @@ def skill_min_score() -> float:
         return _MIN_SCORE_DEFAULT
 
 
-# ── 类型化候选模型（§3.1）──────────────────────────────────────
+# 类型化候选模型（§3.1）
 
 @dataclass
 class Candidate:
@@ -99,18 +99,18 @@ class Candidate:
     source: str = ""                       # skills_adapter / tool_provider / native_registry
     base_score: float = 0.0
     rank_metadata: Dict[str, Any] = field(default_factory=dict)
-    # ── 技能专属（工具候选恒空）──
+    # 技能专属（工具候选恒空）
     skill_version: Optional[str] = None
     lifecycle_state: Optional[str] = None
     declared_tools: List[str] = field(default_factory=list)
     body_uri: Optional[str] = None
-    # ── 工具专属（技能候选恒空）──
+    # 工具专属（技能候选恒空）
     tool_domain: Optional[str] = None
     schema: Optional[dict] = None
     registered: bool = True
 
 
-# ── 构建：技能池 / 工具池 ──────────────────────────────────────
+# 构建：技能池 / 工具池
 
 def _facets_for(info: dict) -> Dict[str, str]:
     """分面提取（§5.1）：adapter 未暴露时为空 dict（缺失允许，不淘汰技能）。"""
@@ -185,7 +185,7 @@ def build_tool_candidates(provider) -> List[Candidate]:
     return out
 
 
-# ── 硬约束过滤（§3.2）─────────────────────────────────────────
+# 硬约束过滤（§3.2）
 
 def _skill_states(names: Sequence[str]) -> Optional[Dict[str, str]]:
     """批量生命周期查询（registry 单一真源；None = 不可用，fail-open 全量保留）。"""
@@ -212,7 +212,7 @@ def filter_available(cands: Sequence[Candidate]) -> List[Candidate]:
     return kept_skills + kept_tools
 
 
-# ── 词面打分（§5.2 首版：确定性词典信号，零 LLM/零 embedding）──
+# 词面打分（§5.2 首版：确定性词典信号，零 LLM/零 embedding）
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]")
 
@@ -255,7 +255,7 @@ def rank_skills_scored(query: str, skill_cands: Sequence[Candidate]) -> List[Can
     return out
 
 
-# ── 技能效果反馈软重排（§14.3 / §15.4：阶段 5）────────────────────
+# 技能效果反馈软重排（§14.3 / §15.4：阶段 5）
 
 _FEEDBACK_RANK_DEFAULT = True   # 灰度默认开；安全性由构造保证（见函数文档）
 
@@ -357,12 +357,12 @@ def rank_pools(query: str, skill_cands: Sequence[Candidate],
     return scored_s[:k] if k else [], scored_t[:m] if m else scored_t
 
 
-# ── 探索位（§14.2 / §15.2：受限轮换曝光）────────────────────────
+# 探索位（§14.2 / §15.2：受限轮换曝光）
 
 _EXPLORE_TTL_DEFAULT = 14   # 天：发布资格与曝光窗口共用（TTL 到期只结束探索资格）
 
-#: 进程内曝光状态 {skill_id: 最近曝光时间戳}。模块级 + 锁：预选可能被并发会话
-#: 触发；重启即忘（发布 TTL 仍从 DB 兜底总窗口，见 select_explore 文档）。
+#进程内曝光状态 {skill_id: 最近曝光时间戳}。模块级 + 锁：预选可能被并发会话
+#触发；重启即忘（发布 TTL 仍从 DB 兜底总窗口，见 select_explore 文档）。
 _EXPOSURE: "OrderedDict[str, float]" = OrderedDict()
 _EXPOSURE_LOCK = threading.Lock()
 

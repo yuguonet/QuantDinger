@@ -72,13 +72,11 @@ FEED_VER = "cfd1"
 _DEFAULT_CACHE_SEC = 1800.0      # 进程内缓存秒数（避免每次推理都重扫全量 pair）
 _DEFAULT_HORIZON = "T+1"         # 与 p_base 的口径对齐（predict_next_day 是次日概率）
 
-# ── 进程内缓存（含落盘路径与最近一次快照，便于运维查看）──────────────
+# 进程内缓存（含落盘路径与最近一次快照，便于运维查看）
 _CACHE: Dict[str, Any] = {"ts": 0.0, "coefs": {}, "cells": {}, "n_samples": 0}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
-# ═══════════════════════════════════════════════════════════════
 def _env_int(name: str, default: int) -> int:
     try:
         v = int(str(os.getenv(name, "")).strip())
@@ -160,9 +158,7 @@ def _norm_horizon(v: Any) -> str:
     return str(v or "").strip().upper()
 
 
-# ═══════════════════════════════════════════════════════════════
 #  读：两个数据源（薄封装，便于单测整体替换 —— patch 本模块属性即可）
-# ═══════════════════════════════════════════════════════════════
 def _load_pairs() -> List[Dict[str, Any]]:
     """读全部 pair（p_base / p_final / condition_key / claim_id）。"""
     from . import aggregator as _agg
@@ -175,9 +171,7 @@ def _load_resolutions() -> List[Dict[str, Any]]:
     return list(_as.load_latest_resolutions() or [])
 
 
-# ═══════════════════════════════════════════════════════════════
 #  纯函数：JOIN → 样本
-# ═══════════════════════════════════════════════════════════════
 def _latest_score_by_claim(resolutions: Optional[List[Dict[str, Any]]]) -> Dict[int, float]:
     """`{claim_id: y}`，y ∈ [0,1]。
 
@@ -261,9 +255,7 @@ def build_samples(pairs: Optional[List[Dict[str, Any]]],
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 #  纯函数：样本 → 条件格
-# ═══════════════════════════════════════════════════════════════
 def build_cells(samples: Optional[List[Dict[str, Any]]],
                 rho_value: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
     """按 condition_key 聚合 ⇒ `{ck: {n_clusters, win_rate, mean_p_base, ...}}`。
@@ -325,9 +317,7 @@ def load_samples() -> List[Dict[str, Any]]:
         return []
 
 
-# ═══════════════════════════════════════════════════════════════
 #  系数：带缓存 + 落盘（τ 才有意义）
-# ═══════════════════════════════════════════════════════════════
 def coef_dir() -> Path:
     return Path(os.getenv("QD_CALIB_DIR") or str(
         Path(__file__).resolve().parents[3] / "data" / "calib"))
@@ -453,9 +443,7 @@ def reset_cache() -> None:
     _CACHE.update(ts=0.0, coefs={}, cells={}, n_samples=0)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  报告（人工审计入口）
-# ═══════════════════════════════════════════════════════════════
 def build_report(refresh: bool = False) -> Dict[str, Any]:
     """出一份可审计报告：每格的样本数 / 独立簇 / 胜率 / β₀ / **来源层**。
 

@@ -28,9 +28,7 @@ from ..exec.job_runner import JobStalled, run_job
 from ..log import logger
 
 
-# ═══════════════════════════════════════════════════════════
 #  activate_tools（原 tool_discovery.py）
-# ═══════════════════════════════════════════════════════════
 
 def _agent_of(_context: Any):
     """从执行上下文取当前 agent（_context 为 dict 时取 "agent" 键）。"""
@@ -68,7 +66,7 @@ def activate_tools(names: str, _context: Any = None) -> str:
     if unknown:
         lines.append("未找到: " + ", ".join(unknown) + "（用 search_resources 查准确名字）")
     if off:
-        # ★ T7（2026-10-17）：disabled 不是"未找到"——静默归零会让模型反复重试。
+        # ★ T7：disabled 不是"未找到"——静默归零会让模型反复重试。
         #   明示停用状态；直调仍可回退执行（execute_action fail-open），但不会
         #   进工具面，别把任务押在它上面。
         lines.append("已停用: " + ", ".join(off)
@@ -77,9 +75,7 @@ def activate_tools(names: str, _context: Any = None) -> str:
     return "\n".join(lines)
 
 
-# ═══════════════════════════════════════════════════════════
 #  read_skill / run_skill（原 skill_tools.py）
-# ═══════════════════════════════════════════════════════════
 
 def _get_skills():
     from ..agent import skills as _s
@@ -120,7 +116,7 @@ def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, An
         return {"error": str(e)}
 
 
-#: 流水线墙钟上限（秒）。env `QD_SKILL_RUN_TIMEOUT` 可调；0/负/非法回落本缺省。
+#流水线墙钟上限（秒）。env `QD_SKILL_RUN_TIMEOUT` 可调；0/负/非法回落本缺省。
 _SKILL_RUN_TIMEOUT = 600
 
 
@@ -169,11 +165,9 @@ def _write_manifest(job: Path, **fields) -> None:
         logger.warning("[run_skill] manifest 写入失败（%s）：%s", job, e)
 
 
-# ═══════════════════════════════════════════════════════════
-#  同轮同名同参去重（P1，2026-12-03）
-# ═══════════════════════════════════════════════════════════
+#  同轮同名同参去重
 
-#: 派发登记锁：同 run 内并发工具调用的写保护；跨 run 串行，开销可忽略。
+#派发登记锁：同 run 内并发工具调用的写保护；跨 run 串行，开销可忽略。
 _DISPATCH_LOCK = threading.Lock()
 
 
@@ -274,7 +268,7 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
     except Exception:
         pass
 
-    # ── 同轮同名同参去重（P1，2026-12-03）─────────────────────────────
+    # 同轮同名同参去重
     # 回放：trace 10691 一轮内同一技能重复派 3 次、烧 235k token，
     # 编排层护栏未拦住 ⇒ 执行层兜底：同一 run 内同名同参二次派发直接短路回
     # 上次结果，不再建作业目录、不再起子进程。状态挂每轮钩子字典，跨轮自然清零。
@@ -358,9 +352,7 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
     return _remember(data)
 
 
-# ═══════════════════════════════════════════════════════════
 #  call_capability（原 capability_tools.py）
-# ═══════════════════════════════════════════════════════════
 
 def _load_loader():
     from ..capabilities import loader as _l
@@ -432,14 +424,14 @@ def call_capability(name: str, arguments: dict = None) -> Dict[str, Any]:
     from ..modpath import import_module
 
     loader = _load_loader()
-    # 工具层 > 能力层：同名工具存在时**直接执行工具层实现**（F4，2026-10-17）。
+    # 工具层 > 能力层：同名工具存在时**直接执行工具层实现**（F4）。
     # 原实现回一句错误让模型改用工具层 ⇒ 模型需多花一轮重发 tool call（run10 实证绕 3 轮）。
     from ._base import ToolProvider
     provider = ToolProvider.get_default()
     if provider is not None and name in provider:
         return _call_tool_layer(provider, name, arguments)
 
-    # ★ 2026-10-14 G1：上面**只判同名**，与另两个执行点不同口径 ——
+    # ★  G1：上面**只判同名**，与另两个执行点不同口径 ——
     #   注册期 `capabilities/loader.py::register_capabilities` 用「同名 + 近重名」
     #   （`_shadows_domain_tool`）、预选期 `lint_selection` R0 用 `near_dup_tool_names`。
     #   后果：名字不同但功能近重的能力（如 `get_fund_flow_daily` 对上域内
@@ -474,7 +466,7 @@ def call_capability(name: str, arguments: dict = None) -> Dict[str, Any]:
     except Exception as e:
         return {"error": f"能力执行失败: {e}"}
     if isinstance(result, dict):
-        # ★ 2026-10-14 G7②：展开顺序必须是 **result 在前、标注键在后**。
+        # ★  G7②：展开顺序必须是 **result 在前、标注键在后**。
         #   原写法 `{"name": fn_name, **result}` 让能力返回值里的 `name` **赢**，
         #   trace/追责里记到的就成了能力内部自报的名字（留痕失真）。
         #   其余字段仍原样透传，契约形状不变。

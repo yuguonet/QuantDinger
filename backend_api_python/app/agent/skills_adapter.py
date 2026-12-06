@@ -59,10 +59,10 @@ class SkillInfo:
     dir_path: str = ""
     skill_type: str = "python"   # "python" 或 "markdown"
     skill_cls: Any = None        # Python 技能的类引用
-    # P6（2026-11-28）依赖合同状态：frontmatter `tools:` 有缺名 ⇒ False + 原因。
+    # P6依赖合同状态：frontmatter `tools:` 有缺名 ⇒ False + 原因。
     available: bool = True
     unavailable_reason: str = ""
-    # 【拔插化 2026-12-03】frontmatter 显式声明的执行入口函数名列表。
+    # （拔插化）frontmatter 显式声明的执行入口函数名列表。
     # 不声明则走约定俗成入口(run/main/start)启发式兜底。技能作者可显式声明
     # entry_funcs: [run, settle_picks] 来支持多入口——比维护裸名表更拔插。
     entry_funcs: List[str] = field(default_factory=list)
@@ -137,7 +137,7 @@ def _parse_skill_md(content: str) -> tuple:
     return meta, body
 
 
-# ── Anthropic Agent Skills 规范：字段读取 + 轻量校验（S3/S4，2026-10-14）──
+# Anthropic Agent Skills 规范：字段读取 + 轻量校验（S3/S4）
 # 规范定义 frontmatter 必填 name/description，其余自定义字段一律收进
 # `metadata:`（map<string,string>）。历史技能把 version/tags/tools/priority 写在
 # 顶层（非标准），故读取时**优先 metadata、回落顶层**，兼容存量文件。
@@ -171,8 +171,7 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
-# ── P6（2026-11-28）技能依赖合同化（解耦方案 §7.3 修法 1~3）─────────────
-#
+# P6技能依赖合同化（解耦方案 §7.3 修法 1~3）
 # 合同口径（修法 4）："工具名必须逐字来自注册表"，从预选层扩展到技能面。
 # frontmatter `tools:` 是技能工具依赖的**唯一事实源**；正文引用必须 ⊆ 声明清单。
 
@@ -194,7 +193,7 @@ def _register_skill_load_failure(name: str, err: BaseException) -> None:
     entry = f"{type(err).__name__}: {err}"
     prev = SKILL_LOAD_FAILURES.get(name)
     SKILL_LOAD_FAILURES[name] = f"{prev} | {entry}" if prev else entry
-    # fail-loudly：warning 不阻断流程，但必须在启动期可见（2026-10-02 工具面同款教训）
+    # fail-loudly：warning 不阻断流程，但必须在启动期可见（工具面同款教训）
     logger.warning("[QDSkills] 技能模块加载失败 %s: %s（已登记 SKILL_LOAD_FAILURES）",
                    name, entry)
 
@@ -202,7 +201,7 @@ def _register_skill_load_failure(name: str, err: BaseException) -> None:
 def _registry_tool_names(quiet: bool = False) -> Optional[set]:
     """工具注册表在册名集合（合同校验的唯一对照源）。
 
-    【懒 import】provider 在函数内 import（与 preselect_cooc._core_names 同款）——
+    【懒 import】provider 在函数内 import（与 plan_cooc._core_names 同款）——
     模块层 import provider 会造成装配时序耦合，包导入被 provider 拖下水。
     【fail-open 边界】注册表装配失败 ⇒ 返回 None（校验整体跳过），
     只对**加载器自身** fail-open，不阻断包导入/技能装载。
@@ -219,7 +218,7 @@ def _registry_tool_names(quiet: bool = False) -> Optional[set]:
         return None
 
 
-# R3（2026-11-29 P7）：词边界判据统一到 utils/text_match（与 preselect 面同源），
+# R3：词边界判据统一到 utils/text_match（与 preselect 面同源），
 # 消除双实现；保留 `_names_in_text` 局部名，调用点零变化。
 from .utils.text_match import names_in_text as _names_in_text  # noqa: E402
 
@@ -318,9 +317,9 @@ class QDSkillAdapter:
         self._display_to_name: Dict[str, str] = {}
         self._docs: Dict[str, SkillDocument] = {}  # SkillDocument 缓存
         self._skill_issues: Dict[str, List[str]] = {}  # SKILL.md 规范校验告警（S4）
-        # P6：依赖合同告警（修法 1 缺名 / 修法 2 正文引用 lint），供运行时自检读出
+        # 依赖合同告警（修法 1 缺名 / 修法 2 正文引用 lint），供运行时自检读出
         self._contract_issues: Dict[str, List[str]] = {}
-        # C2（2026-11-29）：合同校验时的注册表快照（能力层后段注册 ⇒ 出口幂等重验）
+        # C2：合同校验时的注册表快照（能力层后段注册 ⇒ 出口幂等重验）
         self._contract_registry_seen: Optional[set] = None
         dirs = skills_dirs or self._default_dirs()
         for d in dirs:
@@ -328,9 +327,9 @@ class QDSkillAdapter:
         n_py = len(self._skills)
         for d in dirs:
             self._scan_markdown(d)  # SKILL.md 最终覆盖
-        # P6：frontmatter `tools:` 合同校验（修法 1+2，加载期 fail-loudly）
+        # frontmatter `tools:` 合同校验（修法 1+2，加载期 fail-loudly）
         self._enforce_tool_contract()
-        # ★ 2026-10-14：总数**必须等两阶段都扫完**再打印。
+        # ★ 总数**必须等两阶段都扫完**再打印。
         #   原实现只在 `_scan_python` 末尾打一句"已发现 N 个 Skill"（Python 阶段
         #   的数）⇒ 启动日志显示 1，而 `--list-skills` 显示 6 —— 同一进程两个
         #   数字，排查时会误判成"技能没装载全"。
@@ -342,7 +341,7 @@ class QDSkillAdapter:
 
     @staticmethod
     def _default_dirs() -> List[str]:
-        # ⚠ 锚点是 `app/agent/`（本文件的**上一级**）。2026-10-13 从
+        # ⚠ 锚点是 `app/agent/`（本文件的**上一级**）。 从
         # `llm/qd_skills.py` 搬到这里时，层级少了一级 —— 沿用 parent.parent
         # 会指到 `app/`，技能目录直接扫空（表现为"技能数 0"，不报错，很隐蔽）。
         here = Path(__file__).resolve().parent
@@ -350,7 +349,7 @@ class QDSkillAdapter:
         d1 = here / "skills"
         if d1.exists():
             dirs.append(str(d1))
-        # ── 开放标准发现根（2026-12-03，MiMo-Code/Anthropic 兼容）─────────
+        # 开放标准发现根（MiMo-Code/Anthropic 兼容）
         # 语义对齐 MiMo-Code 发现顺序：**内建根（app/agent/skills）先扫，
         # 外部根后扫；同名技能后扫出者覆盖**（项目级 > 个人级 > 内建级）。
         # 开放标准根：项目根 `.agents/skills/`（Anthropic SKILL 格式——SKILL.md
@@ -432,7 +431,7 @@ class QDSkillAdapter:
         if registry is None:
             return
         self._contract_registry_seen = registry
-        # 先算后写（F3，2026-11-29）：复位-重算两步改“先算完再一次性落状态”，
+        # 先算后写（F3）：复位-重算两步改“先算完再一次性落状态”，
         # 消灭多线程下“幽灵技能短暂可用”的瞬态窗口（GIL 下单属性写原子，
         # 但逐个 reset 再逐个 apply 的窗口仍可被读到中间态）。
         verdicts: Dict[str, tuple] = {}
@@ -499,7 +498,7 @@ class QDSkillAdapter:
         """
         executable = {}
 
-        # 【拔插化(用户 2026-12-03)】旧 KNOWN_ENTRY_FUNCS 裸名表是信任白名单——
+        # （拔插化(用户 )）旧 KNOWN_ENTRY_FUNCS 裸名表是信任白名单——
         # 新技能导出函数名不在表里就静默不进可执行注册表(技能歧义消失且无告警)。
         # 改为三段发现:
         #   ① frontmatter entry_funcs 声明(技能作者显式声明入口,最权威);
@@ -574,14 +573,14 @@ class QDSkillAdapter:
                         default_fn
                     )
                 else:
-                    # 【fail-loud(用户 2026-12-03)】技能有 scripts/run.py 但找不到入口
+                    # （fail-loud(用户 )）技能有 scripts/run.py 但找不到入口
                     # 函数——显式 warn(避免静默丢失可被忽略的新技能),但不阻断主链。
                     logger.warning(
                         "[skill-adap] 技能 %s 的 scripts/run.py 无可识别入口函数"
                         "(声明 entry_funcs 列表或导出 run/main/start),不入可执行注册表",
                         name)
             except Exception as e:
-                # P6（2026-11-28）：debug→登记+告警——技能模块加载期失败不得
+                # debug→登记+告警——技能模块加载期失败不得
                 # 静默吞成 missing（修法 3，与 _scan_python 同族口径）
                 _register_skill_load_failure(name, e)
         return executable
@@ -607,7 +606,7 @@ class QDSkillAdapter:
                 # 用完整包路径导入
                 mod = import_module(f"skills.{module_name}")
             except Exception as e:
-                # P6（2026-11-28）：不再静默吞掉——登记 + 告警（修法 3）
+                # 不再静默吞掉——登记 + 告警（修法 3）
                 _register_skill_load_failure(module_name, e)
                 continue
 
@@ -633,7 +632,7 @@ class QDSkillAdapter:
                 self._skills[info.name] = info
                 self._display_to_name[name] = info.name
 
-        # 也扫描子目录；2026-12-03 Anthropic 迁移：
+        # 也扫描子目录； Anthropic 迁移：
         # 可执行代码住 scripts/ 子目录，根级不再放 run.py。
         for sub_dir in sorted(base.iterdir()):
             if not sub_dir.is_dir() or sub_dir.name.startswith("_"):
@@ -644,7 +643,7 @@ class QDSkillAdapter:
             try:
                 mod = import_module(f"skills.{sub_dir.name}.scripts.run")
             except Exception as e:
-                # P6（2026-11-28）：同上，加载期失败登记（修法 3）
+                # 同上，加载期失败登记（修法 3）
                 _register_skill_load_failure(sub_dir.name, e)
                 continue
 
@@ -677,7 +676,7 @@ class QDSkillAdapter:
                         self._skills[info.name] = info
                         self._display_to_name[name] = info.name
 
-        # ★ 2026-10-14：这是**阶段数**（Python 阶段），不是最终总数 ——
+        # ★ 这是**阶段数**（Python 阶段），不是最终总数 ——
         #   打印成"已发现 N 个 Skill"会让启动日志与 `--list-skills` 对不上
         #   （实测 1 vs 6）。降为 debug，总数由 `__init__` 末尾那条 INFO 负责。
         logger.debug("[QDSkills] Python 阶段扫到 %d 个（SKILL.md 阶段还会覆盖/补充）",
@@ -709,7 +708,7 @@ class QDSkillAdapter:
             return ""
         lines = ["<available_skills>"]
         for info in sorted(self._skills.values(), key=lambda x: x.priority, reverse=True):
-            # P6（2026-11-28）：合同不可用的技能不再进模型目录——任务书残废还
+            # 合同不可用的技能不再进模型目录——任务书残废还
             # 广而告之，等于教模型走死路；加载期已 fail-loudly 告警过。
             if not info.available:
                 continue
@@ -742,7 +741,7 @@ class QDSkillAdapter:
                 "tags": info.tags,
                 "type": info.skill_type,
                 "tools": list(info.tools or []),
-                # P6（2026-11-28）：依赖合同状态透出（加键不删键，消费方零回归）。
+                # 依赖合同状态透出（加键不删键，消费方零回归）。
                 # 不在此处过滤 unavailable——过滤会让预选/酿造/评估各处悄然丢技能，
                 # 违背 fail-loudly；要不要淘汰由消费方读键决定。
                 "available": info.available,
@@ -754,7 +753,7 @@ class QDSkillAdapter:
     def __len__(self):
         return len(self._skills)
 
-    # ── Level 2: SKILL.md body（按需加载）─────────────────────────
+    # Level 2: SKILL.md body（按需加载）
 
     def load_body(self, skill_name: str) -> Optional[str]:
         """加载 SKILL.md 完整正文（缓存）。"""
@@ -789,7 +788,7 @@ class QDSkillAdapter:
             return []
         return [s.heading for s in doc.sections]
 
-    # ── Level 3: 引用文件（按需加载）────────────────────────────
+    # Level 3: 引用文件（按需加载）
 
     def load_resource(self, skill_name: str, resource_path: str) -> Optional[str]:
         """按需加载 skill 目录下的引用文件。"""
@@ -842,7 +841,7 @@ class QDSkillAdapter:
                     resources.append(str(p.relative_to(doc.base_path)))
         return resources
 
-    # ── 内部实现 ────────────────────────────────────────────────
+    # 内部实现
 
     def _load_doc(self, skill_name: str) -> Optional[SkillDocument]:
         """加载并缓存 SkillDocument。"""
@@ -876,7 +875,7 @@ class QDSkillAdapter:
         self._docs[skill_name] = doc
         return doc
 
-    # ── 技能检索：精确名 + 别名 + BM25（2026-12-03，语义对齐 MiMo-Code）──
+    # 技能检索：精确名 + 别名 + BM25（语义对齐 MiMo-Code）
     def match_skills(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
         """按查询检索技能：精确名/别名高置信，BM25 相关性排序。
 
@@ -906,10 +905,8 @@ class QDSkillAdapter:
             return []
 
 
-# ═══════════════════════════════════════════════════════════════
-#  技能检索引擎：BM25 + 置信分级（模块级单一实现，2026-12-03）
+#  技能检索引擎：BM25 + 置信分级（模块级单一实现）
 #  消费方：QDSkillAdapter.match_skills（实例门面）/ qd_service 预取技能块
-# ═══════════════════════════════════════════════════════════════
 # 【为什么】旧 `_skill_score` 是"query 关键词在 description 里的计数"——
 # 语义弱（"大盘怎么走" 命不中"大盘择时预测"的分词交集只剩 1 个二元组）、
 # 无 TF-IDF 权重（常见词"股票/行情"与判别词"择时"同权）、无置信概念

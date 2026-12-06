@@ -33,9 +33,7 @@ def _list_to_pg_array(items: list) -> str:
         s = str(item).replace("\\", "\\\\").replace('"', '\\"')
         escaped.append(f'"{s}"')
     return "{" + ",".join(escaped) + "}"
-# ═══════════════════════════════════════════════════════════════
 # 写入
-# ═══════════════════════════════════════════════════════════════
 
 _TRACE_COLUMNS_ENSURED = False
 
@@ -97,7 +95,7 @@ def _save_node(cur, node: EvalNode, parent_id: Optional[int], root_id: Optional[
     tools_pg_array = _list_to_pg_array(node.tools_called) if node.tools_called else None
     missing_pg_array = _list_to_pg_array(node.missing_data) if node.missing_data else None
 
-    # 2026-09-25: 多标的对比 stock_code='600519,000858' 超 varchar(10) → 写库炸
+    # 多标的对比 stock_code='600519,000858' 超 varchar(10) → 写库炸
     # （StringDataRightTruncation，决策树整棵丢掉）。应用侧截断 + 库列放宽双保险。
     _code = str(node.stock_code or "")[:32]
     _name = str(node.stock_name or "")[:64]
@@ -182,9 +180,7 @@ def _save_node(cur, node: EvalNode, parent_id: Optional[int], root_id: Optional[
                    root_exec_date=node.exec_date)
 
     return node_id
-# ═══════════════════════════════════════════════════════════════
 # 读取
-# ═══════════════════════════════════════════════════════════════
 
 def load_tree(root_id: int) -> Optional[EvalNode]:
     """从数据库读取整棵决策树。"""
@@ -302,9 +298,7 @@ def _row_to_node(row) -> EvalNode:
         pnl_pct=pnl_pct, hold_days=hold_days,
         correct=correct, calibration=calibration or 1.0,
     )
-# ═══════════════════════════════════════════════════════════════
 # 查询
-# ═══════════════════════════════════════════════════════════════
 
 def query_roots(
     stock_code: str = None,
@@ -365,7 +359,7 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
 
     cutoff = date.today() - timedelta(days=days_old)
 
-    # 毒丸治理（审计 P0-1 断点C）：
+    # 毒丸治理（审计  断点C）：
     # 退市/长期停牌股取不到 K 线，evaluator 跳过且不写 exit_date，这些记录每天重新
     # 入选且按 exec_date ASC 永远排队头；LIMIT 槽位被占满后新记录饿死。
     # error 列复用现有字段累计评估失败（'eval_failed:N' 前缀，由 evaluator 写入），
@@ -382,7 +376,7 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
                   AND error ~ '^eval_failed:'
                   AND (regexp_match(error, '^eval_failed:(\\d+)'))[1]::int >= 5
             """, (cutoff,))
-            # 2026-09-14：stock_code 为空的记录**永不可验证**（K 线恒拒绝"codes 不能
+            # stock_code 为空的记录**永不可验证**（K 线恒拒绝"codes 不能
             # 为空"），属永久毒丸——不等 5 次失败计数，直接出队。实测盘后验证对 125+
             # 条空 code 记录逐条刷"K线返回错误: codes 不能为空"却从不计入统计。
             cur.execute("""
@@ -425,11 +419,9 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
     except Exception as e:
         logger.error("[Store] 查询待验证节点失败: %s", e)
         return []
-# ═══════════════════════════════════════════════════════════════
 # 回溯验证写入
-# ═══════════════════════════════════════════════════════════════
 
-# [AUDIT-MASK:C1|2026-09-19] 与下方 update_skill_verify 为配对写回（root 层/skill 层），
+# [AUDIT-MASK:C1|] 与下方 update_skill_verify 为配对写回（root 层/skill 层），
 # 结构相似属分层设计，勿合并。
 def update_verify_results(
     root_id: int,
@@ -522,20 +514,14 @@ def update_skill_verify(root_id: int, actual_direction: str):
             conn.commit()
     except Exception as e:
         logger.error("[Store] 更新 skill 验证失败 root_id=%d: %s", root_id, e)
-# ═══════════════════════════════════════════════════════════════
 # 权重查询
-#
 # 统一权重表：qd_agent_weights（layer='skill' / layer='factor'）
-#
 # evaluator.update_skill_weights() 自动同步 registry：
 #   - 新 Skill 自动 INSERT 工厂默认值
 #   - registry 删除的 Skill 保留但标记
 #   - 增删 Skill 零维护
-# ═══════════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════════
 # 链名归一 SQL 版（evaluator chain 层权重聚合按链名同键的唯一推导入口）
-# ═══════════════════════════════════════════════════════════════
 
 def _sql_chain_norm(col: str) -> str:
     """链名归一 SQL 版（2026-09-30，与 domain_registry.normalize_chain_name 同语义近似：
@@ -604,7 +590,7 @@ def get_factor_weights(skill_name: str = None) -> Dict[str, float]:
     return weights
 
 
-# [AUDIT-MASK:B1|2026-09-19] 第④闭环双轨之一：本函数（工具序列参考注入）与 skill_brewer
+# [AUDIT-MASK:B1|] 第④闭环双轨之一：本函数（工具序列参考注入）与 skill_brewer
 # （酿造）同源同目的，质量门口径不一致（此处 win_rate>=0.7/MIN_SAMPLES=1；酿造 证伪<=0.3）。
 # 等混合触发（重设计稿 §2.5）与迭代旁支稳定后二选一；建议保留酿造，本通道降级 debug 开关。
 def query_cached_tools(domain: str, verb: str, noun: str, stock_code: str = None) -> Optional[List[str]]:
@@ -631,7 +617,7 @@ def query_cached_tools(domain: str, verb: str, noun: str, stock_code: str = None
 
     def _query(cur, extra_where: str, params: tuple) -> Optional[list]:
         """聚合查询：按 tools_called 分组，取最优链路。"""
-        # 2026-09-18：3 → 1（用户方案"第一次顺利完成后下一次直接用"）。
+        # 3 → 1（用户方案"第一次顺利完成后下一次直接用"）。
         # 工具序列天然分散（同一意图不同 run 组合不同），3 样本门槛意味着永远等不到；
         # 参考注入 fail-open 且非强制，1 样本即可注入；回测证伪由 correct 门兜底。
         MIN_SAMPLES = 1         # 最小样本数
@@ -743,7 +729,7 @@ def set_brew_state(chain_name: str, last_brew_date=None, fail_streak: int = 0) -
         logger.error("[Store] 酿造状态写入失败 chain=%s: %s", chain_name, e)
 
 
-# ── 酿造触发阈值（重设计 §2.5；单一事实源，消费方：skill_brewer）──
+# 酿造触发阈值（重设计 §2.5；单一事实源，消费方：skill_brewer）
 BREW_MIN_SIGNAL = 3.0        # 信号分下限 ≈ 3 次验证正确
 BREW_WIN_RATE_FLOOR = 0.7    # 正确率闸门
 BREW_CONFIDENCE_CAP = 10     # 置信缩放分母（verified 达此值后不再增益）
@@ -823,7 +809,7 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
             """, (BREW_WIN_RATE_FLOOR, limit))
             rows = [dict(r) for r in cur.fetchall()]
             cur.close()
-            rows = _merge_chain_rows(rows)   # 实体码链归一合并（2026-09-30）
+            rows = _merge_chain_rows(rows)   # 实体码链归一合并
             out = []
             for r in rows:
                 wr = (r["verified_correct"] / r["verified_total"]) if r["verified_total"] else 0.0
@@ -876,7 +862,7 @@ def query_brew_candidates(min_runs: int = 5, max_falsified_ratio: float = 0.3,
             """, (min_runs, max_falsified_ratio, min_days_span, limit))
             rows = cur.fetchall()
             cur.close()
-            return _merge_chain_rows([dict(r) for r in rows])   # 实体码链归一合并（2026-09-30）
+            return _merge_chain_rows([dict(r) for r in rows])   # 实体码链归一合并
     except Exception as e:
         logger.warning("[Store] 酿造候选查询失败: %s", e)
         return []
@@ -924,7 +910,7 @@ def get_run_tree_digest(root_id: int, max_children: int = 12) -> Optional[dict]:
         logger.warning("[Store] 节点树摘要查询失败 root=%s: %s", root_id, e)
         return None
 
-# [AUDIT-MASK:B2|2026-09-19] 死代码实锤：仅定义+chain/__init__ 导出，全 backend 零生产调用方
+# [AUDIT-MASK:B2|] 死代码实锤：仅定义+chain/__init__ 导出，全 backend 零生产调用方
 # （现役通道 = get_tool_weights + 调用方 <0.7 过滤）。统一清理阶段连同导出项删除。
 def query_low_weight_tools(min_appearances: int = 5, max_win_rate: float = 0.4) -> set:
     """聚合 qd_agent_traces，返回低权重工具集合。
@@ -1074,7 +1060,7 @@ def get_delta_digest(chain_name: str, since_date=None, since_root_id: int = None
         return None
 
 
-# 修订状态行前缀（2026-09-24 提智 0.3「拆行」方案，免 DDL）：修订状态独立存
+# 修订状态行前缀（提智 0.3「拆行」方案，免 DDL）：修订状态独立存
 # `layer='brew_state', name='revise:<skill_name>'` 行，与酿造节拍行（name=<chain>）彻底分开。
 # 列语义单一（禁一列两用，审计 A2 的病根）：weight=low_streak、sample_count=revision、
 # last_updated=修订时刻（评价过滤用）。键用 **skill_name**（与 layer='skill' 权重行同键）。
@@ -1198,7 +1184,7 @@ def get_skill_weight_rows() -> Dict[str, dict]:
         return {}
 
 
-# ── 酿造/修订并发锁（2026-09-24 提智 0.4；PG advisory lock 的免连接替代）──
+# 酿造/修订并发锁（提智 0.4；PG advisory lock 的免连接替代）
 # eval worker 与手动入口（python -m ...skill_brewer）是两个进程，可能同时酿/修同一
 # SKILL.md 与状态行。租约行（layer='run_lock'）原子抢占，TTL 过期自愈（进程崩溃不留死锁）。
 def acquire_run_lock(lock_name: str, ttl_seconds: int = 1800) -> bool:

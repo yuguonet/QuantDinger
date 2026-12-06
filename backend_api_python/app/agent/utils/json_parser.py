@@ -43,7 +43,7 @@ def safe_parse_json(text: str, default: Any = None) -> Any:
         try:
             return json.loads(code_block_match.group(1))
         except json.JSONDecodeError:
-            # 2026-09-20：不再用截断块覆盖 text。非贪婪 `(.*?)` 在"字符串内部自带围栏"
+            # 不再用截断块覆盖 text。非贪婪 `(.*?)` 在"字符串内部自带围栏"
             # 的场合（如 planner 的 task 值里写了 ```json 菜单块）会截断到内层围栏处，
             # 覆盖后原文丢失，Step 3 的边界提取与 Step 5 的括号平衡都无从下手
             # （实测 1458 字符原文被截成 257 字符 → 整段 plan 解析失败 → plan={}）。
@@ -70,7 +70,7 @@ def safe_parse_json(text: str, default: Any = None) -> Any:
             logger.warning(f"JSON 边界提取后仍解析失败: {e}")
             logger.debug(f"提取内容: {json_str[:200]}...")
 
-    # Step 5: 括号平衡兜底（2026-09-20）。"首个 { 到末个 }"在两种常见形态下会失败：
+    # Step 5: 括号平衡兜底。"首个 { 到末个 }"在两种常见形态下会失败：
     # ① JSON 之后还有正文且含右括号（rfind 越过对象边界）；② 字符串值内含围栏/括号。
     # 括号平衡按 in_string/escape 状态计数，能精确取出顶层对象，且复用本文件既有实现。
     if obj_start != -1:
@@ -82,7 +82,7 @@ def safe_parse_json(text: str, default: Any = None) -> Any:
     return default
 
 
-# ── Shell 格式正则（按优先级排序）─────────────────────────────
+# Shell 格式正则（按优先级排序）
 _JSON_PATTERNS = [
     r'```json\s*\n?(.*?)\n?\s*```',                    # markdown JSON 块
     r'(\{[^{}]*"reply"[^{}]*"data"[^{}]*\})',        # 壳格式：reply+data（无嵌套）

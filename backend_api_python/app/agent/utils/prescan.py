@@ -97,9 +97,7 @@ def prescan_skill_funcs(module_name: str) -> list:
     return []
 
 
-# ═══════════════════════════════════════════════════════════════
-#  相关性排序（2026-09-13）：工具清单按"与本次需求的相关度"裁剪
-# ═══════════════════════════════════════════════════════════════
+#  相关性排序：工具清单按"与本次需求的相关度"裁剪
 #  背景（审计 L7）：原实现按字母序截断（get_tool_names(limit=60)），工具数超上限时
 #  被砍掉的是"字母序靠后"的工具，与需求无关——核心工具可能整批消失；且能力段
 #  不截断，形成"低阶能力可见、语义化工具不可见"的误导。
@@ -186,7 +184,7 @@ def prescan_tools(provider, limit: int = 60, per_item: int = 140,
         fn = provider.get(n)
         sig = _sig_str(fn) if fn else n
         doc = _first_doc(fn) if fn else ""
-        # 批量标注（2026-09-12）：codes 参数=支持逗号分隔多标的——
+        # 批量标注：codes 参数=支持逗号分隔多标的——
         # 规划器/执行器据此一次拉全，避免逐只分步（run4 实证烧 8 步）
         try:
             _params = [p.name for p in inspect.signature(fn).parameters.values()] if fn else []

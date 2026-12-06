@@ -12,7 +12,7 @@ from ...log import logger
 from typing import Any, Dict, List, Optional
 from ...utils.md_format import _to_md
 
-# ── 显式依赖检查 ──────────────────────────────────────────────
+# 显式依赖检查
 try:
     from app.services.strategy import StrategyService
     _TRADING_DEPS_OK = True
@@ -22,7 +22,7 @@ except ImportError as _e:
     _TRADING_DEPS_ERROR = str(_e)
     logger.warning("[trading_tools] 依赖缺失: %s — 交易功能不可用", _e)
 
-# ── Tool functions ────────────────────────────────────────────
+# Tool functions
 
 def list_strategies(user_id: int = 1) -> dict:
     """策略列表：返回用户所有策略的ID、名称、类型、运行状态、市场。
@@ -123,7 +123,7 @@ def start_strategy(strategy_id: int, user_id: int = 1, confirm: bool = False) ->
         if strategy_type == "PromptBasedStrategy":
             return {"success": False, "error": "AI 策略暂不支持直接启动，请使用指标策略"}
 
-        # 人工确认硬闸（2026-09-24）：真实资金动作，模型不得自行拍板；审计留痕
+        # 人工确认硬闸：真实资金动作，模型不得自行拍板；审计留痕
         if not confirm:
             logger.warning("[Trading][AUDIT] start_strategy 未确认拒绝 user_id=%s strategy_id=%s name=%s",
                            user_id, strategy_id, st.get("name", ""))
@@ -183,7 +183,7 @@ def stop_strategy(strategy_id: int, user_id: int = 1) -> dict:
         if strategy_type == "PromptBasedStrategy":
             return {"success": False, "error": "AI 策略暂不支持"}
 
-        # 审计留痕（2026-09-24 提智 0.1）。刻意**不加**确认闸：停止是风控/kill 动作，
+        # 审计留痕（提智 0.1）。刻意**不加**确认闸：停止是风控/kill 动作，
         # 加闸会拖慢离场（安全优先于对称性；对照方案 0.1 字面的安全修正）。
         logger.warning("[Trading][AUDIT] stop_strategy 执行 user_id=%s strategy_id=%s name=%s",
                        user_id, strategy_id, st.get("name", ""))
@@ -251,5 +251,5 @@ def get_strategy_trades(
         logger.error("get_strategy_trades failed: %s", e, exc_info=True)
         return {"trades": [], "count": 0, "error": str(e)}
 
-# ── OpenAI tool declarations ─────────────────────────────────
+# OpenAI tool declarations
 

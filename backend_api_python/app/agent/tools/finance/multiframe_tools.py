@@ -54,9 +54,7 @@ _SHORT_WIN = 5
 _LONG_WIN = 20
 
 
-# ═══════════════════════════════════════════════════════════════
 #  1m → 5m/15m 按交易分钟桶聚合（纯函数）
-# ═══════════════════════════════════════════════════════════════
 
 
 def _trading_minute_index(ts) -> int:
@@ -110,9 +108,7 @@ def resample_trading(bars: List[Dict[str, Any]], step: int = 1) -> List[Dict[str
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 #  单帧方向（纯几何投票，无 0-100 分）
-# ═══════════════════════════════════════════════════════════════
 
 def _ma(closes: List[float], w: int) -> Optional[float]:
     if w <= 0 or len(closes) < w:
@@ -171,7 +167,7 @@ def frame_direction(bars: List[Dict[str, Any]],
         else:
             break
 
-    # ── 投票：三个可得信号，全同号才定向（部分同意 → range，诚实降级）──
+    # 投票：三个可得信号，全同号才定向（部分同意 → range，诚实降级）
     votes: List[int] = []
     if close_vs == "above":
         votes.append(1)
@@ -207,11 +203,8 @@ def frame_direction(bars: List[Dict[str, Any]],
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 #  周期共识（日线优先 / 分时轻权，非评分）
-# ═══════════════════════════════════════════════════════════════
-#
-# 【为什么日线权重 > 分时】2026-10-23 用户裁定：预测硬约束是 **T+1**（次日），
+# 【为什么日线权重 > 分时】 用户裁定：预测硬约束是 **T+1**（次日），
 # 不是今日盘中。日线定势决定 T+1 方向；15m/5m 只是**入场节奏**（何时接、
 # 是否等回踩），不得单独把 T+1 翻多空。旧版三帧等权投票会把
 # 「日线 up + m15 down」抬成 conflict，等于让分时否掉 T+1 主方向 —— 过度恐吓。
@@ -236,10 +229,10 @@ def frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
                 "directions": dict(frames), "missing": missing,
                 "agree": 0, "count": 0}
 
-    # ── T+1 主方向：日线优先 ──
+    # T+1 主方向：日线优先
     t1_bias = known.get("daily") or known.get("m15") or known.get("m5") or "insufficient"
 
-    # ── 分时节奏：m15/m5 相对 t1_bias ──
+    # 分时节奏：m15/m5 相对 t1_bias
     minute_dirs = [known[k] for k in ("m15", "m5") if k in known]
     if not minute_dirs or t1_bias == "range":
         timing = "n/a"
@@ -252,7 +245,7 @@ def frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
         else:
             timing = "mixed"
 
-    # ── state：日线定调，分时只注节奏（不再用等权 conflict）──
+    # state：日线定调，分时只注节奏（不再用等权 conflict）
     if t1_bias == "range":
         if timing == "strong":
             state = "range"
@@ -285,15 +278,12 @@ def frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
     }
 
 
-# ═══════════════════════════════════════════════════════════════
-#  大盘相对强弱（**修正注记**，非主论据；2026-10-23 用户裁定）
-# ═══════════════════════════════════════════════════════════════
-#
+#  大盘相对强弱（**修正注记**，非主论据；）
 # 「大盘是晴雨表」：大盘弱个股强 = **真强**；大盘强个股弱 = **真弱**。
-# ★ 定位（2026-10-23）：**修正性分析，不是决定性的**。
-#   · **不得**当强弱/方向的主论据 —— 主论据永远是个股自身（日线 t1_bias + 支撑/量价）；
-#   · **分歧时更不得**拿大盘盖过个股（否则预判被大盘拖后腿）——个股信号可**提前**下；
-#   · 只对「弱转强 / 强转分歧」做轻量修正注记（boost/discount/heavier/lighter）。
+# ★ 定位：**修正性分析，不是决定性的**。
+#   **不得**当强弱/方向的主论据 —— 主论据永远是个股自身（日线 t1_bias + 支撑/量价）；
+#   **分歧时更不得**拿大盘盖过个股（否则预判被大盘拖后腿）——个股信号可**提前**下；
+#   只对「弱转强 / 强转分歧」做轻量修正注记（boost/discount/heavier/lighter）。
 
 def market_relative_view(stock: Dict[str, Any],
                          market: Dict[str, Any]) -> Dict[str, Any]:
@@ -380,9 +370,7 @@ def market_relative_view(stock: Dict[str, Any],
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 #  取数：日线
-# ═══════════════════════════════════════════════════════════════
 
 def _fetch_daily(code: str, days: int = _DEFAULT_DAILY_BARS) -> List[Dict[str, Any]]:
     """日线 OHLCV（升序）。失败返回 []。"""
@@ -428,9 +416,7 @@ def _day_change_pct(bars: List[Dict[str, Any]]) -> Optional[float]:
     return round((last - prev) / prev * 100, 3)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  工具入口
-# ═══════════════════════════════════════════════════════════════
 
 def get_multiframe_direction(codes: str, date: str = "",
                              daily_bars: int = 60) -> Dict[str, Any]:
@@ -485,7 +471,7 @@ def get_multiframe_direction(codes: str, date: str = "",
         daily_bars = _DEFAULT_DAILY_BARS
     daily_bars = min(max(daily_bars, 30), 120)
 
-    # ── 大盘晴雨表（一次取，全批次共用）──
+    # 大盘晴雨表（一次取，全批次共用）
     mkt_bars = _fetch_market_daily(daily_bars)
     mkt_frame = frame_direction(mkt_bars, _SHORT_WIN, _LONG_WIN) if mkt_bars else {}
     mkt_view = {
@@ -495,14 +481,14 @@ def get_multiframe_direction(codes: str, date: str = "",
 
     results: Dict[str, Any] = {}
     for raw, code in zip(raw_codes, bare_codes):
-        # ── 日线定势 ──
+        # 日线定势
         d_bars = _fetch_daily(code, daily_bars)
         if not d_bars:
             results[raw] = {"error": "日线数据不足", "date": date_str}
             continue
         daily = frame_direction(d_bars, _SHORT_WIN, _LONG_WIN)
 
-        # ── 分钟节奏（单日 1m → 15m/5m）──
+        # 分钟节奏（单日 1m → 15m/5m）
         fetched = fetch_day_1m(code, date_str)
         m_bars = fetched.get("bars") or []
         source = fetched.get("source") or ""
@@ -517,7 +503,7 @@ def get_multiframe_direction(codes: str, date: str = "",
             "m5": m5.get("direction"),
         })
 
-        # ── 大盘相对强弱（真强/真弱，修正弱转强·强转分歧）──
+        # 大盘相对强弱（真强/真弱，修正弱转强·强转分歧）
         rel = market_relative_view(
             {"direction": daily.get("direction"),
              "change_pct": _day_change_pct(d_bars)},

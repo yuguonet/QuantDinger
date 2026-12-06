@@ -69,7 +69,7 @@ def get_hot_stocks_with_reason(date: str = "") -> dict:
     if not date:
         date = datetime.now().strftime("%Y-%m-%d")
     # 盘前/非交易日：请求日期无当日数据，数据源会返回最近收盘日数据但响应不带真实日期
-    # → 必须把返回值的 date 标成真实数据日期，否则模型把昨日数据当今日实时（2026-09-16 盘前事故）
+    # → 必须把返回值的 date 标成真实数据日期，否则模型把昨日数据当今日实时（盘前事故）
     data_date, market_state = _resolve_data_date(date)
 
     url = (
@@ -104,7 +104,7 @@ def get_hot_stocks_with_reason(date: str = "") -> dict:
                 tags = [t.strip() for t in s["reason"].split("+") if t.strip()]
                 tag_counter.update(tags)
 
-        # ── 精简字段：去掉 close/turnover/amount/dde，保留 code/name/change_pct/reason ──
+        # 精简字段：去掉 close/turnover/amount/dde，保留 code/name/change_pct/reason
         hot_tags = tag_counter.most_common(15)
 
         compact_stocks = []
@@ -128,9 +128,7 @@ def get_hot_stocks_with_reason(date: str = "") -> dict:
     except Exception as e:
         logger.warning("get_hot_stocks_with_reason(%s) failed: %s", date, e)
         return {"error": str(e)}
-# ══════════════════════════════════════════════════════════════
 # 概念板块归属
-# ══════════════════════════════════════════════════════════════
 
 def _get_stock_concept_blocks(codes: str) -> dict:
     """个股概念归属：返回股票所属的行业板块和概念板块列表。
@@ -184,9 +182,7 @@ def _get_stock_concept_blocks(codes: str) -> dict:
             return {"stock_code": code, "error": str(e)}
 
     return _batch_execute(_one, code_list)
-# ══════════════════════════════════════════════════════════════
 # 限售解禁
-# ══════════════════════════════════════════════════════════════
 
 def get_lockup_expiry(codes: str, forward_days: int = 90) -> dict:
     """限售解禁日历：返回指定股票未来解禁日期、解禁数量、占总股本比例。
@@ -247,9 +243,7 @@ def get_lockup_expiry(codes: str, forward_days: int = 90) -> dict:
         return _r
 
     return _batch_execute(_one, code_list)
-# ══════════════════════════════════════════════════════════════
 # 行业排名
-# ══════════════════════════════════════════════════════════════
 
 def _get_industry_ranking(top_n: int = 20) -> dict:
     """行业涨跌幅排名：返回当日各行业板块涨跌幅、领涨股、成交额排名。
@@ -269,9 +263,7 @@ def _get_industry_ranking(top_n: int = 20) -> dict:
     except Exception as e:
         logger.warning("_get_industry_ranking failed: %s", e)
         return {"error": str(e)}
-# ══════════════════════════════════════════════════════════════
 # 龙虎榜详情
-# ══════════════════════════════════════════════════════════════
 
 def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> dict:
     """龙虎榜详情：返回个股上榜日期、买卖席位明细、机构/游资动向。

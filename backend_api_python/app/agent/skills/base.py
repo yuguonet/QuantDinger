@@ -15,9 +15,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 
-# 【2026-10-13 P1】原先 `from llm.base import LLMBase, ChatMessage, LLMResponse`。
-# 旧自建 llm/ 包已退役：LLM 出口统一到 `app.agent.llm`，消息格式就是 OpenAI 原生
-# dict（不再有 ChatMessage），LLMBase 这条抽象链整体消失。
+# LLM 出口统一到 `app.agent.llm`，消息格式是 OpenAI 原生 dict。
 from app.agent.llm import LLMResponse
 
 logger = logging.getLogger(__name__)
@@ -41,7 +39,7 @@ class Skill(ABC):
     description: str = ""
     system_prompt: str = ""
 
-    # 【2026-10-13 P1】不再持有 LLM 实例：Skill 原来靠 `set_llm()` 注入一个
+    # 不再持有 LLM 实例：Skill 原来靠 `set_llm()` 注入一个
     # LLMBase 对象（实测全项目无人调用，属死接口）。统一出口 `app.agent.llm`
     # 内部按 provider+model+timeout 缓存 Model，Skill 侧不需要也不该持有连接。
 

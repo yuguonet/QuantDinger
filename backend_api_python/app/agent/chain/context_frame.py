@@ -63,7 +63,7 @@ REQUIRED_FIELDS: Tuple[str, ...] = (
     "index_ret", "limit_up_cnt", "turnover",
 )
 
-# ── 默认阈值（全部可被 env 覆盖；这里的数字只是"没配时的起点"，不是业务常量）
+# 默认阈值（全部可被 env 覆盖；这里的数字只是"没配时的起点"，不是业务常量）
 _VOL_LOW = float(os.getenv("QD_CF_VOL_LOW", "0.12"))     # 年化波动 ≤ 低档 ⇒ low
 _VOL_HIGH = float(os.getenv("QD_CF_VOL_HIGH", "0.22"))   # 年化波动 ≥ 高档 ⇒ high
 _HEAT_LOW = float(os.getenv("QD_CF_HEAT_LOW", "0.5"))    # 头部板块均涨幅(pct)
@@ -86,9 +86,7 @@ def frame_path(as_of: date) -> Path:
     return Path(FRAMES_DIR) / f"context_frames_{as_of.year}-{as_of.month:02d}.jsonl"
 
 
-# ═══════════════════════════════════════════════════════════════
 #  as_of：最近已收盘交易日
-# ═══════════════════════════════════════════════════════════════
 def _parse_hm(s: str) -> int:
     try:
         h, m = str(s or "15:05").split(":")[:2]
@@ -117,14 +115,12 @@ def last_closed_trading_day(now: Optional[datetime] = None) -> str:
         return today
 
 
-# ═══════════════════════════════════════════════════════════════
 #  数据源（生产）
-# ═══════════════════════════════════════════════════════════════
 def _default_sources() -> Dict[str, Callable[..., Any]]:
     """生产数据源。返回结构已做容错解析（真源有 `data` 包裹层，测试假源没有）。"""
-    # ★ 内部管道消费工具的唯一接线点（2026-11-30 解耦收尾①，方案遗留项，
+    # ★ 内部管道消费工具的唯一接线点（ 解耦收尾①，方案遗留项，
     #   与 chain/sampler.py 同款）：不再 `from ..tools.finance import ...` 绑
-    #   **模块路径**——2026-10-13 改名潮曾把该路径改断（此处原写 app.agent.tools.finance，
+    #   **模块路径**—— 改名潮曾把该路径改断（此处原写 app.agent.tools.finance，
     #   ImportError 且本函数无 try/except ⇒ 整条 context_frame 链路直接抛异常）。
     #   改为按名经 ToolProvider 取实现：管道只耦合工具名字串，注册函数与工具
     #   定义处是同一对象（调用语义逐字不变）；改名/下架在解析点 ERROR 可见，
@@ -203,9 +199,7 @@ def _unwrap(r: Any, code: str) -> Optional[dict]:
     return r
 
 
-# ═══════════════════════════════════════════════════════════════
 #  构建一帧
-# ═══════════════════════════════════════════════════════════════
 def build_frame(as_of: Optional[date] = None,
                 sources: Optional[Dict[str, Callable[..., Any]]] = None,
                 now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -225,7 +219,7 @@ def build_frame(as_of: Optional[date] = None,
             missing[key] = f"{type(e).__name__}: {e}"
             return None
 
-    # ── 指数当日
+    # 指数当日
     q = _call("index_quote", _INDEX_CODE)
     index_ret = _f(q, "change_percent")
     turnover = _f(q, "amount")
@@ -234,7 +228,7 @@ def build_frame(as_of: Optional[date] = None,
     if turnover is None:
         missing["turnover"] = missing.get("index_quote") or "指数行情无成交额"
 
-    # ── 涨停家数
+    # 涨停家数
     lp = _call("limit_pool", as_of_s)
     cnt = None
     if isinstance(lp, dict):
@@ -245,7 +239,7 @@ def build_frame(as_of: Optional[date] = None,
     if cnt is None:
         missing["limit_up_cnt"] = missing.get("limit_pool") or "涨停池不可用"
 
-    # ── K 线 → 波动分档 + 市场状态
+    # K 线 → 波动分档 + 市场状态
     kl = _call("index_kline", _INDEX_CODE, _KLINE_DAYS)
     closes = _closes(kl)
     vol_bucket = _vol_bucket(closes) if len(closes) >= 3 else None
@@ -255,7 +249,7 @@ def build_frame(as_of: Optional[date] = None,
     if regime is None:
         missing["regime"] = missing.get("index_kline") or "K线不足，无法判状态"
 
-    # ── 题材热度
+    # 题材热度
     hs = _call("hot_sectors")
     theme_heat = _theme_heat(hs)
     if theme_heat is None:
@@ -361,9 +355,7 @@ def _theme_heat(hs: Any) -> Optional[str]:
     return "warm"
 
 
-# ═══════════════════════════════════════════════════════════════
 #  落盘（同日覆盖，不追加重复帧）
-# ═══════════════════════════════════════════════════════════════
 def append_frame(frame: Dict[str, Any]) -> Path:
     """按月 JSONL 落盘；**同 as_of 覆盖**（盘后任务会被重跑/补跑，重复帧会污染计数）。"""
     try:

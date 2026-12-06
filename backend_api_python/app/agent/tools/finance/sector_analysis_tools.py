@@ -30,7 +30,7 @@ def _to_int(val, default=0) -> int:
     except (ValueError, TypeError):
         return default
 
-# 2026-09-15：东财 UA 必须是**完整**的 Chrome UA。截断版（缺 "(KHTML, like Gecko)…"）
+# 东财 UA 必须是**完整**的 Chrome UA。截断版（缺 "(KHTML, like Gecko)…"）
 # 会被 push2.eastmoney.com 直接掐断连接（RemoteDisconnected，连状态码都不给）——
 # 与 market_cn/hot_sectors.py:23-26 的实测结论一致。本文件此前两处都在用截断版，
 # 这正是日志里 `Remote end closed connection without response` 的根因。
@@ -222,7 +222,7 @@ def get_sector_board(view: Literal["ranking", "history", "trend"] = "ranking",
             "retriable": False}
 
 
-# 概念归属取数约定（2026-10-22 自 docstring 移出，注入瘦身）：概念归属只发【一次】
+# 概念归属取数约定（自 docstring 移出，注入瘦身）：概念归属只发【一次】
 # 批量请求后按代码分发（逐票拉取会把本工具的纯本地快查询拖成 N 次外部 HTTP）。
 def get_stock_sector_info(codes: str) -> dict:
     """从本地数据库查询股票所属行业和概念（单股/多股同一入口，逗号分隔即可）。
@@ -360,9 +360,9 @@ def _resolve_board_code(name_or_code: str) -> str:
             return mapping[name_or_code]
     logger.warning("_resolve_board_code: 未找到 '%s' 对应 BK 代码", name_or_code)
     return name_or_code
-#: 批量板块上限（防一次调用把数据源打满；超出截断并回报 truncated_from）
+#批量板块上限（防一次调用把数据源打满；超出截断并回报 truncated_from）
 _BATCH_MAX = 8
-#: 板块分隔符：逗号（中英）/顿号/分号（中英）/空白
+#板块分隔符：逗号（中英）/顿号/分号（中英）/空白
 _BOARD_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 
 

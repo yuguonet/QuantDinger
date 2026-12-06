@@ -50,7 +50,7 @@ from ._jsonl import read_jsonl
 EV_VER = "ev1"
 PRODUCER_VER = "ev1-producer"
 
-# ── 条件键维度 ────────────────────────────────────────────────────────
+# 条件键维度
 # 各维度的**取值基数**（用于算条件空间大小，不是取值列表）
 _DIM_CARD: Dict[str, int] = {"regime": 3, "vol_bucket": 3, "theme_heat": 3}
 _DEFAULT_DIMS = ("regime", "vol_bucket")
@@ -103,7 +103,7 @@ def condition_key(subject: Optional[str], frame: Optional[Dict[str, Any]]) -> st
     return "|".join(parts)
 
 
-# ── 红线 R1：LLM 自报概率 ─────────────────────────────────────────────
+# 红线 R1：LLM 自报概率
 _P_KEYS = ("p_up", "p_down", "p_up_pct", "probability", "prob", "confidence_llm",
            "llm_confidence", "p_llm", "win_prob", "胜率", "概率")
 
@@ -125,7 +125,7 @@ def _strip_llm_probability(extra: Optional[Dict[str, Any]]) -> tuple:
     return keep, viol
 
 
-# ── 证据强度：随内容计算（**不是常量**）──────────────────────────────
+# 证据强度：随内容计算（**不是常量**）
 def _evidence_strength(claims: Sequence[Any], discriminators: Sequence[Any],
                        falsifiers: Sequence[Any], has_frame: bool) -> float:
     s = 0.2
@@ -199,7 +199,7 @@ def build_evidence(*, subject: Optional[str] = None,
     }
 
 
-# ── 落盘（JSONL，先落盘后进统计）─────────────────────────────────────
+# 落盘（JSONL，先落盘后进统计）
 def _ev_dir() -> str:
     return os.getenv("QD_EV_DIR") or str(
         Path(__file__).resolve().parents[3] / "data" / "evidence")

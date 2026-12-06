@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """plan_io.py — 规划调用 I/O · plan 解析 · 消息装配（2026-11-29 P7 拆分）。
 
-【职责】外置 plan 的两端：出口（`build_preselect_messages` 拼规划 LLM 的
+【职责】外置 plan 的两端：出口（`build_plan_messages` 拼规划 LLM 的
 消息，提示词正文在 prompts/task_plan.yaml，旧名 tool_preselect.yaml 同内容
-保兼容）与入口（`parse_selection` / `parse_plan`/`parse_skill_field` 容错
+保兼容）与入口（`parse_tool_names` / `parse_plan`/`parse_skill_field` 容错
 解析）。变更驱动：提示词调优与解析容错链各自独立演进，与 lint 规则/目录
 呈现无关。
 
@@ -27,31 +27,29 @@ from ..log import logger
 from .domain_state import DATA_DOMAIN_TOOLS
 
 __all__ = [
-    "PRESELECT_SYSTEM", "PRESELECT_PROMPT",
-    "build_preselect_messages", "parse_selection", "parse_plan", "parse_skill_field",
+    "PLAN_SYSTEM", "PLAN_PROMPT",
+    "build_plan_messages", "parse_tool_names", "parse_plan", "parse_skill_field",
 ]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  五、提示词 —— 外置 plan（对齐 plan_system.txt 的"工具面 = 任务书副产品"）
-#  2026-10-14 外置到 prompts/tool_preselect.yaml（system + user 两段，勿再写回常量）
-# ═══════════════════════════════════════════════════════════════════════════
+#   外置到 prompts/tool_preselect.yaml（system + user 两段，勿再写回常量）
 from ..prompts import load_prompt_doc as _load_prompt_doc
 
-_preselect_prompts = _load_prompt_doc("task_plan")   # 2026-12-05 rename-first：tool_preselect.yaml → task_plan.yaml（内容同源拷贝）
-PRESELECT_SYSTEM = _preselect_prompts["system"]
-PRESELECT_PROMPT = _preselect_prompts["user"]
+_preselect_prompts = _load_prompt_doc("task_plan")   #  rename-first：tool_preselect.yaml → task_plan.yaml（内容同源拷贝）
+PLAN_SYSTEM = _preselect_prompts["system"]
+PLAN_PROMPT = _preselect_prompts["user"]
 
-#: §14.4 固定模板骨架 = system + user 模板空槽（query/already/catalog/history/
-#: skills/max_tools 全空）的字符数。`preselect_catalog_chars` 用它补足"预选
-#: 那一轮输入"里与目录无关的固定部分；口径单一可复现（同模板同值）。
-_PRESELECT_FIXED_CHARS = len(PRESELECT_SYSTEM) + len(PRESELECT_PROMPT.format(
+#§14.4 固定模板骨架 = system + user 模板空槽（query/already/catalog/history/
+#skills/max_tools 全空）的字符数。`plan_catalog_chars` 用它补足"预选
+#那一轮输入"里与目录无关的固定部分；口径单一可复现（同模板同值）。
+_PLAN_FIXED_CHARS = len(PLAN_SYSTEM) + len(PLAN_PROMPT.format(
     query="", already="", catalog="", max_tools=0, history="", skills=""))
 
 def parse_skill_field(parsed, body: str, valid_skills: Sequence[str]) -> str:
     """从 plan JSON 里取技能名（2026-10-17 skill 进预选）。
 
-    与 `parse_selection` 同三条哲学：
+    与 `parse_tool_names` 同三条哲学：
       ① 名字必须**逐字来自目录**（valid_skills），编造 ⇒ 丢弃 + debug 留痕；
       ② **显式优先**：给了 skill 字段（含 null）就不再扫正文——模型明说"没有
          匹配"时，不得从它自己写的 goal 里捞名字硬塞（对照 test_v9 的
@@ -79,7 +77,7 @@ def parse_skill_field(parsed, body: str, valid_skills: Sequence[str]) -> str:
     return ""
 
 
-def build_preselect_messages(
+def build_plan_messages(
     query: str,
     catalog: str,
     max_tools: int,
@@ -87,6 +85,7 @@ def build_preselect_messages(
     history_hint: str = "",
     coding_hint: str = "",
     skills: str = "",
+    planner_context: str = "",
 ) -> list:
     """构造预选请求（无 tools，纯文本回合）。
 
@@ -103,7 +102,7 @@ def build_preselect_messages(
             同样**只提示不过滤**，空串时不出现（不改 system、不占 token）。
             ★ 2026-10-21 用户裁定（方案 A）：**参数与拼装能力保留**（设计文档
             §3.3 第 5 步把 coding_hint 登记为 plan 契约，删它=破坏契约+降智），
-            但**生产调用方（qd_preselect）已不再传值** ⇒ 预选这一轮不再注入。
+            但**生产调用方（qd_plan）已不再传值** ⇒ 预选这一轮不再注入。
             撤回理由（实测 tmp/seq1_payload_dump.txt 第 59-60 行 + 
             tmp/probe_coding_hint_impact2_20261021.py 复刻真实裁剪链路）：
               ① 判据是"全网合法点名集"⇒ cli 模式**每轮必注入**，纯股票任务纯属
@@ -114,37 +113,43 @@ def build_preselect_messages(
             （纯编码 query 实测目录 48 条含 7 个编码工具）⇒ 模型照常点名；
             目录被裁掉编码工具的混合任务，主循环系统提示的"延迟层清单"仍列着
             这些名字，模型可自行 activate_tools 补回。
-            回滚方式：qd_preselect 调用处补回 `coding_hint=...` 一行即可。
+            回滚方式：qd_plan 调用处补回 `coding_hint=...` 一行即可。
         skills: 【2026-10-17 skill 进预选】技能目录段（build_skill_catalog 产出），
             排在**工具目录之前**（方法论优先于工具）。空串时模板该行与改造前
             逐字一致 ⇒ 关停路径零痕迹；非空时由调用方保证带尾换行（段后自然
             换行接工具目录标题）。技能契约字段（"skill"）的说明写在段内，
             与段同生共死——关停时不留下"要求输出一个不存在的字段"的死指令。
+        planner_context: 规划器专属上下文（主 agent system prompt + 域纪律 +
+            动态上下文）。作为**独立 system 消息**注入一次，不进 user 模板：
+            user 模板的 `{query}` 占位符出现两次，若把上下文拼进 query 会被
+            注入两遍，且受 query 的 800 字符截断切成半句。空串时 system 与
+            改造前逐字一致 ⇒ 基线对拍零登记。
     """
     already_txt = ", ".join(already) if already else "（无）"
     hist_txt = ("\n历史表现（仅供参考，不是禁令）：\n" + history_hint
                 if history_hint else "")
-    # 【T6·2026-10-16 最终形态】编码线索**完全在 Python 侧追加**：
-    # 模板（PRESELECT_PROMPT）是 v9 逐字对拍契约 ⇒ 不放条件占位（空串会多一个空行）。
+    # （T6·最终形态）编码线索**完全在 Python 侧追加**：
+    # 模板（PLAN_PROMPT）是  逐字对拍契约 ⇒ 不放条件占位（空串会多一个空行）。
     # 空 hint 时**零痕迹**，非空时作为末段追加。
-    # ⚠ 末段追加会顶断模板末行「用户"{query}" →」的续写引导（2026-10-21 实测）；
+    # ⚠ 末段追加会顶断模板末行「用户"{query}" →」的续写引导；
     #   故当前**无生产调用方传值**（见上 coding_hint 说明）。若将来要重新启用，
     #   应改插在「【示例】」之前（工具目录之后），而不是追加在末尾。
-    body = PRESELECT_PROMPT.format(
+    body = PLAN_PROMPT.format(
         query=(query or "")[:800], already=already_txt,
         catalog=catalog, max_tools=max_tools, history=hist_txt,
         skills=skills or "")
     if coding_hint:
         body = body + "\n" + coding_hint
+    system_content = PLAN_SYSTEM
+    if planner_context:
+        system_content = system_content + "\n\n" + planner_context
     return [
-        {"role": "system", "content": PRESELECT_SYSTEM},
+        {"role": "system", "content": system_content},
         {"role": "user", "content": body},
     ]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  六、结果解析
-# ═══════════════════════════════════════════════════════════════════════════
 _JSON_ARRAY_RE = re.compile(r"\[[^\]]*\]", re.S)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.S)
 
@@ -154,7 +159,7 @@ def _strip_fence(text: str) -> str:
     return re.sub(r"^```(?:json)?|```$", "", body, flags=re.M).strip()
 
 
-def parse_selection(text: str, valid_names: Sequence[str], max_tools: int) -> List[str]:
+def parse_tool_names(text: str, valid_names: Sequence[str], max_tools: int) -> List[str]:
     """从 LLM 返回文本里解析工具名列表（兼容裸数组与 plan JSON 两种输出）。
 
     容错链：整体 JSON → 提取首个 `[...]`/`{...}` → 目录逐字扫描兜底。
@@ -188,12 +193,12 @@ def parse_selection(text: str, valid_names: Sequence[str], max_tools: int) -> Li
                 found_list = True
                 break
     if not raw_items and not found_list:
-        # ★ 2026-10-13 P9 补齐容错链最后一环：结构化 JSON 里**根本没有**工具字段
+        # ★   补齐容错链最后一环：结构化 JSON 里**根本没有**工具字段
         #   （模型把工具名写进了 goal/deliverables 正文）时，旧实现直接返回空
         #   ⇒ 与 docstring 声明的"目录逐字扫描兜底"不符，白丢一次召回。
         #   反之，模型**显式**给了空列表（`"tools": []`）时必须尊重：那是
         #   "这任务不用工具"的判断，从正文捞名字硬塞就是自作主张（宁可不补）。
-        # ★ 2026-10-14 G6：原为裸子串 `n in body` ⇒ 前缀名会误捞：正文只提
+        # ★  G6：原为裸子串 `n in body` ⇒ 前缀名会误捞：正文只提
         #   `get_fund_flow_daily` 时，`get_fund_flow`（它的前缀且在目录里）一起被捞进。
         #   噪声被推给下游 lint。改成标识符词边界匹配（`(?<![\w])n(?![\w])`）。
         raw_items = [n for n in valid_names if n and re.search(
@@ -228,8 +233,8 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     valid = set(valid_names or ())
     _valid_doms = set(DATA_DOMAIN_TOOLS)
 
-    # ── 工具名提取：优先「## 工具清单」段（纯名列），回退调用语句（取括号前）──
-    # 2026-12-06：规划文本新增「## 工具清单」段（仿 SKILL.md frontmatter tools 字段），
+    # 工具名提取：优先「## 工具清单」段（纯名列），回退调用语句（取括号前）
+    # 规划文本新增「## 工具清单」段（仿 SKILL.md frontmatter tools 字段），
     #   机器提取的可靠来源；调用语句（`get_fund_flow(scope="stock",...)`）仍保留供
     #   执行器照抄（防改入参），但提取工具名用清单段优先。
     tools = []
@@ -254,7 +259,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
                 _seen.add(name)
     tools = tools[:max_tools]
 
-    # ── deliverables：从"交付要求"/"使用场景"段提取 ────────────────────
+    # deliverables：从"交付要求"/"使用场景"段提取
     deliverables = []
     for _sec in ("交付要求", "交付物"):
         _m = re.search(rf'{_sec}[：:]\s*(.+?)(?:\n|$)', body)
@@ -268,7 +273,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         if _m:
             deliverables = [_m.group(1).strip()[:200]][:1]
 
-    # ── domains/skill：从"## 规划元信息"段提取 ─────────────────────────
+    # domains/skill：从"## 规划元信息"段提取
     domains = []
     skill = ""
     _meta = re.search(r'##\s*规划元信息\s*\n(.+?)(?:\n##|\Z)', body, re.S)
@@ -283,7 +288,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         if valid_skills and skill not in valid_skills:
             skill = ""
 
-    # ── goal：从"## 使用场景"段提取 ─────────────────────────────────────
+    # goal：从"## 使用场景"段提取
     goal = ""
     _sc = re.search(r'##\s*使用场景\s*\n(.+?)(?:\n##|\Z)', body, re.S)
     if _sc:

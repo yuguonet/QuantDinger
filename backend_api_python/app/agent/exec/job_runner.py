@@ -32,13 +32,13 @@ from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-#: 模块级别名（测试 monkeypatch jr.Popen 的接缝；同 bridge B.Popen 惯例）
+#模块级别名（测试 monkeypatch jr.Popen 的接缝；同 bridge B.Popen 惯例）
 Popen = subprocess.Popen
 
-#: 看门狗轮询粒度（秒）。测试可注入小值；生产 1s 足够（判死粒度不要求亚秒）。
+#看门狗轮询粒度（秒）。测试可注入小值；生产 1s 足够（判死粒度不要求亚秒）。
 POLL_S = 1.0
 
-#: 进度戳文件名（作业目录内）
+#进度戳文件名（作业目录内）
 PROGRESS_FILE = "last_progress"
 
 

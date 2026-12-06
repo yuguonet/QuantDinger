@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 from ._analysis_utils import _get_ds
 from ...utils.md_format import _batch_execute, _to_md
 
-# ── 指数行情 / 市场概览 ──────────────────────────────────────
+# 指数行情 / 市场概览
 
 
 def _get_market_indices() -> dict:
@@ -78,7 +78,7 @@ def get_market_overview() -> dict:
 
     return result
 
-# ── Tool functions ────────────────────────────────────────────
+# Tool functions
 
 def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Dict[str, Any]:
     """股票名称/代码双向解析。输入名称返回代码，输入代码返回名称，支持模糊搜索。
@@ -113,7 +113,7 @@ def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Dic
         return {"error": str(e), "retriable": False}
 
 
-# volume 归一化细节（2026-10-22 自 docstring 移出，注入瘦身）：腾讯/搜狐/tdx
+# volume 归一化细节（自 docstring 移出，注入瘦身）：腾讯/搜狐/tdx
 # 原始为手已 ×100，新浪/同花顺/百度原生为股——六个 provider 出口已各自归一化为股。
 def get_realtime_quote(codes: str) -> Dict[str, Any]:
     """实时行情：最新价、涨跌幅、成交量、开高低收、名称、行情时间 + 涨跌停价。
@@ -137,7 +137,7 @@ def get_realtime_quote(codes: str) -> Dict[str, Any]:
     """
     # 归一化：剥离市场后缀（.SZ/.SH）与市场前缀（sh/sz），与 get_tickers 的
     # symbol 键对齐（get_tickers 返回的 symbol 是纯代码，如 "300497"）。
-    # 若不归一化，.SZ 后缀输入会查不到 → 误报"未获取到行情"（2026-09-22 修复）。
+    # 若不归一化，.SZ 后缀输入会查不到 → 误报"未获取到行情"。
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
         return {"error": "codes 不能为空", "retriable": False}
@@ -169,7 +169,7 @@ def get_realtime_quote(codes: str) -> Dict[str, Any]:
         else:
             results[code] = {"error": "未获取到行情", "stock_code": code}
 
-    # 2026-09-24：并入统一三键契约（与 _batch_execute 系一致，消除单/多二义性）；
+    # 并入统一三键契约（与 _batch_execute 系一致，消除单/多二义性）；
     # 并增补涨跌停价（get_tickers 无此字段，模型做创业板 20% 判定需要）——
     # 一次批量腾讯调用补全，失败不阻塞主结果（limit_up 缺省 None）。
     try:
@@ -205,8 +205,8 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
         取单只用 data[codes]；失败 → {"error": "...", "retriable": bool}（error 键恒参与）。
     """
     # codes 容错：模型可能传 list / list[tuple] / 数字 / 带前后缀串
-    # ── days 默认 30 的依据（2026-10-21 实测；论证留此处不进 docstring：
-    #    docstring 是工具契约，模型逐轮读，只该讲"干什么/怎么传/返回什么"）──
+    # days 默认 30 的依据（ 实测；论证留此处不进 docstring：
+    #    docstring 是工具契约，模型逐轮读，只该讲"干什么/怎么传/返回什么"）
     #   ① MA5..MA120 由 technical_analysis（ma20/ma60）与 bull_bear_research
     #      （ma5..ma120）结构化字段直接给出，不需要从长表自己算；
     #   ② 实测 120 天表 4,212 字符，而模型输出只引用 4 个日期（最近 6–20 个交易日
@@ -225,7 +225,7 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
 
     raw_codes = [c.strip() for c in codes.split(",") if c.strip()][:20]
     # 查询用裸码（DB/远端按裸码），返回键用原始入参码（模型视角一致）——
-    # 2026-09-22 修复：入参 '600519.SH' strip 后用裸码做返回键，模型按
+    #  修复：入参 '600519.SH' strip 后用裸码做返回键，模型按
     # data['600519.SH'] 取值落空，指标全缺（07:19 轮红字根因）。
     code_list = [_strip_prefix(c) for c in raw_codes]
     if not code_list:
@@ -287,12 +287,12 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
             "v": k.get("volume", 0),
         } for k in klines]
         results[raw] = rows
-        # ★ 2026-10-21 聚合摘要：均线 / 关键高低点 / 量能 —— 模型不必再从
+        # ★  聚合摘要：均线 / 关键高低点 / 量能 —— 模型不必再从
         #   明细表逐行自己算（实测"剔除某日后合计 -2.40 亿（算式：-1.01-0.33…）"
         #   就是把明细当账本翻）。窗口不足的档位**不给键**（不回落 0）。
         try:
             from ._analysis_utils import _kline_summary
-            # 2026-10-22：透传 timeframe/末根时间戳 —— 量比盘中归一化只对日线生效，
+            # 透传 timeframe/末根时间戳 —— 量比盘中归一化只对日线生效，
             # 且要判「末根是否今天」（分钟线/周线语义不同，见 volume_ratio_summary）。
             summaries[raw] = _kline_summary(
                 rows, timeframe=timeframe,
@@ -302,7 +302,7 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
                          type(e).__name__, e)
 
     # 统一形态：单/多代码都是 {count, data: {code: [...]}}，error 键恒在
-    # （2026-09-21 修复：旧版单代码返回裸 list、多代码返回 dict 的二义性导致
+    # （ 修复：旧版单代码返回裸 list、多代码返回 dict 的二义性导致
     #  模型拿 list 当 dict 切片 → TypeError "string indices must be integers"，
     #  连续两次触发熔断，是 step 爆炸的主要推手之一）
     # ★ summary 同构：{代码: {ma5/ma10/ma20/ma60/ma120/high_20d/…}}，多代码平铺。
@@ -310,7 +310,7 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
             "summary": summaries,
             "adj": (adj or "qfq").lower(), "error": None}
 
-# ── 核心字段集（Agent 日常分析最常用的 ~15 个字段） ──────────────────────
+# 核心字段集（Agent 日常分析最常用的 ~15 个字段）
 _STOCK_INFO_CORE_FIELDS = {
     "stock_code", "name", "industry", "concepts",
     "price", "change_pct",
@@ -358,7 +358,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
 
         sym = strip_market_prefix(stock_code)
 
-        # ── 1) basicinfo_db 本地快读（毫秒级）──
+        # 1) basicinfo_db 本地快读（毫秒级）
         db_result: Dict[str, Any] = {}
         try:
             from app.utils.basicinfo_db import get_stock_basic_db
@@ -378,7 +378,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
         except Exception as e:
             logger.warning("get_stock_info(%s) basicinfo_db failed: %s", stock_code, e)
 
-        # ── 2) HTTP 实时拉取（5s 超时竞赛）──
+        # 2) HTTP 实时拉取（5s 超时竞赛）
         def _http_fetch() -> Dict[str, Any]:
             # 数据源原生
             try:
@@ -407,7 +407,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
                 logger.debug("get_stock_info(%s) cn_stock_info failed: %s", stock_code, e)
             return {}
 
-        # 2026-09-26: DB 不再存 pe_ratio/pb_ratio，HTTP 竞赛仅用于 DB 未命中时兜底
+        # DB 不再存 pe_ratio/pb_ratio，HTTP 竞赛仅用于 DB 未命中时兜底
         # DB 命中（有 name）→ 跳过 20s 大竞赛，实时估值由腾讯 3s 补全负责
         # DB 未命中 → 走完整 HTTP 竞赛兜底
         _needs_http = not db_result or not db_result.get("name")
@@ -426,7 +426,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
             finally:
                 _pool.shutdown(wait=False)
 
-        # ── 3) 合并：basicinfo_db 为底，HTTP 补充新字段 ──
+        # 3) 合并：basicinfo_db 为底，HTTP 补充新字段
         result = {**db_result, **{k: v for k, v in http_result.items() if v is not None}}
 
         if not result:
@@ -436,7 +436,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
             result["source"] = "http"
         # else: 保持 basicinfo_db source
 
-        # ── 4) 腾讯实时估值补全（3s 超时保护）──
+        # 4) 腾讯实时估值补全（3s 超时保护）
         try:
             def _tencent_fetch():
                 return _tencent_quote_raw([sym])
@@ -476,9 +476,9 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
         except Exception as e:
             logger.debug("get_stock_info(%s) 腾讯估值补全跳过: %s", stock_code, e)
 
-        # ── 5) ROE / EPS / BVPS 补全 + PE/PB 本地计算 ──────────────
-        # 2026-09-21: _sina_finance 0.75s 即含 ROE/EPS/bvps
-        # 2026-09-28: EPS/BVPS 不再丢弃——用 price/eps 算 PE、price/bvps 算 PB
+        # 5) ROE / EPS / BVPS 补全 + PE/PB 本地计算
+        # _sina_finance 0.75s 即含 ROE/EPS/bvps
+        # EPS/BVPS 不再丢弃——用 price/eps 算 PE、price/bvps 算 PB
         if not result.get("roe") or not result.get("eps") or not result.get("bvps"):
             try:
                 def _fin_fetch():
@@ -498,7 +498,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
             except Exception as e:
                 logger.debug("get_stock_info(%s) 财务指标补全跳过: %s", stock_code, e)
 
-        # ── 5b) PE/PB 本地计算（腾讯没给时用 price÷eps/bvps 算）──
+        # 5b) PE/PB 本地计算（腾讯没给时用 price÷eps/bvps 算）
         _px = result.get("price")
         if _px and not result.get("pe_ttm") and result.get("eps"):
             if result["eps"] > 0:
@@ -507,7 +507,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
             if result["bvps"] > 0:
                 result["pb"] = round(_px / result["bvps"], 2)
 
-        # ── 5c) 换手率/总市值 fallback（腾讯没给时用 mootdx 本地算）──
+        # 5c) 换手率/总市值 fallback（腾讯没给时用 mootdx 本地算）
         if not result.get("turnover_pct"):
             try:
                 from app.market_cn.tape import get_realtime_turnover
@@ -548,7 +548,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
             results[code] = {"error": str(e)}
     return {"count": len(results), "data": results}
 
-# ── 腾讯财经批量行情（内部共用） ──────────────────────────────
+# 腾讯财经批量行情（内部共用）
 
 def _strip_prefix(s):
     from app.data_sources.normalizer import strip_market_prefix
@@ -561,7 +561,7 @@ def _tencent_quote_raw(codes: list) -> dict:
     prefixed = []
     for c in codes:
         c = _strip_prefix(c)
-        # 2026-09-22 修复：旧逻辑把 000/001 开头的深市主板股映射成 sh 前缀
+        #  修复：旧逻辑把 000/001 开头的深市主板股映射成 sh 前缀
         # （如 000858 五粮液 → sh000858），腾讯对不存在标的返回错位字段，
         # 解析出 price=13765/pb=0 的坏数据。市场前缀统一按 normalizer 规则：
         # 沪市 6/9/5 开头 → sh；北交所 8/4 开头 → bj；其余（深市 0/2/3）→ sz。
@@ -632,7 +632,7 @@ def _tencent_quote_raw(codes: list) -> dict:
         }
     return result
 
-# ── 五档盘口 ──────────────────────────────────────────────────
+# 五档盘口
 
 def get_order_book(codes: str) -> dict:
     """五档盘口：买卖各 5 档价格与挂单量，含最新价、涨跌幅。
@@ -666,7 +666,7 @@ def get_order_book(codes: str) -> dict:
 
     return _batch_execute(_one, code_list)
 
-# ── 指数/ETF行情 ──────────────────────────────────────────────
+# 指数/ETF行情
 
 def _get_index_etf_quote(codes: str) -> dict:
     """指数/ETF行情：返回价格、涨跌幅、成交量，支持上证/深证/创业板/沪深300及对应ETF。
@@ -710,7 +710,7 @@ def _get_index_etf_quote(codes: str) -> dict:
         logger.warning("_get_index_etf_quote(%s) failed: %s", codes, e)
         return {"error": str(e)}
 
-# ── 批量估值对比 ──────────────────────────────────────────────
+# 批量估值对比
 
 def batch_valuation_compare(codes: str) -> dict:
     """估值对比：返回多只股票的PE/PB/市值/营收并排对比表。
@@ -761,9 +761,7 @@ def batch_valuation_compare(codes: str) -> dict:
         logger.warning("batch_valuation_compare(%s) failed: %s", codes, e)
         return {"error": str(e)}
 
-# ═══════════════════════════════════════════════════════════════
 # 基本面摘要（从 capital_tools.py 合并）
-# ═══════════════════════════════════════════════════════════════
 
 def _safe_float(v, default=0.0):
     from app.data_sources.normalizer import safe_float
@@ -984,9 +982,9 @@ def _get_financial_statements(code: str) -> Dict[str, Any]:
     summary["financial_unit"] = obj.get("financial_unit")
     return summary
 
-# 换算教训（2026-10-22 自 docstring 移出，注入瘦身）：run8 换算对了却把单位名
+# 换算教训（自 docstring 移出，注入瘦身）：run8 换算对了却把单位名
 # 写成「万万元」——引用时取 _yi 键直接照抄，不要自己换算。
-# 换算教训（2026-10-22 自 docstring 移出，注入瘦身）：run8 换算对了却把单位名
+# 换算教训（自 docstring 移出，注入瘦身）：run8 换算对了却把单位名
 # 写成「万万元」——引用时取 _yi 键直接照抄，不要自己换算。
 def get_capital_summary(codes: str) -> dict:
     """基本面摘要：返回营收/利润增速、ROE、PE/PB估值、机构持仓变化等中长线指标。
@@ -1018,7 +1016,7 @@ def get_capital_summary(codes: str) -> dict:
     def _one(stock_code: str) -> dict:
         code = _strip_prefix(stock_code)
 
-        # ── 并行采集五维数据（单源超时不阻断整体）────────────────────
+        # 并行采集五维数据（单源超时不阻断整体）
         def _safe(fn, label):
             try:
                 return fn()
@@ -1032,7 +1030,7 @@ def get_capital_summary(codes: str) -> dict:
         dividend = _safe(lambda: _get_dividend_history(code), "dividend")
         financials = _safe(lambda: _get_financial_statements(code), "financials")
 
-        # ── 直接组装摘要（子函数已返回浓缩指标，无需二次计算）──
+        # 直接组装摘要（子函数已返回浓缩指标，无需二次计算）
         summary: Dict[str, Any] = {"stock_code": code}
 
         summary["margin"] = margin
@@ -1041,7 +1039,7 @@ def get_capital_summary(codes: str) -> dict:
         summary["dividend"] = dividend
         summary["financials"] = financials
 
-        # ── 综合信号 ─────────────────────────────────────────────
+        # 综合信号
         signals = [
             margin.get("signal", ""),
             block.get("signal", ""),

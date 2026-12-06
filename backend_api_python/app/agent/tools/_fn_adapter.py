@@ -38,7 +38,7 @@ class FnToolAdapter(BaseTool):
         self._domain = domain
         self._schema = func_to_openai_schema(func)
         # func_to_openai_schema 返回 OpenAI 完整信封 {"type":"function","function":{...}}
-        # 注册名覆盖（2026-12-05）：函数名与提示词契约名不一致时，允许注册名
+        # 注册名覆盖：函数名与提示词契约名不一致时，允许注册名
         # 对齐——模型只认契约名，函数名留作历史兼容（search 旧名可定位）。
         if name:
             if "function" in self._schema:
@@ -71,7 +71,7 @@ class FnToolAdapter(BaseTool):
 
     def execute(self, params: Any, context: dict | None = None) -> ToolOutput:
         kwargs = dict(params or {})
-        # 元工具契约（2026-10-01）：签名里带 `_context` 的工具会自动拿到执行上下文
+        # 元工具契约：签名里带 `_context` 的工具会自动拿到执行上下文
         # （含 env/model/**当前 agent**）。下划线开头 ⇒ func_to_openai_schema 不写入
         # schema，模型既看不到也传不了，只有本适配器能注入 —— 工具发现类元工具
         # （search_tools/activate_tools）靠它把"激活"登记回当前会话的 agent。
@@ -102,7 +102,7 @@ class FnToolAdapter(BaseTool):
     def _to_output(result: Any, metadata: dict, capture_raw: bool = False) -> ToolOutput:
         extra = {}
         if capture_raw:
-            # 结构化快照（2026-12-04，runner 专用）：脚本化取数需要机器可读产物。
+            # 结构化快照（runner 专用）：脚本化取数需要机器可读产物。
             # 只在本进程内由 `_runner` 置位；主循环默认 False ⇒ metadata/观测零变化，
             # 不会让每次工具调用的 trace 膨胀。
             try:

@@ -46,7 +46,7 @@ _DENY_CMD_RE = re.compile(
 class GuardMixin:
     """安全守卫：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
 
-    # ── 闭环③：交易人工确认闸 ──────────────────────────────────
+    # 闭环③：交易人工确认闸
     def _trading_confirm_guard(self, action: dict) -> Optional[dict]:
         tool_name = action.get("tool", "")
         try:
@@ -67,7 +67,7 @@ class GuardMixin:
             metadata={"tool": tool_name, "requires_confirmation": True},
         ).to_dict()
 
-    # ── 危险面守卫 ─────────────────────────────────────────────
+    # 危险面守卫
     def _danger_guard(self, action: dict) -> Optional[dict]:
         params = action.get("params") or {}
         tool_name = action.get("tool", "")

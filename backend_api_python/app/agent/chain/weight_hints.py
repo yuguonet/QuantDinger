@@ -9,7 +9,7 @@
 
 本模块把"读权重"收敛成一个进程内缓存的快照函数，供两处消费：
   1. 技能选择（`qd_service._prefetch`）—— 词典分打平时用历史权重打破平局；
-  2. 工具预选（`qd_agent._maybe_preselect_tools`）—— 低权重工具/链路进提示段。
+  2. 工具预选（`qd_agent._run_external_plan`）—— 低权重工具/链路进提示段。
 
 【为什么必须缓存】消费点在**每条用户消息**的路径上。权重一夜才变一次，
 每轮查库是纯浪费；缓存在进程内、TTL 到期才回源，查库失败沿用旧值（fail-open）。
@@ -163,7 +163,7 @@ def _query_domains(query: str) -> set:
     导入失败（极早期/裁剪部署）返回空集 ⇒ 上游按"无命中"退回全列旧行为。
     """
     try:
-        from ..preselect import detect_domains
+        from ..plan import detect_domains
     except ImportError:
         return set()
     try:

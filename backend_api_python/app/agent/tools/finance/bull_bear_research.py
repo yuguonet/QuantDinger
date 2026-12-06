@@ -2,7 +2,7 @@
 """多空研究员 — 同时构建多头和空头论据，综合判断方向。"""
 from typing import Any, Dict, List
 
-# 2026-09-28 修复：本模块的 4 个内部分析函数（_analyze_trend/_get_volume_analysis/
+#  修复：本模块的 4 个内部分析函数（_analyze_trend/_get_volume_analysis/
 # _analyze_pattern/_get_indicator_snapshot）由 analysis_tools.py 内联而来，但内联时
 # **漏带了被内联代码所依赖的辅助函数**（_safe_round / _fetch_ohlcv / _calc_macd /
 # _calc_rsi / _calc_boll / _calc_kdj / logger / get_realtime_quote），导致这些函数
@@ -15,14 +15,14 @@ from .analysis_tools import (
 )
 from .data_tools import get_realtime_quote
 from .news_search_tools import _search_stock_intel, _search_policy_intel
-# 与 technical_analysis 的分工细节（2026-10-22 自 docstring 移出，注入瘦身）：
-# · 本工具已自行取数并计算：实时行情 + 120 日 K 线 + 五维技术快照
+# 与 technical_analysis 的分工细节（自 docstring 移出，注入瘦身）：
+# 本工具已自行取数并计算：实时行情 + 120 日 K 线 + 五维技术快照
 #   （score_model=bb5_weighted(...)）+ 个股情报；与 get_realtime_quote/
 #   agent_get_kline/technical_analysis 同批调用时后三者的取数与技术快照部分
 #   是重复劳动（费 token，不影响正确性）；仅当需要它们独有输出（如
 #   technical_analysis 的六维加权分与 score_model=trend_composite(...) 复合
 #   共振口径）时才值得同批调。
-# · 多空论据完整保留在 output_data.bull_case/bear_case。
+# 多空论据完整保留在 output_data.bull_case/bear_case。
 def bull_bear_research(codes: str, stock_name: str = "") -> dict:
     """多空研究：对单只股票做技术面+筹码+情报综合分析，返回多空评分和方向判断。
     已自行取数并计算（实时行情 + 120 日 K 线 + 五维技术快照 ma/macd/rsi/boll/kdj
@@ -47,7 +47,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         校准闭环靠此对齐）；失败 → {"error": str, "retriable": bool}。
     """
         
-    # ── 获取数据 ──
+    # 获取数据
     data = {}
     for name, fn in [
         ("realtime_quote", lambda: get_realtime_quote(codes)),
@@ -61,7 +61,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         except Exception as e:
             data[name] = {"error": str(e)}
 
-    # ── 构建多头论据 ──
+    # 构建多头论据
     bull_factors = []
     bull_score = 50
     bull_signals = []
@@ -109,7 +109,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         if composite > 1:
             bull_factors.append(f"情报偏多({composite:.1f})")
 
-    # ── 构建空头论据 ──
+    # 构建空头论据
     bear_factors = []
     bear_score = 50
     bear_signals = []
@@ -143,7 +143,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         if composite < -1:
             bear_factors.append(f"情报偏空({composite:.1f})")
 
-    # ── 综合判断 ──
+    # 综合判断
     # 多头得分 vs 空头得分
     bull_total = bull_score + len(bull_factors) * 5
     bear_total = bear_score + len(bear_factors) * 5
@@ -163,7 +163,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
 
     confidence = min(1.0, max(0.3, (len(bull_factors) + len(bear_factors)) / 8))
 
-    # ── A1c 校准命中率（score→P(方向正确)）──
+    # A1c 校准命中率（score→P(方向正确)）
     # 有校准数据时 confidence 直接取 hit_rate（P(方向正确)），无则回退原因子数逻辑。
     try:
         from ...utils.calibration import apply as _cal_apply
@@ -180,7 +180,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         signal_parts.append(f"空:{','.join(bear_signals[:2])}")
     signal = " | ".join(signal_parts) if signal_parts else "多空均衡"
 
-    # ── 校准因子（与 `_BB_DEFAULT_WEIGHTS` 键同名，闭合 factor 闭环）──
+    # 校准因子（与 `_BB_DEFAULT_WEIGHTS` 键同名，闭合 factor 闭环）
     # 早期这里塞的是"多头:xxx"/"空头:xxx"**论据**名（f-string 动态生成），与上方
     # 加权用的五维评分键 ma/macd/rsi/boll/kdj **两套不同的东西** ⇒ evaluator 从
     # traces 取名写 `layer='factor'` 后 `get_factor_weights` 按同名读回永远 miss
@@ -208,12 +208,12 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
     md += f"\n{verdict}"
     analysis = md
 
-    # ── A3 缺数据声明 ──
+    # A3 缺数据声明
     # data 各数据源若含 "error" 键则视为缺失，统一收集到 missing_data。
     missing_data = [k for k, v in data.items()
                     if isinstance(v, dict) and "error" in v]
 
-    # ── A4 可证伪条件（若 X 发生则本判断失效）──
+    # A4 可证伪条件（若 X 发生则本判断失效）
     _trend = data.get("trend", {}) if isinstance(data.get("trend"), dict) else {}
     _ma5 = _trend.get("ma5")
     _ma20 = _trend.get("ma20")
@@ -262,7 +262,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
         },
     }
     return _r
-# ── 内联自 analysis_tools.py ──
+# 内联自 analysis_tools.py
 
 def _analyze_trend(codes: str) -> Dict[str, Any]:
     """技术趋势（内部复用）：五维加权模型（ma/macd/rsi/boll/kdj × _BB_DEFAULT_WEIGHTS），
@@ -295,7 +295,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             latest = closes[-1]
             prev = closes[-2] if len(closes) >= 2 else latest
 
-            # ── 均线 ──
+            # 均线
             ma5 = _safe_round(sum(closes[-5:]) / 5)
             ma10 = _safe_round(sum(closes[-10:]) / 10) if len(closes) >= 10 else ma5
             ma20 = _safe_round(sum(closes[-20:]) / 20) if len(closes) >= 20 else ma10
@@ -330,7 +330,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             bias_ma5 = _safe_round((latest - ma5) / ma5 * 100, 2) if ma5 else 0
             bias_ma20 = _safe_round((latest - ma20) / ma20 * 100, 2) if ma20 else 0
 
-            # ── MACD ──
+            # MACD
             macd_result = _calc_macd(closes)
             macd_score = 50
             if isinstance(macd_result, dict) and "error" not in macd_result:
@@ -343,7 +343,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 elif "死叉" in str(macd_result.get("signals", [])):
                     macd_score -= 15
 
-            # ── RSI ──
+            # RSI
             rsi_result = _calc_rsi(closes, [6, 12, 24])
             rsi_score = 50
             if isinstance(rsi_result, dict) and "error" not in rsi_result:
@@ -355,7 +355,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 else:
                     rsi_score = int(rsi6)
 
-            # ── 布林带 ──
+            # 布林带
             boll_result = _calc_boll(closes)
             boll_score = 50
             if isinstance(boll_result, dict) and "error" not in boll_result:
@@ -367,7 +367,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 else:
                     boll_score = int(50 + (50 - pos) * 0.4)
 
-            # ── KDJ ──
+            # KDJ
             kdj_result = _calc_kdj(data["high"], data["low"], closes)
             kdj_score = 50
             if isinstance(kdj_result, dict) and "error" not in kdj_result:
@@ -381,16 +381,15 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 elif "死叉" in str(kdj_result.get("signals", [])):
                     kdj_score = 30
 
-            # ── 综合评分 ──
-            # A1a 因子权重接线（2026-09-26）：五维权重优先从 qd_agent_weights 取校准值，
+            # 综合评分
+            # A1a 因子权重接线：五维权重优先从 qd_agent_weights 取校准值，
             # 无数据回退启发式常量 + calibrated=false（缺口显式 > 硬凑数字，项目红线）。
-            #
-            # ★ 2026-10-14 复核（审计 A-05 / 设计 D-1）：这里**恒回退有二层原因**，
+            # ★  复核（审计 A-05 / 设计 D-1）：这里**恒回退有二层原因**，
             #   别再笼统写成"get_factor_weights 恒空"——那样会误导人去改 getter：
             #   ① 样本层：`qd_agent_weights WHERE layer='factor'` **实测 0 行**
             #      （`tmp/probe_factor_weights_20261014.py`）⇒ 闭环样本还没攒够，
             #      这层会随时间自愈，getter 本身实现是对的（不是恒空的实现问题）。
-            #   ② 键名层：**已于 2026-10-14 对齐** —— 外层 `factors` 的因子名现在就是
+            #   ② 键名层：**已于  对齐** —— 外层 `factors` 的因子名现在就是
             #      ma/macd/rsi/boll/kdj（与下方 `_BB_DEFAULT_WEIGHTS` 键同名），与
             #      `technical_analysis` 一样自洽 ⇒ 样本攒够即命中校准值，不再有"两套
             #      东西"的错位（旧实现把"多头:xxx"/"空头:xxx"论据当因子名，与五维评分键
@@ -467,14 +466,14 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 "trend": overall,
                 "buy_signal": buy_signal,
                 "signal_score": signal_score,
-                # 评分模型自证（2026-10-17）：五维加权独立模型，与 analysis_tools
+                # 评分模型自证：五维加权独立模型，与 analysis_tools
                 # 的复合共振模型（score_model=trend_composite(...)）区分口径。
                 "score_model": "bb5_weighted(ma/macd/rsi/boll/kdj)",
                 "all_signals": all_signals,
                 "data_points": len(closes),
                 # A1a：权重是否来自 qd_agent_weights 校准
                 "calibrated": _bb_calibrated_flag,
-                # 2026-10-14 对齐（D-1 键名层）：把五维评分标量透传给外层，作为
+                #  对齐（D-1 键名层）：把五维评分标量透传给外层，作为
                 # 校准因子名（与 `_BB_DEFAULT_WEIGHTS` 键同名），让 factor 闭环能命中。
                 "ma_score": ma_score, "macd_score": macd_score,
                 "rsi_score": rsi_score, "boll_score": boll_score,
@@ -517,7 +516,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
             avg_vol_5 = sum(volumes[-5:]) / 5
             avg_vol_20 = sum(volumes) / len(volumes)
 
-            # 量比统一走 volume_ratio_summary（2026-10-22）：盘中末根未走完，
+            # 量比统一走 volume_ratio_summary：盘中末根未走完，
             # 裸除 5 日全天均量会系统性低估（实测 0.227 vs 归一化后约 1.27）。
             from ._analysis_utils import volume_ratio_summary
             _vs = volume_ratio_summary(volumes,
@@ -772,7 +771,7 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
                 result["kdj"] = kdj
 
             if data["volume"]:
-                # 量比统一走 volume_ratio_summary（2026-10-22，口径同上）
+                # 量比统一走 volume_ratio_summary（口径同上）
                 from ._analysis_utils import volume_ratio_summary
                 _vs = volume_ratio_summary(data["volume"],
                                           last_bar_date=data.get("last_date"),

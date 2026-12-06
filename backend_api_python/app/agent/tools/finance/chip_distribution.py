@@ -24,9 +24,7 @@ from ._analysis_utils import _fetch_klines
 from app.services.chip_service import compute_chip_core
 
 
-# ═══════════════════════════════════════════════════════════════
 # 筹码展示组装（agent 口径；数学全在 compute_chip_core）
-# ═══════════════════════════════════════════════════════════════
 
 
 def _calc_chip_distribution(
@@ -73,7 +71,7 @@ def _calc_chip_distribution(
     avg_cost = core["avg_cost_raw"]
     profit_ratio = core["profit_ratio_raw"]
 
-    # ── 90% 集中区间（剔除两端各 5%）──
+    # 90% 集中区间（剔除两端各 5%）
     lower_idx = 0
     upper_idx = buckets - 1
     for i in range(buckets):
@@ -96,7 +94,7 @@ def _calc_chip_distribution(
     else:
         concentration_90 = "低"
 
-    # ── 70% 集中区间（剔除两端各 15%）──
+    # 70% 集中区间（剔除两端各 15%）
     c70_lower_idx = 0
     c70_upper_idx = buckets - 1
     for i in range(buckets):
@@ -121,7 +119,7 @@ def _calc_chip_distribution(
 
     loss_ratio = 1.0 - profit_ratio
 
-    # ── 筹码峰 & 支撑/阻力位 ──
+    # 筹码峰 & 支撑/阻力位
     # 口径与合并前一致: 峰价取整到 2 位展示; 峰按**取整后强度**降序 (稳定排序 ⇒ 同强度保留价格升序)
     peaks = [{"price": round(p["price"], 2), "strength": round(p["strength"], 4)}
              for p in core["peaks"]]
@@ -156,9 +154,7 @@ def _calc_chip_distribution(
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 # Tool 包装（Agent 调用入口）
-# ═══════════════════════════════════════════════════════════════
 
 def _format_chip_markdown(r: Dict[str, Any]) -> str:
     """将筹码分布结果格式化为中文 markdown。"""
@@ -198,7 +194,7 @@ def _format_chip_markdown(r: Dict[str, Any]) -> str:
     return '\n'.join(lines)
 
 
-# 算法（2026-10-22 自 docstring 移出，注入瘦身）：按日K线的 high/low 区间
+# 算法（自 docstring 移出，注入瘦身）：按日K线的 high/low 区间
 # 分配成交量到价格档位，用指数衰减加权（近期筹码权重更高）汇总各维度。
 def get_chip_distribution(codes: str, lookback_days: int = 60) -> Dict[str, Any]:
     """筹码分布：返回获利比例、平均成本、90%筹码集中度、套牢/获利盘比例。
@@ -214,7 +210,7 @@ def get_chip_distribution(codes: str, lookback_days: int = 60) -> Dict[str, Any]
         chip_peaks, analyzed_days}；多代码 → {count, data:{代码: 上述}}；error=失败。
         输出为纯摘要（均价/获利比例/集中度/支撑阻力均为聚合值，末尾附筹码峰明细）。
     """
-    # ── 默认窗口 60 的依据（2026-10-21 实测 600121）────────────────────────
+    # 默认窗口 60 的依据（实测 600121）
     # 论证刻意**不进 docstring**：docstring 是工具契约，模型逐轮读它，只该讲
     # "干什么/怎么传/返回什么"；塞实测表格会淹没契约信息且白烧 token。
     #   30 天：均价 5.250 / 获利 3.1% / 90%筹码 4.70–5.71 / 支撑 [4.58]（塌成 1 个）

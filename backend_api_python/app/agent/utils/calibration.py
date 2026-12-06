@@ -55,7 +55,7 @@ def get(skill_name: str) -> Optional[Dict[int, float]]:
                 WHERE layer = %s AND name = %s AND sample_count >= 1
             """, (_CALIBRATION_LAYER, skill_name))
             # 行是 RealDictRow（app.utils.db 游标 = RealDictCursor），按列名取。
-            # 曾按位置解包拿到列名字符串 → int(float("skill_name")) 恒 ValueError →
+            # 按位置解包会拿到列名字符串 → int(float("skill_name")) 恒 ValueError →
             # continue → mapping 恒空 → 校准分永远返回 None（静默降级，无日志）。
             for _crow in cur.fetchall():
                 score_str = _crow["skill_name"]

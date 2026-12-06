@@ -13,9 +13,7 @@ from typing import Dict, List, Set, Tuple
 __all__ = ["_tokens", "build_tool_index", "get_tool_index", "index_candidates"]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  二、倒排索引（低置信兜底：词典覆盖不到的长尾找候选）
-# ═══════════════════════════════════════════════════════════════════════════
 _INDEX_STOP = frozenset({
     "get", "data", "stock", "stocks", "list", "query", "info", "by", "code",
     "codes", "the", "and", "for", "with", "from", "day", "daily", "all", "of",

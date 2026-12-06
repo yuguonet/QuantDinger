@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
-# ── 技能归属信号（P2-a / 2026-10-16）─────────────────────────────────
+# 技能归属信号（/）
 # `TraceCollector.begin_skill` 原设计由 planner_node 输出 current_skill 驱动，但本项目
 # 无 planner_node：执行型技能经 `run_skill` 工具走**子进程**，其内部工具调用不回流父
 # collector。故以「run_skill 调用点」作为 skill 层信号——每次 run_skill 开一个 skill
@@ -59,7 +59,7 @@ def _skill_dispatch_name(action: dict) -> str:
 
 # 「异常收尾」状态集：只有这些状态下，计划残留在才是"跑偏/被截断"的真信号。
 # 正常 Idle 收尾时模型常把 plan 当 TODO 用、不回写 completed ⇒ 残留是噪声。
-# ── 收尾链异步（2026-10-16 / ① 结果先出）──────────────────────────────
+# 收尾链异步（/ ① 结果先出）
 # 【为什么】主轮出答案后还要跑 `_plan_lint → flush → intake → C3P → 案例`，其中
 # C3P 证据提取在本网关实测需 80~155 秒（成功）/更久（重试）⇒ 用户干等。
 # 移入后台后答案立刻返回；每 agent 一个**单线程** executor ⇒ 同会话收尾串行、
@@ -81,17 +81,17 @@ def _tail_executor(agent):
     return ex
 
 
-# ── 进程退出兜底（2026-10-16）──────────────────────────────────────────
+# 进程退出兜底
 # 【为什么必须有】异步收尾是**后台线程**，而一次性进程（CLI / 脚本 / 服务退出）
 # 会在打印答案后立刻返回解释器 ⇒ 线程被杀 ⇒ 本轮 `flush/intake/C3P/案例`
 # **全部丢失且静默**。结构性实证：异步模式下 `[Intake] 入库`/`run_finish`/案例
 # 三者皆无；同步模式（QD_TAIL_ASYNC=0）三者齐全。
 # 等待只发生在**退出阶段**，不影响 `run()` 的返回时刻。
-# 【局限·2026-10-16 实测】`os._exit()` **绕过** atexit ⇒ 一次性 CLI
+# （局限·实测）`os._exit()` **绕过** atexit ⇒ 一次性 CLI
 # （`cli.py:_flush_and_exit`）走不到这里。故退出点另配显式 `wait_tail_grace()`；
 # 本钩子保留给"库方式使用 / 正常解释器退出"的场景（无害的二次保险）。
 _TAIL_PENDING: "list" = []
-# 【2026-10-16 二次修正·竞态】原实现登记 **agent 对象**，而 CLI 主线程的
+# （二次修正·竞态）原实现登记 **agent 对象**，而 CLI 主线程的
 # `wait_tail_grace()` 可能早于 agent 线程里的 `_spawn_tail` 执行（那时表是空的
 # ⇒ 直接返回 ⇒ 丢落库；实测异步 2 次里 1 次出现）。改为登记 **Event 本身**，
 # 并让 `wait_tail_grace` 对"在飞集合"轮询 —— 不再依赖登记时刻与登记对象。
@@ -191,13 +191,13 @@ _ABNORMAL_RUN_STATUS = ("truncated", "LimitsExceeded", "grounding_failed",
 class AftercareMixin:
     """run 收尾：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
 
-    # ── qd_traces DB 链（闭环②：TraceCollector → chain.store）────
+    # qd_traces DB 链（闭环②：TraceCollector → chain.store）
     def _make_collector(self, task):
         try:
             from .trace_collector import TraceCollector
             sid = current_session_id() or "default"
             query = task if isinstance(task, str) else str(task)
-            # 2026-10-01：task 是 **prefetch 加工后**的文本（记忆/技能/RAG 块 + 用户问题），
+            # task 是 **prefetch 加工后**的文本（记忆/技能/RAG 块 + 用户问题），
             # 直接落库会让 qd_agent_traces.user_query 变成一坨注入块，复盘时看不到
             # 用户到底问了什么（实测首条修复记录就是 "[相关技能：auto-stock-analyze]…"）。
             # 这里剥掉注入前缀，只留 [用户问题] 之后的原文。
@@ -230,9 +230,9 @@ class AftercareMixin:
                         "[plan-lint] run 异常收尾(status=%s)且计划未清账（%d 项）: %s",
                         status, len(residue), residue[:5])
             else:
-                # v4（2026-12-04）：正常收尾也落覆盖率——计划闭环从"装饰品"变可聚合
-                # 指标（P0-2）。done/total + 残留进 trace，evaluator 可按流程聚合。
-                # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：终态判定用
+                # 正常收尾也落覆盖率——计划闭环从"装饰品"变可聚合
+                # 指标。done/total + 残留进 trace，evaluator 可按流程聚合。
+                #  收尾（评审切片，署名：Loomy agent）：终态判定用
                 # **排除法**——mimo update_plan 的完成态词表按上游实现（"done"/
                 # "completed" 均可能出现），只认非 in_progress/pending 为已完成，
                 # 两种词表都稳，不与上游约定耦合。
@@ -251,7 +251,7 @@ class AftercareMixin:
         except Exception:
             pass
 
-    # ── ① 结果先出：收尾链异步（2026-10-16）────────────────────────
+    # ① 结果先出：收尾链异步
     def _spawn_tail(self, message: str, status: str, trace=None) -> None:
         """把收尾链（计划校正 / 落库 / 追责 / C3P / 案例 / run_finish）丢到后台。
 
@@ -263,7 +263,7 @@ class AftercareMixin:
         """
         collector = getattr(self, "_collector", None)
         self._collector = None
-        # ★ 快照纪律（2026-10-16 补）：agent 实例按 session 缓存、跨 run 复用
+        # ★ 快照纪律：agent 实例按 session 缓存、跨 run 复用
         #   （qd_service._get_agent）⇒ 后台线程**不能**读 self.* 的易变字段，
         #   否则第 N+1 轮会把 _steps_taken 归零 / 改写，run_finish 就会把
         #   下一轮的 steps/tokens/model 记到本轮账上。此处一次性取值。
@@ -288,14 +288,14 @@ class AftercareMixin:
             if collector is None:
                 return None
             try:
-                from .preselect import record_task_calls
+                from .plan import record_task_calls
                 record_task_calls(str(getattr(collector, "user_query", "") or ""),
                                   list(getattr(collector, "_all_tools_called", None) or []))
             except Exception:
                 pass
             # O-7（F23）：每 run 收口落一行观测快照（跨重启聚合看长期趋势）
             try:
-                from .preselect import snapshot
+                from .plan import snapshot
                 snapshot()
             except Exception:
                 pass
@@ -373,17 +373,17 @@ class AftercareMixin:
         self._collector = None
         if collector is None:
             return
-        # ── 差距 K：攒「任务→实际调用工具」对（JSONL，周级喂共现权重）────
+        # 差距 K：攒「任务→实际调用工具」对（JSONL，周级喂共现权重）
         # 只写文件不改行为；空问题/空工具链不记；任何异常静默（旁路 fail-open）。
         try:
-            from .preselect import record_task_calls
+            from .plan import record_task_calls
             record_task_calls(str(getattr(collector, "user_query", "") or ""),
                               list(getattr(collector, "_all_tools_called", None) or []))
         except Exception:
             pass
         # O-7（F23）：每 run 收口落一行观测快照（与上面配对同一收口点）
         try:
-            from .preselect import snapshot
+            from .plan import snapshot
             snapshot()
         except Exception:
             pass
@@ -452,9 +452,9 @@ class AftercareMixin:
             if status in ("truncated", "LimitsExceeded", "empty", "budget_wrapped"):
                 failures.append("run 未正常收尾（status=%s）" % status)
             try:
-                # P0-2 收尾（2026-12-04 评审切片，署名：Loomy agent）：模型没用过
+                #  收尾（评审切片，署名：Loomy agent）：模型没用过
                 # update_plan ⇒ 播种的 pending 清单**不构成**「计划未清账」——
-                # 假坑会污染案例记忆的失败标签（v4 起每轮带工作流的 run 都播种
+                # 假坑会污染案例记忆的失败标签（ 起每轮带工作流的 run 都播种
                 # current_plan，无触达闸则全部背坑）。触达标记在 execute_action
                 # 置位（模型调 update_plan 即 True）、_run_inner 每轮重置。
                 if getattr(self, "_qd_plan_touched", False):
@@ -480,7 +480,7 @@ class AftercareMixin:
                                      "model_name", "") or ""),
                 "status": str(status or ""),
             }
-            # ★ evidence 来自紧邻的 `_c3p_pipeline`（P1-2 缺的写侧在此补上）。
+            # ★ evidence 来自紧邻的 `_c3p_pipeline`（缺的写侧在此补上）。
             #   没有它，EV-1 契约只有读侧，库里一条真证据都不会有。
             _ev = (getattr(self, "last_c3p", None) or {}).get("evidence")
             case_memory.record_case(
@@ -493,7 +493,7 @@ class AftercareMixin:
                 cost=cost,
                 confidence=getattr(root, "confidence", None),
                 evidence=_ev if isinstance(_ev, dict) else None,
-                # 2026-12-04：任务规格与闭合核对结果随案例入库——
+                # 任务规格与闭合核对结果随案例入库——
                 # 下一轮同类任务召回时能看到"上次承诺了什么、漏了什么"。
                 task_spec=getattr(self, "_qd_task_spec", None),
                 uncovered=list(getattr(self, "_qd_uncovered", None) or []),
@@ -560,7 +560,7 @@ class AftercareMixin:
             logger.debug("[eval-store] decision_id 回填跳过(fail-open): %s: %s",
                          type(e).__name__, e)
 
-        # ★ 阶段4（2026-10-19，影子）：技能选择事件回填 trace root + 执行状态。
+        # ★ 阶段4（影子）：技能选择事件回填 trace root + 执行状态。
         #   executed 判定 = 事件的注入技能出现在本次 trace 的 skill 节点集合
         #   （planner 真跑过；注入≠执行，§6.2）。全段 fail-soft：事件链是观测
         #   旁路，挂了不能影响追责主链，更不能影响用户回复。
@@ -576,13 +576,13 @@ class AftercareMixin:
             logger.debug("[skill-events] 执行状态回填跳过(fail-open): %s: %s",
                          type(e).__name__, e)
 
-    # ── 轨迹采集（工具级，闭环②的写侧）──────────────────────────
+    # 轨迹采集（工具级，闭环②的写侧）
     def _trace_tool(self, action: dict, result, elapsed_ms: float, error: str = None) -> None:
         """工具调用落 qd_traces（闭环② DB 链，TraceCollector）。"""
         collector = getattr(self, "_collector", None)
         if collector is None:
             return
-        # 技能归属（P2-a，2026-10-16）：run_skill 分发时开一个 skill 节点，其 on_tool_call
+        # 技能归属：run_skill 分发时开一个 skill 节点，其 on_tool_call
         # 归入该节点（详见模块头 `_skill_dispatch_name`）。无论成败都收口（finally）。
         skill = _skill_dispatch_name(action)
         if skill:

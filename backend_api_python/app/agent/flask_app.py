@@ -26,7 +26,7 @@ from flask import Blueprint, Response, jsonify, request
 
 logger = logging.getLogger(__name__)
 
-# ── Blueprint ─────────────────────────────────────────────────
+# Blueprint
 agent_v2_bp = Blueprint("agent_v2", __name__, url_prefix="/api/agent-v2")
 
 
@@ -41,7 +41,7 @@ def _translate_agent_event(ev: dict) -> list:
     """
     kind = ev.get("kind")
     if kind == "action_step":
-        # smolagents 步骤完成 -> 工具卡片（start+done 一对）
+        # 步骤完成 -> 工具卡片（start+done 一对）
         n = ev.get("step_number")
         n = n if n is not None else "?"
         tools = ev.get("tools") or []
@@ -102,12 +102,12 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
 
     future = submit(message, session_id=session_id, timeout=timeout, event_cb=_event_cb)
 
-    # 硬超时（2026-09-12 卡死事故防线）：worker 可能被卡死（调试器挂起/底层调用永久阻塞），
+    # 硬超时（卡死事故防线）：worker 可能被卡死（调试器挂起/底层调用永久阻塞），
     # future 永不 done → 原实现无限心跳、前端永久转圈。到点必须发终帧收尾。
     import os as _os
     import time as _time
     _t0 = _time.monotonic()
-    # 【fail-safe 2026-12-03】非数字 env 会让 float() 在生成器内抛错,
+    # （fail-safe）非数字 env 会让 float() 在生成器内抛错,
     # Flask Response 对生成器内异常返回 500 可接受但不友好。统一 fail-safe。
     try:
         _extra = float((_os.getenv("SSE_HARD_TIMEOUT_EXTRA") or "600").strip() or "600")
@@ -149,7 +149,7 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
         yield f"data: {json.dumps({'type': 'done', 'content': result, 'session_id': session_id}, ensure_ascii=False)}\n\n"
     except Exception as exc:
         logger.error("Agent 异常: %s", exc, exc_info=True)
-        # 超时文案（2026-09-12）：asyncio.wait_for 抛出的 TimeoutError 其 str 为空，
+        # 超时文案：asyncio.wait_for 抛出的 TimeoutError 其 str 为空，
         # 前端只能拿到空错误；这里给出可读说明（阶段模式长任务被服务端等待上限截断）
         if isinstance(exc, TimeoutError):
             _err_msg = "处理超时：任务耗时超过服务端等待上限（%ss），请重试；长任务建议缩小范围" % timeout
@@ -158,7 +158,7 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
         yield f"data: {json.dumps({'type': 'error', 'message': _err_msg}, ensure_ascii=False)}\n\n"
 
 
-# ── 路由 ──────────────────────────────────────────────────────
+# 路由
 
 
 @agent_v2_bp.route("/health", methods=["GET"])
@@ -230,7 +230,7 @@ def chat():
         data = request.get_json() or {}
         message = data.get("message", "").strip()
         session_id = data.get("session_id") or str(uuid.uuid4())
-        # 多用户隔离（2026-09-11）：按 JWT user_id 加命名空间前缀
+        # 多用户隔离：按 JWT user_id 加命名空间前缀
         session_id = f"{_resolve_user_ns()}:{session_id}"
         if not message:
             return jsonify({"error": "message 不能为空"}), 400
@@ -253,14 +253,14 @@ def task():
         data = request.get_json() or {}
         message = data.get("message", "").strip()
         session_id = data.get("session_id") or str(uuid.uuid4())
-        # 多用户隔离（2026-09-11）：按 JWT user_id 加命名空间前缀
+        # 多用户隔离：按 JWT user_id 加命名空间前缀
         session_id = f"{_resolve_user_ns()}:{session_id}"
         if not message:
             return jsonify({"error": "message 不能为空"}), 400
 
         return Response(
-            # 阶段模式实测（2026-09-12）：完整多阶段管线 7~10 分钟，300s 常在收尾前截断
-        _sse_stream(message, session_id, timeout=900),  # 2026-09-15：600→900 与 CLI/wall 对齐
+            # 阶段模式实测：完整多阶段管线 7~10 分钟，300s 常在收尾前截断
+        _sse_stream(message, session_id, timeout=900),  # 600→900 与 CLI/wall 对齐
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

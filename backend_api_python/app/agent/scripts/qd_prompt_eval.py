@@ -61,9 +61,7 @@ LATEST_FILE = REPORT_DIR / "latest.json"
 DEFAULT_TIMEOUT = int(os.getenv("QD_EVAL_TIMEOUT", "240"))  # 单任务秒数
 
 
-# ═══════════════════════════════════════════════════════════════
 #  任务集
-# ═══════════════════════════════════════════════════════════════
 
 def load_tasks(path: Path) -> List[dict]:
     try:
@@ -106,9 +104,7 @@ def validate_tasks(tasks: List[dict]) -> List[str]:
     return errs
 
 
-# ═══════════════════════════════════════════════════════════════
 #  服务装配
-# ═══════════════════════════════════════════════════════════════
 
 def build_service(profile: str) -> Tuple[QDAgentService, str]:
     """装配被测服务。
@@ -156,9 +152,7 @@ def _domain_map() -> Dict[str, str]:
         return {}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  执行
-# ═══════════════════════════════════════════════════════════════
 
 def _tool_available(name: str, availability: Dict[str, Any]) -> bool:
     """探测表命中 → 用探测结果;不在探测表的本地工具 → 看是否注册进工具面。"""
@@ -227,7 +221,7 @@ def run_task(svc: QDAgentService, task: dict, dom: Dict[str, str],
             local["prefetch"].append(getattr(agent_local, "last_prefetch_report", {}) or {})
             # 工具预选留痕：观测"预选点名了哪些工具 / 是否失败回退"，
             # 与 token、步数一起构成"分层是否真的省了"的判据。
-            local["preselect"].append(getattr(agent_local, "last_preselect_report", {}) or {})
+            local["preselect"].append(getattr(agent_local, "last_plan_report", {}) or {})
         return local
 
     executor = ThreadPoolExecutor(max_workers=1)
@@ -267,9 +261,7 @@ def _tools_since(agent, cursor: int) -> List[str]:
     return names
 
 
-# ═══════════════════════════════════════════════════════════════
 #  断言
-# ═══════════════════════════════════════════════════════════════
 
 def evaluate(task: dict, res: dict) -> List[dict]:
     if res["status"] != "ok":
@@ -310,9 +302,7 @@ def evaluate(task: dict, res: dict) -> List[dict]:
     return checks
 
 
-# ═══════════════════════════════════════════════════════════════
 #  报告 / diff
-# ═══════════════════════════════════════════════════════════════
 
 def flatten(report: dict) -> Dict[str, bool]:
     out = {}

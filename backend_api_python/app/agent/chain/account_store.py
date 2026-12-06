@@ -27,9 +27,7 @@ def _conn():
     return get_db_connection()
 
 
-# ═══════════════════════════════════════════════════════════════
 #  域策略：库里配置优先，库不可达用内置默认（fail-open 行为一致）
-# ═══════════════════════════════════════════════════════════════
 def load_domain_policy() -> Dict[str, Dict[str, Any]]:
     """读 `qd_domain_resolvers` ⇒ {domain: {enabled, horizon_default, judge_enabled}}。
 
@@ -63,9 +61,7 @@ def load_domain_policy() -> Dict[str, Dict[str, Any]]:
         return dict(DOMAIN_POLICY)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  写入
-# ═══════════════════════════════════════════════════════════════
 def save_decision(*, session_id: str = "", trace_root_id: Optional[int] = None,
                   run_id: str = "", domain: str = "", intent: str = "",
                   user_query: str = "", answer: str = "", model: str = "",
@@ -234,7 +230,7 @@ def query_due_claims(limit: int = 50, as_of: Optional[date] = None) -> List[Dict
         logger.warning("[AccountStore] 查询到期 claim 失败: %s", e)
         return []
 
-    # ── 视界门①（时间门）：按交易日历校验「第 N 个交易日是否已走完」
+    # 视界门①（时间门）：按交易日历校验「第 N 个交易日是否已走完」
     from .claims import _HORIZON_DAYS
     from app.utils.trading_calendar import nth_trading_day as _nth_trading_day
     ready: List[Dict[str, Any]] = []
@@ -373,9 +369,7 @@ def _advance_claim_status(cur, claim_id: int, verdict: str, attribution: str) ->
         " last_attempt_at = now() WHERE id = %s", (claim_id,))
 
 
-# ═══════════════════════════════════════════════════════════════
-#  读取（P3 条件校准的喂数口）
-# ═══════════════════════════════════════════════════════════════
+#  读取（条件校准的喂数口）
 def load_latest_resolutions(claim_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """每 claim 只取**最新一条** resolution 明细（G24：一 claim 一票）。
 

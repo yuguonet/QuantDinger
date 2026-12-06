@@ -45,7 +45,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-# ── 序列化（拆分后搬到 tools/_serialize.py，此处原样引用保持导出面）─────────
+# 序列化（拆分后搬到 tools/_serialize.py，此处原样引用保持导出面）
 from ._serialize import (  # noqa: F401
     _MAX_OBSERVATION_ROWS,
     _flatten_mixed,
@@ -62,7 +62,7 @@ from ._serialize import (  # noqa: F401
     _to_tsv,
 )
 
-# ── schema 生成与工具判据（tools/_schema_gen.py）──────────────────────────
+# schema 生成与工具判据（tools/_schema_gen.py）
 from ._schema_gen import (  # noqa: F401
     _is_tool_function,
     _parse_docstring_params,
@@ -71,10 +71,10 @@ from ._schema_gen import (  # noqa: F401
     func_to_openai_schema,
 )
 
-# ── 注册表（tools/_provider.py）──────────────────────────────────────────
+# 注册表（tools/_provider.py）
 # ⚠ 下面这批**必须原样引用**：`_TOOL_MODULE_IMPORT_FAILURES` 是可变 list，
 #   重建即静默失效（详见文件头）。
-#   （`_SUPERSEDED_BY_MERGE` 名单已于 2026-10-22 AP.8 整体删除，不再 re-export。）
+#   （`_SUPERSEDED_BY_MERGE` 名单已于  AP.8 整体删除，不再 re-export。）
 from ._provider import (  # noqa: F401
     _MUST_HAVE,
     _TOOL_MODULE_IMPORT_FAILURES,
@@ -131,7 +131,7 @@ class ToolResult:
         if not isinstance(data, (dict, list)):
             return str(data)
 
-        # 输出格式开关（2026-12-05 用户拍板）：默认**结构化 JSON**——调试/核对友好
+        # 输出格式开关：默认**结构化 JSON**——调试/核对友好
         # （任何键名/嵌套都保留，主 agent 能认）；`QD_TOOL_OUTPUT_TSV=1` 恢复旧的
         # "TSV 压缩"（省 token，生产建议开启）。原 TSV 压缩会把 dict-of-records
         # 压成无名 TSV（外层键名丢失），调试时难以辨识。

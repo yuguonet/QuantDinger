@@ -43,7 +43,7 @@ from .qd_config import tool_connect_invalid
 from .utils.json_parser import extract_decision
 
 
-# ── 标的代码识别（2026-10-01）──────────────────────────────────
+# 标的代码识别
 # 工具入参里可能承载股票代码的键名（按命中概率排序）。
 _STOCK_CODE_KEYS = (
     "stock_code", "stockcode", "stock", "symbol", "code", "codes",
@@ -107,13 +107,13 @@ class TraceCollector:
         self.domain = ""
         self._root: Optional[EvalNode] = None
 
-        # ── 统一树结构 ──
+        # 统一树结构
         self._current_skill_node: Optional[EvalNode] = None
         self._skill_nodes: List[EvalNode] = []      # 所有 skill 节点
         self._orphan_tools: List[EvalNode] = []     # 无 skill 归属的 tool 节点
         self._all_tools_called: List[str] = []      # 聚合所有工具名（去重保序）
 
-    # ── stock_code / stock_name 属性，自动规范化 dict → str ──
+    # stock_code / stock_name 属性，自动规范化 dict → str
 
     @property
     def stock_code(self) -> str:
@@ -143,7 +143,7 @@ class TraceCollector:
         else:
             self._stock_name = ""
 
-    # ── Skill 生命周期（由 planner 输出驱动）──────────────────
+    # Skill 生命周期（由 planner 输出驱动）
 
     def begin_skill(self, skill_name: str, tools: List[str] = None):
         """标记当前开始执行的 skill。
@@ -164,7 +164,7 @@ class TraceCollector:
         """标记当前 skill 执行结束。"""
         self._current_skill_node = None
 
-    # ── 案例原料（case_memory 消费）───────────────────────────
+    # 案例原料（case_memory 消费）
 
     def plan_digest(self) -> List[dict]:
         """执行摘要：各阶段 + 其工具链（2026-10-10 案例记忆接线）。
@@ -182,7 +182,7 @@ class TraceCollector:
             digest.append({"step": "_orphan", "tools": orphans})
         return digest
 
-    # ── Tool 调用回调（由 TracedTool 自动触发）─────────────────
+    # Tool 调用回调（由 TracedTool 自动触发）
 
     @staticmethod
     def _summarize_for_storage(data: Any, max_items: int = 10) -> dict:
@@ -216,7 +216,7 @@ class TraceCollector:
         )
 
         # 自动提取 stock_code
-        # 2026-10-01：键名表扩充。实测金融工具用的入参名五花八门
+        # 键名表扩充。实测金融工具用的入参名五花八门
         # （codes/stock_codes/symbols/ts_code/security/ticker/stock_list…），
         # 旧表只有 4 个键 ⇒ 大量决策树的 stock_code 落空（填充率仅 16.8%）。
         # 值可能是 list（批量接口）⇒ 取第一个非空元素，多标的仍只记首个。
@@ -243,7 +243,7 @@ class TraceCollector:
         if tool_name not in self._all_tools_called:
             self._all_tools_called.append(tool_name)
 
-    # ── Agent 结束，组装树并存库 ─────────────────────────────
+    # Agent 结束，组装树并存库
 
     def on_agent_finish(self, final_answer: str, total_steps: int,
                         total_tokens: int, model: str,
@@ -288,10 +288,10 @@ class TraceCollector:
             confidence = self._extract_confidence_from_text(final_answer)
 
         # 标的代码三级兜底：工具入参 → 模型 JSON → 用户问题原文
-        # （2026-10-01：前两级常常都空，导致 T+N 拿不到标的无法验证）
+        # （前两级常常都空，导致 T+N 拿不到标的无法验证）
         stock_code = (self._stock_code or extracted.get("stock_code", "")
                       or _extract_stock_code_from_query(self.user_query))
-        # 2026-10-01：user_query 此前**从未**落到 qd_agent_traces.user_query 列
+        # user_query 此前**从未**落到 qd_agent_traces.user_query 列
         # （只塞进了 input_params JSON）⇒ 复盘时看不到当初问了什么。补上。
         root = EvalNode(
             layer=Layer.CHAIN.value,
@@ -300,7 +300,7 @@ class TraceCollector:
             # ★ session_id 此前**从未下传** ⇒ qd_agent_traces.session_id 恒为空，
             #   后果有二：① 无法按会话回溯（复盘看不到同一对话的其他层）
             #            ② 更危险：**测试清理脚本靠 session_id 识别测试数据**，
-            #               真实会话也是空 ⇒ 会被当成测试数据删掉。2026-10-01 修。
+            #               真实会话也是空 ⇒ 会被当成测试数据删掉。 修。
             session_id=str(self.session_id or ""),
             user_query=(self.user_query or "")[:2000],
             stock_code=str(stock_code)[:32],
@@ -316,7 +316,7 @@ class TraceCollector:
             confidence=confidence,
             timeframe=extracted.get("timeframe", ""),
             elapsed_ms=(time.time() - self.start_time) * 1000,
-            # 【2026-10-17 补断点，随 F10 一并修】此前三个形参
+            # （补断点，随 F10 一并修）此前三个形参
             # total_steps/total_tokens/model **只收不用** ⇒ 走本主链
             # （qd_aftercare → TraceCollector → store）的根节点 model/total_tokens
             # 恒为 NULL，只有 `utils/tracing.AgentTraceRecorder` 那条支链在写这两列。
@@ -349,7 +349,7 @@ class TraceCollector:
         self._root.id = execution_id
         return execution_id
 
-    # ── JSON 提取（主路径）────────────────────────────────────
+    # JSON 提取（主路径）
 
     @staticmethod
     def _extract_from_json(answer: str) -> dict:
@@ -357,7 +357,7 @@ class TraceCollector:
         result = extract_decision(answer)
         return result if result else {}
 
-    # ── 正则 fallback（降级路径）───────────────────────────────
+    # 正则 fallback（降级路径）
 
     @staticmethod
     def _extract_score_from_regex(answer: str) -> Optional[float]:
@@ -366,8 +366,8 @@ class TraceCollector:
             return max(0, min(100, float(m.group(1))))
         return None
 
-    # ── 方向/动作弱提取（2026-10-01 重写）──────────────────────
-    # 旧实现的两个硬伤（实测 954 条根节点里 69% 落到默认 neutral）：
+    # 方向/动作弱提取（重写）
+    # 两个易错点（实测 954 条根节点里 69% 落到默认 neutral）：
     #   ① 词表不含模型实际用词 —— 模型写"偏空/偏多"，旧表只有"看空/看多"；
     #   ② 全文中"支持上涨 / 压制下跌"这类**多空论据列表**必然同时命中两侧，
     #      靠"先判多后判空"的顺序硬选 ⇒ 恒等于列表顺序，与结论无关。
@@ -395,7 +395,7 @@ class TraceCollector:
         return answer[:span]
 
     # 否定词：中文的否定可以在词前（"不具备…上行"）也可以在词后
-    # （"向上突破难度较大"），故取**前后各 5 字**的窗口检测（2026-10-01 实测：
+    # （"向上突破难度较大"），故取**前后各 5 字**的窗口检测（ 实测：
     # 茅台回答"当前不具备强势上行基础 / 向上突破难度较大"里 bull 词被否定，
     # 只做前置检测会把它误判成 bullish，而真实结论是"偏空"）。
     _NEG_RE = re.compile(r"(不|未|无|难|缺乏|不够|尚未|没有|避免|别)")
@@ -404,7 +404,7 @@ class TraceCollector:
     # 宁可记 neutral 也不猜 —— 错标方向比空标更危险（会训练出反向权重）。
     _MIN_MARGIN = 1
 
-    # 句读分隔符：否定检测**不得跨小句**（2026-10-01 修，见 _negated 的说明）
+    # 句读分隔符：否定检测**不得跨小句**（修，见 _negated 的说明）
     _CLAUSE_SEPS = ("。", "！", "？", "；", "\n", "，", ",", ". ")
 
     @classmethod
@@ -523,7 +523,7 @@ class TraceCollector:
         return 0.5
 
 
-# ── 当轮工具面快照（模块级；2026-10-16 从 TraceCollector 类中迁出）──────────
+# 当轮工具面快照（模块级； 从 TraceCollector 类中迁出）
 # ⚠️ 必须留在**模块级**：此前误插在 `class TraceCollector` 中途（0 缩进），
 #    直接终止了类定义，导致其后的 on_tool_call/on_agent_finish/flush 及全部
 #    extract 辅助被嵌套成死代码 ⇒ 轨迹链被到处 try/except 静默吞掉，一行不落库。
@@ -534,7 +534,7 @@ def tool_face_snapshot(agent: Any) -> dict:
     **审计树**组件，没有 `emit`（写 jsonl 的是 `TraceAdapter.emit`）——原先写成
     `self.emit(...)` 必然 AttributeError，被调用点的 `try/except: pass` 吞掉，
     事件一条不落盘（CLI 实跑实证 0 条）。改成纯计算函数后，agent 侧走与
-    `tool_preselect` / `run_start` **同一条** `self.trace.emit(...)` 通路。
+    `tool_plan` / `run_start` **同一条** `self.trace.emit(...)` 通路。
 
     【为什么要埋】`TraceAdapter.run_start` 只存 `tool_list_hash`（全量名单哈希）
     ⇒ 归档无法还原"当轮究竟下发了哪些工具"：`_activated` 跨 run 累积的浪费只能
@@ -559,7 +559,7 @@ def tool_face_snapshot(agent: Any) -> dict:
     per_tool = {n: _tok(n) for n in names}
     core = list(getattr(agent, "_core_names", None) or [])
     core_tokens = sum(_tok(n) for n in core)
-    # ── T7 验收字段（2026-10-17；方案 §8.6「口径唯一」）──────────────────
+    # T7 验收字段（；方案 §8.6「口径唯一」）
     # connect_state_counts：**状态**计数（声明视角）——QD_TOOL_CONNECT 声明 +
     #   config 基座叠加后每个工具的生效态，四键之和 == 注册工具数。
     #   ⚠ 与 deferred_count（**层**计数，面视角）不是一回事：finance 等子域工具

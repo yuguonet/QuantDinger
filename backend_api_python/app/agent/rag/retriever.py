@@ -60,7 +60,7 @@ class Retriever:
         self.score_threshold = score_threshold
         self.embedding = embedding
 
-    # 非金融意图集合（2026-09-16 下沉自 nodes：意图×语料域不匹配的判断属于 RAG 层——
+    # 非金融意图集合（ 下沉自 nodes：意图×语料域不匹配的判断属于 RAG 层——
     # 它拥有语料域知识；node 只传意图信号，不替 RAG 做过滤决策）。
     # 命中即跳过检索（省一次向量查询），返回空列表由调用方按「无参考资料」处理。
     NON_FINANCE_INTENTS = frozenset({"code", "general", "explain"})
@@ -110,7 +110,7 @@ class Retriever:
         if not docs:
             return ""
 
-        # 2026-09-16 硬规则：score < 0.3 一律拦截（含原「best 兜底」例外也取消——
+        #  硬规则：score < 0.3 一律拦截（含原「best 兜底」例外也取消——
         # 整批弱相关时留一条兜底仍会污染任务，用户明确要求严禁进入）。
         _abs_floor = float(os.getenv("RAG_REF_ABS_FLOOR", "0.3"))
 
@@ -169,7 +169,7 @@ class KeywordRetriever:
         query: str,
         top_k: Optional[int] = None,
         filter: Optional[dict] = None,
-        intent: str = "",   # 【拔插化 2026-12-03】与 ChatHistoryRetriever/MultiRouteRetriever 同签名
+        intent: str = "",   # （拔插化）与 ChatHistoryRetriever/MultiRouteRetriever 同签名
     ) -> list[dict]:
         query_tokens = _tokenize(query)
         if not query_tokens:
@@ -436,7 +436,7 @@ class MultiRouteRetriever:
         self.rerank_top_k = rerank_top_k  # RRF 后送入 reranker 的数量
 
     # 非金融意图集合：与 Retriever.NON_FINANCE_INTENTS 同一清单（意图×语料域
-    # 不匹配的判断属于 RAG 层；MultiRouteRetriever 作为组合器同步下沉，2026-09-17）。
+    # 不匹配的判断属于 RAG 层；MultiRouteRetriever 作为组合器同步下沉，）。
     NON_FINANCE_INTENTS = Retriever.NON_FINANCE_INTENTS
 
     async def retrieve(

@@ -87,7 +87,7 @@ DIM_WEIGHTS: Dict[str, int] = {
 }
 DEFAULT_DIMS = ["grounding", "claims", "structure", "coverage"]
 
-# ── 机检规则（baseline.must 的检查项 id → 判据）──────────────────
+# 机检规则（baseline.must 的检查项 id → 判据）
 _EXTRA_CERTAINTY_PATTERNS = ("必然", "必定", "必涨", "必跌", "100%")
 _DIR_RE = re.compile(r"看多|看空|偏多|偏空|上涨|下跌|震荡|中性|买入|卖出|加仓|减仓|"
                      r"持有|补仓|观望|止盈|止损|割肉|突破|回调")
@@ -167,9 +167,7 @@ _CHECKS: Dict[str, Callable[[str, dict], bool]] = {
 }
 
 
-# ═══════════════════════════════════════════════════════════════
 #  任务集
-# ═══════════════════════════════════════════════════════════════
 
 def load_tasks(path: Path = TASKS_FILE) -> List[dict]:
     import yaml
@@ -221,9 +219,7 @@ def validate_tasks(tasks: List[dict]) -> Tuple[bool, List[str]]:
     return not errs, errs
 
 
-# ═══════════════════════════════════════════════════════════════
 #  打分（确定性：同输入同输出，可回归对比）
-# ═══════════════════════════════════════════════════════════════
 
 def _eval_must_item(item: Any, answer: str, task: dict) -> bool:
     if isinstance(item, str):
@@ -357,9 +353,7 @@ def score_batch(tasks: List[dict], preds: List[dict],
             "n_scored": len(done), "n_total": len(tasks)}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  selftest（F19：内置 fixture 自洽校验，零网络零外部依赖）
-# ═══════════════════════════════════════════════════════════════
 
 # fixture 任务与 bench_tasks.yaml 的 stock_01 同构（dims 全开，must 四条），
 # 答案按"全中/全不中/缺一项"三档构造——三档的差就是评分机制的判据本身。
@@ -448,9 +442,7 @@ def cmd_selftest(args) -> int:
     return 0
 
 
-# ═══════════════════════════════════════════════════════════════
 #  存档 / 历史
-# ═══════════════════════════════════════════════════════════════
 
 def _save_run(summary: dict, meta: dict) -> str:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
@@ -499,9 +491,7 @@ def _try_db_attach(summary: dict, meta: dict) -> bool:
         return False
 
 
-# ═══════════════════════════════════════════════════════════════
 #  rollouts（F19：重复采样 N 次聚合成 mean±std，绑预算上限）
-# ═══════════════════════════════════════════════════════════════
 
 DEFAULT_MAX_ROLLOUTS = 5      # QD_BENCH_MAX_ROLLOUTS 缺省上限（防误触烧钱）
 
@@ -587,9 +577,7 @@ def _print_rollouts(agg: dict, run_ids: List[str]) -> None:
     print(f"  逐轮 run：{' '.join(run_ids)}")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  子命令
-# ═══════════════════════════════════════════════════════════════
 
 def cmd_validate(args) -> int:
     tasks = load_tasks()

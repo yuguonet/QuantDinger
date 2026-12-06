@@ -49,12 +49,12 @@ def _bootstrap_path():
     if str(base) not in sys.path:
         sys.path.insert(0, str(base))
 
-# ── 显式扫描范围（第一域: auto/ 数据与信号接口层）──
+# 显式扫描范围（第一域: auto/ 数据与信号接口层）
 SCAN_TARGETS = [
     "app.market_cn.auto.core.data.hub",     # auto 唯一数据出口: 日线/分钟/快照/指数/龙虎榜…
     "app.market_cn.auto.store",        # 信号事实表查询与状态机（只读子集）
     "app.market_cn.auto.registry",     # 策略注册表元数据（key/label）
-    # ── 2026-09-14 扩展：market_cn 根目录的数据/接口模块（用户指出此前漏扫）──
+    #  扩展：market_cn 根目录的数据/接口模块（用户指出此前漏扫）
     # 15 个模块已逐一验证 import 无副作用（无 DB/网络连接，scanner 依赖 import 盘点）；
     # scheduler.py 有意排除（后台调度器，不属于 agent 能力面）。
     "app.market_cn.china_market",

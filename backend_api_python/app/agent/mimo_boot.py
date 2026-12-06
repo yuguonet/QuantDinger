@@ -21,7 +21,7 @@ import os
 import sys
 from pathlib import Path
 
-# 2026-10-15：mimoagent 已重装为纯净上游版（patches/ 只打 Windows 补丁），其
+# mimoagent 已重装为纯净上游版（patches/ 只打 Windows 补丁），其
 # `models/openai_chat.py::_debug_dump_messages` / QD_LLM_DEBUG 调试转储
 # （历史调试产物：裸 print 摘要 + CWD 落 llm_inputs.log）已从包内根除 ——
 # 原「默认关」策略随之撤销，无需也不应再设该环境变量。
@@ -74,7 +74,7 @@ def ensure_mimoagent() -> None:
 
 ensure_mimoagent()
 
-# ★ 第三方日志收口（2026-10-15）：mimoagent 的 `utils/log.py` 在 **import 时**
+# ★ 第三方日志收口：mimoagent 的 `utils/log.py` 在 **import 时**
 #   给 `"mimoagent"` logger 挂一个 RichHandler —— rich 的 Console 未显式指定
 #   流时回落 `sys.stdout`，且该 logger `propagate=False`（记录上不到 root，
 #   root 的 stderr handler 也接不住）⇒ 子 logger（environments.local /

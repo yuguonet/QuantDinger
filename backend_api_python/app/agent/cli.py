@@ -28,7 +28,7 @@ import os
 import sys
 import time
 
-# ── ★ stdout = 结果通道：在**任何第三方 import 之前**先把日志钉到 stderr ──
+# ★ stdout = 结果通道：在**任何第三方 import 之前**先把日志钉到 stderr
 # CLI 的 stdout 要能被直接消费（`python -m app.agent.cli "问题" | ...`）。
 # 但 mimoagent 及其依赖会在 import 期就 logger.info(...)，若那时 root 还没有
 # handler，后配置的人只能"事后补救"——**已经写出去的那几行追不回来**
@@ -48,12 +48,11 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-# ── 路径设置（**直接**运行 cli.py 时需要；`python -m app.agent.cli` 由 Python 自带）──
+# 路径设置（**直接**运行 cli.py 时需要；`python -m app.agent.cli` 由 Python 自带）
 # 只挂 backend_api_python 一层（保证 `import app.*` 可用）。
-#
-# ★ 2026-10-14 修正（对照 P5 红线）：原实现还把 `app/agent` 本身也 insert 到
-#   sys.path[0]，注释写着"agent 包内一律用裸名"——那是 **P5 之前**的旧口径。
-#   P5 起全包统一 `app.agent.*`、活代码裸名 import 0 处，这段既无必要又有害：
+# ★  修正（对照  红线）：原实现还把 `app/agent` 本身也 insert 到
+#   sys.path[0]，注释写着"agent 包内一律用裸名"——那是 ** 之前**的旧口径。
+#    起全包统一 `app.agent.*`、活代码裸名 import 0 处，这段既无必要又有害：
 #   实证（`tmp/probe_cli_syspath_20261014.py`）显示它执行后裸名 `tools`/`memory`/
 #   `rag` 均可被 import，且 **`tools` 裸名与 `app.agent.tools` 是两个不同的
 #   module 对象**（同一份文件加载两遍）= 事故 M-1（模块级单例双份、状态互不可见）
@@ -71,8 +70,8 @@ try:
 except ImportError:
     pass
 
-# ── ★ stdout = 结果通道 ──
-# 2026-10-15：mimoagent 重装为纯净上游版后，其 QD_LLM_DEBUG 调试转储
+# ★ stdout = 结果通道
+# mimoagent 重装为纯净上游版后，其 QD_LLM_DEBUG 调试转储
 # （裸 print 摘要 + CWD 落 llm_inputs.log，历史调试产物）已从包内根除 ——
 # 原「默认关」策略（曾在本入口、后上移 mimo_boot）随之撤销。
 # 日志 handler 的 stderr 收口见 `_pin_mimo_log_to_stderr()` 与 mimo_boot，仍有效。
@@ -93,7 +92,7 @@ def _pin_mimo_log_to_stderr():
 
 def _import_agent():
     """延迟导入 agent 组件（避免包命名空间冲突）。"""
-    # 【2026-10-13 P1】原来这里还导出一个进程级 `llm` 实例（旧自建 llm/ 包的
+    # 原来这里还导出一个进程级 `llm` 实例（旧自建 llm/ 包的
     # create_llm()），交互循环退出时 `await llm.close()`。LLM 出口统一到
     # `app.agent.llm` 后没有这个对象了 —— mimo 的 Model 没有 async close，
     # 连接随进程退出回收即可。
@@ -113,9 +112,7 @@ def _import_agent():
     return agent, settings, skills, DEFAULT_SESSION_ID
 
 
-# ═══════════════════════════════════════════════════════════════
 #  核心：统一 Agent 对话（组件从 agent.py 导入）
-# ═══════════════════════════════════════════════════════════════
 
 import concurrent.futures as concurrent_futures_timeout
 
@@ -135,15 +132,15 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
     print(f"[wrench] 模式: task | 技能: {len(_import_agent()[2])} 个", flush=True)
     print("-" * 50, flush=True)
 
-    # 2026-09-14：原先 300s 是硬编码，多阶段任务跑到一半就被掐断
+    # 原先 300s 是硬编码，多阶段任务跑到一半就被掐断
     # （实测 phase #1 单阶段就 188s，4 阶段必然超时，日志里只看到 TimeoutError，
     #   极易被误判成 agent 崩溃）。改为可配置，默认不变。
-    _timeout = int(os.getenv("CLI_RUN_TIMEOUT", "900"))  # 2026-09-15：300→900（用户定调，多阶段任务完整跑完）
+    _timeout = int(os.getenv("CLI_RUN_TIMEOUT", "900"))  # 300→900（用户定调，多阶段任务完整跑完）
     future = submit(message, session_id=session_id, timeout=_timeout)
     if _future_sink is not None:
         _future_sink.append(future)
 
-    # 2026-09-17 三修：future.result(900) 是一次 900s 的长等待——Windows 上
+    #  三修：future.result(900) 是一次 900s 的长等待——Windows 上
     # SIGINT handler 执行完返回后 wait 继续等、不抛 KeyboardInterrupt，
     # KeyboardInterrupt 分支永远不执行（用户体感"Ctrl+C 无效"）。
     # 改为 0.5s 分片轮询：每个分片醒来查一次停止位；停止位由 SIGINT handler /
@@ -176,7 +173,7 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
             future.cancel()
             content = f"[run_error] 超过 {_timeout}s 未完成"
             break
-    # ★ flush=True 必需（2026-10-16 实测根因）：stdout 走管道/重定向时为**块缓冲**
+    # ★ flush=True 必需（实测根因）：stdout 走管道/重定向时为**块缓冲**
     # ⇒ 不 flush 的话答案要等**进程退出**才可见，用户会误判成"被收尾（C3P）阻塞"。
     # ① 的结果先出本身是好的（agent 返回后立刻到这里），卡住的是缓冲区。
     print(f"\n{content}", flush=True)
@@ -202,14 +199,11 @@ def _flush_and_exit(code: int = 0) -> None:
     os._exit(code)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  信息显示
-# ═══════════════════════════════════════════════════════════════
 
 def _print_info():
     """显示配置信息。"""
     # ⚠️ _import_agent() 返回 4 元组 (agent, settings, skills, DEFAULT_SESSION_ID)。
-    # 早期版本按 5 个解包，必然 ValueError 崩溃（--info 从未真正工作过）。
     _, settings, skills, _ = _import_agent()
 
     print("=" * 60)
@@ -264,7 +258,7 @@ def _list_tools():
         print(f"  ── {dom}  ({len(names)})")
         for i in range(0, len(names), 3):     # 每行 3 个，别把终端刷爆
             print("     " + "".join(f"{n:<34s}" for n in names[i:i + 3]).rstrip())
-    print("\n  运行期还会按任务**预选**子集（`preselect/tool_preselect.py`），"
+    print("\n  运行期还会按任务**预选**子集（`plan/tool_plan.py`），"
           "不是每轮全量下发。")
     if warm.get("error"):
         print(f"\n  ⚠ 能力层预热失败: {warm['error']}")
@@ -279,9 +273,7 @@ def _list_skills():
         print(f"  {info['name']:30s} {info['description'][:60]}")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  主入口
-# ═══════════════════════════════════════════════════════════════
 
 def main():
     parser = argparse.ArgumentParser(description="QuantDinger Agent CLI")
@@ -304,12 +296,12 @@ def main():
         return
 
     _import_agent()
-    # P2（2026-12-03）：默认不再用共享 'default'，改为**进程级** cli:<pid> ——
+    # 默认不再用共享 'default'，改为**进程级** cli:<pid> ——
     # 同一进程多轮共享历史，跨进程（含定时播报短进程）隔离。显式 --session 仍原样生效。
     from app.agent.session_names import cli_session
     session_id = args.session or cli_session()
 
-    # ── LLM 录制探针（默认关闭）──────────────────────────────────
+    # LLM 录制探针（默认关闭）
     # ★ 位置是硬要求：必须在 `_import_agent()` **之后**。探针要 import
     #   mimoagent.models.openai_chat 才能打类级 patch，而 mimoagent 在
     #   **import 期**就往 stdout 写就绪日志——若赶在 _import_agent() 前
@@ -345,7 +337,7 @@ def main():
         init_workers(4)
         asyncio.run(_run_chat(args.message, session_id))
         # ① 结果先出：收尾链在后台线程里（C3P 实测 80~155s）。此处显式等一次，
-        #   否则 `os._exit` 会把本轮落库/追责/案例一起带走（2026-10-16 结构性实证）。
+        #   否则 `os._exit` 会把本轮落库/追责/案例一起带走（结构性实证）。
         try:
             from app.agent.qd_aftercare import wait_tail_grace
             wait_tail_grace()
@@ -411,7 +403,7 @@ def main():
                     signal.signal(signal.SIGINT, _force_exit)
                     await _run_chat(message, session_id, _future_sink=_active_future)
                 except KeyboardInterrupt:
-                    # 2026-09-17 Ctrl+C 修复：置取消位让 worker 协作中止；
+                    #  Ctrl+C 修复：置取消位让 worker 协作中止；
                     # 连续第二次 Ctrl+C 由 _force_exit 直接 os._exit（计数不再被清零）
                     print("\n⚠ 已请求中断（再按一次 Ctrl+C 强制退出）", flush=True)
                 except Exception as e:
@@ -421,7 +413,7 @@ def main():
                 finally:
                     signal.signal(signal.SIGINT, signal.default_int_handler)
 
-            # 【2026-10-13 P1】原先在这里 `await llm.close()` 关 LLM 客户端。
+            # 原先在这里 `await llm.close()` 关 LLM 客户端。
             # 统一到 `app.agent.llm` 后没有这个对象：mimo 的 Model 只持一个
             # openai client，没有 async close，连接随进程退出回收。
             # 需要显式释放的场合调 `app.agent.llm.clear_model_cache()`。

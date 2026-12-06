@@ -5880,3 +5880,17 @@
 {"ts": "2026-12-06 10:35:52", "query": "[用户问题]\n明天(2026-12-07)买什么股", "tools": ["get_hot_stocks_with_reason", "get_limit_pool"]}
 {"ts": "2026-12-06 10:47:27", "query": "[用户问题]\n明天(2026-12-07)买什么股", "tools": ["get_hot_rank", "get_hot_stocks_with_reason"]}
 {"ts": "2026-12-06 12:16:26", "query": "[用户问题]\n明天(2026-12-07)买什么股?", "tools": ["get_hot_stocks_with_reason", "get_market_overview", "get_hot_sectors", "get_limit_pool", "get_hot_rank", "get_fund_flow", "get_realtime_quote", "technical_analysis"]}
+{"ts": "2026-12-06 13:24:31", "query": "看看茅台现在多少钱", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:31", "query": "帮我买 100 股茅台", "tools": ["place_demo_order"]}
+{"ts": "2026-12-06 13:24:31", "query": "帮我清理一下系统", "tools": ["run_shell"]}
+{"ts": "2026-12-06 13:24:32", "query": "茅台现在多少钱", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:32", "query": "看看茅台", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:34", "query": "帮我建个文件并看看内容", "tools": ["write", "bash"]}
+{"ts": "2026-12-06 13:24:34", "query": "[用户问题]\n看看茅台的行情多少钱 今天(2026-12-06，非交易日；最近已收盘交易日=2026-12-04)", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:35", "query": "看行情 今天(2026-12-06，非交易日；最近已收盘交易日=2026-12-04)", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:35", "query": "茅台现在(2026-12-06 13:24:35)多少钱", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:58", "query": "帮我分析一下贵州茅台600519；今天(2026-12-06，非交易日；最近已收盘交易日=2026-12-04)", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:24:59", "query": "茅台现在多少钱", "tools": ["get_demo_quotes"]}
+{"ts": "2026-12-06 13:42:38", "query": "[用户问题]\n明天(2026-12-07)买什么股?", "tools": ["get_market_overview", "get_hot_sectors", "get_limit_pool", "get_hot_stocks_with_reason", "get_fund_flow", "technical_analysis", "get_realtime_quote", "compact"]}
+{"ts": "2026-12-06 14:09:23", "query": "[用户问题]\n明天(2026-12-07)买什么股?", "tools": ["update_plan", "get_market_overview", "get_hot_sectors", "get_sector_fund_flow", "get_fund_flow", "get_hot_rank", "get_hot_stocks_with_reason", "technical_analysis", "get_realtime_quote"]}
+{"ts": "2026-12-06 14:30:11", "query": "[用户问题]\n明天(2026-12-07)买什么股?", "tools": ["get_market_overview", "get_hot_sectors", "get_hot_stocks_with_reason", "get_sector_fund_flow", "bash", "search_resources", "list_resources", "technical_analysis", "get_fund_flow", "get_chip_distribution", "get_price_stats", "compact"]}

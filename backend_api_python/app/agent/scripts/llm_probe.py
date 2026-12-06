@@ -82,15 +82,14 @@ _attempts: dict = {}                 # id(self) -> attempt 计时列表
 _installed = {"done": False}
 _e2 = sys.stderr                      # stderr= 日志通道，stdout 留给结果
 
-# ── HTTP 边界 TTFB（httpx event hooks）──────────────────────────
+# HTTP 边界 TTFB（httpx event hooks）
 # openai SDK 3.3.1 的同步 client 存在 `model.client._client._event_hooks`
 # （`{"request": [...], "response": [...]}`）。同步 client 下 request/response
 # hook 严格嵌套 ⇒ 用栈匹配，不需要请求 id。
-#
 # ⚠ 防重入必须用**模块级单例 hook**：首版把 hook 写成 `_install_httpx_hooks`
 # 里的闭包，每次调用都新建函数对象 ⇒ `_on_request not in hooks` 恒为 True
 # ⇒ 同一实例被挂两次 ⇒ 每个请求记 2 条 TTFB 事件 ⇒ ttfb_sum 翻倍
-# （实测 8.5s > wall 4.4s 的 196% 就是这么来的，2026-10-17）。
+# （实测 8.5s > wall 4.4s 的 196% 就是这么来的）。
 _ttfb_stack: list = []                # request hook push / response hook pop
 _ttfb_events: list = []               # 每次 HTTP 往返一条：t_req/t_hdr/ttfb
 _ttfb_hooks_installed: set = set()    # 已挂 hook 的 httpx client id
@@ -119,9 +118,7 @@ def _log(msg: str) -> None:
     _e2.flush()
 
 
-# ═══════════════════════════════════════════════════════════════
 #  HTTP 边界 TTFB
-# ═══════════════════════════════════════════════════════════════
 def _install_httpx_hooks(model) -> None:
     """给一个已构造的 OpenAIChatModel 挂 httpx event hooks（幂等）。
 
@@ -144,9 +141,7 @@ def _install_httpx_hooks(model) -> None:
     _log("[probe] 已挂 httpx event hooks（TTFB）")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  耗时归因
-# ═══════════════════════════════════════════════════════════════
 def _wrap_query(cls) -> None:
     """给 query 打墙钟计时 + usage 差分 + TTFB 事件切片。"""
     orig = cls.query
@@ -209,9 +204,7 @@ def _wrap_internal(cls) -> None:
     _log("[probe] 已挂 OpenAIChatModel._query（单次尝试）")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  解析
-# ═══════════════════════════════════════════════════════════════
 def _read_payload(raw: Any) -> dict:
     """兼容两种返回结构（见文件头「返回结构踩坑」）。"""
     if not isinstance(raw, dict):
@@ -277,9 +270,7 @@ def _summarize_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 #  落盘
-# ═══════════════════════════════════════════════════════════════
 def _dump(messages: list[dict], kwargs: dict, raw: Any, wall: float, atts: list,
           usage: dict | None = None, http_ev: list | None = None) -> dict:
     _seq["n"] += 1
@@ -334,9 +325,7 @@ def _dump(messages: list[dict], kwargs: dict, raw: Any, wall: float, atts: list,
     return rec
 
 
-# ═══════════════════════════════════════════════════════════════
 #  汇总报告
-# ═══════════════════════════════════════════════════════════════
 def write_report() -> Path:
     """把本次运行的全部调用汇总成一份 markdown（便于直接读结论）。"""
     files = sorted(_OUT.glob("call_[0-9][0-9].json"))
@@ -373,7 +362,7 @@ def write_report() -> Path:
         ttfb_total, (ttfb_total / total * 100 if total else 0),
         total - backoff - ttfb_total, tok_in, tok_out, len(retries), len(recs)), ""]
 
-    # ── 结论段：把归因数据翻译成判断 ──
+    # 结论段：把归因数据翻译成判断
     slow = sorted(recs, key=lambda r: -r["latency"]["wall_s"])[:3]
     L += ["## 一点五、慢调用归因（取墙钟 Top3）", ""]
     for r in slow:
@@ -450,9 +439,7 @@ def install() -> None:
     _installed["done"] = True
 
 
-# ═══════════════════════════════════════════════════════════════
 #  A/B 重放：非流式（现状） vs 流式（改造候选）
-# ═══════════════════════════════════════════════════════════════
 def _tc_names(payload_calls: list) -> list:
     """mimo payload 的 tool_calls 元素是 {id,type,function:{name,arguments}}。"""
     out = []
@@ -492,7 +479,7 @@ def _run_ttfb_ab(full_path: str) -> int:
     from app.agent.llm import get_model
     # ⚠ env 加载是入口链路的一部分：主链经 cli.main() 时由 cli.py:69 加载
     # backend_api_python/.env；A/B 模式不走 cli ⇒ 必须自己加载，否则
-    # api_key 为空，网关直接 401（2026-10-17 实测踩到）。
+    # api_key 为空，网关直接 401（实测踩到）。
     try:
         from dotenv import load_dotenv
         load_dotenv(_PROJECT / ".env", override=False)
@@ -501,7 +488,7 @@ def _run_ttfb_ab(full_path: str) -> int:
     model = get_model()
     _install_httpx_hooks(model)
 
-    # ── A：非流式（现状路径，与主链完全一致）──────────────────
+    # A：非流式（现状路径，与主链完全一致）
     mark = len(_ttfb_events)
     t0 = time.perf_counter()
     payload = model.query(messages, tools=tools, tool_choice=tool_choice)
@@ -518,7 +505,7 @@ def _run_ttfb_ab(full_path: str) -> int:
     _log("[ab] A 非流式: wall=%.1fs ttfb=%.1fs content=%dc calls=%s"
          % (wall_a, ttfb_a, len(a["content"]), a["tool_calls"]))
 
-    # ── B：流式（复用上游 _query_streaming 的聚合语义，自行插桩）──
+    # B：流式（复用上游 _query_streaming 的聚合语义，自行插桩）
     mark = len(_ttfb_events)
     t0 = time.perf_counter()
     stream = model.client.chat.completions.create(

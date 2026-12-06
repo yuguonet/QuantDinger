@@ -15,7 +15,7 @@ _SEPARATORS = re.compile(r'[和、，,\s]+')
 # 股票相关动词（清理用）
 _STOCK_VERBS = re.compile(r'分析|看看|查一下|怎么样|什么股|股票|推荐|选|买|卖|对比|比较')
 
-# 口语填充词（2026-10-01 根因修复）：_STOCK_VERBS 只剔动词，而最口语的问法
+# 口语填充词（根因修复）：_STOCK_VERBS 只剔动词，而最口语的问法
 # "帮我分析一下贵州茅台" 剔完"分析"剩 "帮我一下贵州茅台" —— 整段送 search_stocks
 # ⇒ 零命中 ⇒ **名称解析在最常见问法上静默失效**：既不解析出标的，也不触发反问，
 # 调用方拿到 None 当"没有标的"处理（旧系统这段从未上线，缺陷一直藏着）。
@@ -40,18 +40,18 @@ def _strip_fillers(fragment: str) -> str:
         cur = _FILLERS.sub('', cur).strip()
     return cur
 
-# 消歧（2026-09-13）：名称模糊搜索取前 N 个候选以判定歧义。
+# 消歧：名称模糊搜索取前 N 个候选以判定歧义。
 # 原实现用 limit=1 调 resolve_stock —— DB 至多回 1 条，歧义在结构上不可见，
 # 于是"静默取首个候选"，选错标的风险极高（整份分析作废，甚至据错误结论下单）。
 # 现拿多候选，无法用精确同名收敛时反问用户（见 base.ResolveResult 澄清契约）。
 _AMBIGUOUS_LIMIT = 5    # 拉取候选数（判定歧义用）
 _MAX_SHOWN = 5          # 反问时最多列出几个候选
 
-# 整词零命中时的前缀收缩兜底（2026-11-20 实测缺口）：
+# 整词零命中时的前缀收缩兜底（实测缺口）：
 #   "上海新阳76.8的本" 洗成 "上海新阳76.8" → 整词查 0 命中 → 静默 None；
 #   "比亚迪该如何进攻和防守" 整词（全 CJK）→ 0 命中 → 同样 None。
 # 取片段**开头连续汉字串**逐级右缩（只收「候选名 == 收缩词」的精确命中），
-# 多候选一律继续缩不判歧义（兜底路径绝不触发反问，避免 2026-10-16 类误拦）。
+# 多候选一律继续缩不判歧义（兜底路径绝不触发反问，避免  类误拦）。
 _CJK_LEAD_RE = re.compile(r'^[\u4e00-\u9fa5]+')
 _FALLBACK_MAX_QUERIES = 8
 
@@ -90,13 +90,12 @@ def _expand_stock_query(user_input: str, entities: list[dict]) -> str:
     return expanded
 
 
-# ── 代码类请求闸门（2026-10-16 新增）────────────────────────────────
+# 代码类请求闸门（新增）
 # 实测事故：`用 read 工具读一下 app/agent/qd_config.py 的前 20 行…`
 #   → 本解析器把片段 "20" 当标的名，`_candidates("20")` 命中 5 只 ⇒ 判"歧义"
 #   → 直接反问用户（qd_service 的 clarify 分支 **不进 agent**、不跑预选、0 次工具调用）。
 # 与本文档头部"只在有把握时才扩写"同一立场：**解析器不该对明显不是股票问题的输入表态**。
-#
-# ⚠ 刻意**不复用**预选侧旧 `_CODE_HINT_RE`（2026-12-05 已随域特征闸门退役）：
+# ⚠ 刻意**不复用**预选侧旧 `_CODE_HINT_RE`（已随域特征闸门退役）：
 #   那个太宽（含"脚本/代码/写个/改一下"），会把「分析 600519 的代码实现」这类
 #   真股票请求误挡。这里只挡"**动文件**"的强信号。
 _CODE_PATH_RE = re.compile(
@@ -175,7 +174,7 @@ class StockResolver(EntityResolver):
         # 直接走底层 canonical 实现 basicinfo_db.search_stocks（resolve_stock 工具即其封装）。
         # 不再 import 工具包装层，避免破坏拔插式单一真相源。
         # akshare 等数据源为同步 DB/HTTP，在 async chat_node 中直接调用会阻塞事件循环
-        #（同一 worker 的其他会话全部卡住，审计 P2）。包一层线程隔离。
+        #（同一 worker 的其他会话全部卡住，审计）。包一层线程隔离。
 
         def _search(keyword: str, limit: int):
             return get_stock_basic_db().search_stocks(keyword, limit=limit)
@@ -236,7 +235,7 @@ class StockResolver(EntityResolver):
             clean_input = clean_input.replace(code, '')
         clean_input = clean_input.strip()
 
-        # 【2026-10-16】代码类请求让路：本解析器不该对"动文件"的请求表态
+        # 代码类请求让路：本解析器不该对"动文件"的请求表态
         # （否则片段里的数字会被当成标的候选 ⇒ 歧义反问 ⇒ 整轮不进执行）。
         if _looks_like_code_request(user_input):
             logger.info("[StockResolver] 代码类请求，跳过实体解析: %s",
@@ -289,7 +288,7 @@ class StockResolver(EntityResolver):
                 seen.add(e['code'])
                 unique.append(e)
 
-        # 无法唯一确定标的 → 按通用澄清契约反问，不猜着执行（2026-09-13）。
+        # 无法唯一确定标的 → 按通用澄清契约反问，不猜着执行。
         # 反问优先于"已解析出的部分实体"：信息不全就往下跑，结论可能整体作废。
         if ambiguous:
             parts = []

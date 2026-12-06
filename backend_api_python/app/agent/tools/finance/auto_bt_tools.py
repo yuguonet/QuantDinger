@@ -159,9 +159,9 @@ def agent_backtest_svc(
         except (TypeError, ValueError):
             return {"error": f"日期格式错误，请使用 YYYY-MM-DD: {d!r}"}
     try:
-        # ⑩（P2）：carrier 构造（含 int(strategy_id)）必须在 try 内——此前在 try 外，
+        # ⑩：carrier 构造（含 int(strategy_id)）必须在 try 内——此前在 try 外，
         # strategy_id='abc' 会以裸 ValueError 逃逸出工具（LLM 侧可见 traceback）。
-        # ⑰-svc（P1）：initial_capital 归一同族——0=不指定（None ⇒ 不写 snapshot 键
+        # ⑰-svc：initial_capital 归一同族——0=不指定（None ⇒ 不写 snapshot 键
         # ⇒ 引擎默认 10000），负数裸 error（不许静默钳制成 0/默认）。
         cap = float(initial_capital)
         if cap < 0:
@@ -180,7 +180,7 @@ def agent_backtest_svc(
     except BridgeError as e:
         return {"error": str(e)}
     except (TypeError, ValueError) as e:
-        # 局部数值强转归一（批次E质量审查 I1 + P2-⑩ 补缺）：int(strategy_id) 与
+        # 局部数值强转归一（批次E质量审查 I1 + -⑩ 补缺）：int(strategy_id) 与
         # float(commission)/int(leverage)/int(user_id) 全部在 try 内。必须接在
         # BridgeBusy/BridgeError 之后——二者是 ValueError 子类，放前面会把桥的
         # 校验报文吞成通用文案。

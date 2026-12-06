@@ -24,9 +24,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 
-# ═══════════════════════════════════════════════════════════════
 # 数据源
-# ═══════════════════════════════════════════════════════════════
 
 def _get_ds(market: str = "CNStock"):
     """获取数据源实例。"""
@@ -79,17 +77,12 @@ def _fetch_ohlcv(stock_code: str, days: int = 120) -> Dict[str, Any]:
             "last_ts": (klines[-1].get("time") if klines else None)}
 
 
-# ═══════════════════════════════════════════════════════════════
 # 数值工具
-# ═══════════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════════
-# 量比口径统一接口（2026-10-22 盘中归一化修复）
-# ═══════════════════════════════════════════════════════════════
-#
+# 量比口径统一接口（盘中归一化修复）
 # 【修什么】量比 = 末根量 / 近5日均量。盘中调用时末根是**未走完的当日**
 #   （10:13 仅完成约 43/240 分钟），除以 5 日**全天**均量 ⇒ 系统性低估：
-#   实测 603067 2026-10-22 10:13 给出 0.227，模型被迫在输出里手工换算约 1.27。
+#   实测 603067  10:13 给出 0.227，模型被迫在输出里手工换算约 1.27。
 # 【怎么修】末根是「今天且盘中」：今日量 ÷ 已交易时间占比 = 预估全天量，
 #   再与**今天之前 5 根完整日线**均量比；置 vol_ratio_normalized=True 供识别。
 # 【边界】仅日线（daily=True）归一化：分钟线末根本身完整、周线「未走完」语义
@@ -155,7 +148,7 @@ def _bar_is_today(last_bar_date=None, last_bar_ts=None, now=None) -> bool:
     if len(raw[0]) == 8 and len(raw) == 1:            # 20261022
         v = raw[0]
         y, mo, d = int(v[:4]), int(v[4:6]), int(v[6:8])
-    elif len(raw[0]) == 4 and len(raw) >= 3:          # 2026-10-22（可带时间尾巴）
+    elif len(raw[0]) == 4 and len(raw) >= 3:          # （可带时间尾巴）
         y, mo, d = nums[0], nums[1], nums[2]
     elif len(nums) >= 2:                              # 10-22（无年份）
         return (nums[0], nums[1]) == (now.month, now.day)
@@ -199,9 +192,7 @@ def volume_ratio_summary(vols: List[float], last_bar_date=None, last_bar_ts=None
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
-# K线聚合摘要（2026-10-21）
-# ═══════════════════════════════════════════════════════════════
+# K线聚合摘要
 
 def _kline_summary(bars: List[Dict[str, Any]], ma_windows=(5, 10, 20, 60, 120),
                    timeframe: str = "1D", last_bar_ts=None) -> Dict[str, Any]:
@@ -250,7 +241,7 @@ def _kline_summary(bars: List[Dict[str, Any]], ma_windows=(5, 10, 20, 60, 120),
             out["low_%dd_date" % w] = bars[-w + seg_l.index(min(seg_l))].get("t")
 
     # 量能：近 5 日均量 + 量比（缩量/放量判断）—— 统一走 volume_ratio_summary：
-    # 盘中末根是未走完的当日时按已交易时间归一化（2026-10-22），非日线不归一化。
+    # 盘中末根是未走完的当日时按已交易时间归一化，非日线不归一化。
     out.update(volume_ratio_summary(
         vols,
         last_bar_date=(bars[-1].get("t") if n else None),
@@ -260,9 +251,7 @@ def _kline_summary(bars: List[Dict[str, Any]], ma_windows=(5, 10, 20, 60, 120),
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 # 数值工具
-# ═══════════════════════════════════════════════════════════════
 
 def _safe_round(v: float, n: int = 4) -> float:
     """四舍五入有限数值；无效数据显式报错，避免伪装成真实零值。"""
@@ -277,9 +266,7 @@ def _safe_round(v: float, n: int = 4) -> float:
     return round(v, n)
 
 
-# ═══════════════════════════════════════════════════════════════
-# 量价关系四分支判定（2026-10-22 冗余收敛）
-# ═══════════════════════════════════════════════════════════════
+# 量价关系四分支判定（冗余收敛）
 # 收敛前：analysis_tools 量能分析（盘中/非盘中双套）+ analysis_tools 批量快诊
 # （简版）+ bull_bear_research（警惕版）各写一遍 if/elif，阈值口径相同
 # （放量 >1.3× / 缩量 <0.7×）但标签文案三处不同。
@@ -335,9 +322,7 @@ def classify_vol_price(price_change: float, volume_ratio: float,
     return L["flat"]
 
 
-# ═══════════════════════════════════════════════════════════════
 # 指标计算
-# ═══════════════════════════════════════════════════════════════
 
 def _calc_obv(closes: List[float], volumes: List[float]) -> Dict[str, Any]:
     """OBV（能量潮）指标计算。"""
@@ -397,9 +382,7 @@ def _calc_obv(closes: List[float], volumes: List[float]) -> Dict[str, Any]:
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 # 实时量比（盘中专用，不走 data_sources 层）
-# ═══════════════════════════════════════════════════════════════
 
 def _fetch_realtime_volume_ratio(codes: List[str], timeout: int = 5) -> Dict[str, float]:
     """批量获取实时量比，通过搜狐行情接口直接 HTTP 请求。

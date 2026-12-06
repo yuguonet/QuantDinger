@@ -27,19 +27,16 @@ from app.utils.trading_calendar import CalendarUnavailable, nth_trading_day
 from .schema import DIRECTION_THRESHOLD, Direction, classify_return, is_direction_correct
 from . import store
 from . import label_spec as _ls
-# ═══════════════════════════════════════════════════════════════
 # timeframe → 验证窗口映射
-# ═══════════════════════════════════════════════════════════════
-# ★ 2026-10-13（v5 P1-1 收口）：本文件**不再自持**任何 horizon→days 映射，
+# ★ 本文件**不再自持**任何 horizon→days 映射，
 #   全部委派 `chain/label_spec.HOLDS`（唯一真源）。
-#
 #   此前 `_TIMEFRAME_DAYS`（1M=22）与 `HOLD_LABELS`（1M=20）两处各写一份且数值
 #   不同 —— 改一处忘一处即**静默漂移**。当时判断"两者语义不同（自然月 vs 交易日），
 #   不许合并"，**这个判断已查证推翻**：
-#     · 消费端按**交易日**解释 —— 成熟门此前的注释写明「hold_days 按交易日计」，
+#     消费端按**交易日**解释 —— 成熟门此前的注释写明「hold_days 按交易日计」，
 #       且 `_get_actual_return` 用 `base_idx + hold_days` 偏移 **K 线根数**；
-#     · 22 与表内 `1Y=252` 不自洽（22×12=264 > 252，一年没那么多交易日）；
-#     · 影响面实测为零：`qd_agent_traces` 根节点 timeframe **恒为空**（1256 条），
+#     22 与表内 `1Y=252` 不自洽（22×12=264 > 252，一年没那么多交易日）；
+#     影响面实测为零：`qd_agent_traces` 根节点 timeframe **恒为空**（1256 条），
 #       22/66/252 从未被消费。
 #   ⇒ 已统一为 `HOLDS`（1M=21 / 3M=63，与 1Y=252 自洽）。详见 label_spec 模块头。
 
@@ -60,7 +57,7 @@ def _get_hold_days(timeframe: str) -> int:
 
 
 # 注：`HOLD_LABELS` / `LABEL_HOLDS` 已在上方随 `_TIMEFRAME_DAYS` 一并委派
-#     到 `chain/label_spec`（v5 P1-1）。此处不再重复定义。
+#     到 `chain/label_spec`。此处不再重复定义。
 
 
 def _maturity_date(exec_date: date, hold_days: int) -> Optional[date]:
@@ -68,7 +65,7 @@ def _maturity_date(exec_date: date, hold_days: int) -> Optional[date]:
     return nth_trading_day(exec_date, hold_days)
 
 
-# 【根因修复 2026-12-04】`_get_factor_half_life` 调用点存在(evaluator.py:672)但
+# （根因修复）`_get_factor_half_life` 调用点存在(evaluator.py:672)但
 # 全库无定义 → 任何带 factors 的 trace 进来即 NameError,被外层 except 吞掉导致
 # 整笔权重回滚冻死。本函数补齐:默认全局半衰期,env 配 QD_FACTOR_HALF_LIFE_DAYS 可覆盖;
 # 未来若按因子名分档,在此映射表扩展即可——调用契约不变。
@@ -93,9 +90,7 @@ def _get_factor_half_life(factor_name: str) -> int:
     return _FACTOR_HALF_LIFE_DEFAULT_DAYS
 
 
-# ═══════════════════════════════════════════════════════════════
 # 实际行情获取
-# ═══════════════════════════════════════════════════════════════
 
 def _get_actual_return(
     stock_code: str,
@@ -139,13 +134,13 @@ def _get_actual_return(
 
         # 直接走底层数据源 cn_stock（agent_get_kline 工具即其封装 + 归一）。
         # 不再 import 工具包装层，避免破坏拔插式单一真相源。
-        # ── 取数窗口必须覆盖 from_date（2026-10-13 修复，v5 P0-3）────────────
+        # 取数窗口必须覆盖 from_date
         # 原实现固定取 max(hold_days + 10, 1) 根（T+3 ⇒ 仅 13 根），且是「截至当前」取的。
         # 当 from_date 早于这 13 根时，下面「第一个 k_date >= from_date」**恒为第 0 根**
         # ⇒ base_idx = 0 ⇒ exit_date 变成「窗口内第 hold_days 根」，与 from_date 完全脱钩。
         # 又因「当前」每天都在变，同一历史日期在不同日子调用会得到不同收益 ——
         # 这是「稳定地算错 + 随调用时刻漂移」，不报错，只安静污染每一个 T+N 标签。
-        # 实测：from_date=2026-08-29 / hold_days=3 ⇒ 期望 exit=2026-09-02，实际 2026-09-22。
+        # 实测：from_date= / hold_days=3 ⇒ 期望 exit=，实际 。
         # 修法：按交易日历算出 from_date 距今的真实交易日跨度，据此取足够长的窗口。
         _need = max(hold_days + 10, 1)
         try:
@@ -218,7 +213,7 @@ def _get_actual_return(
         if exit_idx <= base_idx:
             return None
 
-        # ── 单窗口计算（内部闭包）：主窗口与附加窗口**共用这一份逻辑** ──────
+        # 单窗口计算（内部闭包）：主窗口与附加窗口**共用这一份逻辑**
         # 抽出来是为了让"多窗口"与"单窗口"走**完全相同**的算数口径 ——
         # 若另写一份给 windows 用，两套口径必然漂移（老教训，不重犯）。
         def _window(hold: int) -> Optional[Dict[str, Any]]:
@@ -261,7 +256,7 @@ def _get_actual_return(
         if out is None:
             return None
 
-        # ── 附加窗口（v5 D3 方案 D）：**不再取数**，只在已取回的 klines 上多算几次
+        # 附加窗口（D3 方案 D）：**不再取数**，只在已取回的 klines 上多算几次
         #    ⇒ 边际成本近零（省掉的是一整次 get_kline 网络往返）。
         #    主窗口恒在；某个附加窗口算不出来就**缺席**，不牵连主窗口。
         wins: Dict[str, Dict[str, Any]] = {}
@@ -283,9 +278,7 @@ def _get_actual_return(
     except Exception as e:
         logger.warning("[Evaluator] 获取实际涨跌失败 %s: %s", stock_code, e)
         return None
-# ═══════════════════════════════════════════════════════════════
 # 评估执行
-# ═══════════════════════════════════════════════════════════════
 
 def _bump_eval_failure(root_id: int):
     """累计单条记录的评估失败次数（写 qd_agent_traces.error，'eval_failed:N' 前缀）。
@@ -347,7 +340,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
         try:
             hold_days = _get_hold_days(timeframe)
 
-            # ── 视界门 ①：持有期未走完不得定论（2026-09-27 修 E2）──
+            # 视界门 ①：持有期未走完不得定论（修 E2）
             # 旧行为：query_pending_verify 统一 days_old=1（只够 T+1），而
             # _get_actual_return 里 exit_idx = min(base_idx+hold_days, len-1) 会把窗口
             # 静默截断到"现有最后一根 K 线"，于是 T+5/1M/3M/1Y 在次日就被 1 天的窗口
@@ -376,7 +369,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
                 _bump_eval_failure(root_id)
                 continue
 
-            # ── 视界门 ②：窗口被截断不得定论（2026-09-27 修 E2）──
+            # 视界门 ②：窗口被截断不得定论（修 E2）
             # 时间已到但 K 线仍不足（长期停牌/退市/数据缺口）时，_get_actual_return
             # 依旧会用"最后一根"交卷。实际持有根数 < 应有根数即判定被截断：不写
             # exit_date（留待数据补齐后回补），计入失败次数走毒丸治理（连续 5 次出队）。
@@ -423,7 +416,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
 
             # 注：原此处调用 store.update_path_cache(root_id)，但 chain/store.py 中
             # 并不存在该函数（疑似旧版遗留接口），导致每条评估在收尾时抛 AttributeError，
-            # evaluated 恒为 0、自动权重更新永不触发（审计 P0-1 断点A）。已移除，
+            # evaluated 恒为 0、自动权重更新永不触发（审计  断点A）。已移除，
             # 待真正实现编排路径缓存时再回加。
             stats["evaluated"] += 1
             stats["details"].append({
@@ -449,9 +442,9 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
     logger.info("[Evaluator] 评估完成: %d 条已评估, %d 条失败, %d 条因交易日历暂缓",
                 stats["evaluated"], stats["errors"], stats["calendar_unavailable"])
 
-    # 评估后自动更新权重（链式门控 · 第 1 级：evaluated>0 才进入下一步）。
+    # 评估后自动更新权重（链式门控 ·第 1 级：evaluated>0 才进入下一步）。
     # 末级 maybe_revise 已移入 update_weights() 末尾，按 "updated>0" 再门控一次
-    # （重设计 §2.6 / 模块边界 §11.1，2026-09-19 调整）。
+    # （重设计 §2.6 / 模块边界 §11.1， 调整）。
     if stats["evaluated"] > 0:
         try:
             update_weights()
@@ -459,9 +452,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
             logger.warning("[Evaluator] 自动更新权重失败: %s", e)
 
     return stats
-# ═══════════════════════════════════════════════════════════════
 # Skill 权重更新（按单位时间收益率）
-# ═══════════════════════════════════════════════════════════════
 
 def _calc_skill_weight_from_trades(trades: List[Dict]) -> Dict[str, float]:
     """从历史交易记录计算 Skill 权重。
@@ -477,9 +468,8 @@ def _calc_skill_weight_from_trades(trades: List[Dict]) -> Dict[str, float]:
         return {"weight": 1.0, "win_rate": 0, "avg_pnl_pct": 0,
                 "avg_hold_days": 1, "return_per_day": 0, "sample_count": 0}
 
-    # 防御纵深（2026-09-27 修 E1）：pnl_pct 缺失的行一律不入统计。
-    # 旧实现直接 sum(t["pnl_pct"])，遇 None 抛 TypeError 并炸穿整个权重主链
-    # （根因是取错行，已改为取根行；此处防止历史 NULL 行再次炸链）。
+    # 防御纵深（修 E1）：pnl_pct 缺失的行一律不入统计。
+    # 历史 NULL 行会炸穿权重主链，这里统一过滤非数值 pnl_pct。
     def _has_pnl(t: Dict) -> bool:
         return isinstance(t.get("pnl_pct"), (int, float))
 
@@ -502,9 +492,8 @@ def _calc_skill_weight_from_trades(trades: List[Dict]) -> Dict[str, float]:
     expected_return = win_rate * avg_win - (1 - win_rate) * avg_loss
     return_per_day = expected_return / avg_hold
 
-    # 映射到权重（0.5~2.0），带样本量置信度（2026-09-11，审计 P2）：
-    # 旧实现 1 + rpd*20 的问题：+0.67%/日 -> 1.013（区分度≈0）；
-    # -1%/日 与 -0.025%/日 同触 0.5 地板（噪声主导）。两步修正：
+    # 映射到权重（0.5~2.0），带样本量置信度（审计）：
+    # 线性 1+rpd*20 区分度≈0、噪声主导，故两步修正：
     # 1) 胜率先取 Wilson 下界（95% 置信），小样本高胜率不再直接顶格——
     #    n=5 全对时 win_rate=1.0 但下界仅 0.566；
     # 2) 用样本量缩放因子把权重拉向中性 1.0：n<15 信号不足，n>=30 全额生效。
@@ -564,7 +553,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 name = skill_info["name"]
                 if name not in existing_skills:
                     info = adapter.get(name)
-                    # SkillInfo 无 default_weight 字段（2026-09-25 B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
+                    # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
                     default_w = 1.0
                     cur.execute("""
                         INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
@@ -583,8 +572,8 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 logger.info("[Evaluator] 已删除 Skill，权重行清理: %s", name)
 
             # ①c 同步 tools：新工具 → INSERT 默认；已删除工具 → DELETE（与 skill 同一张表，layer='tool'）
-            # ★ 2026-10-19 修：原实现自建 provider 并硬编码 package_prefix 为 "tools"
-            #   （sys.path 时代写法）。P5 起生产/CLI 都以 backend_api_python 为根、统一
+            # ★  修：原实现自建 provider 并硬编码 package_prefix 为 "tools"
+            #   （sys.path 时代写法）。 起生产/CLI 都以 backend_api_python 为根、统一
             #   app.agent.* 口径（cli.py 只挂项目根，app/agent 不进 sys.path），顶层没有
             #   tools 模块 ⇒ 24 个工具模块 + 2 个元工具全部 ModuleNotFoundError、live_tools
             #   恒空 ⇒ tool 层同步静默失效（每次盘后评估刷一片 ERROR/WARNING）。
@@ -607,7 +596,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     """, (name,))
                     stats["tool_synced"] += 1
                 for name in sorted(existing_tools - live_tools):
-                    # ★ 2026-10-22 用户裁定：工具归并的权重迁移表（TOOL_ALIAS /
+                    # ★  用户裁定：工具归并的权重迁移表（TOOL_ALIAS /
                     #   TOOL_WEIGHT_MIGRATION）已整体删除。数据库实测旧工具名行 = 0，
                     #   映射表空转从未命中；对「工具面已消失的旧名行」直接 DELETE。
                     #   未来工具归并时，旧名权重行由人工一次性 UPDATE 改名。
@@ -616,7 +605,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     logger.info("[Evaluator] 已删除工具，权重行清理: %s", name)
 
             # ② 一次扫描 qd_agent_traces，同时聚合 skill 和 factor 数据
-            # ⚠️ pnl_pct / hold_days 必须取**根节点** r（2026-09-27 修 E1）：
+            # ⚠️ pnl_pct / hold_days 必须取**根节点** r（修 E1）：
             # store.update_verify_results 的 UPDATE 带 `AND parent_id IS NULL`，只写根行；
             # skill 行的 pnl_pct 恒为 NULL。旧实现取 t.pnl_pct → _calc_weight 里
             # sum(None) 抛 TypeError → 被外层 except 吞掉 → commit 永远到不了，
@@ -638,7 +627,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                   AND r.exec_date >= %s
             """, (since,))
 
-            # 护栏 2 真实现（2026-09-24 提智 0.3）：修订过的技能只统计**新版本**产出的 run
+            # 护栏 2 真实现（提智 0.3）：修订过的技能只统计**新版本**产出的 run
             # （exec_date ≥ 修订时刻）——设计 §3.17“新版本重新积累”此前只写了权重行 reset，
             # 本轮 update_weights 又用 90 日窗全量重算，重置恒被覆盖（护栏 2 名存实亡的一半）。
             from .store import get_skill_revisions as _gsrs
@@ -657,7 +646,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 if _rev and _rev.get("revised_at") and exec_date < _rev["revised_at"]:
                     continue
 
-                # ★ 阶段4（2026-10-19，影子）：成熟标签 → 技能选择事件链。
+                # ★ 阶段4（影子）：成熟标签 → 技能选择事件链。
                 #   只喂数据不换排序（§6.5 排序消费在阶段 5 才接）。归因纪律
                 #   （唯一注入+执行+单技能节点）在 skill_events.ingest_trace_labels
                 #   内执行：多技能 root 标 unattributable 排除，不计失败。
@@ -815,7 +804,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 """, (tname, weight, wr, n))
                 stats["tool_updated"] += 1
 
-            # ⑦ chain 层权重（同表 layer='chain'，2026-09-24 提智 P3/TODO-1）：
+            # ⑦ chain 层权重（同表 layer='chain'， 提智 /TODO-1）：
             # 三层追责（Layer.CHAIN/SKILL/TOOL）此前只记账不加权（已知局限 G1）——
             # 本段把链路（root 层 name=domain+verb+noun）的 correct 率折成权重，
             # planner 侧消费点 = task_agent._plan 的【链路权重提示】（与工具权重同款）。
@@ -864,7 +853,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 stats["tool_synced"], stats["tool_updated"], stats["tool_cleaned"],
                 stats["factor_updated"], stats["factor_cleaned"],
                 stats.get("chain_updated", 0))
-    # 迭代旁支调度（重设计 §2.6，2026-09-19）：链式门控 · 第 2 级——仅当权重确有更新
+    # 迭代旁支调度（重设计 §2.6）：链式门控 ·第 2 级——仅当权重确有更新
     # （skill/factor/tool 任一 *_updated>0）才把低于阈值的 auto_ 技能交给修订器。
     # 护栏/队列全在 skill_brewer 侧；本处只一行调度（模块边界 §11.1）。
     _updated = stats["skill_updated"] + stats["factor_updated"] + stats["tool_updated"]
@@ -878,7 +867,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
         except Exception as _re:
             logger.warning("[Evaluator] 技能修订调度跳过: %s", _re)
 
-    # ★ 阶段4（2026-10-19，影子）：版本级技能反馈聚合（幂等重算，只写
+    # ★ 阶段4（影子）：版本级技能反馈聚合（幂等重算，只写
     #   qd_skill_feedback 新表，不碰 qd_agent_weights 任何层）。低于样本门槛
     #   权重恒 1.0 ⇒ 与无反馈基线一致；阶段 5 才把 weight_of 接进排序。
     try:
@@ -891,9 +880,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
 
     return stats
 
-# ═══════════════════════════════════════════════════════════════
 # 评估报告
-# ═══════════════════════════════════════════════════════════════
 
 def get_eval_report(days: int = 30) -> Dict[str, Any]:
     """获取评估报告。"""
@@ -961,9 +948,7 @@ def get_eval_report(days: int = 30) -> Dict[str, Any]:
         logger.error("[Evaluator] 获取评估报告失败: %s", e)
 
     return result
-# ═══════════════════════════════════════════════════════════════
 # 自动评估入口
-# ═══════════════════════════════════════════════════════════════
 
 def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
     """自动评估闭环：评估待验证决策 → 更新权重 → 生成报告。"""
@@ -976,12 +961,11 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
         logger.error("[AutoEval] 评估失败: %s", e)
         result["evaluation"] = {"evaluated": 0, "errors": 1, "error": str(e)}
 
-    # ── v4 追责判定（claims → resolutions）──────────────────────────────────
-    # 【转接背景】2026-10-01：旧系统 `agent_smolagents/chain/evaluator.py` 的
+    #  追责判定（claims → resolutions）
+    # 字段口径承接自旧 evaluator：
     # worker 行 _worker_health"等待 post_market_done → auto_evaluate"，这一步已
     # 随 evaluator 迁移过来；**缺的是新追责链没接线** —— intaker 写的 claims
     # 一直停在 pending，只有手工调 resolver 才会判，闭环是断的。
-    #
     # 【为什么放在 evaluate_pending 之后】两者同源（都是 T+N 真值回溯），但
     # 各自失败互不影响：旧的写 qd_agent_traces，新的写 qd_agent_resolutions，
     # 任一步炸了另一边照跑（下面的 try 保证这点）。
@@ -1000,7 +984,7 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
         logger.error("[AutoEval] 追责判定失败(不影响旧链路): %s", e)
         result["accountability"] = {"error": str(e)}
 
-    # ── v4 追责 → 权重（闭环补头，2026-10-01）─────────────────────────────
+    #  追责 → 权重（闭环补头）
     # 上面判定出的 resolutions 此前**没有任何代码喂回权重表**，追责只是审计账本。
     # 本步按 domain 聚合命中率慢调写 qd_agent_weights(layer='domain')，由
     # chain/weight_hints 在工具预选 / 技能选择处消费 ⇒ 判定结果真正影响下一次选择。
@@ -1024,9 +1008,7 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
         result["report"] = {"error": str(e)}
 
     return result
-# ═══════════════════════════════════════════════════════════════
 # 后台 Worker
-# ═══════════════════════════════════════════════════════════════
 
 _eval_thread = None
 _eval_stop = None
@@ -1036,7 +1018,7 @@ _worker_health = {
     "dispatched_date": None,
     "last_error": None, "consecutive_failures": 0,
     "total_runs": 0, "total_successes": 0, "total_failures": 0,
-    # v4 追责判定上一次结果（None = 一次都没跑成功过，用来区分"没数据"和"没接线"）
+    #  追责判定上一次结果（None = 一次都没跑成功过，用来区分"没数据"和"没接线"）
     "last_accountability": None,
     # 追责→权重 上一次结果（同理：None = 没跑成功过）
     "last_weight_feed": None,
@@ -1047,7 +1029,7 @@ def get_worker_health() -> Dict[str, Any]:
     h["is_alive"] = _eval_thread is not None and _eval_thread.is_alive()
     h["next_run_in_seconds"] = _seconds_until_post_market() if h["is_alive"] else None
     h["schedule"] = "每天 15:30（盘后）"
-    # ── C：合并只读探针（2026-10-18）────────────────────────────────
+    # C：合并只读探针
     # in-process 字段在"宿主根本没起"时全是 None/假象（没有进程就没有内存状态）
     # ⇒ 探针读**落盘**真相补进来：stalled/health_status/health_detail。
     probe = probe_worker_health()
@@ -1059,30 +1041,24 @@ def get_worker_health() -> Dict[str, Any]:
     return h
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  停摆自愈（B）+ 健康探针（C）—— 2026-10-18 用户裁定 B+C
-#
+#  停摆自愈（B）+ 健康探针（C）——  用户裁定 B+C
 #  背景：盘后闭环 = scheduler._post_market_batch（15:30，backfill 1m/1d
-#  → post_market_done.set()）→ EvalWorker（auto_evaluate + v5 采集 + 酿造）。
-#
+#  → post_market_done.set()）→ EvalWorker（auto_evaluate +  采集 + 酿造）。
 #  B) 停摆不自健：flask 在 15:30 之后才起（宿主机几天没开 / 重启）时，
 #     scheduler 主循环会在 ~10s 内补跑当日 post_market_batch（**启动补跑
 #     路径刻意跳过它、主循环不跳过**，scheduler.py:833-881），但本线程
 #     按 _seconds_until_post_market() 睡到次日 15:30 ⇒ 错过事件、当日
-#     闭环静默顺延，v5 情境帧（C 类不可重建）永久丢失。
+#     闭环静默顺延， 情境帧（C 类不可重建）永久丢失。
 #     ⇒ 线程启动时判定：已过盘后时刻 + 批次今日未完成 ⇒ 等事件而非睡到
 #        明日；批次已完成而评估今日未成功（进程在两者之间死过）⇒ 立即补评。
-#
 #  B') 消费即清：post_market_done 历史上从不 clear ⇒ 长跑进程从第 2 天起
 #     "等待盘后数据同步"恒跳过，15:30 评估与 backfill 赛跑（靠 resolver
 #       视界门② + 重试治理兜底，但违背设计意图）。清在**消费侧**
 #       （_wait_post_market_done）而非 batch 起始侧——后者与 15:30 准点
 #       wake 存在竞态（wake 可能先于 clear 读到昨日的置位）。
-#
 #  C) 停摆不可见：_worker_health 只在进程内 ⇒ 宿主不起时外部无从得知。
 #     ⇒ 健康快照落盘 JSONL（对齐 trace 机制：AGENT_*_FILE 相对路径锚定
 #       app/agent/）+ 只读探针 + CLI --health（stalled ⇒ exit 1）。
-# ═══════════════════════════════════════════════════════════════════
 
 # 盘后批次触发时刻 —— 与 scheduler.TASKS 的 post_market_batch(15:30) **同口径**；
 # 改时刻必须两处同改（本常量是 EvalWorker 侧的自愈判据，不是新事实源）。
@@ -1526,11 +1502,11 @@ def start_eval_worker():
     _eval_stop = threading.Event()
 
     def _worker():
-        # ── 停摆自愈判定（B，2026-10-18）────────────────────────────
+        # 停摆自愈判定（B）
         # flask 15:30 之后才起 ⇒ scheduler 主循环 ~10s 内补跑当日 post_market_batch
         # （启动补跑路径刻意跳过它，主循环不跳过，scheduler.py:833-881），但本线程
         # 若按 _seconds_until_post_market() 睡到次日 15:30，事件被错过、当日闭环
-        # 静默顺延、v5 情境帧（C 类不可重建）永久丢失 ⇒ 启动时改判一次。
+        # 静默顺延、 情境帧（C 类不可重建）永久丢失 ⇒ 启动时改判一次。
         plan = _post_market_catchup_plan()
         if plan["mode"] != "none":
             logger.info("[EvalWorker] 停摆自愈(%s): %s", plan["mode"], plan["reason"])

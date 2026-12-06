@@ -60,14 +60,14 @@ def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
     if s != "single":
         return {"error": f"scope 无效: {scope!r}，可选 indices|single|etf|kline",
                 "retriable": False}
-    # ── scope=single：指定指数实时（原主体，零改动）──
+    # scope=single：指定指数实时（原主体，零改动）
     code_list = _norm_codes(codes)
     if not code_list:
         # 默认五大指数
         code_list = ["000001", "399001", "399006", "000300", "000688"]
     try:
         from app.market_cn.index import INDEX_CODES
-        # 2026-10-28 Phase 3：原"优先 _rt_tencent → get_index_realtime 兜底"的双链已收口。
+        #  Phase 3：原"优先 _rt_tencent → get_index_realtime 兜底"的双链已收口。
         # get_index_realtime 内部即 coord_index("index_quote")：tencent 优先（真·多股单请求），
         # mootdx 已按 kind_priority 降为兜底并在 provider 内过滤 price<=0
         # （原"脏数据短路后续源"在源头解决，包装层不再需要 _has_good 二次挑源）。

@@ -51,9 +51,7 @@ def _env_flag(name: str, default: bool) -> bool:
     return v not in ("0", "false", "no", "off")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阶段 A：真实数据（确定性）
-# ═══════════════════════════════════════════════════════════════
 def _horizon_days(horizon: str) -> int:
     """horizon 标签 → 持有交易日数。
 
@@ -121,7 +119,7 @@ def _actual_view(r: Dict[str, Any]) -> Dict[str, Any]:
         "high": r.get("high"),
         "low": r.get("low"),
         "close": r.get("exit_close"),
-        # ★ as_of 必须是 **ISO 字符串**，不是 date 对象（2026-10-15 修，P0）：
+        # ★ as_of 必须是 **ISO 字符串**，不是 date 对象（修）：
         #   `actual` 整个 dict（含 `windows` 里嵌套的本函数产物）最终要
         #   `json.dumps` 进 qd_agent_resolutions.actual（JSON 列）——
         #   date 对象会让 json.dumps 抛 TypeError。
@@ -170,7 +168,7 @@ def fetch_actual(subject: str, subject_kind: str, horizon: str,
         return None
     kind = (subject_kind or "").strip().lower()
     if kind == "sector":
-        return None                     # v1 不支持板块指数取数 ⇒ data_missing
+        return None                     #  不支持板块指数取数 ⇒ data_missing
     if kind not in ("stock", "index", "symbol"):
         return None
     main = (horizon or "T+3").strip().upper()
@@ -190,7 +188,7 @@ def fetch_actual(subject: str, subject_kind: str, horizon: str,
     if not r:
         return None
     out = _actual_view(r)
-    # ── 双窗口（v5 D3 方案 D）：把 `windows`（键为天数字符串）映射成 horizon 标签
+    # 双窗口（D3 方案 D）：把 `windows`（键为天数字符串）映射成 horizon 标签
     #    主窗口与附加窗口共用 `_actual_view`，保证同构。
     wins: Dict[str, Any] = {}
     for h_str, w in (r.get("windows") or {}).items():
@@ -205,9 +203,7 @@ def fetch_actual(subject: str, subject_kind: str, horizon: str,
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阶段 A：偏差计算（纯函数，便于 smoke 直测）
-# ═══════════════════════════════════════════════════════════════
 def compute_deviation(claim: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
     """按 claim_type 算分维度偏差（不含 verdict —— 那是 judge/锚点的事）。"""
     pred = claim.get("predicted") or {}
@@ -249,9 +245,7 @@ def compute_deviation(claim: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str
     return dev
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阶段 A'：代码锚点判定（judge 关闭时的默认路径）
-# ═══════════════════════════════════════════════════════════════
 def _rank_of(claim: Dict[str, Any], exec_date: Optional[date],
              horizon: str) -> Optional[Dict[str, Any]]:
     """取该 claim 主窗口的横截面分位统计（排序型判定基准）。
@@ -369,10 +363,8 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
             "attribution": "caliber", "note": f"未知 claim_type: {ctype}"}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阶段 B：LLM judge（默认关闭）
-#  2026-10-14 外置 prompts/verdict_judge.md
-# ═══════════════════════════════════════════════════════════════
+#   外置 prompts/verdict_judge.md
 from ..prompts import load_prompt as _load_prompt
 JUDGE_SYSTEM = _load_prompt("verdict_judge")
 
@@ -381,7 +373,7 @@ def judge_one(claim: Dict[str, Any], actual: Dict[str, Any],
               dev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """请 LLM 判一条（返回 None 表示 judge 不可用 ⇒ 调用方回退代码锚点）。"""
     try:
-        # 【2026-10-13 P1】旧实现为兼容"可能在事件循环里/可能不在"搓了三层分支
+        # 旧实现为兼容"可能在事件循环里/可能不在"搓了三层分支
         # （get_event_loop → ThreadPoolExecutor → asyncio.run）。统一出口是同步的
         # `complete()`，两种上下文都直接可用，分支全部消失。
         from app.agent.llm import complete
@@ -414,9 +406,7 @@ def judge_one(claim: Dict[str, Any], actual: Dict[str, Any],
         return None
 
 
-# ═══════════════════════════════════════════════════════════════
 #  域分派（修正③：配置驱动，禁止硬编码域名）
-# ═══════════════════════════════════════════════════════════════
 def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
                      use_judge: bool) -> Dict[str, Any]:
     actual = fetch_actual(claim.get("subject") or "", claim.get("subject_kind") or "",
@@ -428,7 +418,7 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
                                     f"kind={claim.get('subject_kind')}）",
                 "resolver_kind": "market_data", "sampled": False}
 
-    # ── 退市 / 长期停牌单列（v4 G18 ⇒ v5 P0-1）：防幸存者偏差 ──────────
+    # 退市 / 长期停牌单列（G18 ⇒）：防幸存者偏差
     # 判据必须**两条同时成立**（误判代价不对称，宁可漏判不可错判）：
     #   ① 重试已耗尽：verify_fail_count >= QD_CLAIM_MAX_RETRY（默认 5）
     #   ② 最后一根 K 线距今超过 QD_DELISTED_STALE_DAYS 个自然日（默认 15）
@@ -439,7 +429,7 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
     _max_retry = int(os.getenv("QD_CLAIM_MAX_RETRY", "5"))
     _stale_days = int(os.getenv("QD_DELISTED_STALE_DAYS", "15"))
     _fail_n = int(claim.get("verify_fail_count") or 0)
-    # ★ 2026-10-15 修：旧代码读 `actual.get("exit_date")` —— `fetch_actual` 返回的
+    # ★  修：旧代码读 `actual.get("exit_date")` —— `fetch_actual` 返回的
     #   actual **从来没有这个键**（原始 exit_date 只存在于 `_get_actual_return` 的
     #   返回值里，`_actual_view` 只转存 as_of）⇒ `_last_kline` 恒为空串 ⇒ 本分支
     #   （G18 退市/长期停牌单列，防幸存者偏差）**永不可达**，功能静默失效。
@@ -462,7 +452,7 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
         except (ValueError, TypeError):
             pass  # 日期不可解析 ⇒ 无法判定，落到后续常规分支
 
-    # ── 视界门②（G0 Bug C）：窗口被截断**不得定论**（ports evaluator.py:260-267）
+    # 视界门②（G0 Bug C）：窗口被截断**不得定论**（ports evaluator.py:260-267）
     #   数据不足（长期停牌/退市/数据缺口/提前扫描）时 _get_actual_return 会用
     #   最后一根 K 线交卷。若不拦，T+N 标签会静默缩成更短窗口，而事后无法识别。
     #   语义选择：仍归 data_missing（与旧链路 `_bump_eval_failure` 一致）
@@ -479,12 +469,12 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
                 "resolver_kind": "market_data", "sampled": False}
 
     dev = compute_deviation(claim, actual)
-    # ── 排序型判定基准（2026-12-02）：主窗口横截面分位统计 ────────────────
+    # 排序型判定基准：主窗口横截面分位统计
     _rank = _rank_of(claim, exec_date, claim.get("horizon") or "T+3")
     if _rank is not None and (dev.get("direction") or {}).get("hit") is not None:
         dev.setdefault("direction", {})["rank"] = _rank   # 审计留痕
     out = verdict_by_rule(claim, actual, dev, rank=_rank)
-    # ── 双窗口独立判定（2026-12-02）：每个观测点各判一份，挂 deviation.windows
+    # 双窗口独立判定：每个观测点各判一份，挂 deviation.windows
     #    ★ 主 verdict 仍只取主窗口（G24：一 claim 一票）；附加窗口的 verdict
     #      供分层诊断（短期反转/趋势型信号区分），不进权重。
     _wd: Dict[str, Any] = {}
@@ -504,7 +494,7 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
     if use_judge and out.get("verdict") != "undecidable":
         j = judge_one(claim, actual, dev)
         if j:
-            # ★ 观测（2026-10-01）：开 judge 不等于该开。这里记录 judge 与规则锚点的
+            # ★ 观测：开 judge 不等于该开。这里记录 judge 与规则锚点的
             #   一致率 —— 一致率够高就说明 judge 是白花钱，永远别开；分歧集中在某类
             #   claim 才说明规则有缺口。详情见 chain/judge_stats.py 的阈值表与
             #   "人工校准四步"（当前 human_verdict 列无写入路径，就是留给那一步的）。
@@ -599,7 +589,7 @@ def resolve_due_claims(limit: int = 50, use_judge: Optional[bool] = None) -> Dic
             if r.get("skipped"):
                 stats["skipped"] += 1
                 continue
-            # ★ 2026-10-15 修：写库失败（resolution_id=None，save_resolution 的
+            # ★  修：写库失败（resolution_id=None，save_resolution 的
             #   fail-open 路径）**不许计成 resolved** —— 旧代码无条件
             #   `resolved += 1`，判定实际没落库也报"已判定"，报表说谎
             #   （10-15 实测：86 条声称 resolved，实际 0 条落库）。

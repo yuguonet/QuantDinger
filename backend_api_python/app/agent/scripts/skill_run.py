@@ -93,13 +93,13 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ★ 2026-10-14 迁址：原为 `parents[1]`（= app/agent）⇒ 产物落在 `app/agent/tmp/`
+# ★  迁址：原为 `parents[1]`（= app/agent）⇒ 产物落在 `app/agent/tmp/`
 #   skill_output/。随 `app/agent/tmp/` 整体移除，改到**项目级** `backend_api_python/tmp/`
 #   skill_output/ —— 与项目约定「临时文件/结果/日志一律放 tmp/」一致，也让 agent 包
 #   目录里不再夹带运行时产物（`app/agent` 只放代码）。
 #   parents: 0=scripts 1=agent 2=app 3=backend_api_python
 _OUT_DIR = Path(__file__).resolve().parents[3] / "tmp" / "skill_output"
-# ── 预览裁剪（结构化裁剪替代字符盲切）────────────────────────────────
+# 预览裁剪（结构化裁剪替代字符盲切）
 # 预算推导（test_skill_run_preview.py ① 号契约锁定）：技能 run() 交付 =
 # rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+ 顶层信封 ⇒
 # 47000 = observation 闸 45000 + 2000 信封余量，配套 skill 侧
@@ -288,7 +288,7 @@ def main() -> int:
     job_dir = os.environ.get("QD_SKILL_JOB_DIR", "") or ""
     try:
         # 只挂 backend_api_python（保证 `import app.*` 成立）。
-        # 【2026-10-13·P5】原本还挂 app/agent 让 `skills.*` 裸名成立 ——
+        # （·）原本还挂 app/agent 让 `skills.*` 裸名成立 ——
         # 改造后包内相对导入，EXECUTABLE_SKILLS 里的裸名由 modpath.resolve 补前缀，
         # 不再需要把包目录塞进 sys.path（那正是 M-1 双实例的成因）。
         sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -297,7 +297,7 @@ def main() -> int:
         from app.agent.modpath import import_module
         fn = getattr(import_module(mod_path), fn_name)
         sig = inspect.signature(fn)
-        # 2026-11-29：参数必须放在 kwargs 里。历史上顶层参数被静默忽略
+        # 参数必须放在 kwargs 里。历史上顶层参数被静默忽略
         # （只读 spec["kwargs"]），导致 run(codes=...) 实际重跑无参第一轮，
         # 模型还会误以为第二轮失败而反复重试 —— 这里直接显式报错并给正确写法。
         stray = sorted((set(spec) - {"fn", "kwargs"}) & set(sig.parameters))
@@ -311,7 +311,7 @@ def main() -> int:
             return 2
         unknown = set(kwargs) - set(sig.parameters)
         if unknown:
-            # 2026-10-15：模型编造 kwargs（strategy/market_cap/with_mtf…）被拒后
+            # 模型编造 kwargs（strategy/market_cap/with_mtf…）被拒后
             # 会 read_skill 查用法再重试 —— 直接把正确调法 + 结论规则回给它。
             allowed = sorted(sig.parameters)
             print(json.dumps({
@@ -357,7 +357,7 @@ def main() -> int:
     envelope = {
         "ok": True, "name": name, "fn": fn_name,
         # ★ next_action 放**最前键序**（json.dumps 保序）：主 agent 打开信封先看到
-        #   「下一动作=写结论」，再才是 result 明细 —— 2026-10-23 实测模型拿预览后
+        #   「下一动作=写结论」，再才是 result 明细 ——  实测模型拿预览后
         #   去 read/grep full_path、activate_tools 补枪，烧掉 3~4 轮。
         "next_action": "直接写结论；禁止 read/grep full_path、activate_tools、bash/python 重算",
         "result": preview, "full_path": str(full_path) if full_path else "",
@@ -372,7 +372,7 @@ def main() -> int:
 if __name__ == "__main__":
     _rc = main()
     # 本进程是**一次性**的：结果已写盘、已回传 stdout，之后没有任何东西需要优雅收尾。
-    # 走正常解释器退出会被第三方常驻线程拖死 —— 实测（2026-10-12）：
+    # 走正常解释器退出会被第三方常驻线程拖死 —— 实测：
     # 技能的 run() 只跑 51~58s，随后进程 >10min 不退出（TDX 心跳线程是
     # 非 daemon，threading._shutdown() 死等它），于是 run_skill 恒定表现为
     # 「超时（>600s）已中止」。流水线本身并不慢，是退出卡住制造了慢的假象。

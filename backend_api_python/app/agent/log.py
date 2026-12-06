@@ -44,9 +44,9 @@ class _MaskFilter(logging.Filter):
 _level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 _log_format = "%(asctime)s [%(name)s] %(levelname)s: %(message)s"
 
-# ── 仅当 root logger 尚无 handler 时初始化 ──
+# 仅当 root logger 尚无 handler 时初始化
 # 避免重复 basicConfig 覆盖掉主应用已配好的文件/控制台 handler
-# ★ 2026-10-14：控制台 handler 一律走 **stderr**，不许走 stdout。
+# ★ 控制台 handler 一律走 **stderr**，不许走 stdout。
 #   CLI 的 stdout 是**结果通道**（`python -m app.agent.cli "问题" | ...` 要能
 #   直接拿到答案）；日志混进去会把结果污染成不可解析的混合物 —— 实测跑 cli
 #   时 stdout 前 30 行全是 mimoagent / httpx / 本项目的 INFO 日志。
@@ -119,13 +119,13 @@ def ensure_console_on_stderr() -> int:
     return n
 
 
-# ── 兜底：把**任何**指向 stdout 的控制台 handler 改指 stderr ──
+# 兜底：把**任何**指向 stdout 的控制台 handler 改指 stderr
 # 本模块 import 时先收口一次（覆盖在此之前已完成配置的第三方 logger）。
 # 之后才 import 的（mimoagent 走 cli 的延迟导入）由调用方再调一次 —— 见
 # `cli._import_agent()`。
 ensure_console_on_stderr()
 
-# ── 添加 RotatingFileHandler → logs/app.log ──
+# 添加 RotatingFileHandler → logs/app.log
 # 与 app/utils/logger.py 写入同一个文件
 _log_dir = os.path.join(os.path.dirname(__file__), "..", "..", "logs")
 _app_log_path = os.path.abspath(os.path.join(_log_dir, "app.log"))

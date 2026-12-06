@@ -23,10 +23,10 @@ step_budget 硬上限派生自同一值；引擎 max_steps 由预算覆盖（nod
 
 import os
 
-# ── 原生编码工具标签（2026-11-28 解耦方案 P3）──────────────────────
+# 原生编码工具标签（解耦方案）
 # coding 组两个消费方的**单一事实源**：
-#   · `preselect/tool_groups.CODING_NATIVE_TOOLS`（组展开用名字集，由本表派生）
-#   · `qd_tool_face.ToolFaceMixin._DEFERRED_NATIVE_LABELS`（系统提示地图用名字→文案）
+#   `plan/tool_groups.CODING_NATIVE_TOOLS`（组展开用名字集，由本表派生）
+#   `qd_tool_face.ToolFaceMixin._DEFERRED_NATIVE_LABELS`（系统提示地图用名字→文案）
 # 此前两份分头维护、靠 v17i 测试锁键集漂移——合并后无同步义务。
 # 改名/增删原生工具只改本表（及其自身注册处），两消费方自动跟上。
 CODING_NATIVE_TOOL_LABELS = {
@@ -54,7 +54,7 @@ def get_agent_max_steps() -> int:
     return _DEFAULT_AGENT_MAX_STEPS
 
 
-# ── 常设：agent 侧 env 声明清单（与 os.getenv 对账用，standing_checks）──
+# 常设：agent 侧 env 声明清单（与 os.getenv 对账用，standing_checks）
 AGENT_ENV_KEYS = (
     "AGENT_CODE_REPAIR", "AGENT_ENV", "AGENT_EVAL_DUMP", "AGENT_JSONL_ENABLED",
     "AGENT_LLM_MODEL", "AGENT_LLM_SEED", "AGENT_LLM_TEMPERATURE", "AGENT_MAX_STEPS",

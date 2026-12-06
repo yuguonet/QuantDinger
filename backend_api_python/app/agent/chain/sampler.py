@@ -40,7 +40,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ..log import logger
 
-# ── 配额（env 可覆盖；这里的数字是"没配时的起点"，不是业务常量）
+# 配额（env 可覆盖；这里的数字是"没配时的起点"，不是业务常量）
 RATIO_HOT = float(os.getenv("QD_SAMPLE_HOT", "0.60"))
 RATIO_WARM = float(os.getenv("QD_SAMPLE_WARM", "0.25"))
 # cold = 1 - hot - warm（吃余额，避免取整丢样本）
@@ -93,7 +93,7 @@ def _codes(rows: Any, key: str = "code") -> List[str]:
             #   dragon_tools.get_limit_pool → stock_code
             #   basicinfo_db.get_all_stocks → symbol
             #   sector_analysis_tools.get_sector_stocks → code
-            # 漏掉 stock_code 会让涨停池 46 只全被抽成空（2026-10-13 实测踩到）。
+            # 漏掉 stock_code 会让涨停池 46 只全被抽成空（实测踩到）。
             c = _norm_code(r.get(key) or r.get("code") or r.get("symbol")
                            or r.get("stock_code") or r.get("sec_code"))
         else:
@@ -103,13 +103,11 @@ def _codes(rows: Any, key: str = "code") -> List[str]:
     return out
 
 
-# ═══════════════════════════════════════════════════════════════
 #  生产数据源
-# ═══════════════════════════════════════════════════════════════
 def _default_sources() -> Dict[str, Callable[..., Any]]:
-    # ★ 内部管道消费工具的唯一接线点（2026-11-30 解耦收尾①，方案遗留项）：
+    # ★ 内部管道消费工具的唯一接线点（解耦收尾①，方案遗留项）：
     #   不再 `from ..tools.finance import dragon_tools` 绑**模块路径**——
-    #   2026-10-13 改名潮曾把该路径改断（ImportError 直接炸掉 _default_sources）。
+    #    改名潮曾把该路径改断（ImportError 直接炸掉 _default_sources）。
     #   改为按名经 ToolProvider 取实现：管道只耦合工具名字串，注册函数与工具
     #   定义处是同一对象（调用语义逐字不变）；改名/下架在解析点 ERROR 可见，
     #   源降级走本模块既有 missing 通道（缺额不重新分配，不炸链）。
@@ -158,7 +156,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
     def _sector_stocks(name: str) -> Optional[dict]:
         # ★ 必须用 **board_name** 而不是 board_code：get_hot_sectors 返回的 code
         #   形如 "new_cmyl"，而 get_sector_stocks 会判它「非法板块代码」（实测
-        #   2026-10-13：5 个板块全部报 {code:0, msg:'非法板块代码'}）。
+        #   5 个板块全部报 {code:0, msg:'非法板块代码'}）。
         #   get_sector_stocks 内部有 _resolve_board_code(name) 做名字→代码映射。
         try:
             return _fn_sector_stocks(board_name=name)
@@ -179,9 +177,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
             "all_stocks": _all}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  主入口
-# ═══════════════════════════════════════════════════════════════
 def pick_daily_universe(as_of: str, n: int,
                         sources: Optional[Dict[str, Callable[..., Any]]] = None,
                         rng: Optional[random.Random] = None) -> Dict[str, Any]:
@@ -209,7 +205,7 @@ def pick_daily_universe(as_of: str, n: int,
             missing[key] = f"{type(e).__name__}: {e}"
             return None
 
-    # ── hot：涨停 + 炸板 + 龙虎榜 + 热榜
+    # hot：涨停 + 炸板 + 龙虎榜 + 热榜
     hot: List[str] = []
     # ★ limit_pool 的返回是 {date, <pool_type>: {count, stocks}} —— stocks **嵌在
     #   pool_type 子键里**，不是顶层。直接 _codes(r) 只会拿到空（实测 hot 层全空）。
@@ -239,7 +235,7 @@ def pick_daily_universe(as_of: str, n: int,
         if not rank_all:
             missing.setdefault("hot_rank", "热榜为空（可能未开盘/源未更新）")
 
-    # ── warm：热榜延伸段 + 热门板块成分股（两源并集，剔除 hot 后由调用方去重）
+    # warm：热榜延伸段 + 热门板块成分股（两源并集，剔除 hot 后由调用方去重）
     warm: List[str] = list(rank_all[HOT_RANK_HOT_N:])
     hs = _call("hot_sectors")
     if hs is None:
@@ -258,7 +254,7 @@ def pick_daily_universe(as_of: str, n: int,
                 continue
             warm.extend(_codes(ss))
 
-    # ── cold：全市场（剔除 hot/warm 后随机）
+    # cold：全市场（剔除 hot/warm 后随机）
     cold: List[str] = []
     allrows = _call("all_stocks")
     if allrows is None:
@@ -266,7 +262,7 @@ def pick_daily_universe(as_of: str, n: int,
     else:
         cold = _codes(allrows, key="symbol")
 
-    # ── 分层去重：hot 优先，warm 次之，cold 最后
+    # 分层去重：hot 优先，warm 次之，cold 最后
     seen: set[str] = set()
     pools: Dict[str, List[str]] = {}
     for layer, raw in (("hot", hot), ("warm", warm), ("cold", cold)):
@@ -281,7 +277,7 @@ def pick_daily_universe(as_of: str, n: int,
     pools["cold"] = [c for c in pools["cold"] if c not in
                      set(pools["hot"]) | set(pools["warm"])]
 
-    # ── 按配额取样（cold 随机，其余按源顺序稳定取）
+    # 按配额取样（cold 随机，其余按源顺序稳定取）
     items: List[Dict[str, Any]] = []
     shortage: Dict[str, int] = {}
     for layer in LAYERS:

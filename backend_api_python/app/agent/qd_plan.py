@@ -26,28 +26,28 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from .preselect import build_catalog_grouped, build_preselect_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, detect_domains, shrink_catalog, _preselect_catalog_limit, single_target_default_tools
-# 2026-10-17 skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
+from .plan import build_catalog_grouped, build_plan_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, detect_domains, shrink_catalog, _plan_catalog_limit, single_target_default_tools
+#  skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
 # QD_PRESELECT_SKILL_TOOLS_MAX），关停时整段不出现（见 _preselect_skill_on）
-# 2026-10-19 阶段3：Top-K 渐进披露为单一入口（QD_PRESELECT_SKILL_TOPK ≤0 时
+#  阶段3：Top-K 渐进披露为单一入口（QD_PRESELECT_SKILL_TOPK ≤0 时
 # 内部委托 build_skill_catalog 旧全量路径）+ 单一预选目录字符预算（§14.4）
-from .preselect import (build_skill_catalog, build_skill_catalog_topk,
+from .plan import (build_skill_catalog, build_skill_catalog_topk,
                         _preselect_skill_on, _preselect_skill_tools_max,
-                        preselect_catalog_chars)
-# 2026-10-17 F14（E3）：O-14 分级目录的触发条件改判 schema 总字符数
-from .preselect import tier_catalog_enabled
+                        plan_catalog_chars)
+#  F14（E3）：O-14 分级目录的触发条件改判 schema 总字符数
+from .plan import tier_catalog_enabled
 
 logger = logging.getLogger(__name__)
 
-# ── F25 run 阶段机（显式时序合同，取代隐式 bool `_preselect_prerun`）──
+# F25 run 阶段机（显式时序合同，取代隐式 bool `_plan_prerun`）
 #  idle → primed（service 预跑成功）→ running（`_run_inner` 已消费）→ idle（收尾/兜底）
-#  真源 `_qd_run_phase_value`；`_preselect_prerun` 退化为派生只读视图 ⇒ 调用点零改。
+#  真源 `_qd_run_phase_value`；`_plan_prerun` 退化为派生只读视图 ⇒ 调用点零改。
 _PHASE_IDLE = "idle"
 _PHASE_PRIMED = "primed"
 _PHASE_RUNNING = "running"
 
 
-class PreselectMixin:
+class PlanMixin:
     """工具预选：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
 
     # prefetch 拼装格式：`块\n\n[用户问题]\n{原始消息}`（见 QDAgentService._prefetch）
@@ -155,29 +155,29 @@ class PreselectMixin:
             skill_name, selected, valid, skill_tools_map or {})
         return added
 
-    def preselect_prerun(self, task: str | dict) -> dict:
+    def plan_prerun(self, task: str | dict) -> dict:
         """run 前预跑「reset + 预选」（2026-10-17 skill 进预选）。
 
         【为什么从 `_run_inner` 提到 service 侧】技能选择要当**强提示**传进
         `_prefetch`（覆盖 `_rank_skills` 关键词 top-1，见 qd_service）⇒ 预选
         必须先于 prefetch。而 `reset_run_activation()` 必须先于预选（否则上
         run 的残留激活挤占 FIFO 名额、顶掉预选成果）⇒ 两者一起前移。
-        `_run_inner` 经 `_preselect_prerun_done()` 跳过重跑——它内部的 reset
+        `_run_inner` 经 `_plan_prerun_done()` 跳过重跑——它内部的 reset
         会**清掉**本轮预选刚激活的工具。
 
         【fail-open】任一环节抛异常 ⇒ flag 不置位 ⇒ `_run_inner` 走原路径
         （reset+预选照常发生，只是没有技能提示）⇒ 与改造前一致。
         """
         self.reset_run_activation()
-        report = self._maybe_preselect_tools(task)
-        self.last_preselect_report = report
-        self._preselect_prerun = True
+        report = self._run_external_plan(task)
+        self.last_plan_report = report
+        self._plan_prerun = True
         return report
 
-    # ── F25 run 阶段机（真源；`_preselect_prerun` 为派生只读视图）──────────
-    #  【为什么】`_preselect_prerun`（一次性 bool）+ `reset_run_activation` +
+    # F25 run 阶段机（真源；`_plan_prerun` 为派生只读视图）
+    #  【为什么】`_plan_prerun`（一次性 bool）+ `reset_run_activation` +
     #  service finally 清标记构成隐式时序合同，跨 3 文件互相约定、无一处声明。
-    #  升级为显式 phase ⇒ 调用点（`qd_preselect.py:193` 写 True /
+    #  升级为显式 phase ⇒ 调用点（`qd_plan.py:193` 写 True /
     #  `qd_service.py:797` 写 False / `qd_agent.py:292` 读 done）零改动。
     @property
     def _qd_run_phase(self) -> str:
@@ -190,36 +190,36 @@ class PreselectMixin:
         self._qd_run_phase_value = value
 
     @property
-    def _preselect_prerun(self) -> bool:
+    def _plan_prerun(self) -> bool:
         return self._qd_run_phase == _PHASE_PRIMED
 
-    @_preselect_prerun.setter
-    def _preselect_prerun(self, value: bool) -> None:
+    @_plan_prerun.setter
+    def _plan_prerun(self, value: bool) -> None:
         self._qd_run_phase = _PHASE_PRIMED if value else _PHASE_IDLE
 
-    def _preselect_prerun_done(self) -> bool:
+    def _plan_prerun_done(self) -> bool:
         """消费 run 阶段机的一次性迁移：`primed → running`（F25）。
 
-        service 预跑成功 ⇒ phase=primed（`preselect_prerun` 写 `_preselect_prerun=True`）；
+        service 预跑成功 ⇒ phase=primed（`plan_prerun` 写 `_plan_prerun=True`）；
         `_run_inner` 读到 True ⇒ 跳过自身 reset+预选。读即迁移到 running，再读返 False；
         已 running 时重复消费 ⇒ 告警不抛（fail-loud 记痕）。run 中途异常没读到时，
-        由 service 的 finally 兜底（`_preselect_prerun=False` ⇒ phase 回 idle，防跨 run 残留）。
+        由 service 的 finally 兜底（`_plan_prerun=False` ⇒ phase 回 idle，防跨 run 残留）。
         """
         phase = getattr(self, "_qd_run_phase", _PHASE_IDLE)
         if phase == _PHASE_PRIMED:
             self._qd_run_phase = _PHASE_RUNNING
             return True
         if phase == _PHASE_RUNNING:
-            logger.warning("[preselect] run 已 running，重复消费 `_preselect_prerun_done`（phase=%s）", phase)
+            logger.warning("[preselect] run 已 running，重复消费 `_plan_prerun_done`（phase=%s）", phase)
         return False
 
-    def _maybe_preselect_tools(self, task: str | dict) -> dict:
+    def _run_external_plan(self, task: str | dict) -> dict:
         """run 前用 **1 次轻量 LLM** 把「预计要用的工具」直接激活进首轮。
 
         Returns:
             {"enabled","selected","reason","catalog_size","unknown","raw"}
         """
-        report = {"enabled": bool(getattr(self.config, "tool_preselect", True)),
+        report = {"enabled": bool(getattr(self.config, "tool_plan", True)),
                   "selected": [], "reason": "", "catalog_size": 0, "unknown": [], "raw": ""}
         if not report["enabled"]:
             report["reason"] = "已关闭(QD_TOOL_PRESELECT=0)"
@@ -234,34 +234,32 @@ class PreselectMixin:
             return report
 
         query = self._preselect_query(task)
-        # ── 规划器上下文注入（2026-12-06 用户裁定）────────────────────────
-        # qd_system + finance_discipline + 动态上下文（resolve/memory/RAG/cases）
-        # 只给规划器看——规划文本把纪律要求纳入执行流程，主 agent 照规划干就
-        # 自动遵守，不需要再看 system prompt + 纪律原文 + 动态上下文。
+        # 规划器上下文：qd_system + 域纪律 + 动态上下文（resolve/memory/RAG/cases）。
+        # 只作为独立 system 段传给规划器（build_plan_messages(planner_context=...)），
+        # 不拼进 query——user 模板的 {query} 出现两次，拼接会注入两遍且被
+        # 800 字符截断切成半句。query 本身保持纯用户问题，供共现排序/域判断/兜底使用。
         _planner_ctx = str(getattr(self, "_planner_context", "") or "").strip()
-        if _planner_ctx:
-            query = query + "\n\n【规划上下文——主 agent system prompt + 域纪律 + 动态上下文】\n" + _planner_ctx
         report["query"] = query[:200]
 
         # 三级分级：**域内优先于能力层**。
         # 能力层（capabilities/ 准入函数）是兜底：目录里排在域内之后并明确标注
         # "仅当域内无覆盖时才选"；即便模型仍选了它，lint 的 R0 也会让位裁掉。
-        # ★ 域特征闸门已退役（2026-12-05 用户裁定：简洁性优先，宁可每问多付一次
+        # ★ 域特征闸门已退役（ 用户裁定：简洁性优先，宁可每问多付一次
         #   预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧域兜底在
         #   一级域化后恒空手（detect_domains 恒 []），漏判即落回裸必选层。
-        #   退役登记见 preselect/domain_state.py 四。
+        #   退役登记见 plan/domain_state.py 四。
         cap_domain = capability_domain()
         cap_names = [n for n in on_demand if self._tool_domain(n) == cap_domain]
         dom_names = [n for n in on_demand if n not in set(cap_names)]
         report["capability_candidates"] = len(cap_names)
 
-        # ── 差距 K（共现权重排序）：分数 = 启发式 × 权重 ─────────────────
-        # 周级离线攒「任务→实际调用工具」对算共现（preselect/preselect_cooc.py），
+        # 差距 K（共现权重排序）：分数 = 启发式 × 权重
+        # 周级离线攒「任务→实际调用工具」对算共现（plan/plan_cooc.py），
         # 这里只改**目录呈现顺序**（候选集合不变 ⇒ token 不回升）。
         # 权重缺失/样本不足/零覆盖/异常 → 原序（冷启动与现状 bit 级一致）。
         try:
-            from .preselect import get_weights as _cooc_get_weights
-            from .preselect import rank_candidates as _cooc_rank
+            from .plan import get_weights as _cooc_get_weights
+            from .plan import rank_candidates as _cooc_rank
             dom_names = _cooc_rank(
                 dom_names, query, _cooc_get_weights(),
                 index=get_tool_index(self._defs_by_name))
@@ -270,30 +268,29 @@ class PreselectMixin:
                          type(e).__name__, e)
 
         # ★ 设计 §3.2「域内优先」三处落实的**第①处**：目录分两段，能力层垫底。
-        #   2026-10-11 曾为省 token 把第三参改成 []（能力层不进目录，只留一行计数
-        #   指针），2026-10-13 P14 已回退——理由是它造成**功能性断裂**，不只是优先级
-        #   退化：PRESELECT_SYSTEM 明写「目录里找不到对应工具就删掉该交付要素」，而
+        #    曾为省 token 把第三参改成 []（能力层不进目录，只留一行计数
+        #   指针），  已回退——理由是它造成**功能性断裂**，不只是优先级
+        #   退化：PLAN_SYSTEM 明写「目录里找不到对应工具就删掉该交付要素」，而
         #   指针行只说"另有 N 个"、不列名字 ⇒ 模型既无法按名调用、也会把只能由能力层
         #   支撑的交付要素删掉。能力层是**域内无覆盖时的唯一兜底**，不可见即不可用。
         #   代价实测：目录 4,144 → 6,946 字符（+2,802，+67.6%），仅发生在预选那一轮；
         #   相对全量 schema 49,507 字符仍是量级优势（§22.4）。
         #   —— 这是"省 token"与"能力可达"的取舍，本项目取后者：省下的 token 换不来
         #      一条被误删的交付要素。
-        #
-        # ★★ 2026-10-17 目录预过滤接线（用户点破"所有工具+描述都喂给 LLM，300 个爆掉"）：
-        #   `shrink_catalog` 自 2026-10-16 写好后零调用，预选每次全量 87 行目录
+        # ★★  目录预过滤接线（用户点破"所有工具+描述都喂给 LLM，300 个爆掉"）：
+        #   `shrink_catalog` 自  写好后零调用，预选每次全量 87 行目录
         #   （实测 7197 字符）。现按 QD_PRESELECT_CATALOG_MAX（默认 24）收窄**域内段**：
-        #   · 域词命中 ⇒ 命中域全收（细粒度域映射，DATA_DOMAIN_TOOLS 反转）；
-        #   · 无域词 + 单标的（「分析600519」）⇒ 单股十域首选代表集；
-        #   · 都不命中 ⇒ 原样返回（fail-open：空目录比冗余更致命）。
-        #   能力层段**保持全量**（P14 裁定的不可见即不可用；其 O(N) 治理另行拍板）。
+        #   域词命中 ⇒ 命中域全收（细粒度域映射，DATA_DOMAIN_TOOLS 反转）；
+        #   无域词 + 单标的（「分析600519」）⇒ 单股十域首选代表集；
+        #   都不命中 ⇒ 原样返回（fail-open：空目录比冗余更致命）。
+        #   能力层段**保持全量**（裁定的不可见即不可用；其 O(N) 治理另行拍板）。
         #   ⚠ 分离原则：缩的只是**目录呈现**，`parse_plan`/`lint_selection`/域兜底
         #   的合法点名集仍是全量按需层（`valid`）——目录外的工具模型从正文/历史
         #   捞到名字照样能激活，lint R1 补位也全网可补。300 工具场景预选输入
         #   恒定 ≈2k 字符，与工具总数脱钩；未进目录的工具仍可 search_tools 发现。
         valid = list(dom_names) + list(cap_names)   # 合法点名集（全网）
-        catalog_cap = _preselect_catalog_limit()
-        # ★ 2026-10-17 F14（E3）：O-14「分级目录」的触发条件由「工具面破 120 个」
+        catalog_cap = _plan_catalog_limit()
+        # ★  F14（E3）：O-14「分级目录」的触发条件由「工具面破 120 个」
         #   改为 **schema 总字符数**（`QD_PRESELECT_TIER_CHARS`，默认 60000）。
         #   原因：真实成本变量是字符数——实测工具 92→101 仅 +10%，schema
         #   49.5k→75.3k +52%，按个数触发会漏掉「工具没涨、描述涨胖」。
@@ -317,11 +314,11 @@ class PreselectMixin:
         if not names:
             report["reason"] = "目录为空"
             return report
-        # ── skill 进预选（2026-10-17）：技能目录**排在工具目录之前** ──────
+        # skill 进预选：技能目录**排在工具目录之前**
         # 走模板 `{skills}` 槽（贴在工具目录标题行行首）：空串时该行与改造前
-        # 逐字一致 ⇒ v9 基线零登记、关停路径零痕迹。关 QD_PRESELECT_SKILL=0
+        # 逐字一致 ⇒  基线零登记、关停路径零痕迹。关 QD_PRESELECT_SKILL=0
         # ⇒ 整段不出现（守卫 tests/test_v17j_*）。
-        # ★ 2026-10-19 阶段3 Top-K 渐进披露（§5/§14）：技能段不再随总数线性
+        # ★  阶段3 Top-K 渐进披露（§5/§14）：技能段不再随总数线性
         #   增长（阶段 0 实测每技能 +94c）。`build_skill_catalog_topk` 是单一
         #   入口：QD_PRESELECT_SKILL_TOPK 默认 4（3 常规 + 1 探索位），≤0 内部
         #   委托旧 build_skill_catalog 全量路径（回退逐位一致）。report 的
@@ -337,13 +334,13 @@ class PreselectMixin:
         # §14.4 单一预选目录字符预算：工具目录 + 技能段 + 固定模板骨架
         # （不含选中后才加载的技能正文）。与 QD_PRESELECT_TIER_CHARS 同一阈值
         # 体系，不新增平行技能字符阈值；数值进 report 供影子观测。
-        report["preselect_chars"] = preselect_catalog_chars(catalog, skill_section)
+        report["preselect_chars"] = plan_catalog_chars(catalog, skill_section)
 
         max_tools = max(1, int(self.config.preselect_max_tools))
-        # ── 闭环消费端（2026-10-01）：盘后产出的权重在这里影响"选哪些工具" ──
+        # 闭环消费端：盘后产出的权重在这里影响"选哪些工具"
         # 权重表此前是断头路（无人读取）；本处 + 技能选择（qd_service）是它的两个
         # 消费点。提示失败一律 fail-open（空提示 = 与没有历史数据时行为一致）。
-        # 领域命中率提示按本轮 query 过滤（2026-10-17，run8 §2.6）：此前无视
+        # 领域命中率提示按本轮 query 过滤（run8 §2.6）：此前无视
         # 问什么、把快照里所有低命中域倒给每一轮。
         hist_hint = ""
         try:
@@ -352,7 +349,7 @@ class PreselectMixin:
         except Exception as e:
             logger.debug("[preselect] 权重提示跳过(fail-open): %s: %s",
                          type(e).__name__, e)
-        # 回炉提示（2026-12-05 渐进式 plan）：上一轮状态/结论摘要进 plan 的 history 槽，
+        # 回炉提示（渐进式 plan）：上一轮状态/结论摘要进 plan 的 history 槽，
         # 让规划器"接着做"而不是从零重规划。
         _rh = str(getattr(self, "_replan_hint", "") or "")
         if _rh:
@@ -362,23 +359,24 @@ class PreselectMixin:
         try:
             # 纯文本回合（不带 tools），与 mimo 压缩摘要同范式：
             # 防止模型在"选工具"这一步又去调工具，死循环。
-            # ★ 2026-10-21 用户裁定（方案 A）：本层**不再注入**编码工具线索。
+            # ★  用户裁定（方案 A）：本层**不再注入**编码工具线索。
             #   T6 曾按 `_DEFERRED_NATIVE_LABELS`（全网合法点名集 ⇒ 恒非空）注入，
             #   cli 模式每轮都带，实测（tmp/seq1_payload_dump.txt 第 59-60 行）
             #   纯噪声且把模板末行「用户"{query}" →」顶断 ⇒ 撤回。
-            #   能力未删（`build_preselect_messages(coding_hint=...)` 仍在，见
+            #   能力未删（`build_plan_messages(coding_hint=...)` 仍在，见
             #   tool_preselect 同名参数的 docstring）；代价与回滚方式见那里。
-            # 【2026-10-16 用户裁定：不加预选超时预算】
+            # （用户裁定：不加预选超时预算）
             #   实测预选一次可达 152.7s（输出 1876 tokens 多为隐藏推理，独占整轮 85% 墙钟），
             #   曾尝试用独立实例 + `QD_PRESELECT_TIMEOUT`(25s) 限制；用户要求撤回 ⇒
             #   恢复"直接使用主模型、不做额外超时覆盖"。若日后要再优化预选耗时，
             #   应改**输入规模/候选集**或换模型，而不是给它加超时。
-            resp = self.model.query(build_preselect_messages(
+            resp = self.model.query(build_plan_messages(
                 query, catalog, max_tools, already=self._core_names,
-                history_hint=hist_hint, skills=skill_section))
+                history_hint=hist_hint, skills=skill_section,
+                planner_context=_planner_ctx))
             text = self._text_of(resp)
             report["raw"] = (text or "")[:500]
-            # ★ 2026-10-17：valid_names 用**合法点名集（全网）**而非目录集——
+            # ★ valid_names 用**合法点名集（全网）**而非目录集——
             #   目录被预过滤后，模型从正文/历史/推理里逐字捞到的目录外工具名仍然
             #   合法（可激活、lint R1 可补位）。缩目录只缩"LLM 能看到什么"。
             plan = parse_plan(text, valid, max_tools,
@@ -390,16 +388,16 @@ class PreselectMixin:
 
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
-        # 2026-12-06：plan 层产出 skill 级规划文本（去 JSON 骨架）。
-        # plan_text 全文注入执行器（替代 workflow 骨架渲染）。
+        # plan 层产出 skill 级规划文本（去 JSON 骨架）。
+        # plan_text 全文注入执行器。
         report["plan_text"] = plan.get("plan_text") or ""
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账
         # "哪些是模型判断、哪些是技能要求"，混在一起会把补位算成模型的功劳。
         report["llm_selected"] = list(selected)
-        # 2026-12-06：workflow 骨架已删，工具从 plan_text 反引号提取（parse_plan 已做）。
-        # ★ 技能声明工具补位（2026-10-17）：排在"模型未点名"判空**之前**——
+        # workflow 骨架已删，工具从 plan_text 反引号提取（parse_plan 已做）。
+        # ★ 技能声明工具补位：排在"模型未点名"判空**之前**——
         #   声明工具是方法论合同，模型判了"纯问答"也不该断链路。
         report["skill"] = plan.get("skill") or ""
         declared_added, declared_skipped, declared_unknown = self._merge_skill_declared(
@@ -420,8 +418,8 @@ class PreselectMixin:
             report["reason"] = "模型未点名(可能是纯问答)"
             return self._finish_preselect(report, query, valid, plan=plan)
 
-        # ── 确定性校正（不调 LLM）：LLM 选得对不对由这一层判 ──────────
-        # 旧系统 plan_linter 的立身之本：能被词典/索引查出来的不劳 LLM，
+        # 确定性校正（不调 LLM）：LLM 选得对不对由这一层判
+        # 词典/索引能查出来的不劳 LLM，
         # LLM 只做确定性查不了的语义匹配。没有这一层，预选质量全靠模型运气
         # （首版实测：选对省 25%，选错费 136%，三次同任务 +21%/−25%/+31%）。
         try:
@@ -439,7 +437,7 @@ class PreselectMixin:
                 parsed=bool(plan.get("parsed")),
                 capability_names=cap_names,
                 domain_names=dom_names,
-                # P5（2026-11-28）：plan 声明/派生域喂 R1 加法路径（R4 只认
+                # plan 声明/派生域喂 R1 加法路径（R4 只认
                 # 证据，见 lint_selection 头注）。
                 plan=plan,
             )
@@ -501,12 +499,12 @@ class PreselectMixin:
         `plan_domain_empty_degraded`（warning + trace）。本系统改成先**量化**：
         走这里 ≠ 一定是缺陷 —— 天气/写代码这类本来就不该给工具面，只有当
         空域占比真的抬头时才值得救。所以先计数 + 告警，判据与升级阈值写死在
-        `preselect/preselect_stats.py`（含 >2% 补词典 / >10% 查 prompt）。
+        `plan/plan_stats.py`（含 >2% 补词典 / >10% 查 prompt）。
         ★ 日志 keyword：`preselect-empty-face`（观察期请 grep 这个而不是肉眼盯日志）。
         """
         if report.get("selected"):
             try:
-                from .preselect import record_selected
+                from .plan import record_selected
                 record_selected("fallback" if report.get("fallback") else "ok")
             except Exception:
                 pass
@@ -519,15 +517,15 @@ class PreselectMixin:
         except Exception as e:
             logger.warning("[preselect] 域兜底异常(fail-open): %s", e)
             try:
-                from .preselect import record_empty_face
+                from .plan import record_empty_face
                 record_empty_face(query, "fallback_error:%s" % type(e).__name__, len(names))
             except Exception:
                 pass
             return report
         if not fb:
-            # 第三层兜底：不静默 —— 计数 + 可查询（见 preselect_stats.report()）
+            # 第三层兜底：不静默 —— 计数 + 可查询（见 plan_stats.report()）
             try:
-                from .preselect import record_empty_face
+                from .plan import record_empty_face
                 _pr = record_empty_face(query, self._empty_route(report), len(names))
                 report["empty_face"] = {"rate": _pr["rate"], "sample": _pr["sample"]}
             except Exception:
@@ -537,7 +535,7 @@ class PreselectMixin:
         got = list(act.get("activated", [])) + list(act.get("already", []))
         if not got:
             try:
-                from .preselect import record_empty_face
+                from .plan import record_empty_face
                 record_empty_face(query, "fallback_activate_miss", len(names))
             except Exception:
                 pass

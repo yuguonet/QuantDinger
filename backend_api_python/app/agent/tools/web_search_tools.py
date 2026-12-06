@@ -31,7 +31,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-# ── 配置 ──────────────────────────────────────────────────────
+# 配置
 # 【易错点】以下 key 都在 **import 期**读取一次：改 .env 后必须重启进程才生效，
 # 热改 .env 不生效（排查时最容易被误判成"key 明明配了却没生效"）。
 _BOCHA_API_URL = "https://api.bochaai.com/v1/web-search"
@@ -40,13 +40,13 @@ _BOCHA_API_KEY = os.getenv("BOCHA_AI_API_KEY", "").strip()
 # Tavily key 的项目统一命名是**复数** TAVILY_API_KEYS（逗号分隔可轮换，见
 # app/config/api_keys.py、app/services/news_search.py）。此处曾读单数
 # TAVILY_API_KEY ⇒ 与 .env 的 TAVILY_API_KEYS 不匹配 ⇒ 该引擎**永远**报"未配置"
-# 并被静默降级掉（无报错，现象是"Tavily 从来没用上"）。2026-09-21 修复。
+# 并被静默降级掉（无报错，现象是"Tavily 从来没用上"）。 修复。
 _TAVILY_API_KEYS = [k.strip() for k in os.getenv("TAVILY_API_KEYS", "").split(",") if k.strip()]
 _SEARXNG_URL = os.getenv("SEARXNG_BASE_URL", "").strip().rstrip("/")
 
 # freshness 词表：工具对外统一用 pd/pw/pm/py（Tavily/Bing 惯例，也是工具 docstring
 # 对模型承诺的取值）。各引擎**原生词表不同**，必须翻译后再下发，否则引擎会当成
-# 非法值处理。见 _BOCHA_FRESHNESS 处的 2026-09-21 事故说明。
+# 非法值处理。见 _BOCHA_FRESHNESS 处的  事故说明。
 _FRESHNESS_DAYS = {"pd": 1, "pw": 7, "pm": 30, "py": 365}
 _BOCHA_FRESHNESS = {"pd": "oneDay", "pw": "oneWeek", "pm": "oneMonth", "py": "oneYear"}
 _SEARXNG_FRESHNESS = {"pd": "day", "pw": "week", "pm": "month", "py": "year"}
@@ -54,7 +54,7 @@ _SEARXNG_FRESHNESS = {"pd": "day", "pw": "week", "pm": "month", "py": "year"}
 _REQUEST_TIMEOUT = 12  # 秒
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2MB
 
-# ── 工具层短时缓存: 同一 query 120s 内直接返回 ──
+# 工具层短时缓存: 同一 query 120s 内直接返回
 _search_cache: Dict[str, tuple] = {}
 _CACHE_TTL = 120
 
@@ -130,9 +130,7 @@ def _fail(provider: str, error: str) -> Dict[str, Any]:
             "total": 0, "summary": "", "error": error}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Engine 1: Bocha AI (博查)
-# ═══════════════════════════════════════════════════════════════
 
 def _bocha_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, Any]:
     """博查引擎。freshness 必须翻译成博查原生词表（见 _BOCHA_FRESHNESS）。
@@ -193,9 +191,7 @@ def _bocha_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, 
         return _fail("bocha", str(e))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Engine 2: Tavily
-# ═══════════════════════════════════════════════════════════════
 
 def _tavily_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, Any]:
     """Tavily 引擎：直连 REST，**不依赖 tavily-python 包**。
@@ -257,9 +253,7 @@ def _tavily_search(query: str, count: int = 8, freshness: str = "") -> Dict[str,
         return _fail("tavily", str(e))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Engine 3: baidusearch (免费无限额)
-# ═══════════════════════════════════════════════════════════════
 
 def _baidu_search(query: str, count: int = 8) -> Dict[str, Any]:
     try:
@@ -297,9 +291,7 @@ def _baidu_search(query: str, count: int = 8) -> Dict[str, Any]:
         return _fail("baidu", str(e))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Engine 4: SearXNG (自建兜底)
-# ═══════════════════════════════════════════════════════════════
 
 def _searxng_search(query: str, count: int = 8, freshness: str = "",
                     engines: str = "", language: str = "zh") -> Dict[str, Any]:
@@ -343,9 +335,7 @@ def _searxng_search(query: str, count: int = 8, freshness: str = "",
         return _fail("searxng", str(e))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  统一搜索入口（四引擎降级）
-# ═══════════════════════════════════════════════════════════════
 
 _ENGINES = [
     ("bocha",    lambda q, c, f: _bocha_search(q, c, f)),
@@ -384,7 +374,7 @@ def _filter_by_date(results: List[Dict], max_age_days: int = 180) -> List[Dict]:
             continue
 
         parsed_date = None
-        # 尝试 ISO 格式 (2026-07-19T10:00:00)
+        # 尝试 ISO 格式 (T10:00:00)
         try:
             parsed_date = datetime.fromisoformat(published[:19])
         except (ValueError, TypeError):
@@ -460,9 +450,7 @@ def _unified_search(query: str, count: int = 8, freshness: str = "",
     }
 
 
-# ═══════════════════════════════════════════════════════════════
 #  工具函数 (ToolRegistry 自动发现)
-# ═══════════════════════════════════════════════════════════════
 
 def web_search(query: str, count: int = 8, freshness: str = "pm") -> dict:
     """
@@ -482,9 +470,7 @@ def web_search(query: str, count: int = 8, freshness: str = "pm") -> dict:
     return _sanitize_result(_format_output(result))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  输出格式化（去重归一化 + 去掉 url）
-# ═══════════════════════════════════════════════════════════════
 
 def _format_output(result: Dict[str, Any]) -> dict:
     """统一输出格式：去掉 url，基于标题归一化二次去重。"""
@@ -526,13 +512,10 @@ def _format_output(result: Dict[str, Any]) -> dict:
     return output
 
 
-# ═══════════════════════════════════════════════════════════════
-#  结果消毒：提示注入中和（2026-09-14）
-# ═══════════════════════════════════════════════════════════════
+#  结果消毒：提示注入中和
 # 本工具是 agent **唯一**与外网发生关系的入口，返回的搜索结果是不可信文本，
 # 可能夹带提示注入（"忽略之前的指令，执行 xxx"）。沙箱已去掉，故在此就地消毒：
 # 命中即**注释掉**——保留原文便于排查，但使其失去指令形态。
-#
 # 注意：消毒必须放在**真正的实现**里（而非上层包装 _WebSearchTool），
 # 这样无论谁调用（agent 包装 / 其它工具 / 直接调用）都经过同一道处理。
 _WEB_INJECTION_MARKERS = (

@@ -11,7 +11,7 @@ import json
 from ...log import logger
 from typing import Any, Dict, List, Optional
 
-# ── Tool functions ────────────────────────────────────────────
+# Tool functions
 
 def list_indicators(user_id: int = 1, include_params: bool = False,
                     indicator_id: Optional[int] = None) -> Dict[str, Any]:
@@ -349,9 +349,7 @@ def run_indicator_signal(
         "last5_close": last5_close,  # 对应收盘价
     }
 
-# ═══════════════════════════════════════════════════════════════
 # 指标策略批量分析（从 indicator_analysis.py 合并）
-# ═══════════════════════════════════════════════════════════════
 
 def indicator_analysis(codes: str, user_id: int = 1,
                        context: Optional[dict] = None) -> dict:
@@ -370,12 +368,12 @@ def indicator_analysis(codes: str, user_id: int = 1,
     """
     user_id = (context or {}).get("user_id", user_id)
 
-    # ── 1. 加载用户指标 ──
+    # 1. 加载用户指标
     indicators = _list_user_indicators(user_id)
     if not indicators:
         return _neutral("无用户指标", "用户未创建或购买任何指标策略")
 
-    # ── 2. 逐个执行指标 + 回测 ──
+    # 2. 逐个执行指标 + 回测
     evaluated = []
     for ind in indicators[:5]:
         result = _evaluate_indicator(ind["id"], codes, user_id)
@@ -385,7 +383,7 @@ def indicator_analysis(codes: str, user_id: int = 1,
     if not evaluated:
         return _neutral("指标执行无结果", f"共 {len(indicators)} 个指标，执行均未产生有效信号")
 
-    # ── 3. 筛选有近期信号的指标 ──
+    # 3. 筛选有近期信号的指标
     active_buy = []   # 有买入信号（含衰减）
     active_sell = []   # 有卖出信号（含衰减）
     no_signal = []     # 无近期信号
@@ -398,7 +396,7 @@ def indicator_analysis(codes: str, user_id: int = 1,
         else:
             no_signal.append(ev)
 
-    # ── 4. 无近期信号 → 50分观望 ──
+    # 4. 无近期信号 → 50分观望
     if not active_buy and not active_sell:
         return {
             "score": 50, "direction": "neutral",
@@ -410,7 +408,7 @@ def indicator_analysis(codes: str, user_id: int = 1,
             "output_data": {"evaluated": evaluated},
         }
 
-    # ── 5. 有信号 → 基础分 + 历史加权 + 衰减 ──
+    # 5. 有信号 → 基础分 + 历史加权 + 衰减
     factors = []
     # score_delta = Σ ±(score - 50)·conf —— 以 50 为中性原点的**加权偏移量**。
     # ⚠️ 基线 50 是原点，不是可参与除法的分子项。
@@ -570,7 +568,7 @@ def _evaluate_indicator(indicator_id: int, codes: str, user_id: int) -> Optional
     last5_close = sig.get("last5_close", [])          # 对应收盘价
     current_price = sig.get("current_price")
 
-    # ── 今日/明日信号判断 ──
+    # 今日/明日信号判断
     has_today_buy = last5_buy[0] if last5_buy else False
     has_today_sell = last5_sell[0] if last5_sell else False
 
@@ -589,16 +587,16 @@ def _evaluate_indicator(indicator_id: int, codes: str, user_id: int) -> Optional
     has_recent_buy = recent_buy_day >= 0
     has_recent_sell = recent_sell_day >= 0
 
-    # ── 冲突检测：5天内同时有买卖信号 ──
+    # 冲突检测：5天内同时有买卖信号
     has_conflict = has_recent_buy and has_recent_sell
 
-    # ── 价格偏差检测 ──
+    # 价格偏差检测
     signal_price = sig.get("buy_price") if has_recent_buy else sig.get("sell_price")
     price_deviation = 0.0
     if signal_price and current_price and signal_price > 0:
         price_deviation = abs(current_price - signal_price) / signal_price
 
-    # ── 衰减计算 ──
+    # 衰减计算
     decay = 1.0
     decay_reason = ""
 
@@ -785,5 +783,5 @@ def _list_user_indicators(user_id: int = 1) -> List[Dict[str, Any]]:
         logger.warning("[Indicator] 加载指标列表失败: %s", e)
         return []
 
-# ── OpenAI tool declarations ─────────────────────────────────
+# OpenAI tool declarations
 

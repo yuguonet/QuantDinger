@@ -137,9 +137,7 @@ def doctor_auto(strategy: str = "") -> Dict[str, Any]:
     return r
 
 
-# ================================================================
 # 技能注册元数据（供 run_skill 自动发现）
-# ================================================================
 
 SKILL_DEFAULT_ENTRY = "debug_strategy"
 

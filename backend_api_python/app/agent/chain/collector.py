@@ -35,7 +35,7 @@ from ._jsonl import read_jsonl
 
 SCHEMA_VER = "col1"
 
-# 每日采样数（分层配额的 n）。与 v5 §19.2 的统计功效约束一致：
+# 每日采样数（分层配额的 n）。与  §19.2 的统计功效约束一致：
 # 150 只/日 ≈ 4.5 独立观察/日（DEFF_day=33.6），年 361 独立簇（T+3 口径）。
 DEFAULT_N = 150
 
@@ -107,7 +107,7 @@ def run_daily_collection(as_of: Optional[str] = None,
     errors: List[str] = []
     _n = n if n is not None else _collect_n()
 
-    # ── ① 情境帧（C 类，不可重建，最高优先）────────────────────────────
+    # ① 情境帧（C 类，不可重建，最高优先）
     frame: Optional[Dict[str, Any]] = None
     frame_path_s: Optional[str] = None
     try:
@@ -128,7 +128,7 @@ def run_daily_collection(as_of: Optional[str] = None,
     _as_of = str((frame or {}).get("as_of") or as_of
                  or context_frame.last_closed_trading_day())[:10]
 
-    # ── ② 分层配额样本 ────────────────────────────────────────────────
+    # ② 分层配额样本
     uni: Optional[Dict[str, Any]] = None
     uni_path_s: Optional[str] = None
     try:

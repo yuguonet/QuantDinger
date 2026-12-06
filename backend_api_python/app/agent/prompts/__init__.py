@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """prompts/ — 提示词外置加载器（2026-10-14）。
 
-【为什么外置】提示词原先硬编码散落在 tool_preselect / qd_agent / c3p / resolver /
+【为什么外置】提示词原先硬编码散落在 tool_plan / qd_agent / c3p / resolver /
 skill_brewer / func_overlap 等模块常量里：改一字要动 .py、`prompt_sha` 追溯不到、
 与 `prompts/qd_system.txt` 一派的外置约定不一致（项目纪律：不硬编码）。
 
@@ -11,7 +11,7 @@ skill_brewer / func_overlap 等模块常量里：改一字要动 .py、`prompt_s
   · 存量 .txt（qd_core_base / qd_system / skill_brew）**不改后缀**，照常 load_prompt
 
 【占位符】模板内用 `str.format` 风格 `{name}`；字面花括号写 `{{` `}}`
-  （tool_preselect user 模板里的 JSON 示例即如此）。
+  （tool_plan user 模板里的 JSON 示例即如此）。
 
 【缓存】模块级 dict 缓存；改文件后需重启进程才生效（与旧行为一致：常量在 import 时定死）。
 """

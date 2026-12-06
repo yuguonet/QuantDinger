@@ -47,7 +47,7 @@ def _warn_once(key: str, msg: str, *args: Any) -> None:
         pass
 
 
-# ── token 统计 `model.token_stats` ────────────────────────────────────
+# token 统计 `model.token_stats`
 
 def read_token_stats(model: Any) -> Optional[Any]:
     """模型实例上的 mimo `token_stats` 对象；缺失 → None + 告警一次。"""
@@ -86,7 +86,7 @@ def read_cache_tokens(model: Any) -> Optional[int]:
     return int(getattr(st, "cache_read_tokens", 0) or 0)
 
 
-# ── 轮界压缩 `agent._do_compact()`（F12）─────────────────────────────
+# 轮界压缩 `agent._do_compact()`（F12）
 
 def has_compaction(agent: Any) -> bool:
     """mimo agent 是否提供轮界压缩入口（不产生告警，供探测）。"""
@@ -105,7 +105,7 @@ def invoke_compaction(agent: Any) -> bool:
     return True
 
 
-# ── 核心工具名 `mimoagent.tools.mimocode.MIMOCODE_CORE_TOOL_NAMES` ────
+# 核心工具名 `mimoagent.tools.mimocode.MIMOCODE_CORE_TOOL_NAMES`
 
 def core_tool_names() -> Tuple[str, ...]:
     """mimo 常驻核心工具名。导入失败 → () + 告警。"""

@@ -18,9 +18,9 @@ import re
 from ...log import logger
 from typing import Any, Dict, List
 
-#: 单次批量上限：防一次调用把预算/数据源打满（超出截断并回报 truncated_from）。
+#单次批量上限：防一次调用把预算/数据源打满（超出截断并回报 truncated_from）。
 _BATCH_MAX = 12
-#: 代码分隔符：逗号（中英）/顿号/分号（中英）/空白
+#代码分隔符：逗号（中英）/顿号/分号（中英）/空白
 _CODE_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 
 
@@ -72,7 +72,7 @@ def _call_tools(stock_code: str, quote: Dict[str, Any] | None = None) -> Dict[st
             results[name] = {"error": str(e)}
 
     # 实时行情：直接走底层数据源（get_realtime_quote 工具即此封装），避免 import 工具包装层
-    # 批量路径（2026-12-04）：行情由 _analyze_batch 一次预取后注入，避免 N 只股票
+    # 批量路径：行情由 _analyze_batch 一次预取后注入，避免 N 只股票
     # 各拉一次 5 源行情造成并发风暴；quote 缺失（预取失败/该只未回）退回单只拉取。
     if quote is not None:
         results["realtime_quote"] = {"stock_code": stock_code, "market": "CNStock", **quote}
@@ -105,7 +105,7 @@ def _algo_analyze(
     factors: List[dict] = []
     signals: List[str] = []
 
-    # ── 1. 趋势评分（主权重 40%）──
+    # 1. 趋势评分（主权重 40%）
     trend = tool_results.get("analyze_trend", {})
     trend_score = 50
     ma_align = ""   # 趋势排列（供均值回归系数/方向守卫用；缺数据 → 空串）
@@ -128,7 +128,7 @@ def _algo_analyze(
     else:
         factors.append({"name": "趋势", "value": "数据缺失", "score": 50})
 
-    # ── 均值回归类修正系数（2026-10-22）──
+    # 均值回归类修正系数
     # RSI/KDJ/BOLL 超卖、获利盘低这类加分只表达「反弹概率」，不表达方向看多；
     # 均线空头排列下照全分给 ⇒「跌得多=看多」，实测 603067 弱势空头排列下仍拿
     # 69 分/bullish，与均线/资金/筹码证据自相矛盾。故与排列反向的均值回归修正
@@ -136,7 +136,7 @@ def _algo_analyze(
     _mr_long_mult = 0.5 if "空头" in ma_align else 1.0   # 超卖反弹类加分
     _mr_short_mult = 0.5 if "多头" in ma_align else 1.0  # 超买回调类减分
 
-    # ── 2. 动量指标（权重 25%）──
+    # 2. 动量指标（权重 25%）
     indicator = tool_results.get("get_indicator_snapshot", {})
     indicator_score = 50
     if isinstance(indicator, dict) and "error" not in indicator:
@@ -185,7 +185,7 @@ def _algo_analyze(
     else:
         factors.append({"name": "指标", "value": "数据缺失", "score": 50})
 
-    # ── 3. 量价分析（权重 20%）──
+    # 3. 量价分析（权重 20%）
     volume = tool_results.get("get_volume_analysis", {})
     volume_score = 50
     if isinstance(volume, dict) and "error" not in volume:
@@ -224,7 +224,7 @@ def _algo_analyze(
     else:
         factors.append({"name": "量价", "value": "数据缺失", "score": 50})
 
-    # ── 4. 形态识别（权重 10%）──
+    # 4. 形态识别（权重 10%）
     pattern = tool_results.get("analyze_pattern", {})
     pattern_score = 50
     if isinstance(pattern, dict) and "error" not in pattern:
@@ -244,7 +244,7 @@ def _algo_analyze(
     else:
         factors.append({"name": "形态", "value": "数据缺失", "score": 50})
 
-    # ── 5. 筹码分布（权重 5%）──
+    # 5. 筹码分布（权重 5%）
     chip = tool_results.get("get_chip_distribution", {})
     chip_score = 50
     if isinstance(chip, dict) and "error" not in chip:
@@ -272,7 +272,7 @@ def _algo_analyze(
     else:
         factors.append({"name": "筹码", "value": "数据缺失", "score": 50})
 
-    # ── 流通盘修正 ──
+    # 流通盘修正
     basicinfo = tool_results.get("basicinfo", {})
     float_shares = 0
     if isinstance(basicinfo, dict):
@@ -288,12 +288,11 @@ def _algo_analyze(
             signals.append("大盘股(流通>10亿)")
     factors.append({"name": "流通盘", "value": f"{float_shares/10000:.0f}万股" if float_shares else "未知", "score": float_score})
 
-    # ── 综合加权评分 ──
-    # A1a 因子权重接线（2026-09-26）：优先从 qd_agent_weights 取校准权重（按 (skill,factor)
+    # 综合加权评分
+    # A1a 因子权重接线：优先从 qd_agent_weights 取校准权重（按 (skill,factor)
     # 双键的时间衰减准确率），无数据则回退启发式常量并显式标 calibrated=false。
     # 禁止静默假装修准过——缺口显式 > 硬凑数字（项目红线）。
-    #
-    # ★ 2026-10-14 复核（审计 A-05 / 设计 D-1）：本模块**键是自洽的** —— 上面生产的
+    # ★  复核（审计 A-05 / 设计 D-1）：本模块**键是自洽的** —— 上面生产的
     #   factors 名（趋势/指标/量价/形态/筹码/流通盘）与这里 `_DEFAULT_WEIGHTS` 的键
     #   **同名** ⇒ 只要攒够样本（`layer='factor'` 且 `sample_count>=5`）就会自动命中，
     #   不需要改任何键名（有 AST 守卫盯着，见
@@ -324,7 +323,7 @@ def _algo_analyze(
     final_score = round(weighted_score / total_weight) if total_weight > 0 else 50
     final_score = max(0, min(100, final_score))
 
-    # ── 方向判定 ──
+    # 方向判定
     if final_score >= 60:
         direction = "bullish"
     elif final_score <= 40:
@@ -332,7 +331,7 @@ def _algo_analyze(
     else:
         direction = "neutral"
 
-    # 趋势一致性守卫（2026-10-22）：均线排列与结论反向时降为 neutral——
+    # 趋势一致性守卫：均线排列与结论反向时降为 neutral——
     # 「超跌反弹」分表达反弹概率不构成趋势反转，防止 score=69/bullish 与
     # ma_alignment=弱势空头 同时出现在同一份输出里自相矛盾。
     if direction == "bullish" and "空头" in ma_align:
@@ -344,7 +343,7 @@ def _algo_analyze(
         direction = "neutral"
         signals.insert(0, "均线多头排列，看空降级为中性（回调≠反转）")
 
-    # ── A1c 校准命中率（score→P(方向正确)）──
+    # A1c 校准命中率（score→P(方向正确)）
     # 有校准数据用 calibration.apply，无则 None（输出标 n/a）。
     # 置信度优先用 hit_rate 区间映射（>0.6 high / 0.4-0.6 medium / <0.4 low），
     # 无校准则回退原"有效因子数"逻辑。
@@ -354,7 +353,7 @@ def _algo_analyze(
     except Exception:
         hit_rate = None
 
-    # ── 置信度 ──
+    # 置信度
     valid_count = sum(1 for f in factors if f["value"] != "数据缺失")
     if hit_rate is not None:
         if hit_rate >= 0.6:
@@ -370,10 +369,10 @@ def _algo_analyze(
     else:
         confidence = "low"
 
-    # ── 信号摘要 ──
+    # 信号摘要
     signal = " | ".join(signals[:5]) if signals else "无明显信号"
 
-    # ── markdown 分析 ──
+    # markdown 分析
     dir_map = {"bullish": "看多", "bearish": "看空", "neutral": "中性"}
     md = f"{stock_code}({stock_code}) {final_score:.0f}分 {dir_map.get(direction, direction)}"
     if hit_rate is not None:
@@ -384,17 +383,17 @@ def _algo_analyze(
         md += "\n" + " ".join(signals[:3])
     analysis = md
 
-    # ── 透传原始数据（供 stock_report 计算支撑/压力位）──
+    # 透传原始数据（供 stock_report 计算支撑/压力位）
     trend_raw = tool_results.get("analyze_trend", {})
     indicator_raw = tool_results.get("get_indicator_snapshot", {})
 
-    # ── A3 缺数据声明（缺口显式 > 硬凑数字）──
+    # A3 缺数据声明（缺口显式 > 硬凑数字）
     # 复用各因子块已有的 "数据缺失" 标记，统一收集到 missing_data 供下游识别。
     missing_data = [f["name"] for f in factors if f.get("value") == "数据缺失"]
 
-    # ── A4 可证伪条件（若 X 发生则本判断失效）──
+    # A4 可证伪条件（若 X 发生则本判断失效）
     # 基于实际 MA/RSI 数据生成，数据缺失时降级为 score 阈值条件。
-    # ⚠️ 条件必须是**尚未发生**的事件（2026-10-22）：早期写法把当前值塞进
+    # ⚠️ 条件必须是**尚未发生**的事件：早期写法把当前值塞进
     # 括号（"RSI(26)跌破30"/"MA5(34.95)跌破MA20(38.49)"），条件早已触发，
     # 输出被指出自相矛盾。已触发方向 → 换成「修复落空」形态的未来事件；
     # 括号里的数字统一标注为当前值，避免被误读成阈值/周期。
@@ -438,12 +437,12 @@ def _algo_analyze(
         falsifiable.append(f"综合分突破60或跌破40（当前{final_score:.0f}）")
     falsifiable_conditions = "；".join(falsifiable) if falsifiable else "数据不足，无法生成可证伪条件"
 
-    # ── 派生字段（中间结果直出，2026-09-27 工具归组化 §3.6）──
+    # 派生字段（中间结果直出， 工具归组化 §3.6）
     # 口径以本块为唯一真源（纯由已取回的工具结果推导，不新增数据拉取）：
     #   ma_alignment: 均线排列，【透传】_analyze_trend 的既有结论（7 档：强多头排列/
     #     多头排列/弱势多头/强空头排列/空头排列/弱势空头/均线缠绕/震荡），缺失 → None。
-    #     ⚠️ 禁止在此自算第二份排列：2026-09-27 曾产出 4 档劣化副本 ma_arrangement，
-    #     与 _analyze_trend 的 ma_alignment 语义重叠且信息量更少（2026-09-27 用户定案删除）。
+    #     ⚠️ 禁止在此自算第二份排列： 曾产出 4 档劣化副本 ma_arrangement，
+    #     与 _analyze_trend 的 ma_alignment 语义重叠且信息量更少（用户定案删除）。
     #   vol_price_divergence: 量价背离 = 价升量缩（vol_price_relation 含"缩量上涨"）；
     #     数据不足 → None（勿把 None 当 False，三态语义）
     #   trend_strength_grade: 趋势因子分分级（trend_score ≥65 强 / ≤35 弱 / 其余 中）
@@ -463,7 +462,7 @@ def _algo_analyze(
         "score": final_score,
         "direction": direction,
         "confidence": confidence,
-        # 评分模型自证（2026-10-17）：六维加权（趋势/指标/量价/形态/筹码/流通盘），
+        # 评分模型自证：六维加权（趋势/指标/量价/形态/筹码/流通盘），
         # 其中「趋势」维取自 _analyze_trend 的复合共振分；与 bull_bear_research 的
         # 五维加权（score_model=bb5_weighted(...)）是两套口径，引用须带身份。
         "score_model": "tech6_weighted(趋势/指标/量价/形态/筹码/流通盘)",
@@ -486,7 +485,7 @@ def _algo_analyze(
         "ma60": trend_raw.get("ma60") if isinstance(trend_raw, dict) else None,
         "bias_ma20": trend_raw.get("bias_ma20") if isinstance(trend_raw, dict) else None,
         "rsi": indicator_raw.get("rsi", {}) if isinstance(indicator_raw, dict) else {},
-        # 派生字段（中间结果直出，2026-09-27）——模型不再自己算排列/背离/强度
+        # 派生字段（中间结果直出）——模型不再自己算排列/背离/强度
         # ma_alignment 为 _analyze_trend 原值透传（非空即 7 档之一，见上）
         "ma_alignment": ma_alignment,
         "vol_price_divergence": vol_price_divergence,

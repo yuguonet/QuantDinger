@@ -72,7 +72,7 @@ SCHEMA_VER = "c3p1"
 _DEFAULT_MAX_CLAIMS = 2          # 一次最多处理几条 claim（控成本）
 _DEFAULT_BARS = 120              # 取数根数（远大于模型下限）
 _DEFAULT_LLM_TIMEOUT = 180.0     # 秒
-# 【2026-10-16 实测校正 20 → 180】本网关（api.g2claw.com / DeepSeek-V4.1-Flash）
+# （实测校正 20 → 180）本网关（api.g2claw.com / DeepSeek-）
 #   处理本任务需 80~155 秒：同一 payload 实测成功耗时 83.8 / 96.4 / 154.1 秒。
 #   旧默认 20s 配上 mimo 通道的 tenacity 5 次重试 ⇒ 5 次全超时、墙钟 124.9s
 #   后降级（白烧且拿不到证据）。改走独立通道（`llm.complete_direct`，attempts=2）
@@ -82,15 +82,13 @@ _MIN_BARS = 60                   # 与 app.watchlist.predict.MIN_BARS 对齐（�
 
 _CODE_RE = re.compile(r"(\d{6})")
 
-# ── 证据提取 prompt（v3 §13 EV-1；★ 不许让模型报概率 —— 见红线 R1）────────
-# 2026-10-14 外置 prompts/evidence_extract.md（禁止概率字段的纪律在文件内）
+# 证据提取 prompt（§13 EV-1；★ 不许让模型报概率 —— 见红线 R1）
+#  外置 prompts/evidence_extract.md（禁止概率字段的纪律在文件内）
 from ..prompts import load_prompt as _load_prompt
 _EV_SYSTEM = _load_prompt("evidence_extract")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
-# ═══════════════════════════════════════════════════════════════
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -131,9 +129,7 @@ def llm_timeout() -> float:
     return _env_float("QD_C3P_LLM_TIMEOUT", _DEFAULT_LLM_TIMEOUT)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  路段：情境帧 / 标的 / 基线
-# ═══════════════════════════════════════════════════════════════
 
 def current_frame(as_of: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """当日情境帧（C 类特征）。取不到返回 `None` ⇒ 条件键标 `unknown`，**不猜**。"""
@@ -197,9 +193,7 @@ def p_base_of(code: str) -> Optional[float]:
         return None
 
 
-# ═══════════════════════════════════════════════════════════════
 #  路段：证据提取（一次轻量 LLM）
-# ═══════════════════════════════════════════════════════════════
 
 def _call_llm(system: str, user: str, timeout: float) -> str:
     """一次轻量 LLM 调用，带超时。失败抛异常（由调用方 fail-open）。
@@ -220,7 +214,7 @@ def _call_llm(system: str, user: str, timeout: float) -> str:
     """
     from app.agent.llm import complete_direct
 
-    # 2026-10-16 输入压 token：输出上限默认 1200→800（抽取 JSON 远小于此），
+    #  输入压 token：输出上限默认 1200→800（抽取 JSON 远小于此），
     # 尝试次数默认 2→1（`QD_C3P_LLM_ATTEMPTS`；C3P 已转后台，少一次重试即少一份
     # 重复输入 token）。两值均可 env 覆盖，不硬编码。
     resp = complete_direct(
@@ -287,7 +281,7 @@ def extract_evidence(*, user_query: str = "", answer: str = "",
       ③ 模型合规率可控（不产出就降级，且能被 G20 的降级比例看见）。
     """
     try:
-        # 2026-10-16 输入压 token：query/answer 截断长度改 env 可配且收紧默认
+        #  输入压 token：query/answer 截断长度改 env 可配且收紧默认
         # （600→400 / 2000→1500）。这两段是 payload 的绝对大头；claim 自带
         # `source_quote`，故缩短 answer 仍保留判断依据。
         payload = {
@@ -327,9 +321,7 @@ def extract_evidence(*, user_query: str = "", answer: str = "",
         return None
 
 
-# ═══════════════════════════════════════════════════════════════
 #  编排
-# ═══════════════════════════════════════════════════════════════
 
 def run_for_decision(*, user_query: str = "", answer: str = "",
                      tracked: bool = True,
@@ -390,7 +382,7 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
             logger.debug("[C3P] 证据提取异常(降级): %s: %s", type(e).__name__, e)
             ev = None
         out["evidence"] = ev
-        # v3 §19.1：没有证伪条件 ⇒ 本次降级（有对照臂，但不给经验加成）
+        #  §19.1：没有证伪条件 ⇒ 本次降级（有对照臂，但不给经验加成）
         degraded = not bool((ev or {}).get("falsifiers"))
         out["degraded"] = degraded
 
@@ -401,7 +393,7 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
             pb = p_base_of(code)
             if pb is None:
                 continue                            # ★ 没有对照臂 ⇒ 不记（记了是假数据）
-            # ★ P3 接线（2026-10-14）：系数来自「攒下来的 pair × 判定」的条件校准。
+            # ★  接线：系数来自「攒下来的 pair × 判定」的条件校准。
             #   样本不足 ⇒ calib_feed 返回 None ⇒ aggregate 走 fail-open（p_final=p_base），
             #   与接线前**完全一致** —— 不给"估估看"的系数（那等于拿噪声当信号）。
             coefs = None
@@ -414,13 +406,13 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
             _calib_meta = (coefs or {}).get("source_level") or (
                 "" if coefs else "none")
             if degraded:
-                # ★ v3 §19.1 降级门（2026-10-14 补，修 S-3）：缺证伪条件 ⇒ 本次降级。
+                # ★  §19.1 降级门（补，修 S-3）：缺证伪条件 ⇒ 本次降级。
                 #   ① 根本**不进经验环节**（不是"算了再压回去"）——aggregate 的
                 #      Δlogit 一律作废 ⇒ p_final = p_base（不给经验加成）。
                 #      原实现里 degraded 只是 extra 里的 flag，aggregate 照常跑 ⇒
                 #      ev=None + coefs={"b0":0.25} 时 p_final≈0.61 ≠ p_base。
                 #      当前 coefs=None 让它无症状（fail-open 本就等于 p_base）；
-                #      P3 一接线，这些"没证伪条件"的样本就会带着假 Δp 进拟合。
+                #       一接线，这些"没证伪条件"的样本就会带着假 Δp 进拟合。
                 #   ② **留痕必须跟着变**：`calib_source` 写 "degraded"，且
                 #      `calib.used` 记 False —— 否则降级样本会被记成
                 #      「source=cell（用了本格系数）但 Δp=0」，事后按来源层分组

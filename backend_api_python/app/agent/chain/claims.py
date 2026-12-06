@@ -44,7 +44,7 @@ GATE_VER = "v1.1"
 EXTRACTOR_VER = "v1.1"
 DISABLED_CLAIM_TYPES = frozenset({"magnitude"})
 
-# ── 域判定：只分领域，不分类别（P1）─────────────────────────────────
+# 域判定：只分领域，不分类别
 # 粗粒度关键词；命中多域时按命中数计分，finance 与 data 冲突时 finance 优先
 # （"查一下茅台现在多少钱"既是 data 又是 finance —— 有没有预测由 gate 判，不由域名判）
 _DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
@@ -58,9 +58,9 @@ _DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
              "帮我看看", "显示"),
 }
 
-# ── 域策略（v1.1）：与 qd_domain_resolvers 表同源的**内置默认值** ──────
+# 域策略：与 qd_domain_resolvers 表同源的**内置默认值**
 # 库里有配置以库为准（配置驱动）；库不可达时用这份兜底，保证 fail-open 行为一致。
-# v1 只启用 finance；code/general/data 以 enabled=False 预留（v2 翻开关）。
+#  只启用 finance；code/general/data 以 enabled=False 预留（翻开关）。
 DOMAIN_POLICY: Dict[str, Dict[str, Any]] = {
     "finance": {"enabled": True, "horizon_default": "T+3", "judge_enabled": True},
     "code":    {"enabled": False, "horizon_default": "n/a", "judge_enabled": False},
@@ -68,7 +68,7 @@ DOMAIN_POLICY: Dict[str, Dict[str, Any]] = {
     "data":    {"enabled": False, "horizon_default": "n/a", "judge_enabled": False},
 }
 
-# ── 可验证声明的候选特征（闸门用：命中任一即"可能有得追"）────────────
+# 可验证声明的候选特征（闸门用：命中任一即"可能有得追"）
 _VERIFIABLE_RE = re.compile(
     r"(看多|看涨|看空|看跌|偏多|偏空|上涨|下跌|走强|走弱|震荡|盘整|横盘|"
     r"反弹|回调|回落|突破|跌破|目标价|目标位|支撑|压力|"
@@ -76,13 +76,13 @@ _VERIFIABLE_RE = re.compile(
     r"强于|弱于|优于|跑赢|跑输)", re.I)
 
 # 点位：目标价/目标位/支撑/压力/止损/不跌破/站稳 X(.XX)
-# ★ 2026-10-23：加「止损|跌破|跌穿」——选股结论的「止损价」是 level claim 主来源
+# ★ 加「止损|跌破|跌穿」——选股结论的「止损价」是 level claim 主来源
 #   （「走坏了能不能全身而退」必须可被 T+N 追责），旧表漏掉止损词 ⇒ 止损位永远抽不到。
 _LEVEL_RE = re.compile(
     r"(目标价|目标位|支撑|支撑位|压力|压力位|止损|止损位|不跌破|跌破|跌穿|站稳|突破|站上)\s*"
     r"(?:在)?\s*(\d+(?:\.\d+)?)")
 
-# ── 概率契约（2026-11-19）：claim 携带与 horizon 对应的概率 ─────────
+# 概率契约：claim 携带与 horizon 对应的概率
 # 两个来源严格分开（勿合并）：
 #   heuristic_confidence — 方向词后的把握括注「(把握58%)」，
 #     的结构化把握度（档位上限×evidence×一致度），不是标定概率，不进 Brier；
@@ -132,7 +132,7 @@ def strip_prob_annotations(text: str) -> str:
     t = _PUP_RE.sub(" ", text or "")
     return _PNOTE_RE.sub(" ", t)
 
-# ── 多周期方向（2026-10-23）─────────────────────────────────────────
+# 多周期方向
 # 【为什么】经验库/label_spec 本来就支持 T+1/T+3/T+5，但 extract_claims 原先
 # 只 guess_horizon **一次**、整篇共享同一 horizon ⇒ 结论表里的三档方向
 # 只有一档进追责，T+1 与 T+3 被混成一票。现每档各立 claim，resolver 按
@@ -222,10 +222,10 @@ _HORIZON_RULES: Tuple[Tuple[str, str], ...] = (
     (r"(一个月|1个月|月内|中期|1M)", "1M"),
 )
 
-# ★ 2026-10-14 修 S-1：「显式窗口」判据。
+# ★  修 S-1：「显式窗口」判据。
 #   判的是**实际匹配到的那段文本**（不是规则串本身）：带具体期限才算显式
-#     · `T+3` / `T5` / `3 个交易日` / `10个交易日`
-#     · 中文数字期限：`三天` / `一周` / `两周` / `半个月` / `1个月`
+#     `T+3` / `T5` / `3 个交易日` / `10个交易日`
+#     中文数字期限：`三天` / `一周` / `两周` / `半个月` / `1个月`
 #   纯口语词（短线 / 短期 / 中期 / 明天 / 本周 / 下周 / 月内）**不算** ——
 #   它们表达的是"大致风格"，不是作者标定的期限。
 #   ⚠ 为什么必须判"匹配到的文本"而不是"规则串"：`T\+?1` 与 `短线` 写在**同一条**
@@ -251,16 +251,14 @@ _CODE_RE = re.compile(r"(?<![0-9])(\d{6})(?![0-9])")
 _SECTOR_RE = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]{2,8})\s*(?:板块|概念|题材)")
 
 # 视界 → 到期日（交易日数来自 label_spec.HOLDS，具体日期按交易日历计算）
-# ★ 2026-10-13（v5 P1-1 收口）：委派 `chain/label_spec.HOLDS`（唯一真源）。
+# ★ 委派 `chain/label_spec.HOLDS`（唯一真源）。
 #   此前本文件自持一份（与 evaluator 的另两份并存且 1M 数值不同），
 #   改一处忘两处 = 静默漂移；现三者已统一为一张表（1M=21，与 1Y=252 自洽）。
 #   `n/a: 0` 表示"无到期日"（不是"持有 0 天"），见 label_spec。
 _HORIZON_DAYS: Dict[str, int] = label_spec.HOLDS
 
 
-# ═══════════════════════════════════════════════════════════════
 #  一、域判定
-# ═══════════════════════════════════════════════════════════════
 def classify_domain(query: str, answer: str = "") -> str:
     """粗粒度域判定：finance / code / data / general。
 
@@ -288,9 +286,7 @@ def domain_enabled(domain: str, policy: Optional[Dict[str, Dict[str, Any]]] = No
     return bool(cfg.get("enabled", False))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  二、入库闸门（修正①：不追责的不入库）
-# ═══════════════════════════════════════════════════════════════
 def intake_gate(query: str, answer: str, domain: Optional[str] = None,
                 policy: Optional[Dict[str, Dict[str, Any]]] = None) -> Tuple[bool, str]:
     """是否需要追责 ⇒ 是否允许落 `qd_agent_decisions`。
@@ -317,9 +313,7 @@ def intake_gate(query: str, answer: str, domain: Optional[str] = None,
     return True, "ok"
 
 
-# ═══════════════════════════════════════════════════════════════
 #  三、Claim 提取（规则式、零 LLM）
-# ═══════════════════════════════════════════════════════════════
 def guess_subject(query: str, answer: str = "") -> Tuple[Optional[str], Optional[str]]:
     """猜标的：(subject, subject_kind)。
 
@@ -490,7 +484,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     conf = guess_confidence(strip_prob_annotations(concl))
     out: List[Dict[str, Any]] = []
 
-    # 【根因修复 2026-12-04】旧实现 `due_date_of` 抛 CalendarUnavailable 直接
+    # （根因修复）旧实现 `due_date_of` 抛 CalendarUnavailable 直接
     # 从 _add 抛到 extract_claims,被 intake 外层 try 吞成 reason="error:CalendarUnavailable"
     # → 整条不入追责,与 intake 模块头"宁可漏掉"自相违背(那是指单条漏,不是整链失联)。
     # 修法:单条 try/except —— 该条 due_date=None 跳过;日历整体不可用时由 intake 顶层 warn。
@@ -519,7 +513,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             "seq": len(out),
         })
 
-    # ① 方向：优先**多周期**（T+1/T+3/T+5 各立 claim，2026-10-23）；
+    # ① 方向：优先**多周期**（T+1/T+3/T+5 各立 claim）；
     #    把握度括注落 predicted.p（heuristic_confidence，非标定概率）
     hz_dirs = extract_horizon_directions(answer)
     if hz_dirs:
@@ -558,7 +552,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
         if d and d != "neutral":
             _add("direction", {"dir": d}, _conclusion_text(answer, span=200)[:200])
 
-    # ②-b 排序语（2026-12-02）：无方向词但有明确相对强弱表述时补一条 direction claim。
+    # ②-b 排序语：无方向词但有明确相对强弱表述时补一条 direction claim。
     #    输出形态已改为「相对强弱排序」（qd_system.txt），agent 可能只写
     #    「跑赢市场中位数 / 进入当日 top decile」而不写看多/看空——不补抽则
     #    排序型结论漏追责。bench 字段供 resolver 审计（判定基准仍是全市场分位）。

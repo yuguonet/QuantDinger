@@ -33,7 +33,7 @@ DEFAULT_TTL_DAYS = int(os.getenv("MEMORY_TTL_DAYS", "1095"))
 DEFAULT_RECENCY_TAU_DAYS = float(os.getenv("MEMORY_RECENCY_TAU_DAYS", "365"))
 
 
-# ── 中文分词辅助（复用 postgres_fts.py 的思路）──
+# 中文分词辅助（复用 postgres_fts.py 的思路）
 import re as _re
 
 def _tokenize_chinese(text: str) -> str:
@@ -93,7 +93,7 @@ class PostgresMemory(MemoryBase):
         self._initialized = False
         self._init_lock = asyncio.Lock()
 
-    # ── 同步 DB 辅助 ────────────────────────────────────────────
+    # 同步 DB 辅助
 
     @staticmethod
     def _run_sync(fn):
@@ -106,7 +106,7 @@ class PostgresMemory(MemoryBase):
         from app.utils.db import get_db_connection
         return get_db_connection()
 
-    # ── 初始化（惰性） ──────────────────────────────────────────
+    # 初始化（惰性）
 
     async def _ensure_init(self):
         """惰性初始化：建表 + 旧数据清理"""
@@ -140,7 +140,7 @@ class PostgresMemory(MemoryBase):
                             DELETE FROM {} WHERE created_at < NOW() - make_interval(secs => %s)
                         """).format(tbl), (self._ttl_seconds,))
 
-                        # ── FTS: 为聊天记录全文检索添加 tsvector 列 + GIN 索引 ──
+                        # FTS: 为聊天记录全文检索添加 tsvector 列 + GIN 索引
                         fts_col = sql.Identifier("fts_vector")
                         fts_idx = sql.Identifier(f"idx_{self._table_name}_fts")
                         # Python 层检查列是否存在（PL/pgSQL 内 sql.Identifier 引号会导致 information_schema 匹配失败）
@@ -174,7 +174,7 @@ class PostgresMemory(MemoryBase):
                 self._table_name, self._max_messages, self._ttl_days,
             )
 
-    # ── MemoryBase 接口 ─────────────────────────────────────────
+    # MemoryBase 接口
 
     async def add(self, session_id: str, role: str, content: str) -> bool:
         """添加消息并裁剪旧消息（滑动窗口）"""
@@ -288,7 +288,7 @@ class PostgresMemory(MemoryBase):
             )
             return False
 
-    # ── 扩展方法 ────────────────────────────────────────────────
+    # 扩展方法
 
     async def count_messages(self, session_id: str) -> int:
         """获取会话的消息数量"""

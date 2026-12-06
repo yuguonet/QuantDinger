@@ -26,7 +26,7 @@ def _sha(obj: Any) -> str:
     ).hexdigest()[:16]
 
 
-# ── 落盘串行化（2026-10-19 发现；2026-10-20 回退后复现，故重新加回）──
+# 落盘串行化（发现； 回退后复现，故重新加回）
 # 【症状】并发 emit 会把同一文件里的事件行**切成两半**（残留形如 `6}` 的孤立续行）
 #   ⇒ 任何"逐行 json.loads 整个文件"的消费方直接 JSONDecodeError
 #   （qd_smoke test_5_trace_events / test_20_prefetch_trace 实测失败）。
@@ -64,7 +64,7 @@ class TraceAdapter:
         # 已摘取的 messages 游标（on_step 只摘"本步新增"的消息，见 on_step 说明）。
         self._msg_cursor = 0
 
-    # ── repro（run 级可复现字段）────────────────────────────────
+    # repro（run 级可复现字段）
     @staticmethod
     def build_repro(agent: Any) -> dict:
         model = getattr(agent, "model", None)
@@ -83,7 +83,7 @@ class TraceAdapter:
             "code_version": os.getenv("QD_CODE_VERSION", "unknown"),
         }
 
-    # ── 事件 ───────────────────────────────────────────────────
+    # 事件
     def emit(self, event: str, **fields: Any) -> None:
         record = {"ts": round(time.time(), 3), "run_id": self.run_id, "event": event}
         record.update(fields)

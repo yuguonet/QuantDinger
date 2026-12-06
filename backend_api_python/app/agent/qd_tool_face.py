@@ -35,7 +35,7 @@ from typing import Any, Callable, List, Optional
 from mimoagent.tools.mimocode import MimocodeToolRegistry
 from .tools._fn_adapter import FnToolAdapter
 from .constants import CODING_NATIVE_TOOL_LABELS
-from .preselect import capability_domain, expand_overrides, group_members
+from .plan import capability_domain, expand_overrides, group_members
 from .qd_config import (
     CORE_TOOL_DOMAINS,
     _activate_priority_enabled,
@@ -45,7 +45,7 @@ from .qd_config import (
 logger = logging.getLogger(__name__)
 
 
-# ── F24 激活来源优先级（序数越大越晚淘汰）─────────────────────────────
+# F24 激活来源优先级（序数越大越晚淘汰）
 #  【为什么】淘汰点全仓唯一（下方 `activate_tools`），原为纯 FIFO：`search_resources`
 #  中途检索自动激活的 top-N（统一发现层，source="auto"）会把模型**刚点名**
 #  的工具从 `_activated` 挤掉 ⇒ 点名不生效 = 降智。
@@ -58,13 +58,8 @@ _ACTIVATION_SOURCE_RANK = {
     "named": 4,      # 模型显式点名（activate_tools / fail-open 直调）
 }
 
-# ═══════════════════════════════════════════════════════════════
-#  工具面预加载（2026-10-01）—— 复刻旧系统「启动时筛一次，消息路径不扫」
-# ═══════════════════════════════════════════════════════════════
-# 【旧系统怎么做的】`agent_smolagents/agent.py` 模块级调用 `NodeContext(llm).init_tools()`：
-#   扫 tools/（import 全部工具模块）+ 能力层注册 + 同功能筛选，结果写进进程内
-#   `_SHARED_TOOL_PROVIDER`，注释里写明动机——"启动时筛一次、消息路径不扫"。
-# 【迁移后丢了什么】该调用随 nodes.py 退役，改由 `QDAgent._build_tool_registry` 在
+#  工具面预加载—— 复刻旧系统「启动时筛一次，消息路径不扫」
+# 工具面预加载由 `QDAgent._build_tool_registry` 在
 #   会话首建时一次性完成。进程内缓存还在，但**首条消息**要承担冷路径：实测
 #   `ToolProvider.get_or_build()` 冷启动 3.11s（import 76 个工具模块）+ 能力层注册
 #   0.11s。用户等的是这一条消息，不是启动日志。
@@ -147,7 +142,7 @@ class ToolFaceMixin:
     `tests/test_v6_qd_agent_split.py::test_mro_places_mixins_before_mimo_core` 守这条。
     """
 
-    # ── 工具分层 ────────────────────────────────────────────────
+    # 工具分层
     def _partition_tools(self) -> tuple:
         """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states)。
 
@@ -191,7 +186,7 @@ class ToolFaceMixin:
             if state in ("deferred", "capability"):
                 on_demand.append(name)
                 continue
-            # resident：既有规则不动（2026-09-19 故障的直接机制就是原生工具掉出必注入）
+            # resident：既有规则不动（故障的直接机制就是原生工具掉出必注入）
             if name in (self.config.extra_core_tools or []):
                 core.append(name)
             elif not isinstance(tool, FnToolAdapter):
@@ -240,7 +235,7 @@ class ToolFaceMixin:
         「多轮里上轮激活的工具还可能用得上」），实测每会话多漏 ≈2,280 tok schema
         （审计文档 §三）。会话级在新架构下已无必要：按需层本就是"用什么激活什么"，
         上轮激活过、本轮又被点名的工具由 `execute_action` 的 fail-open 就地再激活。
-        【必须在预选之前】`qd_agent._run_inner` 在 `_maybe_preselect_tools` 之前调用，
+        【必须在预选之前】`qd_agent._run_inner` 在 `_run_external_plan` 之前调用，
         否则残留项会挤占 FIFO 名额、顶掉本轮预选成果。
         【T7 热生效（2026-10-17）】同点刷新三分组：`_activated` 清空后重算
         core/on_demand/disabled，保证"改配置 ⇒ 下一 run 生效"且不带着上轮的
@@ -316,11 +311,10 @@ class ToolFaceMixin:
             "active_total": len(self._activated), "cap": cap,
         }
 
-    # ── 能力目录（T1：让被延迟的工具可被模型看见）────────────────────
+    # 能力目录（T1：让被延迟的工具可被模型看见）
     #  `_sync_tool_tiers` 的 on_demand_tools 会把工具移出必注入层；移出后若地图
     #  只给"域 + 数量"，模型就**不知道这些能力存在** ⇒ 静默消失。
     #  这里按"组名 + 适配场景 + 组内名单"补齐。
-    #
     #  ★ 口径对齐 OpenAI tool search：延迟的工具仍暴露**名字与一句描述**，
     #    只是不暴露参数 schema —— 所以这里极便宜（名字远小于 schema）。
     #  ★ 组描述是检索面：模型主要靠它决定"要不要加载这一组" ⇒ 每组的
@@ -328,12 +322,12 @@ class ToolFaceMixin:
     #  ★ 名单在加载时刻生成，不硬编码任何文件名/命令。
     #  ⚠ 名单长度：原生 coding 组仅 8 个，全列；大域（finance 37 / capability 40）
     #    沿用"例：…"口径省 token，精确检索交给 search_resources。
-    # P3（2026-11-28）：与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
+    # 与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
     # （constants.CODING_NATIVE_TOOL_LABELS）——本属性是**同对象引用**，勿重建。
     _DEFERRED_NATIVE_LABELS = CODING_NATIVE_TOOL_LABELS
     # 框架组描述（非领域知识，约束第 3 条允许字面）：data 域的描述**不在此维护**
-    # ——查 preselect.domain_state.DOMAIN_LABELS（派生自 tools/<域>/__init__ docstring，
-    # 约束第 5 条）。旧版此处硬编码 finance/knowledge 两句领域文案，2026-12-04 清理。
+    # ——查 plan.domain_state.DOMAIN_LABELS（派生自 tools/<域>/__init__ docstring，
+    # 约束第 5 条）。旧版此处硬编码 finance/knowledge 两句领域文案， 清理。
     _DEFERRED_DOMAIN_HINTS = {
         "common": "通用技能执行入口",
         "capability": "外部能力包",
@@ -365,7 +359,7 @@ class ToolFaceMixin:
         if group.startswith("native"):
             return "agent 原生能力（文件/shell/子任务）"
         try:
-            from .preselect.domain_state import DOMAIN_LABELS
+            from .plan.domain_state import DOMAIN_LABELS
             if group in DOMAIN_LABELS:
                 return DOMAIN_LABELS[group]
         except Exception:
@@ -406,7 +400,7 @@ class ToolFaceMixin:
     def active_tool_names(self) -> list:
         return [(d.get("function") or {}).get("name") for d in self._active_tool_definitions()]
 
-    # ── 工具注册：mimo 原版 lowercase 目录 + FnToolAdapter 函数工具 ─────
+    # 工具注册：mimo 原版 lowercase 目录 + FnToolAdapter 函数工具
     def _build_tool_registry(self) -> MimocodeToolRegistry:
         registry = super()._build_tool_registry()  # bash/read/write/edit/grep/glob/task/compact
 
@@ -467,7 +461,7 @@ class ToolFaceMixin:
         """
         return _ensure_capabilities(provider)
 
-    # ── 每轮动态上下文（注入本轮 task，不进 system）──────────────
+    # 每轮动态上下文（注入本轮 task，不进 system）
     def _dynamic_context_text(self, task):
         """F9：把 per-turn 动态上下文（当前时间 + 工具地图）注入本轮 task。
 
@@ -506,7 +500,7 @@ class ToolFaceMixin:
         except Exception:
             return task
 
-    # ── 工具地图（作 [工具地图] 块注入本轮 task，省发现轮）──────
+    # 工具地图（作 [工具地图] 块注入本轮 task，省发现轮）
     def _tool_map_text(self) -> str:
         """提智点 C：分层工具地图（必注入层列名，按需层只给域+数量以省 token）。"""
         try:
@@ -517,30 +511,30 @@ class ToolFaceMixin:
                 groups.setdefault(domain, []).append(name)
             lines = ["[必注入·每轮可直接调用]",
                      "  " + ", ".join(self._core_names)]
-            # ★ 已激活段（2026-10-01 补）：工具预选把按需工具提前激活进本轮 schema 后，
+            # ★ 已激活段：工具预选把按需工具提前激活进本轮 schema 后，
             #   必须**明确告诉模型"这些已可直接调用"**。首版没写这一段，地图里按需层
             #   仍一律标注"需先 search_resources 检索、activate_tools 激活" ⇒ 模型照旧走
             #   三轮发现，预选白做（实测 stock_screen 发现轮一次没少、token 反而 +21%）。
             activated = [n for n in getattr(self, "_activated", [])
                          if n not in self._core_names]
             if activated:
-                # ★ 2026-10-16 改口径：`_activated` 现为**per-run**（`qd_agent._run_inner`
-                #   每轮开头清空）——原为会话级累积（2026-10-14 G4），实测每会话多漏
+                # ★  改口径：`_activated` 现为**per-run**（`qd_agent._run_inner`
+                #   每轮开头清空）——原为会话级累积（G4），实测每会话多漏
                 #   ≈2,280 tok schema，故改按 run 重置。措辞恢复"本轮"（名单即本轮预选/
                 #   激活成果）。上轮激活过、本轮又被点名的工具由 execute_action 的
                 #   fail-open 就地再激活。
-                # ★ 2026-10-17 审计 T3：预选 lint 覆盖补位加进来的工具带**原因**
+                # ★  审计 T3：预选 lint 覆盖补位加进来的工具带**原因**
                 #   标注（"任务涉及估值/基本面"）——旧版只列名字，模型不知道为何
                 #   多出一个没点过的工具，实测把能补 PE/PB 的 batch_valuation_compare
                 #   白白放着没用，报告留了本可避免的"未获取"缺口。
-                #   来源：qd_agent 在预选后、渲染前写好 last_preselect_report；
+                #   来源：qd_agent 在预选后、渲染前写好 last_plan_report；
                 #   此处现算（不落新属性）——历史选择（qd_agent ≤420 拆分红线
-                #   已于 2026-12-04 随全部文件长度约束废除）。
-                #   2026-10-19：域词汇表迁入 preselect 包（qd_preselect ≤600 行
+                #   已于  随全部文件长度约束废除）。
+                #   域词汇表迁入 plan 包（qd_plan ≤600 行
                 #   单职责预算守卫已同步废除），导入路径随迁。
-                from .preselect import preselect_additions
+                from .plan import preselect_additions
                 additions = preselect_additions(
-                    getattr(self, "last_preselect_report", {}) or {})
+                    getattr(self, "last_plan_report", {}) or {})
                 lines += ["[已激活·本轮可直接调用，**不要再** "
                           "search_resources/activate_tools]",
                           "  " + ", ".join(
@@ -553,7 +547,7 @@ class ToolFaceMixin:
                 coding_names = sorted(n for n in self._deferred_names()
                                       if n in self._DEFERRED_NATIVE_LABELS)
                 if coding_names:
-                    # ★ 2026-12-05 参数签名进地图（write 螺旋根因修复）：按需层
+                    # ★  参数签名进地图（write 螺旋根因修复）：按需层
                     #   工具的 schema 不在上下文里，模型凭训练先验编造参数名
                     #   （实测 filePath 驼峰 / bash 缺 description，连发 60+ 次
                     #   烧穿步数；失败后注入 schema 也教不会——必须调用前可见）。

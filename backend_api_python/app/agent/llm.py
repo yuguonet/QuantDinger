@@ -103,7 +103,7 @@ __all__ = [
 ]
 
 
-# ── provider 表 ────────────────────────────────────────────────
+# provider 表
 # base_url 一律是 **OpenAI 兼容**端点。Google 那条的 `/openai` 后缀不是笔误：
 # Gemini 原生 /v1beta 走的是 generateContent，接 OpenAI 协议会 404。
 PROVIDERS: dict[str, tuple[str, str]] = {
@@ -135,7 +135,7 @@ def _key_of(provider: str) -> str:
     return _env(_KEY_ENV.get(provider, ""))
 
 
-# ── P1-7 prompt caching 热开关 ──────────────────────────────────
+#  prompt caching 热开关
 # 默认开；任何显式 0/false/off 关闭。
 # 关闭时：anthropic 风格端点仍走 chat 协议（automatic prefix caching 由网关自己处理）。
 # 开启时：anthropic 风格端点切 anthropic 协议，让 mimo 自带 cache_control 生效。
@@ -248,7 +248,7 @@ def resolve_provider(
     )
 
 
-# ── Model 缓存 ─────────────────────────────────────────────────
+# Model 缓存
 # 键含 timeout：不同调用点给的超时不同（c3p 证据提取 vs skill 酿造），
 # 复用一个实例会让 timeout 形同虚设。
 _MODEL_CACHE: dict[tuple, Any] = {}
@@ -272,13 +272,12 @@ def _freeze(obj: Any) -> Any:
     return obj
 
 
-# ── 思考（reasoning）开关：QD_LLM_THINKING ────────────────────────────
-# 2026-11-29 实测：deepseek-flash 是推理模型，一个只需一句话的问题也要
+# 思考（reasoning）开关：QD_LLM_THINKING
+#  实测：deepseek-flash 是推理模型，一个只需一句话的问题也要
 # reasoning 116~139 / completion 161~163 tokens（约 75% 花在思考）。盘后选股
 # 报告因此把 max_tokens 打满、正文被截断（completion=8192、正文仅 301 字）。
 # 同一个问题发 `thinking={"type":"disabled"}`：completion 161→43、reasoning=0，
 # 正文长度不变 ⇒ 思考对「按已给规则写结论」无增益，纯耗时耗 token。
-#
 # 只认显式配置，代码默认**不注入**（避免换 provider 时把未知字段打进请求体）：
 #   QD_LLM_THINKING=off → 注入 thinking={"type":"disabled"}（mimo 经 extra_body 透传）
 #   其他/缺省          → 不注入，走服务端默认
@@ -321,7 +320,7 @@ def get_model(
     spec = resolve_provider(provider, model, base_url=base_url, api_key=api_key)
     tmo = timeout if timeout is not None else _default_timeout()
     extra = _with_thinking_default(extra)
-    # P1-7: anthropic 风格且开关开 ⇒ 切 anthropic 协议（让 mimo 自带 cache_control 生效）。
+    # anthropic 风格且开关开 ⇒ 切 anthropic 协议（让 mimo 自带 cache_control 生效）。
     # 调用方显式传 protocol=anthropic/chat/responses 时尊重显式，不切。
     proto = (extra.get("protocol") if isinstance(extra, dict) else None) or "chat"
     effective_proto = proto
@@ -359,7 +358,7 @@ def clear_model_cache() -> None:
         _MODEL_CACHE.clear()
 
 
-# ── [LLM #N] 调用画像（2026-10-20 重做：只包 query 公共入口）──────────
+# [LLM #N] 调用画像（重做：只包 query 公共入口）
 # 用户要求：每次 LLM 调用显示输入/输出长度、tokens、耗时，用 ===== 分隔。
 # 【为什么不碰 _query】用户裁定「不拦截 mimoagent、走生产 SDK」——禁止覆盖
 # `OpenAIChatModel._query` / 替换模型类。这里只 **decorate 公共 `query`**：
@@ -493,7 +492,7 @@ def _wrap_query_logging(model: Any) -> Any:
                 tool_names = ", ".join(names)
             except Exception:
                 pass
-            # ── 调试：LLM 正文 —— 2026-12-06 用户要求保留 ──
+            # 调试：LLM 正文 ——  用户要求保留
             # seq=1（plan 层）全文一字不截断；seq>=2 截断 1200（workflow JSON 较长）。
             try:
                 if seq == 1:
@@ -549,7 +548,7 @@ def _to_response(payload: dict, model_name: str = "") -> LLMResponse:
     )
 
 
-# ── 调用级埋点（诊断用 / 2026-10-16）──────────────────────────
+# 调用级埋点（诊断用 /）
 # 用户实测：最后一次 LLM 调用 token 巨大（16k→60k）、耗时极长，但当天分不清是
 # 主循环 / 溯源重写 / C3P 证据提取。这里用 mimo 自带 token_stats 的**调用前后差值**
 # 精确归因。默认关闭；`QD_LLM_PROFILE=1` 开，`QD_LLM_PROFILE_TRACE=1` 另落 trace。
@@ -559,8 +558,7 @@ def _llm_profile_enabled() -> bool:
 
 # 进程级 trace sink：`QD_LLM_PROFILE_TRACE=1` 时把调用画像也写进 trace。
 # 【为什么需要设置器】`_profile_call` 里 `getattr(TraceAdapter, "_profile_sink", None)`
-# 原先是**死代码**——该属性从未被赋值 ⇒ 即使开了 TRACE 也写不进 trace
-# （2026-10-16 偏移审计实测）。由 `QDAgent.__init__`（trace 已建）挂上。
+# 该属性由 `QDAgent.__init__`（trace 已建）挂上，未挂时即使开了 TRACE 也写不进 trace。
 _PROFILE_SINK = None
 
 

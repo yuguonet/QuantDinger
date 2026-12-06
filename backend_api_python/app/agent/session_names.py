@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import uuid
 
-#: 历史共享桶名（保留常量用于识别与迁移提示，但**不再作为新写入的落点**）。
+#历史共享桶名（保留常量用于识别与迁移提示，但**不再作为新写入的落点**）。
 LEGACY_DEFAULT = "default"
 
 

@@ -7,7 +7,7 @@ group 单位此前**没有注册表**——`tool_connect("finance")` 恒 residen
 组级开关是空话。且 O2 锤实的病根正是两套域口径：`_tool_domain` 返回粗粒度
 （finance），`DATA_DOMAIN_TOOLS` 用细粒度（quote/kline…）⇒ 对不上。
 
-【单一事实源纪律】本表的 data 组成员**从 `tool_preselect.DATA_DOMAIN_TOOLS`
+【单一事实源纪律】本表的 data 组成员**从 `tool_plan.DATA_DOMAIN_TOOLS`
 派生**（不另维护名单——那正是 shrink_catalog 白写一年的漂移形态）；
 组描述（检索面）与 `qd_tool_face._DEFERRED_DOMAIN_HINTS` 语义同向
 （地图侧按 domain 查描述，组表侧按组名查；两侧文案若漂移由守卫测试发现）。
@@ -25,15 +25,15 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from .tool_preselect import DATA_DOMAIN_TOOLS, capability_domain
+from .tool_plan import DATA_DOMAIN_TOOLS, capability_domain
 
 # 组描述（检索面）：模型主要靠它决定"要不要这一组" ⇒ 写用途，不罗列工具名
 # （口径对齐 OpenAI namespace 的 description）。
-# ★ 2026-12-04 约束清理（app/agent/约束.md 第 5/13 条）：data 域描述**不再字面维护**
+# ★  约束清理（app/agent/约束.md 第 5/13 条）：data 域描述**不再字面维护**
 #   ——唯一事实源 = `tools/<域>/__init__` docstring（DOMAIN_LABELS），由
 #   `init_group_desc()` 在域表装配时派生并原地写入本字典。这里只保留**框架组**
 #   （编码/能力/原生——框架概念，非领域知识）。
-#   旧版 15 条细粒度域（quote/kline/trend/…）硬编码表已删：一级域化后新域
+#   细粒度域已并入一级域：新域
 #   finance/knowledge 无描述 ⇒ 组展开 KeyError（test_v17i 红的根因）。
 GROUP_DESC: Dict[str, str] = {
     "coding": "读写改文件/跑 shell/派子任务（编码与调试）",
@@ -45,7 +45,7 @@ GROUP_DESC: Dict[str, str] = {
 def init_group_desc(members: Optional[Dict[str, List[str]]] = None) -> None:
     """data 域组描述从 DOMAIN_LABELS 派生（原地更新，容器身份不变）。
 
-    与 `init_domain_tables`/`init_domain_labels` 同批装配（preselect/__init__）。
+    与 `init_domain_tables`/`init_domain_labels` 同批装配（plan/__init__）。
     已存在的键保留（框架组手工条目不被覆盖）；新域自动获得描述，缺失回退域名。
     """
     from .domain_state import DOMAIN_LABELS
@@ -55,7 +55,7 @@ def init_group_desc(members: Optional[Dict[str, List[str]]] = None) -> None:
 
 # 编码组（mimo 原生，不在 DATA_DOMAIN_TOOLS 里）——名字集由
 # `constants.CODING_NATIVE_TOOL_LABELS`（单一事实源）派生；qd_tool_face 的
-# 系统提示地图用同一张表（P3，2026-11-28：两份常量合并，无同步义务）。
+# 系统提示地图用同一张表（两份常量合并，无同步义务）。
 from ..constants import CODING_NATIVE_TOOL_LABELS as _CODING_NATIVE_TOOL_LABELS
 
 CODING_NATIVE_TOOLS = tuple(_CODING_NATIVE_TOOL_LABELS)

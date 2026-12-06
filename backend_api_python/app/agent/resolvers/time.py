@@ -30,8 +30,8 @@ from .base import EntityResolver, ResolveResult
 
 logger = logging.getLogger(__name__)
 
-# ── 领域登记表（可扩展）────────────────────────────────────────
-# 2026-09-13：原实现在 resolve() 内直接判定 `self.domain == "finance"`，领域一多就
+# 领域登记表（可扩展）
+# 原实现在 resolve() 内直接判定 `self.domain == "finance"`，领域一多就
 # 无处扩展。现改为查登记表：
 #   entity_to_domain()           —— 实体类型 → 领域。chat 阶段先于 plan，拿不到
 #                                   selected_domain，只能倒推领域。
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 #                                   公民的领域时在 tools/<domain>/domain_meta.py
 #                                   设 trading_calendar=True。
 #   word_domain_hints()          —— 输入语汇 → 领域，用于"没有实体但语境明确"的兜底。
-# 2026-09-25：三表均已抽到 domain_registry / tools/<domain>/domain_meta.py，
+# 三表均已抽到 domain_registry / tools/<domain>/domain_meta.py，
 # 核心不再写死 finance/stock。
 from ..domain_registry import entity_to_domain as _entity_to_domain, trading_calendar_domains as _trading_calendar_domains, word_domain_hints as _word_domain_hints
 
@@ -129,7 +129,7 @@ class TimeResolver(EntityResolver):
         except Exception:
             return today
 
-    # ── 语义异常检测（仅 finance 域）──
+    # 语义异常检测（仅 finance 域）
     def _detect_anomaly(self, user_input: str, today: str, finish: str):
         """返回澄清问题字符串；无异常返回 None。
 
@@ -219,7 +219,7 @@ class TimeResolver(EntityResolver):
         today = self._today()
         finish = self._finish(today) if finance else today
 
-        # ── 澄清优先于常规标注（通用契约：无法准确判断就反问，不猜）──
+        # 澄清优先于常规标注（通用契约：无法准确判断就反问，不猜）
         if finance:
             # (a) 语义异常：相对日词落在非交易日（如周六问“今天行情”）
             _q = self._detect_anomaly(user_input, today, finish)
@@ -246,7 +246,7 @@ class TimeResolver(EntityResolver):
                 continue
             if not out:
                 continue
-            inline = out                      # 2026-09-15：统一返回内联文本
+            inline = out                      # 统一返回内联文本
             if inline:
                 # 内联点钉在**时间词本身**的末尾：
                 #   单日期型（今天/昨天/现在…）捕获组即整词 → m.end(1)；
@@ -259,7 +259,7 @@ class TimeResolver(EntityResolver):
                 elif m.groups():
                     # 多捕获组型（如「上周三」= 组1「上」+ 组2「周三」）：
                     # 钉在**最后一个非空组**的末尾。用 m.end(1) 会插成
-                    # 「上(2026-10-07)周三」——把时间词拆散且日期与词不对应。
+                    # 「上()周三」——把时间词拆散且日期与词不对应。
                     _gi = max(i for i in range(1, m.re.groups + 1)
                               if m.group(i) is not None)
                     _word_end = m.end(_gi)
@@ -272,8 +272,8 @@ class TimeResolver(EntityResolver):
                     continue
                 edits.append((m.start(), _word_end, inline))
 
-        # 就地内联（2026-09-15 用户定格式）：日期钉在**原文的时间词上**，
-        # 形如 昨天(2026-09-14) / 现在(2026-09-15 13:50:00) / 近5个交易日(2026-09-08~2026-09-14)。
+        # 就地内联（用户定格式）：日期钉在**原文的时间词上**，
+        # 形如 昨天() / 现在( 13:50:00) / 近5个交易日(~)。
         # 不再追加任何尾部说明块——【时间】尾巴喧宾夺主，且盘中把 agent 引向昨日数据。
         annotated = user_input
         for start, end, inline in sorted(edits, key=lambda x: x[0], reverse=True):
@@ -281,7 +281,7 @@ class TimeResolver(EntityResolver):
                 annotated = f"{annotated[:end]}({inline}){annotated[end:]}"
 
         if finance and "today" not in seen and "now" not in seen:
-            # 金融域常驻锚点（用户定格式 2026-09-15）：原文无任何时间词时补一个
+            # 金融域常驻锚点（用户定格式）：原文无任何时间词时补一个
             # `今天(日期)`，简洁不喧宾夺主。仅非交易日时附注最近已收盘交易日——
             # 盘中注入"最近已收盘=昨天"会误导 agent 弃实时取昨日（用户实测"无所适从"）。
             try:
@@ -349,7 +349,7 @@ class TimeResolver(EntityResolver):
         if kind == "prev_trade_day":
             return finish
 
-        # ── 区间型：内联为 起~止（2026-09-15 起同样内联）──
+        # 区间型：内联为 起~止（起同样内联）
         if kind == "recent":
             if finance:
                 d5 = _shift_trade(finish, 4)
@@ -370,7 +370,7 @@ class TimeResolver(EntityResolver):
             d_start = (dt_today - timedelta(days=n - 1)).strftime("%Y-%m-%d")
             return f"{d_start}~{today}"
 
-        # ── 单一日期型 ──
+        # 单一日期型
         if kind == "days_ago":
             n = max(1, int(g))
             if finance:

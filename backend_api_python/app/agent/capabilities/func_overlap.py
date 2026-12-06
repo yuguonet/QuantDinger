@@ -141,7 +141,7 @@ def llm_judge_pairs(unsure: List[Tuple[Dict, Dict]]) -> Dict[str, str]:
             f"{i}. capability `{c['name']}` doc={c.get('doc','')[:80]!r} "
             f"vs tool `{t['name']}` doc={t.get('doc','')[:80]!r}"
         )
-    # 2026-10-14 外置 prompts/func_overlap.yaml
+    #  外置 prompts/func_overlap.yaml
     from ..prompts import load_prompt_doc as _load_prompt_doc
     prompt = _load_prompt_doc("func_overlap")["judge_pairs"].format(
         pairs="\n".join(lines))

@@ -126,6 +126,8 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
                       Σ(板块 main_net) = main_net，加总为负即全市场净离场，
                       仅凭少数板块净流入不能判「资金在板块间切换」。
         sector/concept → {"indicator","count","boards":[{name, main_net, ...}]}
+                      与 get_sector_fund_flow / 板块概念工具同源（仅键名 sectors→boards），
+                      不可当作独立数据源交叉验证；
                       源不可用/无数据时 count=0、boards=[]，表示「未获取」；
                       不得据此写任何净额、合计、板块数或守恒比数字。
         统一顶层键: "data"/"count"/"error"(失败)。切片迭代先取 result["data"]。
@@ -151,6 +153,9 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
             "retriable": False}
 def get_sector_fund_flow(indicator: str = "今日") -> dict:
     """行业资金流向：返回各行业板块主力资金净流入排名。
+
+    与 `get_fund_flow(scope="sector")` 同源（后者只是把 sectors 键改名为 boards
+    的同一份数据），两者不可当作独立数据源做交叉验证或取交集。
 
     Returns:
         dict: {indicator, count, sectors:[{name,change_pct,main_net,...}]}。行业列表在 sf['sectors']（list）；异常含 error。
@@ -199,8 +204,8 @@ def get_fund_flow_daily(codes: str, days: int = 30) -> dict:
          recent_5d_sign（近5日逐日符号串）,
          data:[{date, main_net, net_ratio, turnover, small_net..super_net}]}
     """
-    # ── days 默认 30 的依据（2026-10-21 实测；论证不进 docstring：docstring 是
-    # 工具契约，模型逐轮读，只该讲"干什么/怎么传/返回什么"）──
+    # days 默认 30 的依据（ 实测；论证不进 docstring：docstring 是
+    # 工具契约，模型逐轮读，只该讲"干什么/怎么传/返回什么"）
     #   ① 返回头已有 recent_5d/recent_20d 摘要 ⇒ 30 天覆盖 20 天窗口；
     #   ② 实测 120 天明细 8,496 字符（占单轮输入约 29%），而模型输出只引用 4 个
     #      日期（10-14/10-15/10-20/10-21）⇒ 缩到 30 省约 6,372 字符。
@@ -236,7 +241,7 @@ def _get_market_fund_flow() -> dict:
     except Exception as e:
         logger.warning("_get_market_fund_flow failed: %s", e)
         return {"error": str(e)}
-# 2026-09-14 移除 `get_northbound_flow`：上游（同花顺 hexin 实时接口）已不可用，
+#  移除 `get_northbound_flow`：上游（同花顺 hexin 实时接口）已不可用，
 # 调用恒返回 {"error": ...}。留在工具面只会诱导模型反复试探、白烧步数与 token。
 # 底层 `app.market_cn.index.get_northbound_realtime` 仍被 fear_greed_index 与
 # cards/overview 依赖，故只摘除 agent 工具层的暴露，不动底层实现。

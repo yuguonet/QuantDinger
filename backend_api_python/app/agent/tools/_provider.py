@@ -35,43 +35,39 @@ from ._schema_gen import _is_tool_function, func_to_openai_schema
 logger = logging.getLogger(__name__)
 
 
-# ── 扫描规则：**目录即契约**，零名单 ──────────────────────────────
-#
-# ★ 2026-10-13 P10：此前的 `_SKIP_FILES` 已整体删除。
+# 扫描规则：**目录即契约**，零名单
+# ★ 此前的 `_SKIP_FILES` 已整体删除。
 #   它是"非工具模块住在自发现目录里"的补丁，代价是要手工维护（曾有两份，分别在
 #   provider.py 与 mcp_bridge.py，且**实测已漂移**：mcp 侧漏登记 availability ⇒
 #   启动期自检函数被注册成 MCP 工具暴露出去）。
-#
 #   现在的规则只有一条：**文件名以 `_` 开头的模块不是工具模块**，扫描器天然跳过。
 #   非工具模块（`_base` / `_provider` / `_schema_gen` / `_serialize` / `_fn_adapter`
 #   / `_pagination` / `_availability`）全部改成下划线前缀即可 —— 零名单、零同步、
 #   新增内核模块只要按下划线命名就自动退出扫描。
 #   `__init__.py` 也以 `_` 开头，同一规则覆盖，不需要单独登记。
 
-# 元工具模块（通过 smolagents tools=[] 注入，provider **注册表**不扫描）。
-#
-# 【易错点·2026-09-21】"不扫描"的后果是这两个模块的函数**不在注册表里**：
+# 元工具模块（通过 tools=[] 注入，provider **注册表**不扫描）。
+# （易错点·）"不扫描"的后果是这两个模块的函数**不在注册表里**：
 #   provider.get("web_search") / provider.get("format_result") 恒为 None。
 # 消费方（task_agent.py 的 _WebSearchTool / _FormatResultTool）**只能**用
 # provider.get_meta(name) —— 它查的是 _load_meta_tools 装出来的元工具表。
-# 2026-09-21 事故正是消费方误用了 get()：web_search 直接返回
+#  事故正是消费方误用了 get()：web_search 直接返回
 # {"error": "web_search 工具不可用"}、format_result 静默降级成 str(result)[:2000]。
-# 注：format_utils 模块已于 2026-10-22 移出（其 LLM 版 format_result 由 mimo 原生
+# 注：format_utils 模块已于  移出（其 LLM 版 format_result 由 mimo 原生
 # 元工具 + 各工具内联 TSV 取代，见 del/format_utils.py），此处不再列入必加载。
 _MUST_HAVE = {"web_search_tools"}
 
-# 工具模块导入失败登记表（2026-10-02）：`_load_domain_tools` 遇到 ImportError 只
+# 工具模块导入失败登记表：`_load_domain_tools` 遇到 ImportError 只
 # warning 后 `continue`，属于**静默降级**——日志没人盯时工具面悄悄缺一大块，而
 # 能力层会自动补位把缺口盖住。这里登记一份，供 `qd_smoke.py::
 # test_30_toolface_import_health` 断言为空；也便于运行时自检直接读出。
-#
 # ★ 这是**可变共享状态**：`tools/_base.py` 用 `from ._provider import ...` 原样
 #   re-export（不是重建 list），否则登记与读取落到两个对象 ⇒ 登记表永远为空
 #   ⇒ 工具模块导入失败再也不会被发现。
 _TOOL_MODULE_IMPORT_FAILURES: list = []
 
-# 【零名单纪律·2026-10-22 AP.8】tools/ 目录（含子目录）**全部自发现**，不再有
-# 任何"模块级/函数级屏蔽名单"。旧工具归组化（2026-09-27）中被聚合工具取代的
+# （零名单纪律·AP.8）tools/ 目录（含子目录）**全部自发现**，不再有
+# 任何"模块级/函数级屏蔽名单"。旧工具归组化中被聚合工具取代的
 # 18 个实现（get_market_fund_flow/search_stock_intel/analyze_trend 等）已降级为
 # `_` 前缀私有函数（_get_market_fund_flow/_search_stock_intel/_analyze_trend 等），
 # 天然退出 scan_directory 自发现；其公开入口由 get_fund_flow/search_intel/
@@ -79,7 +75,7 @@ _TOOL_MODULE_IMPORT_FAILURES: list = []
 # 存在（loader.py 先注册者胜出），故实现保留、仅不注册。
 # 历史沿革（indicator_tools/backtest_tools 下线与恢复，附录 AN）见 AGENT_DESIGN_v3.md。
 
-# ★ 工具归并的权重迁移表已整体删除（2026-10-22 用户裁定）。
+# ★ 工具归并的权重迁移表已整体删除。
 #   原 `TOOL_ALIAS` / `TOOL_WEIGHT_MIGRATION` 映射（18 个旧工具名 → 新工具名）不再维护：
 #   - 数据库实测 `qd_agent_weights(layer='tool')` 旧工具名行 = 0，映射表空转从未命中；
 #   - evaluator 对「工具面已消失的旧名行」直接 DELETE 清理，不做权重迁移；
@@ -147,10 +143,10 @@ class ToolProvider:
         self._selectable_domains: set = set()
         self._schema_cache: Optional[List[dict]] = None
 
-    # ── 扫描注册 ──────────────────────────────────────────────
+    # 扫描注册
 
-    # ★ 2026-10-19 修：package_prefix 默认值原为硬编码 "tools"（sys.path 时代
-    #   口径）——P5 起 app/agent 不进 sys.path，生产/CLI 都只有 app.agent.tools
+    # ★  修：package_prefix 默认值原为硬编码 "tools"（sys.path 时代
+    #   口径）—— 起 app/agent 不进 sys.path，生产/CLI 都只有 app.agent.tools
     #   可达，调用方一旦省略该参数即全员 ModuleNotFoundError（evaluator/skill_brewer
     #   三处自建扫描就是这样挂的，工具面同步静默失效）。
     #   默认改为从本模块 __name__ 推导（app.agent.tools | tools 两种加载法均正确），
@@ -181,9 +177,9 @@ class ToolProvider:
             try:
                 mod = importlib.import_module(f"{package_prefix}.{module_name}")
             except Exception as _mod_err:
-                # 2026-09-22（缺陷清单 Bug2A）：debug→warning。新工具文件 import 挂了
+                # （缺陷清单 Bug2A）：debug→warning。新工具文件 import 挂了
                 # 只有 debug 能看到 = 静默消失，工具少注册无人知。warning 不影响流程。
-                # 2026-10-02：warning 仍不够——日志没人盯时依旧是**静默降级**
+                # warning 仍不够——日志没人盯时依旧是**静默降级**
                 # （曾因 sys.path 错序导致 9 个 finance 模块一起挂掉，工具面从 101
                 #  掉到 91，而能力层补位掩盖了缺口）。故同时落进模块级列表，
                 #  由 `qd_smoke.py::test_30_toolface_import_health` 断言为空。
@@ -197,15 +193,13 @@ class ToolProvider:
                 continue
             self._register_module_functions(mod, domain)
 
-    # ── 元工具表（_MUST_HAVE）──────────────────────────────────
-    #
-    # 【为什么与注册表分开·2026-09-21】元工具（web_search / format_result）必须
+    # 元工具表（_MUST_HAVE）
+    # （为什么与注册表分开·）元工具（web_search / format_result）必须
     # **每个阶段都在场**，包括 planner 显式声明 0 工具的阶段 —— 而 phase 白名单分支
     # （task_agent.py）只认白名单、不与 common 域求并集，注册进注册表反而会被丢掉。
-    # 故它们走 `tools=[]`（smolagents）通道；本表只做"工具名 → 实现"的绑定。
-    #
+    # 故它们走 `tools=[]` 通道；本表只做"工具名 → 实现"的绑定。
     # 【易错点】消费方**只能**用 get_meta()，不能用 get()：get() 查的是注册表，
-    # 这两个模块被 scan_directory 跳过 ⇒ 恒为 None。2026-09-21 事故即由此而来。
+    # 这两个模块被 scan_directory 跳过 ⇒ 恒为 None。 事故即由此而来。
     # 好处是模块改名/迁移只改本文件的 _MUST_HAVE，不波及消费方（消费方只认工具名）。
     def _load_meta_tools(self, tools_dir: Path, package_prefix: str) -> None:
         for module_name in sorted(_MUST_HAVE):
@@ -267,7 +261,7 @@ class ToolProvider:
             self._domains[attr_name] = domain
         self._schema_cache = None
 
-    # ── 输出 ──────────────────────────────────────────────────
+    # 输出
 
     def get_functions(self) -> Dict[str, Callable]:
         """executor 用：name → callable。"""
@@ -338,7 +332,7 @@ class ToolProvider:
             lines.append(f"  {name}({param_str}) — {desc}")
         return "\n".join(lines)
 
-    # ── 查询 ──────────────────────────────────────────────────
+    # 查询
 
     def get(self, name: str) -> Optional[Callable]:
         """按名取工具函数。"""
@@ -415,7 +409,7 @@ class ToolProvider:
         """
         return sorted(d for d in self._selectable_domains if d != "common")
 
-    # ── LLM 面向接口 ────────────────────────────────────────
+    # LLM 面向接口
 
     def list_tools(self, domain: str = "") -> str:
         """列出可用工具（LLM 调用）。

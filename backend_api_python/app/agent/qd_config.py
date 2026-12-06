@@ -31,21 +31,21 @@ from .upstream_compat import core_tool_names
 logger = logging.getLogger(__name__)
 
 
-# ── T7 快速接入/断开：统一读口（2026-10-16；2026-10-17 接线 + fail-loud）──────
+# T7 快速接入/断开：统一读口（； 接线 + fail-loud）
 # 【设计口径】方案 §8.3 要的是"接入=加一行、断开=置位"的三态开关：
 #   resident（常驻）/ deferred（注册但延迟暴露）/ disabled（不注册）。
-#   ★ 2026-10-17 补第四态 capability（方案 §8.3 示例第 4 行 / §8.4"按域暴露"）：
+#   ★  补第四态 capability（方案 §8.3 示例第 4 行 / §8.4"按域暴露"）：
 #     注册、按需激活、目录里按组呈现——能力层的正式状态名（与 deferred 同路径）。
 # 【落地取舍】**不新建平行体系** —— 本项目各域早已各有关闭/延迟开关
 #   （provider：不注册 / 能力层：admission.json / 工具：on_demand_tools /
 #    技能：skills_adapter 的 env）。故此处只做**统一读口**：
-#     · `QD_TOOL_CONNECT` 一份覆盖表（`name=state`，用 ; 或 , 分隔）；
-#     · 未覆盖的项由既有 env 派生（默认口径与现状一致）；
-#     · 只回答"某单位处于什么状态"，不接管注册/执行（避免双写风险）。
-# 【2026-10-17 G1 接线】读口自此被 `qd_tool_face._partition_tools` 消费
+#     `QD_TOOL_CONNECT` 一份覆盖表（`name=state`，用 ; 或 , 分隔）；
+#     未覆盖的项由既有 env 派生（默认口径与现状一致）；
+#     只回答"某单位处于什么状态"，不接管注册/执行（避免双写风险）。
+# （G1 接线）读口自此被 `qd_tool_face._partition_tools` 消费
 #   （经 `tool_connect_overrides()`）：改 `QD_TOOL_CONNECT` 下一 run 生效。
 #   此前零调用方 ⇒ 开关是哑炮（审计报告 G1）。
-# 【2026-10-17 G4 fail-loud】非法 state 值（拼错如 defered/disable）不再静默
+# （G4 fail-loud）非法 state 值（拼错如 defered/disable）不再静默
 #   兜底成 resident——那正是"禁止兜底"红线要修的行为：ERROR 日志（每条目一次）
 #   + 登记进 `tool_connect_invalid()` 供 tool_face 快照审计，该条被忽略。
 #   不 raise：这是请求级运行时读取，raise 会把配置笔误升级成 500；
@@ -90,7 +90,7 @@ def tool_connect_overrides() -> Dict[str, str]:
 
     ★ 解析器唯一事实源：`tool_connect()` 读口与 `qd_tool_face` 分层共用，
     避免"读口一套解析、消费方另一套"的第三处漂移。组级条目（quote/coding/…）
-    原样返回，由消费方按成员展开（`preselect/tool_groups.expand_overrides`）。
+    原样返回，由消费方按成员展开（`plan/tool_groups.expand_overrides`）。
     """
     out: Dict[str, str] = {}
     raw = (os.getenv("QD_TOOL_CONNECT") or "").strip()
@@ -175,7 +175,7 @@ _QD_COMPACT_NOTES = (
     "result or its summary instead. "
     "Drop tool boilerplate, retries and failed attempts first."
 )
-# ── 第 (6) 条为什么必须写（v5 P1-C3，2026-10-13）──────────────────────────
+# 第 (6) 条为什么必须写
 #   mimo 的压缩 rebuild 是 `[system…, boundary, anchor, summary]`：
 #   anchor（surgery.py:47-65）把**首轮 user 消息**原样包进 <original_user_issue>，
 #   而 qd_service.py:447 的金例/资料注入块正是拼在首轮 user 里的
@@ -183,12 +183,12 @@ _QD_COMPACT_NOTES = (
 #   但 summary 是**模型自己写的**：若摘要指令没点名这些块，模型可能
 #   ① 在摘要里误以为已涵盖而省略；② 后续轮次模型看不到完整块时无从察觉。
 #   本条是**纵深防御**：让摘要侧也明确不许吞掉它们。
-#   ⚠️ 块名必须是上面那两个**真实前缀** —— v5-实施计划 C3 原文写的 `[参考案例]`
+#   ⚠️ 块名必须是上面那两个**真实前缀** —— -实施计划 C3 原文写的 `[参考案例]`
 #      是笔误（实际金例前缀是全角的「【历史相似案例——仅作参考，不要照搬结构】」）。
 #      指纹一旦漂移，tests/test_v5_compaction_guard.py 会当场红。
 
 
-# ── 工具分层口径（2026-10-01）──────────────────────────────────
+# 工具分层口径
 # 必注入层 = mimo 原生工具 + 这两个域（tools/ 顶层 common + 元工具 meta）。
 # 其余子域（finance / knowledge …）= 按需层，默认**不下发 schema**。
 # 依据：全量 73 个工具 schema ≈ 12.8k tokens，而 mimo 每轮请求整包下发
@@ -196,7 +196,7 @@ _QD_COMPACT_NOTES = (
 CORE_TOOL_DOMAINS = ("common", "meta")
 
 
-# ── 瞬态控制消息（跨轮防泄漏口径，2026-10-14）──────────────────────────
+# 瞬态控制消息（跨轮防泄漏口径）
 # 【实测事故·002866】会话内上一轮「现在买什么股?」烧穿 per-run token 预算
 # （run_token:202346/200000），`qd_budgeting._account_budget` 抛
 # `LimitsExceeded(budget_wrapup_hint(...))`；mimo `BaseAgent.run` 捕获后
@@ -207,17 +207,16 @@ CORE_TOOL_DOMAINS = ("common", "meta")
 # 下一轮「分析002866」（预选已正确点名 get_realtime_quote 等 10 个工具）被这条
 # 旧指令带偏 ⇒ **零工具调用**、直接把全部字段写成「未获取」
 # （trace: status=Idle, steps=1, children=0）。
-#
 # 本表是这几类**系统生成、非用户输入**的控制语的唯一指纹口径，供两处消费：
-#   · `qd_agent._run_inner` 开轮前从 `self.messages` 清除（防跨轮泄漏）；
-#   · `qd_service._should_store_assistant` 跳过 assistant 记忆写入（防入库污染）。
+#   `qd_agent._run_inner` 开轮前从 `self.messages` 清除（防跨轮泄漏）；
+#   `qd_service._should_store_assistant` 跳过 assistant 记忆写入（防入库污染）。
 # ⚠ 只认**固定前缀/整体**：宁可漏判（当普通文本）也不误判用户问题（会静默丢输入）。
 TRANSIENT_CONTROL_MARKERS = (
     "（本轮已触及成本上限：",       # utils/budget.budget_wrapup_hint（成本熔断）
     "（本轮达到步数上限被截断",     # qd_agent._run_inner 步数耗尽兜底文案
     "（模型未返回文字内容",         # qd_agent._run_inner 空回复兜底文案
-    "（交付核对）",                 # qd_agent.step() 结构化闭合核对续跑 prompt（2026-12-04）
-    "（工具连败提示）",             # qd_agent.execute_action 同工具连续失败提示（2026-12-04）
+    "（交付核对）",                 # qd_agent.step() 结构化闭合核对续跑 prompt
+    "（工具连败提示）",             # qd_agent.execute_action 同工具连续失败提示
     "请用文字直接给出本轮结论",     # qd_agent._run_inner 空回复轻推 prompt
     "【数字溯源拦截】",             # qd_agent._run_inner 溯源重写 prompt
     "【结论合规拦截】",             # qd_grounding._run_grounding_gate 合规重写 prompt
@@ -390,7 +389,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 闭环②：数字溯源门
     grounding_gate: bool = True
     grounding_max_retries: int = 1
-    # ── observation 字符闸门（2026-10-12 P0 修复）──────────────────────────
+    # observation 字符闸门
     # 上游 MimocodeAgentConfig 把 max_observation_length 显式设为 **0（关闭）**，
     # 理由是 MiMo 自带工具目录自我限流（bash 2000 行/50KB、read 2000 行/50KB、
     # grep/glob 100 条），再叠一层字符截断会把"工具自称未截断"的中段悄悄砍掉。
@@ -401,20 +400,20 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 设 QD_MAX_OBSERVATION_CHARS=0 可退回上游行为。
     max_observation_length: int = field(
         default_factory=lambda: _safe_env_int("QD_MAX_OBSERVATION_CHARS", 45000))
-    # ── 成本硬预算（2026-10-12 引入；2026-12-04 用户裁定删 token 线）────────────────────────────────────
+    # 成本硬预算（引入； 删 token 线）
     # 原为两条：run_token_budget（单 run token，默认 200k）+ run_tool_call_budget。
     # token 线按单轮问答量级标定，多阶段大任务（5 项计划、每步 input 复利）实测
     # 在 11~21 步命中即被软收尾成半成品（账本 2026-10~12：48 例 budget_wrapped
-    # 中 46 例爆 token 线）——2026-12-04 用户裁定删除该字段与 utils/budget 对应
+    # 中 46 例爆 token 线）—— 用户裁定删除该字段与 utils/budget 对应
     # 判定（同日删除），token 转纯观测记账。
     # 工具调用线保留：失控复读最廉价的闸（默认 60）；阈值沿用 utils/budget.py env。
-    # 【fail-safe 2026-12-03】env 数字解析无 ValueError 兜底时,一笔误写会让
+    # （fail-safe）env 数字解析无 ValueError 兜底时,一笔误写会让
     # 配置构造期直接抛错、整个 agent 包 import 失败。走 _safe_int helper(与
     # _context_window 同款纪律):非数字回落默认,不抛错。
-    # fail-safe helper 见模块 _safe_env_int / _safe_env_float（2026-12-03 新增）。
+    # fail-safe helper 见模块 _safe_env_int / _safe_env_float（新增）。
     run_tool_call_budget: int = field(
         default_factory=lambda: _safe_env_int("AGENT_RUN_TOOL_CALL_BUDGET", 60))
-    # ── 单轮步数上限（2026-12-04 用户拍板：步数配置进 env）───────────────
+    # 单轮步数上限（步数配置进 env）
     # 语义：**单个 run（一轮请求）内 agent 的 step 上限**。上游 base.py 默认 0 =
     #   不限制（`0 < step_limit <= steps_taken` 才拦）；本项目历史上靠 token/工具
     #   预算兜底，没有可调的单轮步数闸——「明天买什么股」类任务曾跑到 15 步。
@@ -430,14 +429,14 @@ class QDAgentConfig(MimocodeAgentConfig):
     trading_confirm: bool = True
     # 危险面守卫
     danger_guard: bool = True
-    # ── 工具分层 ──
+    # 工具分层
     # tiered（默认）：只下发必注入层 + 已激活的按需工具；
     # all：退回"全量下发"（排查/对照用；QD_TOOL_TIER_MODE=all）
     tool_tier_mode: str = field(
         default_factory=lambda: (os.getenv("QD_TOOL_TIER_MODE", "tiered").strip().lower() or "tiered"))
     # 单次会话最多同时激活多少个按需工具（F24 起按**优先级栈**淘汰，见 qd_tool_face）。
     # 太大 ⇒ 分了等于没分；太小 ⇒ 多线索任务来回换手。默认 20。
-    # 【F6 抬闸（2026-10-17）】原值 12 = 「点名上限 8 + 技能补位 4」的数值巧合；
+    # （F6 抬闸）原值 12 = 「点名上限 8 + 技能补位 4」的数值巧合；
     #   但 F6 裁定「技能声明工具是方法论合同，补位不截断」⇒ 技能声明可达 15 个
     #   （auto-stock-analyze），12 会在 FIFO 淘汰里**顶掉模型刚点名的工具**。
     #   抬到 20 让「点名(≤8) + 技能声明(≤15)」在常见情形下不触发淘汰；真正的
@@ -445,12 +444,12 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   （qd_tool_face._ACTIVATION_SOURCE_RANK，回退旋钮 QD_ACTIVATE_PRIORITY=0）。
     max_active_domain_tools: int = field(
         default_factory=lambda: _safe_env_int("QD_MAX_ACTIVE_TOOLS", 20))
-    # ── 工具并行度（2026-12-04 A 方案）────────────────────────────────────
+    # 工具并行度（A 方案）
     # mimo 原版 `DefaultAgent._run_tool_calls` 用 ThreadPoolExecutor 并行执行同一
     # step 的多个 tool_calls，默认 workers=8；上游注释只管"别打爆推理服务"，
     # **不管数据源**。本项目金融工具多为**重工具**（内部再 fan-out 5-6 次行情/
     # K线/筹码请求）：实测 4 个 technical_analysis 并行 = 20+ 路并发打同一批
-    # 接口 ⇒ zzshare/tencent/sohu 限流失败、个股数据缺失（2026-12-04 会话日志）。
+    # 接口 ⇒ zzshare/tencent/sohu 限流失败、个股数据缺失（会话日志）。
     # 默认降到 4：不同工具的独立取证仍并行，同批重工具的并发风暴收敛。
     # 0/1 ⇒ 串行（排查数据源限流时用）；QD_TOOL_PARALLEL_WORKERS 可调。
     tool_parallel_workers: int = field(
@@ -460,12 +459,12 @@ class QDAgentConfig(MimocodeAgentConfig):
         n.strip() for n in os.getenv("QD_EXTRA_CORE_TOOLS", "").split(",") if n.strip()])
     # 反向旋钮：把本来必注入的工具**降级**为按需（token 再压缩用）。
     # 默认降级 run_skill：
-    #   · run_skill（≈0.3k/轮，2026-10-02 新增）只服务"全市场扫描/策略诊断"这类批量
+    #   run_skill（≈0.3k/轮， 新增）只服务"全市场扫描/策略诊断"这类批量
     #     流水线，命中率极低 ⇒ 每轮白挂不划算。降级后仍拿得到，三条兜底：
     #     ① 分层 fail-open（execute_action）：未激活直调就地激活放行；
     #     ② 工具预选目录由 _on_demand_names 构建 ⇒ 相关任务首轮就能被点名激活；
     #     ③ system_template 的"重活分发"小节直接点名 run_skill，模型知道名字。
-    # 【2026-10-16 T2】默认再追加 7 个**原生编码工具**（task/edit/read/write/glob/grep）：
+    # （T2）默认再追加 7 个**原生编码工具**（task/edit/read/write/glob/grep）：
     #   现场 trace 的 30 次工具调用里，这 6 类**一次都没出现**（业务走域工具 + 技能
     #   流水线 run_skill）；8 个 SKILL.md 对它们零引用，相关技能甚至
     #   明写"禁止在技能内二次调用"。21 个必注入工具实测 12,486 tokens/轮，原生
@@ -473,7 +472,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   【不是删能力】工具仍在注册表、仍由执行器执行；地图（tool_map）用中文列出
     #   "coding（N 个）… 组内名单"，点名即 activate；直调走 execute_action 的
     #   fail-open 就地激活。三入口（地图/list_tools/search_tools）均已补可见性（T1）。
-    #   【F11：bash 也降级（2026-10-17）】原此处置「bash 是"能跑命令"的兜底通路
+    #   （F11：bash 也降级）原此处置「bash 是"能跑命令"的兜底通路
     #   （技能脚本调试），单独一步待定」。实测 bash schema 4,280 字符 = 核心面
     #   38%（单工具最贵）且现场零调用 ⇒ 已并入本名册按需化。技能脚本调试若真需要，
     #   走三入口（地图/list_tools/search_tools）点名或 execute_action 直调 fail-open。
@@ -482,7 +481,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   要单独把 bash 放回必注入层，用不含 bash 的名册覆盖即可（非 FnToolAdapter
     #   在 resident 分支恒必注入，见 qd_tool_face._partition_tools）。
     on_demand_tools: List[str] = field(default_factory=_tool_connect_defaults)
-    # ── 工具预选（2026-10-01）───────────────────────────────────
+    # 工具预选
     # 分层后模型要靠 search_resources→activate_tools 才能摸到一个按需
     # 工具（实测 21 次调用里 13 次是发现轮）。这里在 run 前用 **1 次轻量 LLM** 把
     # "预计要用的工具"从极简目录里点名出来，直接激活进首轮 ⇒ 21 次 → 1+3~4 次。
@@ -496,15 +495,14 @@ class QDAgentConfig(MimocodeAgentConfig):
     preselect_max_tools: int = field(
         default_factory=lambda: _safe_env_int("QD_PRESELECT_MAX", 8))
     # ★ 域特征闸门（preselect_gate / preselect_hints，env QD_PRESELECT_GATE /
-    #   QD_PRESELECT_HINTS）已退役（2026-12-05 用户裁定：简洁性优先，宁可每问
+    #   QD_PRESELECT_HINTS）已退役（ 用户裁定：简洁性优先，宁可每问
     #   多付一次预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧
-    #   域兜底在一级域化后恒空手。退役登记见 preselect/domain_state.py 四。
-    # ── 上下文预算（2026-10-01 实测修复 / 同日二次修正）────────
+    #   域兜底在一级域化后恒空手。退役登记见 plan/domain_state.py 四。
+    # 上下文预算（实测修复 / 同日二次修正）
     # mimo 的 `compaction_context_window` 默认 **1_000_000**，而我们的模型窗口是
     # 十万级 ⇒ `<context_usage>` 页脚的分母永远是 1M、`context_usage_warn_fraction=0.8`
     # 需要用到 79 万 token 才提示 ⇒ **压缩提示永远不会出现**，长会话只能靠模型
     # 偶然自主调用 compact。实测后果：6 步的选股任务 input 累计到 136k tokens。
-    #
     # 【二次修正·两个坑】
     # ① 首版把 compaction 与 wrap_up_hint 的窗口写成**两个不同的 env 名**
     #    （QD_COMPACT_WINDOW / QD_CONTEXT_WINDOW）⇒ 只改一个时两者会打架，
@@ -528,7 +526,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 闭环①配套：审计事件落盘
     trace_enabled: bool = True
     trace_dir: str = ""                              # 空 → app/agent/traces/
-    # 追责入库总开关（v1.1，2026-10-01）：关掉后整条旁路不跑，
+    # 追责入库总开关：关掉后整条旁路不跑，
     # 主对话行为完全不变（闸门/提取/落库全在 intake 里，fail-open）。
     accountability: bool = field(
         default_factory=lambda: os.getenv("QD_ACCOUNTABILITY", "1").strip().lower()

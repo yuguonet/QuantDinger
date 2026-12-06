@@ -123,10 +123,10 @@ def _pup_inject_block(entity_code: str) -> str:
 
 
 # ---- R4: A股硬约束板块注入块 ----
-# 制度必背"宪法"层,与 P0 第2条"经验教训"(时效性判例法)在 prefetch 中并列,语义不同。
-# 【拔插化(用户 2026-12-03)】宪法层由系统提供,与 skills/tools 解耦:
-#   · 内容外置到 prompts/market_rules.md(系统级市场常量,不依赖任何具体技能目录);
-#   · 内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
+# 制度必背"宪法"层,与  第2条"经验教训"(时效性判例法)在 prefetch 中并列,语义不同。
+# （拔插化(用户 )）宪法层由系统提供,与 skills/tools 解耦:
+#   内容外置到 prompts/market_rules.md(系统级市场常量,不依赖任何具体技能目录);
+#   内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
 # 与 _pup_inject_block / _tail_hint_block 完全同构:Python 算指标→若触发注一段文本,
 # fail-open 任何异常返回空串。本函数目前纯静态(制度层);后续通过 QD_MARKET_RULES_INJECT
 # 扩为"今日事实"层(调用 trading_calendar + get_limit_pool 触发涨跌停事件)。
@@ -228,8 +228,8 @@ _PROB_CONTRACT_TEXT = (
 )
 
 
-# ── 金融域纪律注入块（2026-12-03 P1-A2）──────────────────────────
-# 【为什么】qd_system.txt 的用户裁定（2026-12-03）：框架系统提示词必须保持
+# 金融域纪律注入块
+# 【为什么】qd_system.txt 的用户裁定：框架系统提示词必须保持
 # **通用性**，专用领域内容一律外挂——「agent 框架保持通用、领域内容走外挂/
 # 插件」。qwd_system 原三段金融纪律（R1 排序势指令、大盘资金定性判据、输出
 # 相对强弱口径）全部迁到本注入块，按 finance 门控条件注入（与 market_rules
@@ -238,7 +238,7 @@ _PROB_CONTRACT_TEXT = (
 # 本块=**域纪律层**（排序证据口径/资金定性判据/输出格式约定）——领域方法论
 # 的家，后续金融域新纪律只进本块，不回框架提示词。
 # 【回滚开关】QD_FINANCE_DISCIPLINE_INJECT=0/off/false 整块关。
-# 【拔插化 2026-12-04 / 用户批评后修正】金融域纪律是**领域方法论外挂**,按
+# （拔插化  / 用户批评后修正）金融域纪律是**领域方法论外挂**,按
 # domain==finance 门控注入不进通用 system 提示词——但**内容不应硬编码在框架代码里**,
 # 框架代码硬编码领域方法论会破坏整体通用性。改为读 prompts/finance_discipline.md
 # (同 market_rules.md 同款路径):内容修改只动 md 文件,代码不动;金融方法论
@@ -364,12 +364,12 @@ def _rag_block(retriever, message: str, session_id: str = "") -> tuple[str, dict
             meta = d.get("metadata") or {}
             content = str(d.get('content', ''))
             if str(meta.get("source") or "") == "chat_history":
-                # P0-b ①：跨 session 的聊天历史不注入
+                #  ①：跨 session 的聊天历史不注入
                 if str(meta.get("session_id") or "") != str(session_id or ""):
                     cross_session += 1
                     dropped += 1
                     continue
-                # P0-b ②：本 session 历史条目带时间戳信封（非本轮数据声明）
+                #  ②：本 session 历史条目带时间戳信封（非本轮数据声明）
                 _date = str(meta.get("date") or "").strip()
                 _stamp = _date[:16] if _date else ""
                 content = f"[历史会话·{_stamp}·非本轮数据] {content}" if _stamp \
@@ -622,18 +622,17 @@ def _should_store_assistant(text: str) -> bool:
     return bool((text or "").strip()) and not is_transient_control(text)
 
 
-# ── 技能选择（2026-10-01 重写：词典分 + 范围信号 + 意图信号）───────────────
+# 技能选择（重写：词典分 + 范围信号 + 意图信号）
 # 【原实现的缺陷·实测取证】纯中文二元组词典匹配，阈值 2 ⇒ 5 条典型问法里只有
 # 2 条命中："帮我分析一下贵州茅台" 只得 1 分（技能描述里没有"茅台"），
 # "帮我查一下平安银行现在多少钱" 得 0 分 —— 最日常的问法反而注入不了技能，
 # 而"今天买什么股票好"因问法与描述字面重合度高反而能命中。命中与否取决于
 # 用户措辞，不由语义决定 ⇒ 技能自动注入近似随机。
-#
 # 【修法】加两条**确定性**信号，都不需要 LLM：
 #   ① 范围信号：由 resolvers 解析出的**标的**决定——有标的 → 个股类技能加分；
 #      无标的 → 全市场筛选类技能加分（这条正是"贵州茅台"类问法缺的那 2 分）。
 #   ② 意图信号：query 里的动作词（分析/查询/策略）与技能描述里的同类词对应加分。
-#   ③ 历史权重乘子（G，2026-10-10）**已摘除**（2026-10-19 阶段 5，§14.3）：
+#   ③ 历史权重乘子（G）**已摘除**（阶段 5，§14.3）：
 #      其数据源 `qd_agent_weights.layer='skill'` 实锤为死链（权重全 1.0 且
 #      n=0、键名错配，阶段 0 基线）⇒ 乘子恒 1.0、白占一次快照查询。技能
 #      效果反馈收敛到新链唯一读口 `skill_events.weight_of()`
@@ -652,12 +651,12 @@ _INTENT_RULES = (
 )
 _SKILL_INJECT_MIN = 2   # 注入阈值（总分）
 
-# 超大技能渐进式加载（2026-10-02）：正文 > 此预算时，注入改为
+# 超大技能渐进式加载：正文 > 此预算时，注入改为
 # 「目录 + 首段正文 + read_skill 按需读指针」——方法论尾部章节（执行流程/注意事项）
 # 不再被 body[:3000] 硬切丢失；同会话已注入过的技能只发一行指针，不再重复注入。
 _SKILL_BODY_CAP = 2200
 
-# ── 会话级技能去重表的容量上限（D-12，2026-10-14）────────────────
+# 会话级技能去重表的容量上限（D-12）
 # 【为什么必须有上限】`_skill_seen` 是 {session_id: {已注入技能名}}，原实现只增
 # 不减 ⇒ 服务不重启就一直涨（长跑内存增长点，设计文档 D-12）。
 # 【为什么是 LRU 不是 FIFO】这张表的唯一作用是「同会话不重复灌正文」（降 token）。
@@ -747,10 +746,10 @@ def _canonical_skill_name(skills, name: str) -> str:
     return name
 
 
-# 分发卡片模板（2026-10-16 外置）：卡片正文规则在 prompts/dispatch_card.md，
+# 分发卡片模板（外置）：卡片正文规则在 prompts/dispatch_card.md，
 # 本文件只保留参数计算与 format 填充——改卡片措辞无需动代码。模板是模块
 # import 时加载的常量（prompts/ 加载器约定），改 .md 后需重启进程生效。
-# 【逐字保文】模板输出必须与 2026-10-10 起的 f-string 版本逐字节一致：
+# 【逐字保文】模板输出必须与  起的 f-string 版本逐字节一致：
 # qd_smoke.test_38 对卡片有内容断言（run_skill 签名/入口/结果读法/空结果
 # 纪律/非空纪律），改措辞前先 dump 基线做字节级比对（tmp/dispatch_card_verify.py）。
 _DISPATCH_CARD_TPL = _load_prompt("dispatch_card")
@@ -849,7 +848,7 @@ def _skill_block(name: str, body: str, skills) -> str:
         f"只看某小节用 read_skill(name=\"{name}\", heading=\"<小节关键词>\"){_res_hint}。"
     )
 
-# 领域闸门（2026-10-01）：范围/意图加分**只在金融语境下生效**。
+# 领域闸门：范围/意图加分**只在金融语境下生效**。
 # 没有它会出现实测到的误伤：'写个跑马灯页面' 因"无标的 ⇒ 全市场筛选类 +2"
 # 拿到 2 分，被注入 3000 字的选股技能正文 —— 正是本系统最怕的"文不对题"回归
 # （此前跑马灯被记忆/行情带偏是同一类事故）。非金融问题只保留词典分。
@@ -968,7 +967,7 @@ class QDAgentService:
         self.retriever = retriever
         self.skills = skills
         self.agent_config = dict(agent_config or {})
-        # cwd 钉死 backend_api_python（2026-12-06 根因修复）：runner 批执行入口
+        # cwd 钉死 backend_api_python（根因修复）：runner 批执行入口
         # `python -m app.agent.tools._runner` 依赖 cwd=backend_api_python（app 包
         # 在此目录下）。CLI 从项目根启动时 env cwd=启动目录 ⇒ ModuleNotFoundError，
         # 模型对同一失败命令确定性重试（67 步螺旋病灶之一，实测 Error while find…）。
@@ -976,18 +975,17 @@ class QDAgentService:
         self._env = get_environment({"environment_class": "local",
                                      "cwd": str(_Path(__file__).resolve().parents[2])})
         self._sessions: dict[str, QDAgent] = {}
-        # 会话级技能注入去重（2026-10-02 降 token）：同会话已注入过的技能
+        # 会话级技能注入去重（降 token）：同会话已注入过的技能
         # 只发一行指针，不再每轮重复灌正文（5 轮 × 3000 字的重复实测存在）
-        #
-        # D-12（2026-10-14）：改为**带容量上限的 LRU**。OrderedDict 的键顺序即热度
+        # D-12：改为**带容量上限的 LRU**。OrderedDict 的键顺序即热度
         # （尾=最近访问）；写入与淘汰一律经 `_skill_seen_for()`，不要在这里直接
         # setdefault —— 那会绕过上限，把 D-12 改回没做（有 AST 守卫盯着，见
         # tests/test_v6_skill_seen_lru.py::test_prefetch_does_not_use_bare_setdefault）。
         self._skill_seen: "OrderedDict[str, set]" = OrderedDict()
         self._lock = threading.Lock()
-        # A-01（2026-10-14，更正）：per-session 串行化锁，用 **threading.Lock** 且
+        # A-01（更正）：per-session 串行化锁，用 **threading.Lock** 且
         # 串行化点下沉到 `_run_sync`（to_thread 的 T2 工作线程）内。
-        # 早期版本把 asyncio.Lock 放在 `chat`（协程层），但超时取消（`wait_for` 抛
+        # asyncio.Lock 不放在 `chat`（协程层）：超时取消（`wait_for` 抛
         # CancelledError）会让 `async with` 释放锁，孤儿 run 的 T2 线程逃逸出串行化，
         # 与后续同会话 run 并发交错改同一 QDAgent 实例 —— 锁形同虚设。
         # threading.Lock 在 T2 内 acquire/release，不受 asyncio 取消影响，覆盖所有路径
@@ -995,7 +993,7 @@ class QDAgentService:
         # 字典本身由 `self._lock` 保护（瞬态加锁，不跨 await 持有）。
         self._session_locks: dict[str, threading.Lock] = {}
 
-    # ── 会话级串行化锁（A-01）──
+    # 会话级串行化锁（A-01）
     def _session_lock(self, session_id: str) -> threading.Lock:
         """取（并惰性创建）某会话的串行化锁 —— 本类**唯一**入口。
 
@@ -1012,7 +1010,7 @@ class QDAgentService:
                 self._session_locks[key] = lk
             return lk
 
-    # ── 会话 ─────────────────────────────────────────────────
+    # 会话
     def _get_agent(self, session_id: str) -> QDAgent:
         key = str(session_id)
         with self._lock:
@@ -1046,7 +1044,7 @@ class QDAgentService:
                 self._skill_seen.popitem(last=False)
             return seen
 
-    # ── 自动预取（功能对账：RAG/记忆注入体验等价）──────────────
+    # 自动预取（功能对账：RAG/记忆注入体验等价）
     def _prefetch(self, message: str, session_id: str,
                   resolve_info: Optional[dict] = None,
                   skill_hint: str = "",
@@ -1081,17 +1079,17 @@ class QDAgentService:
             _pp_text, _pp_blocks, _pp_caps, _pp_kinds = planner_prebuilt
         parts: list[str] = []
         blocks: list[dict] = []
-        # LLM 输入前端经验捕获（1118 P0-4）：与 parts 同步记「实际注入块」的
+        # LLM 输入前端经验捕获（1118）：与 parts 同步记「实际注入块」的
         # 来源身份与正文，供 trace_prefetch 之后登记 candidate 经验。
         # 只记 injected 的块，正文在落 report 前脱敏+截断（见尾部推导）。
         capture_items: list[dict] = []
-        # 执行型技能注入时卡片点名的工具（2026-10-14 解耦修复）：卡片让模型用
+        # 执行型技能注入时卡片点名的工具（解耦修复）：卡片让模型用
         # `run_skill` 派活，但 `run_skill` 是**按需工具**（QD_ON_DEMAND_TOOLS 默认
         # 含它），而预选看的是剥掉注入后的**用户原始问题**、看不到技能
         # ⇒ 预选不会点它 ⇒ 模型要白花一轮 `search_resources` 才发现（实测 trace step1）。
         # 这里收集卡片点名的工具，经 report 传给 agent 在预选后就地激活。
         force_tools: list[str] = []
-        # 实体解析结果（2026-10-01）：标的/领域/时间口径进上下文。
+        # 实体解析结果：标的/领域/时间口径进上下文。
         # 澄清（clarify）不在这里处理——它在 _run_sync 里**短路反问**，不进执行。
         if "resolve" in _pp_kinds:
             parts.append("[PLANNER_ONLY]\n" + _pp_kinds["resolve"]["text"])
@@ -1103,8 +1101,8 @@ class QDAgentService:
                 _dom = str(_cd(message) or "").strip().lower()
             except Exception:
                 _dom = ""
-        # ── finance/entity 门内的薄块(market_rules/prob_contract/p_up/tail_hint)
-        #    2026-12-03 P1-A1 拆分:四块全部已是模块函数(单入单出+block_dict+fail-open),
+        # finance/entity 门内的薄块(market_rules/prob_contract/p_up/tail_hint)
+        #      拆分:四块全部已是模块函数(单入单出+block_dict+fail-open),
         #    这里只剩"调用+append+记录"的薄编排,可独立重试/单测。
         if _dom == "finance" or (resolve_info or {}).get("entity_code"):
             _mr = _market_rules_block(_dom)
@@ -1130,12 +1128,12 @@ class QDAgentService:
                 parts.append(_tb)
                 blocks.append({"kind": "tail_hint", "injected": True, "chars": len(_tb),
                                "reason": "GBDT粗筛top-K提示(%s,非概率)" % _ec})
-        # 时间/实体增强后的用户问题（2026-10-17 F2 返工）：解析器（TimeResolver 等）把
-        # 相对日词**就地标注**进 effective_input（如「后天(2026-10-19)」）。必须把它作为
+        # 时间/实体增强后的用户问题（F2 返工）：解析器（TimeResolver 等）把
+        # 相对日词**就地标注**进 effective_input（如「后天()」）。必须把它作为
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。
         # 原始 message 仅作各种匹配（技能/记忆相关度）与回落，避免被增强文本污染。
         _user_q = str((resolve_info or {}).get("effective_input") or "").strip() or message
-        # ── memory block(单一入三出,已外置 _memory_block;预选前构造复用)
+        # memory block(单一入三出,已外置 _memory_block;预选前构造复用)
         _mem = _pp_kinds.get("memory") or {}
         if _mem.get("text"):
             parts.append("[PLANNER_ONLY]\n" + _mem["text"])
@@ -1143,7 +1141,7 @@ class QDAgentService:
             blocks.append(_mem["block"])
         if _mem.get("cap"):
             capture_items.append(_mem["cap"])
-        # ── skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
+        # skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
         #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/force_tools/
         #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
         #    内联区域已与其它三块隔离,主流程可读。
@@ -1153,7 +1151,7 @@ class QDAgentService:
                 cands = self.skills.list_skills() or []
                 msg_l = message.lower()
                 has_entity = bool((resolve_info or {}).get("entity_code"))
-                # ── BM25 技能检索（2026-12-03，替换词典计数内核）──
+                # BM25 技能检索（替换词典计数内核）
                 # 语义对齐 MiMo-Code：精确名/别名高置信 + BM25 相关性 + 三段置信
                 # （auto 自动加载 / rank 排序给 agent 评估 / drop 弃）。
                 # 金融闸门保留在本层：BM25 相关 ≠ 任务属于金融域——"跑马灯"
@@ -1201,7 +1199,7 @@ class QDAgentService:
                 # 注入判据：hint 指定 / BM25 高置信（tier=auto 且过量纲阈值）/
                 # 回落路径旧阈值（词典分 ≥2）。中置信（tier=rank）不自动注入，
                 # 记 blocks 留痕由报告层观察。
-                # 金融闸门（旧跑马灯抗性，2026-12-03 同步到 BM25 通道）：BM25
+                # 金融闸门（旧跑马灯抗性， 同步到 BM25 通道）：BM25
                 # 相关 ≠ 任务属于金融域——非金融语境（无标的且不匹配 _FINANCE_GATE）
                 # 只 rank 不 auto，与旧体系"非金融问题只保留词典分"同语义。
                 _finance_ctx = has_entity or bool(_FINANCE_GATE.search(msg_l))
@@ -1211,7 +1209,7 @@ class QDAgentService:
                                               (not _engine_used and best_score >= _SKILL_INJECT_MIN))
                 seen = self._skill_seen_for(session_id)
 
-                # ── 多技能候选编排（2026-12-03，MiMo-Code skill-multi-injection
+                # 多技能候选编排（MiMo-Code skill-multi-injection
                 #    语义）。三路汇成单一候选列表（保序去重，优先级 = 意图强度）：
                 #    ① hint/高置信主技能（LLM 语义选择或 BM25 auto 段）
                 #    ② **显式点名扫描**：消息文本中出现技能目录里的完整技能名
@@ -1308,7 +1306,7 @@ class QDAgentService:
                     _injected_names.append(_skill_name)
                     hit = True
 
-                # ── 多技能编排提醒（MiMo-Code: mentioned.length >= 2 时注入
+                # 多技能编排提醒（MiMo-Code: mentioned.length >= 2 时注入
                 #    orchestration reminder）：≥2 个技能实际注入时，给一段
                 #    分工/顺序/收口约束——两技能做同一件事（重复派活的技能版）
                 #    和"都注入了但哪个都没走"是真实失败形态。
@@ -1324,7 +1322,7 @@ class QDAgentService:
                                           "chars": len(_orch),
                                           "source_ref": "skill:orchestration"})
 
-                # ── rank 段一行名单（2026-12-03）：MiMo-Code「uncertain matches
+                # rank 段一行名单：MiMo-Code「uncertain matches
                 #    ranked for the agent to assess」语义收尾。中置信候选不注
                 #    正文（防误注入），只给一行名单 + read_skill 按需路标，成本
                 #    ~几十 token；与 auto 路径同门同闸（金融语境才有），已注入过
@@ -1379,7 +1377,7 @@ class QDAgentService:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
                                "reason": f"匹配异常（fail-open）: {e}"})
-        # ── rag block(单一入三出,已外置 _rag_block;预选前构造复用)
+        # rag block(单一入三出,已外置 _rag_block;预选前构造复用)
         _rag = _pp_kinds.get("rag") or {}
         if _rag.get("text"):
             parts.append("[PLANNER_ONLY]\n" + _rag["text"])
@@ -1387,7 +1385,7 @@ class QDAgentService:
             blocks.append(_rag["block"])
         if _rag.get("cap"):
             capture_items.append(_rag["cap"])
-        # ── case block(few-shot 金例,已外置 _case_block;预选前构造复用)
+        # case block(few-shot 金例,已外置 _case_block;预选前构造复用)
         _case = _pp_kinds.get("case") or {}
         if _case.get("text"):
             parts.append("[PLANNER_ONLY]\n" + _case["text"])
@@ -1414,20 +1412,20 @@ class QDAgentService:
             return _user_q, report
         return "\n\n".join(parts) + f"\n\n[用户问题]\n{_user_q}", report
 
-    # ── 同步执行（worker 线程内跑）────────────────────────────
+    # 同步执行（worker 线程内跑）
     def _run_sync(self, message: str, session_id: str) -> str:
         bind_run_session(session_id)  # to_thread 换线程，重新绑定钩子表
-        # A-01（2026-10-14，更正）：同会话串行化在 **本线程（T2）** 内用 threading.Lock
+        # A-01（更正）：同会话串行化在 **本线程（T2）** 内用 threading.Lock
         # 实现 —— 覆盖超时孤儿 run（asyncio.Lock 在 chat 层会在取消时提前释放）。
-        # A-02 方向2（2026-10-14）：run 真正结束（含超时后的孤儿 run 自然结束）时
+        # A-02 方向2：run 真正结束（含超时后的孤儿 run 自然结束）时
         # 释放锁 + 清理会话钩子表。超时取消时 message_queue 的 `_run_with_events`
         # 已跳过 unregister（保留钩子让 step 探针读到本 run 停止位协作自停），此处是
         # 最终清理点，避免钩子泄漏被后续线程误读（误停止）。try/finally 覆盖所有路径。
         lk = self._session_lock(session_id)
         lk.acquire()
-        agent = None                 # 供 finally 清 `_preselect_prerun`（防跨 run 残留）
+        agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
         try:
-            # ── 实体解析（2026-10-01 接线）：chat 阶段等价物，取数之前 ──
+            # 实体解析（接线）：chat 阶段等价物，取数之前
             # 澄清优先（base.ResolveResult 契约）：拿不到准确信息就**反问**，绝不猜着执行。
             # 代价不对称——猜错标的/猜错时间窗 ⇒ 整份结论作废甚至据此下单；反问只花一轮。
             resolve_info: Optional[dict] = None
@@ -1454,7 +1452,7 @@ class QDAgentService:
                         _cb = ""
                     return (str(resolve_info["clarify"]) + (("\n\n" + _cb) if _cb else ""))
             agent = self._get_agent(session_id)
-            # ★ 把**用户原始问题**挂在 agent 上，供工具预选使用（2026-10-01）。
+            # ★ 把**用户原始问题**挂在 agent 上，供工具预选使用。
             #   预选绝不能用 prefetch 增强后的 task：那里面塞着记忆/RAG/技能块，
             #   实测把"今天北京天气"的预选 goal 带成了"个股综合分析"（历史记忆是
             #   个股分析）⇒ 点名 7 个股票工具 ⇒ 该任务 token +136%。这是"预选不稳定"
@@ -1463,7 +1461,7 @@ class QDAgentService:
                 agent.last_user_query = message
                 # 供收尾格式化（formatters）选 domain / 填实体，避免再解析一次
                 agent.last_resolve_info = resolve_info or {}
-                # 技能对象挂给 agent 供预选构**技能目录**（2026-10-17 skill 进预选，
+                # 技能对象挂给 agent 供预选构**技能目录**（ skill 进预选，
                 # 同 last_user_query 范式）：技能体系在服务侧，预选在 agent 侧。
             except Exception:
                 pass
@@ -1471,8 +1469,8 @@ class QDAgentService:
                 agent.skills = self.skills
             except Exception:
                 pass
-            # ── [PLANNER_ONLY] 构造（2026-12-06）：**先于预选** ────────────
-            # 规划器 = 预选器（_maybe_preselect_tools 产 plan_text 供执行器），
+            # [PLANNER_ONLY] 构造：**先于预选**
+            # 规划器 = 预选器（_run_external_plan 产 plan_text 供执行器），
             # 它在 prefetch 之前跑；原实现从 prefetch 的 task 里抽上下文给
             # 规划器 ⇒ 时序错位，属性读到空/上轮残留。这里独立构造一次，
             # 既注入规划器，又传给 prefetch 复用（避免 memory/rag 二次检索）。
@@ -1487,20 +1485,20 @@ class QDAgentService:
             except Exception:
                 _sys_txt = ""
             agent._planner_context = (_sys_txt + "\n\n" + _planner_ctx) if (_sys_txt and _planner_ctx) else (_sys_txt or _planner_ctx)
-            # ★★ skill 进预选（2026-10-17）：**预选先于 prefetch**。
+            # ★★ skill 进预选：**预选先于 prefetch**。
             #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
             #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
-            #    reset+预选整体前移（`_run_inner` 经 `_preselect_prerun_done()`
+            #    reset+预选整体前移（`_run_inner` 经 `_plan_prerun_done()`
             #    跳过重跑——它内部的 reset 会清掉预选刚激活的工具）。
             #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ _run_inner 走原路径
             #    （reset+预选照常，只是没有技能提示）⇒ 与改造前一致。
             skill_hint = ""
             try:
-                skill_hint = str((agent.preselect_prerun(message) or {}).get("skill") or "")
+                skill_hint = str((agent.plan_prerun(message) or {}).get("skill") or "")
             except Exception as e:
                 logger.debug("[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
                              ": %s: %s", type(e).__name__, e)
-            # ★ 阶段4（2026-10-19，影子）：技能选择事件链（fail-soft，不换排序）。
+            # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
             #   候选快照 = 预选 report 的 skill_catalog.candidates（eligible 全集 +
             #   分数 + 曝光标记，漏斗 eligible_but_not_exposed 的判据源）；选中技能
             #   版本在**选择时刻冻结**（registry active_version），后续文件变更
@@ -1510,7 +1508,7 @@ class QDAgentService:
                 import uuid as _uuid
                 from .chain import skill_events as _se
                 from .chain import skill_registry as _sr
-                _sk_rep = getattr(agent, "last_preselect_report", None) or {}
+                _sk_rep = getattr(agent, "last_plan_report", None) or {}
                 _sk_cat = _sk_rep.get("skill_catalog") or {}
                 _sel = str(_sk_rep.get("skill") or "")
                 _sel_ver = ""
@@ -1529,7 +1527,7 @@ class QDAgentService:
             task, prefetch_report = self._prefetch(message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
                                                    planner_prebuilt=_planner_prebuilt)
-            # ── [PLANNER_ONLY] 从主 agent 任务里剥离（2026-12-06 用户裁定）──
+            # [PLANNER_ONLY] 从主 agent 任务里剥离
             # 只给规划器看，主 agent 照规划干即可。用构造阶段记录的正文明细
             # **精确删除**，不用正则猜块边界：旧正则的 lookahead 只认
             # [PLANNER_ONLY]/[用户问题]，遇到"记忆块→技能卡片→RAG 块"顺序会把
@@ -1622,13 +1620,13 @@ class QDAgentService:
             except Exception as e:
                 logger.debug("[experience-capture] 前端经验登记跳过(fail-open): %s: %s",
                              type(e).__name__, e)
-            # ★ 技能卡片 ↔ 工具激活解耦（2026-10-14）：prefetch 注入执行型技能时卡片
+            # ★ 技能卡片 ↔ 工具激活解耦：prefetch 注入执行型技能时卡片
             #   点名 run_skill，它却是按需工具 ⇒ 交给 agent 在预选后激活（见 qd_agent._run_inner）。
             #   挂在 agent 上（同 last_user_query 范式），run 后由 _run_inner 清空防跨轮残留。
             try:
                 agent.prefetch_force_tools = list(
                     prefetch_report.get("skill_force_tools") or [])
-                # ★ F1（2026-10-17）：按**实际注入的技能**补声明工具。
+                # ★ F1：按**实际注入的技能**补声明工具。
                 #   preselect 的技能补位只认 planner 点名的 skill 字段；而此处注入的
                 #   `skill_resolved` 可能是关键词回落 top-1（planner 未点名）⇒ 正文
                 #   引用的工具不在面里（run10 D1）。复用 agent.supplement_skill_declared
@@ -1664,12 +1662,12 @@ class QDAgentService:
                 lk.release()
             except Exception:
                 pass
-            # 清一次性标记（skill 进预选，2026-10-17）：run 中途异常/用户停止时
+            # 清一次性标记（skill 进预选）：run 中途异常/用户停止时
             # `_run_inner` 可能根本没跑到消费点 ⇒ 标记残留会让**下一次** run
             # 跳过 reset+预选（上轮激活残留 + 无技能提示），是跨 run 污染源。
             if agent is not None:
                 try:
-                    agent._preselect_prerun = False
+                    agent._plan_prerun = False
                 except Exception:
                     pass
             try:
@@ -1677,12 +1675,12 @@ class QDAgentService:
             except Exception:
                 pass
 
-    # ── 对外契约：agent.chat(message, session_id=...) ─────────
+    # 对外契约：agent.chat(message, session_id=...)
     async def chat(self, message: str, session_id: str = None, **kwargs):
-        # ★ P2（2026-12-03）：空/legacy 'default' 一律派生独立桶（唯一真源
+        # ★ 空/legacy 'default' 一律派生独立桶（唯一真源
         #   session_names），避免一次性脚本/定时播报写进交互会话的历史。
         session_id = normalize_session_id(session_id, source="adhoc")
-        # A-01（2026-10-14，更正）：同会话串行化下沉到 `_run_sync`（T2 工作线程）内
+        # A-01（更正）：同会话串行化下沉到 `_run_sync`（T2 工作线程）内
         # 用 threading.Lock 实现 —— 若把锁放在此处用 asyncio.Lock，超时取消会让
         # `async with` 释放锁，孤儿 run 的 T2 线程逃逸串行化，与后续同会话 run 并发
         # 交错改同一 QDAgent 实例。此处只负责派发，串行化交由 `_run_sync` 完成。

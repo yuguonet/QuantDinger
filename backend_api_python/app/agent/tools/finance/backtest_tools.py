@@ -11,7 +11,7 @@ from ...log import logger
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from ...utils.md_format import _to_md
-# ── 显式依赖检查 ──────────────────────────────────────────────
+# 显式依赖检查
 try:
     from app.services.strategy import StrategyService
     from app.services.backtest import BacktestService
@@ -23,11 +23,11 @@ except ImportError as _e:
     _BACKTEST_DEPS_ERROR = str(_e)
     logger.warning("[backtest_tools] 依赖缺失: %s — 回测功能不可用", _e)
 
-# ── Tool functions ────────────────────────────────────────────
+# Tool functions
 
 # 绩效指标键名以 BacktestService._calculate_metrics 为准：**camelCase**，且由
 # _format_result 平铺在 result **顶层**（不是嵌在 metrics/summary 下）。
-# 易错：2026-09-20 前这里按 snake_case 取 `total_return_pct` —— 该键根本不存在，
+# 易错： 前这里按 snake_case 取 `total_return_pct` —— 该键根本不存在，
 # 取数**恒为 0**（静默失效，且因为结果没回传而没被发现）。
 _METRIC_KEYS = (
     "totalReturn", "annualReturn", "maxDrawdown", "sharpeRatio",
@@ -91,7 +91,7 @@ def run_backtest(
     # 构建快照
     try:
         resolver = StrategySnapshotResolver(user_id=user_id)
-        # 易错（2026-09-20 前）：这里传的是空 override，**`stock_code` / `timeframe` 两个
+        # 易错（前）：这里传的是空 override，**`stock_code` / `timeframe` 两个
         # 入参被静默忽略** —— 回测实际跑在策略自己配置的标的与周期上，与工具签名和描述
         # 承诺的不一致（"回测 600519"可能跑的是 000858）。resolve 的第二个参数就是
         # override 钩子（见 strategy_snapshot.resolve 的 override.get("symbol"/"timeframe")）。
@@ -174,7 +174,7 @@ def get_backtest_history(
                     d[ts_field] = d[ts_field].isoformat()
             # 绩效指标直接读行上的扁平字段：BacktestService._hydrate_run_row 已把
             # result_json 里的 totalReturn/winRate/... 抽成 total_return/win_rate/... 落在行上。
-            # 易错：2026-09-20 前这里自己解 result 并按 `total_return_pct` 取（键不存在 ⇒ 恒 0），
+            # 易错： 前这里自己解 result 并按 `total_return_pct` 取（键不存在 ⇒ 恒 0），
             # 既失效又与行上已有的字段重复。
             d.pop("result", None)  # 不返回完整结果，太大
             runs.append(d)

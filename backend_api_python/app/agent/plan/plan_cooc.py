@@ -3,13 +3,13 @@
 
 ## 解决什么
 
-现预选排序是纯启发式（域词典 + token 倒排索引，见 `tool_preselect.py`）：
+现预选排序是纯启发式（域词典 + token 倒排索引，见 `tool_plan.py`）：
 同义问法 / 新黑话（“打板”“埋伏”）词典命中不了 ⇒ 该用的工具不在预选面
 （选错工具面 = 该用的工具不在场），召回上不去。
 
 ## 三段管线（数据流单向，任何一段缺失都退化）
 
-    在线攒对    preselect_stats.record_task_calls() → JSONL（每 run 一对）
+    在线攒对    plan_stats.record_task_calls() → JSONL（每 run 一对）
     周级离线    build_weights(pairs) → 共现权重 JSON（token × 工具 计数）
     在线排序    rank_candidates(names, query, weights) —— 分数 = 启发式 × 权重
 
@@ -29,7 +29,7 @@
 - 分数 = (1 + 启发式命中数) × (1 + 归一化共现)：启发式命中给了 1 的下限，
   否则“黑话问法”（启发式命中=0）永远乘 0、学了也白学；共现项归一到 (0,1]
   保证权重最多把分数翻倍，不会淹没启发式。
-- 本模块**不住在** tools/ 自发现目录下（2026-10-13 P9 迁至 `app/agent/preselect/`）
+- 本模块**不住在** tools/ 自发现目录下（2026-10-13 P9 迁至 `app/agent/plan/`）
   ⇒ 不会被扫成工具，无需 `_NOT_TOOLS` 名单。
 - 裸名/全名双导入与 qd_agent 同款 try/except，防止同一模块双实例。
 - 配对 JSONL 是追加写、**旧→新**；DB 源读出来也统一成旧→新，
@@ -38,8 +38,8 @@
 ## 用法
 
     # 周级（backend_api_python 下）：
-    python -m app.agent.preselect.preselect_cooc --db      # 读 qd_agent_traces（真实历史）
-    python -m app.agent.preselect.preselect_cooc           # 读配对 JSONL
+    python -m app.agent.plan.plan_cooc --db      # 读 qd_agent_traces（真实历史）
+    python -m app.agent.plan.plan_cooc           # 读配对 JSONL
     # 真实预选面（LLM 点名）的召回 ≥95% 验收需线上/跑批数据；
     # 本脚本输出的是**代理指标**（词典面 vs 加权面），只用于校验逻辑与趋势。
 """
@@ -53,16 +53,16 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-# 【2026-10-13·P5】原本是「裸名优先 + `app.agent.tools.*` 全名兜底」的双导入。
+# （·）原本是「裸名优先 + `app.agent.tools.*` 全名兜底」的双导入。
 # 改造后两种写法都不成立也不该成立：本目录不再进 sys.path（裸名无效），
 # 而 `app.agent` 已改名指向新版骨架、那里没有这两个模块（全名恒 ImportError，
 # 而且是被 except 吞掉的静默失效）。相对导入是唯一正解，不需要兜底。
-from .tool_preselect import _tokens, detect_domains, DATA_DOMAIN_TOOLS
-from .preselect_stats import pairs_path
+from .tool_plan import _tokens, detect_domains, DATA_DOMAIN_TOOLS
+from .plan_stats import pairs_path
 
 logger = logging.getLogger(__name__)
 
-# ★ 2026-10-13 P9：本模块已迁出 `tools/` 自发现目录（现 `app/agent/preselect/`），
+# ★ 本模块已迁出 `tools/` 自发现目录（现 `app/agent/plan/`），
 #   不再需要 `_NOT_TOOLS` 名单——根本不会被扫进注册表。
 #   此前名单要求"新增公开函数必须同步登记"，这条约定必被遗忘且忘了是静默的。
 
@@ -73,7 +73,7 @@ __all__ = [
 ]
 
 WEIGHTS_VERSION = 1
-MIN_PAIRS_DEFAULT = 50          # 样本低于此数不产出权重（与 preselect_stats 的 <50 不下结论同口径）
+MIN_PAIRS_DEFAULT = 50          # 样本低于此数不产出权重（与 plan_stats 的 <50 不下结论同口径）
 
 
 def _min_pairs() -> int:
@@ -85,7 +85,7 @@ def _min_pairs() -> int:
 
 
 def record_pairs_path() -> Path:
-    """在线攒对的 JSONL 路径（委托 preselect_stats，单一事实源）。"""
+    """在线攒对的 JSONL 路径（委托 plan_stats，单一事实源）。"""
     return pairs_path()
 
 
@@ -101,9 +101,7 @@ def weights_path() -> Path:
     return p
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  一、配对读取（JSONL / qd_agent_traces 两个来源，都统一成 旧→新）
-# ═══════════════════════════════════════════════════════════════════════════
 def load_pairs(path: Optional[Path] = None) -> List[dict]:
     """读配对 JSONL → [{"query": str, "tools": [str]}]（旧→新）。
 
@@ -171,13 +169,11 @@ def load_pairs_from_db(limit: int = 5000) -> List[dict]:
     return out
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  二、离线权重（周级）
-# ═══════════════════════════════════════════════════════════════════════════
 def build_weights(pairs: Sequence[dict], min_pairs: Optional[int] = None) -> Optional[dict]:
     """共现计数：token × 工具（周级离线跑；样本不足返回 None ⇒ 一切退化为启发式）。
 
-    分词与倒排索引同源（`tool_preselect._tokens`：ASCII 词 + 中文 2-gram），
+    分词与倒排索引同源（`tool_plan._tokens`：ASCII 词 + 中文 2-gram），
     保证“训练怎么切、线上查询怎么切”，不同分词器学了也对不上。
 
     Returns:
@@ -272,9 +268,7 @@ def get_weights(path: Optional[Path] = None) -> Optional[dict]:
         return None
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  三、在线排序（预选打分 = 启发式 × 权重）
-# ═══════════════════════════════════════════════════════════════════════════
 def rank_candidates(names: Sequence[str], query: str,
                     weights: Optional[dict],
                     index: Optional[Dict[str, set]] = None) -> List[str]:
@@ -284,7 +278,7 @@ def rank_candidates(names: Sequence[str], query: str,
         names: 候选工具名（现状目录顺序 = 注册表顺序，即“现启发式”的序）。
         query: 用户问题（与攒对时的 query 同源，分词器一致）。
         weights: build_weights 产物（None = 冷启动，直接原序）。
-        index: 工具倒排索引（tool_preselect.get_tool_index），提供启发式命中数；
+        index: 工具倒排索引（tool_plan.get_tool_index），提供启发式命中数；
             None 时命中数按 0（只按共现排）。
 
     分数 = (1 + 索引命中数) × (1 + cooc/max_cooc)；同分保持原序（稳定排序）。
@@ -323,9 +317,7 @@ def rank_candidates(names: Sequence[str], query: str,
         return out
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  四、held-out 召回率（验收口径的计算逻辑）
-# ═══════════════════════════════════════════════════════════════════════════
 def heldout_recall(pairs: Sequence[dict],
                    face_fn: Callable[[str], Sequence[str]]) -> dict:
     """held-out 任务上「实际调用工具 ∈ 预选面」的召回率。
@@ -370,9 +362,7 @@ def heldout_recall(pairs: Sequence[dict],
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  五、周级入口（CLI）
-# ═══════════════════════════════════════════════════════════════════════════
 def _core_names() -> set:
     """必选层近似集合（离线拿不到 QDAgent._core_names，按同一分级口径拼）。
 
@@ -420,9 +410,7 @@ def _weighted_face(query: str, weights: dict, k: int) -> List[str]:
     return rank_candidates(pool, query, weights)[:k]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  五、held-out 双口径评估（口径单一真源，供周级脚本与批跑脚本共用）
-# ═══════════════════════════════════════════════════════════════════════════
 def eval_heldout(pairs: Sequence[dict], *,
                  k: int = 8,
                  weights: Optional[dict] = None) -> dict:
@@ -459,7 +447,7 @@ def eval_heldout(pairs: Sequence[dict], *,
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """周级离线：读配对 → 算共现权重 → 落盘 → held-out 代理召回报告。
 
-    python -m app.agent.preselect.preselect_cooc [--db] [--holdout 20] [--k 8]
+    python -m app.agent.plan.plan_cooc [--db] [--holdout 20] [--k 8]
 
     注意：输出的召回是**代理指标**（面 = 词典/共现构造，不是 LLM 真实点名），
     用于校验数据与逻辑通不通；验收 ≥95% 要用真实预选面跑批后复核。

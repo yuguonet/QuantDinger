@@ -96,7 +96,7 @@ class PostgresFTSRetriever:
             conn.rollback()
 
     async def retrieve(self, query: str, top_k: Optional[int] = None, filter: Optional[dict] = None,
-                       intent: str = "") -> list[dict]:   # 【拔插化 2026-12-03】与 ChatHistoryRetriever/MultiRouteRetriever 同签名
+                       intent: str = "") -> list[dict]:   # （拔插化）与 ChatHistoryRetriever/MultiRouteRetriever 同签名
         """执行全文搜索。"""
         k = top_k or self.top_k
         tokens = _tokenize_chinese(query)

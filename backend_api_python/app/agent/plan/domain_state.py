@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-# ★ 2026-12-04 一级域化：domain_lexicon / domain_builder / PRESELECT_META 全部
+# ★  一级域化：domain_lexicon / domain_builder / PRESELECT_META 全部
 #   退役——域名从 tools 子目录派生（provider._domains），不靠词表、不靠工具声明。
 
 __all__ = [
@@ -30,21 +30,18 @@ __all__ = [
 ]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  一、数据域表（域 → 候选工具，一级域化后只有 finance/knowledge/schedule）
-# ═══════════════════════════════════════════════════════════════════════════
-# ★ 2026-11-28 解耦方案 P1（详见同目录《工具面预选解耦方案_20261128.md》）：
+# ★  解耦方案 （详见同目录《工具面预选解耦方案_20261128.md》）：
 #   本表原是「域, 关键词, 工具名」静态大表——工具名集中登记 ⇒ 改名/拔插要
-#   人肉同步多处且**静默腐烂**（事故史见方案 §一）。P1 曾拆成「关键词表 +
+#   人肉同步多处且**静默腐烂**（事故史见方案 §一）。 曾拆成「关键词表 +
 #   注册表派生候选」两半（域→触发关键词迁 domain_lexicon）。
-# ★ 2026-12-04 一级域化（终态）：词面路由整体退役——detect_domains 恒返回 []，
+# ★  一级域化（终态）：词面路由整体退役——detect_domains 恒返回 []，
 #   域判定的唯一事实源是预选 LLM 一次输出（看问句 + 全域目录判 finance vs
 #   common）；候选表纯由注册表派生，工具名从此只住工具自己的文件。
 #   "补位补出不存在的名字"结构上不可能发生。
-#   装配点唯一：`preselect/__init__._assemble_domain_tables`（包导入时执行）。
-#
+#   装配点唯一：`plan/__init__._assemble_domain_tables`（包导入时执行）。
 # ⚠️ 候选排序契约：域内按名字升序（首选 = 注册表首个）。原声明序位机制
-#    随 PRESELECT_META 一并退役（2026-12-04 一级域化）。
+#    随 PRESELECT_META 一并退役（一级域化）。
 # ⚠️ check_domain_dict（smoke test_23 每跑）仍在：派生后它是**结构自检**
 #    （应恒为空），非注册表名字混入即 FAIL。
 # ⚠️ 静态表时代的旧名→新名对照史见 AGENT_DESIGN_v3.md 附录 AP.8。
@@ -53,13 +50,13 @@ DATA_DOMAINS: List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = []
 DATA_DOMAIN_TOOLS: Dict[str, Tuple[str, ...]] = {}
 _PREFERRED: Dict[str, str] = {}
 
-#: 域名 → 中文标签（**从 tools/<域>/__init__ docstring 派生**，原地更新）。
+#域名 → 中文标签（**从 tools/<域>/__init__ docstring 派生**，原地更新）。
 #  约束来源（app/agent/约束.md 第 5 条）：tools 拔插、域知识只能来自扫描+docstring，
 #  代码里不得维护域名/中文标签硬编码表——PRESELECT_DOMAIN_CN / GROUP_DESC 的
 #  历史病根就是一级域化后整表失配（新域 KeyError / 旧细粒度域全 miss）。
 DOMAIN_LABELS: Dict[str, str] = {}
 
-#: 提取模块 docstring 首行（多行 docstring 只取第一行）
+#提取模块 docstring 首行（多行 docstring 只取第一行）
 _DOMAIN_DOC_RE = re.compile(r'"""\s*(.+?)(?:"""|\n)')
 
 
@@ -75,7 +72,7 @@ def init_domain_labels(tools_root: Optional[str] = None,
         tools_root: 工具目录根（缺省 `app/agent/tools`；测试可指向临时目录）
         domains: 要派生的域名（缺省 DATA_DOMAIN_TOOLS 的键）
 
-    ⚠ 原地更新（容器对象身份不变）：消费方（tool_preselect.PRESELECT_DOMAIN_CN
+    ⚠ 原地更新（容器对象身份不变）：消费方（tool_plan.PRESELECT_DOMAIN_CN
     别名、tool_groups.init_group_desc）在导入期绑定本字典。
     """
     root = Path(tools_root) if tools_root else (Path(__file__).resolve().parents[1] / "tools")
@@ -98,7 +95,7 @@ def init_domain_labels(tools_root: Optional[str] = None,
 
 
 def init_domain_tables(tool_domain_map: Mapping[str, str]) -> None:
-    """装配/重装域三表（正常装配点在 preselect/__init__；拔插演练测试可直呼）。
+    """装配/重装域三表（正常装配点在 plan/__init__；拔插演练测试可直呼）。
 
     Args:
         tool_domain_map: 工具名 → 域名（来自 provider._domains，目录名即域）
@@ -195,27 +192,24 @@ def single_target_anchor(text: str) -> Tuple[str, List[str], List[str]]:
 
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  四、域特征闸门 —— 已整体退役（2026-12-05 用户裁定：简洁性优先）
-# ═══════════════════════════════════════════════════════════════════════════
+#  四、域特征闸门 —— 已整体退役（简洁性优先）
 # 原件（_CODE_HINT_RE / _GENERIC_HINTS / _DEFAULT_HINTS / has_domain_hint）是
 # 预选的**成本闸**：词面命中才发那次 ≈3k 目录的预选 LLM。退役理由：
-#   · 约束第 3 条：词表是 agent 框架层里的领域硬编码（A股词/本项目路径），
+#   约束第 3 条：词表是 agent 框架层里的领域硬编码（A股词/本项目路径），
 #     换领域复用即静默失效；
-#   · 一级域化后 miss 侧的"确定性域兑底"恒空手（detect_domains 恒 []），
+#   一级域化后 miss 侧的"确定性域兑底"恒空手（detect_domains 恒 []），
 #     词表漏判 = 域内任务直接落回裸必选层——闸门已是"漏判即伤害"而非省钱；
-#   · 质量防线本就单一事实源：预选 LLM 看全域目录判域 + lint 零相关裁剪。
+#   质量防线本就单一事实源：预选 LLM 看全域目录判域 + lint 零相关裁剪。
 # 代价（用户明示接受）：轻任务每问多付一次预选 LLM（≈3k 目录 + 一轮往返）。
-#
 # 【同日第二刀】标的名名单机亦退役（同上裁定 A）：
 #   原件（_stock_name_sets / _hit_stock_names_all / _NAME_MODIFIER_PREFIXES /
 #   _NAME_CACHE / _hit_stock_name）：本地库全名单 + 50 地域前缀剥口语简称，
 #   服务锚点 name 路与旧闸门第三路。退役理由：
-#   · 约束第 3 条双重违反——50 个中国地名硬编码 + preselect 叶子直接
+#   约束第 3 条双重违反——50 个中国地名硬编码 + preselect 叶子直接
 #     import app.utils.basicinfo_db（框架层耦合本项目股票库，破"纯叶子"定位）；
-#   · 拆闸门后剩余价值只有"分析茅台"这类无代码问句的目录收窄（有 cap
+#   拆闸门后剩余价值只有"分析茅台"这类无代码问句的目录收窄（有 cap
 #     兜底），换取框架里 90 行域机器；
-#   · 实测覆盖面窄：5592 全名仅 223 别名，主要救活的只有"贵州茅台→茅台"型
+#   实测覆盖面窄：5592 全名仅 223 别名，主要救活的只有"贵州茅台→茅台"型
 #     带前缀公司（五粮液等全名本身不需要派生）。
 # 代价（用户明示接受，fail-open）：按中文名提问不收窄目录——预选轮多几行
 #   目录字符；工具选择正确性由预选 LLM + lint 兜底，不依赖锚点。

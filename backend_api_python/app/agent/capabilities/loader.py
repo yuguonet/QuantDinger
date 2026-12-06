@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 _ADMISSION_PATH = Path(__file__).resolve().parent / "admission.json"
 
 # 写操作前缀（注册时二次复核）——单一事实源在 scanner.WRITE_PREFIXES。
-# 2026-09-13 去重：原先此处复制了一份相同元组，靠注释"与 scanner 保持一致"手工同步；
+#  去重：原先此处复制了一份相同元组，靠注释"与 scanner 保持一致"手工同步；
 # 一旦漂移，扫描器标 excluded 的函数可能在注册层被放行（或反之），且无告警。
 from .scanner import WRITE_PREFIXES as _WRITE_PREFIXES  # noqa: E402
 
@@ -51,7 +51,7 @@ from .scanner import WRITE_PREFIXES as _WRITE_PREFIXES  # noqa: E402
 # 来源层标记（不是可选域）：capabilities 是"数据能力层"，不是 planner 用
 # selected_domain 能选的工具集域。它只用于两处：planner 提示里"数据能力"分段的
 # 过滤（task_agent），以及可选域清单（ToolProvider.get_domains）的天然排除。
-# 2026-09-13：原为 domain="quant"，与真实域 tools/finance（domain="finance"）
+# 原为 domain="quant"，与真实域 tools/finance（domain="finance"）
 # 并列且互斥，是"把工具来源当领域"的典型误用。
 CAPABILITY_DOMAIN = "capability"
 
@@ -231,7 +231,7 @@ def _wrap_guards(fn, timeout_s, max_chars, tool_name):
             except Exception as e:
                 p = None
                 logger.warning("[capability:%s] 落盘失败: %s", tool_name, e)
-            # 2026-09-25 智力下降修复：旧形态只有 {note,file,preview}，模型按
+            #  智力下降修复：旧形态只有 {note,file,preview}，模型按
             # 业务工具习惯写 r["data"][code]/r[0] → KeyError，整段分析被拖垮。
             # 统一补可下标 data + count + truncated，与 tools._base 信封对齐。
             data_obj = result if isinstance(result, (list, dict)) else None
@@ -317,7 +317,7 @@ def register_capabilities(provider, admission_path=None,
             name, _wrap_guards(fn, timeout_s, max_chars, name), domain=domain
         )
         registered += 1
-    # 日志分级（2026-09-18）：同名让位 = 预期内的替补待命（既有包装工具优先生效，
+    # 日志分级：同名让位 = 预期内的替补待命（既有包装工具优先生效，
     # admission 有意保留这些条目，删除包装后自动补位）→ INFO，避免每次启动都拉
     # WARNING 造成警报疲劳；failures（写拒绝/导入失败）= 真问题 → 保持 WARNING。
     if conflicts:

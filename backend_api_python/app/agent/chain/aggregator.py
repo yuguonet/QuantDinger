@@ -81,7 +81,7 @@ def sigmoid(x: float) -> float:
         return 1.0 if (isinstance(x, (int, float)) and x > 0) else 0.0
 
 
-# ── 红线 R1：聚合侧再拦一道 ─────────────────────────────────────────
+# 红线 R1：聚合侧再拦一道
 _P_KEYS = ("p_up", "p_down", "p_up_pct", "probability", "prob", "confidence_llm",
            "llm_confidence", "p_llm", "win_prob", "胜率", "概率")
 
@@ -114,7 +114,7 @@ def aggregate(p_base: Any, evidence: Optional[Dict[str, Any]] = None,
     viol = _scan_r1(evidence)
     out["violations"] = viol
 
-    # ── p_base 校验（非法 ⇒ fail-open）
+    # p_base 校验（非法 ⇒ fail-open）
     try:
         pb = float(p_base)
         if not math.isfinite(pb) or pb < 0.0 or pb > 1.0:
@@ -139,7 +139,7 @@ def aggregate(p_base: Any, evidence: Optional[Dict[str, Any]] = None,
             if disc:
                 delta += _coef(coefs, "discriminators") * len(disc)
             if fals:
-                # 证伪条件出现 ⇒ 证据**减弱**（v5 证伪 gate：可证伪性降低确定度）
+                # 证伪条件出现 ⇒ 证据**减弱**（证伪 gate：可证伪性降低确定度）
                 delta += _coef(coefs, "falsifiers") * len(fals)
             # 证据强度是**证据内容**（不是配置），宽松处理：取不到当 0
             delta += _coef(coefs, "evidence_strength") * _as_float(
@@ -184,9 +184,7 @@ def _as_float(v: Any, default: float = 0.0) -> float:
         return default
 
 
-# ═══════════════════════════════════════════════════════════════
 #  配对双跑留痕（Δp estimand 的原料）
-# ═══════════════════════════════════════════════════════════════
 def _pair_dir() -> str:
     return os.getenv("QD_PAIR_DIR") or str(
         Path(__file__).resolve().parents[3] / "data" / "pairs")

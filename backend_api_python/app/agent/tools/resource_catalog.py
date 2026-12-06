@@ -60,10 +60,8 @@ import inspect
 import os
 from typing import Any, List, Optional, Tuple
 
-# ═══════════════════════════════════════════════════════════
 #  AP.7 并入：旧 5 发现动词内部实现（原 tool_discovery / skill_tools /
 #  capability_tools，函数体逐字保真，仅改 _ 前缀）
-# ═══════════════════════════════════════════════════════════
 
 def _provider():
     """取全局 provider（与 QDAgent 扫描同源同口径 —— 否则元工具/子域工具会对不上）。"""
@@ -75,8 +73,8 @@ def _agent_of(_context: Any):
     return (_context or {}).get("agent") if isinstance(_context, dict) else None
 
 
-#: 一次 search_tools 最多自动激活的工具数（防止"搜一次把整个域全激活"，
-#: 那样就等于没分层）。超出部分只列名字，模型要用再 activate_tools 点名。
+#一次 search_tools 最多自动激活的工具数（防止"搜一次把整个域全激活"，
+#那样就等于没分层）。超出部分只列名字，模型要用再 activate_tools 点名。
 _AUTO_ACTIVATE_MAX = int(os.getenv("QD_AUTO_ACTIVATE_MAX", "8"))
 
 
@@ -123,7 +121,7 @@ def _list_tools(domain: str = "", query: str = "", limit: int = 40, _context: An
     reg = getattr(agent, "tool_registry", None) if agent is not None else None
     if domain == "all":
         names = list(p.get_tool_names())
-        # 【T1·2026-10-16】注册表里但不在 provider 的工具（mimo 原生）也属于"全部"
+        # （T1·）注册表里但不在 provider 的工具（mimo 原生）也属于"全部"
         if reg is not None:
             names = names + sorted(n for n in reg.list_tools() if n not in set(names))
     elif domain:
@@ -160,7 +158,7 @@ def _list_tools(domain: str = "", query: str = "", limit: int = 40, _context: An
     for n in names:
         fn = p.get(n)
         if fn is None:
-            # 【T1·2026-10-16】非 provider 工具（mimo 原生）：注册表取描述与参数名
+            # （T1·）非 provider 工具（mimo 原生）：注册表取描述与参数名
             obj = reg.get(n) if reg is not None else None
             if obj is None:
                 continue
@@ -239,7 +237,7 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
     matched = p.search(query, domain=domain)
     names = [n for n, _ in matched[:count]]
 
-    # 【T1·2026-10-16】provider 之外还有注册表工具（mimo 原生 read/write/edit/
+    # （T1·）provider 之外还有注册表工具（mimo 原生 read/write/edit/
     #  glob/grep/task/bash/compact 以及 update_plan）；它们不在 provider.search
     #  的检索范围内 ⇒ 一旦被移出必注入就是"搜也搜不到"。这里按同一关键词补检
     # （单一真源：_registry_supplement，统一口同用）。
@@ -260,7 +258,7 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
     import inspect
     lines = [f"命中 {len(names)} 个，展示 {len(names)} 个，已激活 {len(activated)} 个："]
     for n in names:
-        # 【T1·2026-10-16】provider 没有的工具走注册表取描述（mimo 原生的
+        # （T1·）provider 没有的工具走注册表取描述（mimo 原生的
         #  read/write/edit/glob/grep/task/bash/compact 等）。原先只遍历 provider
         #  命中 ⇒ 注册表命中即便找得到也不显示，等于白补。
         fn = p.get(n)
@@ -369,24 +367,22 @@ def _search_capabilities(query: str, count: int = 8) -> Dict[str, Any]:
     return {"count": len(matches), "matches": matches}
 
 
-# ═══════════════════════════════════════════════════════════════
-#  常量与统一口（v52 原实现）
-# ═══════════════════════════════════════════════════════════════
+#  常量与统一口（原实现）
 
-#: kind 合法取值白名单（P1-4；"" 与 "all" 等价 = 三层级联/合并）
+#kind 合法取值白名单（；"" 与 "all" 等价 = 三层级联/合并）
 _KINDS = ("", "all", "skill", "tool", "capability")
 
-#: 层级联固定顺序（方案 §4：skill→tool→capability，不得改写）
+#层级联固定顺序（方案 §4：skill→tool→capability，不得改写）
 _ORDER = ("skill", "tool", "capability")
 
-#: list_resources 每层截断上限（P0-3）。env 可调，模式对齐 QD_AUTO_ACTIVATE_MAX
-#:（模块常量 + env，不硬编码）。
+#list_resources 每层截断上限。env 可调，模式对齐 QD_AUTO_ACTIVATE_MAX
+#（模块常量 + env，不硬编码）。
 _LAYER_TOPN = int(os.getenv("QD_DISCOVERY_LAYER_TOPN", "20"))
 
-#: search_resources 单层返回条数上限（与 search_tools 的 count 上限同口径）
+#search_resources 单层返回条数上限（与 search_tools 的 count 上限同口径）
 _SEARCH_COUNT_MAX = 20
 
-#: search_resources 空 query 的用法提示（P0-2 fail-fast：不级联、不静默）
+#search_resources 空 query 的用法提示（fail-fast：不级联、不静默）
 _USAGE_HINT = (
     "用法提示（query 为空，未级联）：\n"
     "- search_resources(query, kind='', count=8)：按关键词检索，命中即返回首非空层"
@@ -398,9 +394,7 @@ _USAGE_HINT = (
 )
 
 
-# ═══════════════════════════════════════════════════════════════
 #  三层数据源（委派，不重写：只消费各层既有已排序输出）
-# ═══════════════════════════════════════════════════════════════
 
 def _skill_entries(query: str) -> Tuple[List[dict], int, Optional[str]]:
     """skill 层条目（P0-1：过滤在本模块做，priority 序原样保留）。
@@ -495,9 +489,7 @@ def _capability_items(query: str, count: int,
     return kept, len(kept), err
 
 
-# ═══════════════════════════════════════════════════════════════
 #  统一渲染（每条带 kind 标识 + next_action，方案 §4 统一记录结构）
-# ═══════════════════════════════════════════════════════════════
 
 def _tool_meta(name: str, agent: Any) -> Tuple[str, str, bool]:
     """tool 条目元数据：(参数签名, 一行描述, 是否已在工具面)。
@@ -564,9 +556,7 @@ def _kind_reject(kind: str, semantic: str) -> str:
     return (f"未知 kind='{kind}'。可执行: {list(_KINDS)}（{semantic}）")
 
 
-# ═══════════════════════════════════════════════════════════════
 #  统一口（唯一两个公开函数，随 scan_directory 自动注册）
-# ═══════════════════════════════════════════════════════════════
 
 def list_resources(kind: str = "", query: str = "", page: int = 1, limit: int = 40,
                    _context: Any = None) -> str:
@@ -643,7 +633,7 @@ def search_resources(query: str, kind: str = "", count: int = 8,
         return _kind_reject(kind, "''/all=按 skill→tool→capability 级联；显式 kind=只查该层")
     q = str(query or "").strip()
     if not q:
-        return _USAGE_HINT  # P0-2：fail-fast，不级联
+        return _USAGE_HINT  # fail-fast，不级联
     count = max(1, min(int(count), _SEARCH_COUNT_MAX))
     agent = _agent_of(_context)
     order = list(_ORDER) if kind in ("", "all") else [kind]

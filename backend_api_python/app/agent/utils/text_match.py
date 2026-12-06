@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """utils/text_match.py — 工具名文本匹配（R3 统一，2026-11-29 P7）。
 
-【为什么在这里】`names_in_text` 的词边界判据此前在 preselect/tool_preselect 与
+【为什么在这里】`names_in_text` 的词边界判据此前在 plan/tool_plan 与
 skills_adapter **双实现**（P6 注明过分层理由）——项目规则「2 处及以上调用
 相同代码段就生成统一接口」，下沉到本叶子模块一并解决。两侧均 re-export 原名，
 外部调用面零变化。

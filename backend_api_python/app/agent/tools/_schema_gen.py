@@ -90,7 +90,7 @@ def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
     doc = inspect.getdoc(func) or ""
 
     # 解析描述（排除 Args 段落；Returns 段是模型需要的返回结构契约，保留在描述里）
-    # 2026-09-15 修复：旧解析器把空行后仍当 args、把 'Returns:' 行当参数行跳过 →
+    #  修复：旧解析器把空行后仍当 args、把 'Returns:' 行当参数行跳过 →
     # 工具返回结构永远进不了 schema，模型只能猜返回形态（实测对 dict 切片烧步数）。
     desc_lines = []
     in_args = False
@@ -167,8 +167,8 @@ def _is_tool_function(obj, module) -> bool:
     【判据只剩"函数本身"三条·2026-10-13 P10】
     此前还有两条**模块级逃生门**，都已作废：
 
-      - `_NOT_TOOLS`（模块级退出注册名单）：P9 把预选管线（tool_preselect /
-        preselect_cooc / preselect_stats）迁出 `tools/` 后，**零模块声明它** ——
+      - `_NOT_TOOLS`（模块级退出注册名单）：P9 把预选管线（tool_plan /
+        plan_cooc / plan_stats）迁出 `tools/` 后，**零模块声明它** ——
         纯读取代码在空转。
       - `_ENTRY_NAME_DENY`（入口名黑名单 main/cli/serve…）：全 `tools/` 树唯一
         命中是 `mcp_bridge.serve`，而 mcp_bridge 本就在 `_SKIP_FILES` 里 ⇒

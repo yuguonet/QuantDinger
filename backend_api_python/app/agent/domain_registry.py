@@ -47,7 +47,7 @@ class DomainSpec:
       `verb_nouns`（classify_verb → 链名归一）、`word_pattern`（word_domain_hints）。
 
       ⚠ **不要再把"数据域词典"加回这里**：活的唯一一份在
-      `app/agent/preselect/tool_preselect.py::DATA_DOMAINS`（15 域，驱动 lint
+      `app/agent/plan/tool_plan.py::DATA_DOMAINS`（15 域，驱动 lint
       R1 补位 / R4 裁剪 / 域兜底）。旧 `tools/finance/domain_meta.py::_DATA_DOMAINS`
       与它**早已分叉**（realtime_quote vs quote、fund_flow vs fundflow，且引用了
       已下线的 index_daily / day_series），两套并行正是本次要根治的"同一决策两个
@@ -102,7 +102,7 @@ def _load_from_tools() -> None:
                     "[DomainRegistry] %s/domain_meta.SPEC.name=%s 与目录名不一致，以目录名为准",
                     sub.name, spec.name,
                 )
-                # ★ 2026-10-14：只搬运**仍有消费方**的四个字段（见 DomainSpec 头注）。
+                # ★ 只搬运**仍有消费方**的四个字段（见 DomainSpec 头注）。
                 #   精简前这里逐个拷贝全部 8 个字段，字段一删就会静默漏搬。
                 spec = DomainSpec(
                     name=sub.name,
@@ -119,10 +119,10 @@ def _ensure() -> Dict[str, DomainSpec]:
     return _SPECS
 
 
-# ── 查找 API（核心只准走这里）────────────────────────────────
+# 查找 API（核心只准走这里）
 
 
-# ── 链名归一（2026-09-30，技能通用性修复）────────────────────────────
+# 链名归一（技能通用性修复）
 # chain_name（domain+verb+noun）既是酿造聚合键，也是 skill 命名词根。历史上
 # noun 槽曾被股票代码占据（如 stock+analyze+600929），导致按标的分裂出绑定
 # 单只股票的 skill（skills/auto-stock-analyze-600929），违背 AGENT_DESIGN §3.16
@@ -189,11 +189,10 @@ def word_domain_hints() -> List[Tuple[re.Pattern, str]]:
     return out
 
 
-# ★ 2026-10-14：`iter_data_domains` / `list_producers` / `list_consumers` /
+# ★ `iter_data_domains` / `list_producers` / `list_consumers` /
 #   `domain_intent_verbs` / `fallback_domain` / `default_entity_type` 六个函数已在
-#   本次精简中删除（全仓**零消费方**，只被已退役的旧编排层 plan_linter /
-#   selected_domain / task_agent 用过）。
+#   已删除（全仓零消费方）。退役登记见 docs/agent历史残留对齐方案_20261206.md。
 #   它们读的 `data_domains` / `list_producers` / `list_consumers` /
 #   `intent_verbs` / `primary` 五个 DomainSpec 字段随之删除（见 DomainSpec 头注）。
 #   ⚠ 其中 `data_domains` 那份词典与活词典早已分叉，**不要**照这里的旧条目复原——
-#     活的唯一一份是 `app/agent/preselect/tool_preselect.py::DATA_DOMAINS`。
+#     活的唯一一份是 `app/agent/plan/tool_plan.py::DATA_DOMAINS`。

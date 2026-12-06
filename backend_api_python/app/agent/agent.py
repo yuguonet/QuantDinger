@@ -31,7 +31,7 @@ VERSION = "1.0.0"
 AGENT_ENV = os.getenv("AGENT_ENV", "development")
 
 
-# 【环境解析 fail-safe(用户 2026-12-03)】env 数字解析无 ValueError 兜底时,
+# （环境解析 fail-safe(用户 )）env 数字解析无 ValueError 兜底时,
 # 一个"abc"会让整 agent 包 import 失败、整个后端起不来。统一走 fail-safe
 # helper:非数字/空值回落默认;不抛错。范式与 qd_config._context_window 同款。
 def _safe_int(key: str, default: int) -> int:
@@ -65,16 +65,16 @@ LLM_MAX_TOKENS   = _safe_int("OPENAI_MAX_TOKENS", 16384)
 MEMORY_MAX_HISTORY = _safe_int("AGENT_MEMORY_MAX_HISTORY", 2000)
 MEMORY_BACKEND    = os.getenv("MEMORY_BACKEND", "local").lower()
 DATABASE_URL      = os.getenv("DATABASE_URL", "")
-# 步数语义对齐（2026-10-01）：AGENT_MAX_STEPS 旧语义 = CodeAgent 代码轮数,
+# 步数语义对齐：AGENT_MAX_STEPS 旧语义 = CodeAgent 代码轮数,
 # mimo 语义 = 模型查询次数（一次查询可带多个工具调用）。1 轮 ≈ 2~3 次查询,
 # 线性放大 QD_STEP_SCALE（默认 3）；精确控制用 QD_STEP_LIMIT 直接覆盖。
-# 【fail-safe 2026-12-03】QD_STEP_LIMIT/QD_STEP_SCALE 非数字时回落默认(不抛错)。
+# （fail-safe）QD_STEP_LIMIT/QD_STEP_SCALE 非数字时回落默认(不抛错)。
 _step_scale = _safe_int("QD_STEP_SCALE", 3)
 _step_limit_raw = (os.getenv("QD_STEP_LIMIT") or "").strip()
 _step_limit = _safe_int("QD_STEP_LIMIT", 0) if _step_limit_raw else 0
 MAX_TOOL_ROUNDS = _step_limit or max(1, get_agent_max_steps() * max(1, _step_scale))  # 统一常量源 constants.py（审计 B2）
-#: 历史共享会话名（仅作兼容常量保留；新写入一律经 session_names.normalize_session_id
-#: 分桶，空值/legacy 'default' 会派生独立桶 —— 见 P2，2026-12-03）。
+#历史共享会话名（仅作兼容常量保留；新写入一律经 session_names.normalize_session_id
+#分桶，空值/legacy 'default' 会派生独立桶 —— 见 ，）。
 DEFAULT_SESSION_ID = "default"
 
 # ---------- settings 兼容对象（cli.py / flask_app.py 使用）----------
@@ -94,7 +94,7 @@ settings = SimpleNamespace(
 )
 
 # ---------- 初始化 ----------
-# 【2026-10-13 P1】这里原先是 `llm = create_llm({...})`，持一个全局 LLM 实例供
+# 这里原先是 `llm = create_llm({...})`，持一个全局 LLM 实例供
 # chain/skill_brewer 复用（`agent_mod.llm`）。旧自建 llm/ 包已退役，LLM 出口统一到
 # `app.agent.llm.complete()`（mimo models 驱动，内部按 provider+model+timeout 缓存
 # Model 实例），不再需要一个进程级单例对象 —— 酿造侧已改为直接调 complete()。
@@ -283,7 +283,7 @@ def _load_analysis_memory_docs() -> list:
 
 retriever = _build_retriever()
 
-# 模式：固定 task；执行形态：固定 CodeAgent（AGENT_TYPE 仅作声明校验，2026-09-23）
+# 模式：固定 task；执行形态：固定 CodeAgent（AGENT_TYPE 仅作声明校验）
 # ——历史曾有 ToolCallingAgent 双形态设想，现架构仅支持 code（工具=Python 函数，
 # 沙箱真 CPython 执行）。AGENT_TYPE 配其它值将在启动时告警并强制按 code 运行。
 _agent_type = os.getenv("AGENT_TYPE", "code").strip().lower()
@@ -292,10 +292,10 @@ if _agent_type != "code":
         "[启动] AGENT_TYPE=%s 不受支持，本系统仅支持 CodeAgent 形态，已按 code 运行", _agent_type)
 # 工具架构：
 #   - ToolProvider 统一注册（tools/ 通用 + 子目录领域工具），一次扫描两种输出（函数 + schema）
-#   - 必选工具（web_search/format_result 等元工具 + 执行层动词）→ smolagents tools=[]
+#   - 必选工具（web_search/format_result 等元工具 + 执行层动词）→ 元工具走 tools=[] 注入
 #   - 领域工具 → executor.custom_tools，LLM 通过统一发现口 search_resources 检索、activate_tools 激活
-#   - 全量工具 schema → planning YAML {{tool_list}}，供 smolagents 内部 planning 选工具
-#   - 统一发现口（v52，2026-10-22）：list_resources/search_resources 是唯一发现入口（skill/tool/
+#   - 全量工具 schema → planning YAML {{tool_list}}，供外部 plan 引用工具名
+#   - 统一发现口：list_resources/search_resources 是唯一发现入口（skill/tool/
 #     capability 级联）；旧 5 发现动词（list_tools/search_tools/list_skills/list_capabilities/
 #     search_capabilities）已从工具面摘除、实现保留为内部 API；执行层动词不动
 _mode = "task"
@@ -304,7 +304,7 @@ logger.info(
     _mode, len(skills), LLM_PROVIDER, LLM_MODEL,
 )
 
-# ---------- 启动自检：工具可用性探测（2026-10-01）----------
+# ---------- 启动自检：工具可用性探测----------
 # 目的：把"KEY 缺失 ⇒ 工具调不通"这件事在**启动期**说清楚并写进工具地图，
 # 而不是让模型在会话中撞墙后再瞎答（web_search 全引擎无 KEY 时，模型曾因
 # "prompt 要求必须联网检索"而被逼出编造结论的行为）。
@@ -318,7 +318,7 @@ for _name, _d in sorted(TOOL_AVAILABILITY.items()):
         logger.warning("[启动自检] 工具不可用: %s —— %s（该能力本进程不可用，已写入工具地图）",
                        _name, _d.get("reason", ""))
 
-# ---------- 启动期工具面预热（2026-10-01 补回）----------
+# ---------- 启动期工具面预热（补回）----------
 # 旧「启动期预热（NodeContext.init_tools）」随 nodes.py 退役后，工具面扫描变成
 # 懒加载：实测冷路径 3.1s（import 76 个工具模块 + 能力层注册）压在**首条用户消息**
 # 上——用户等的是这一条，不是启动日志。此处在装配期跑一次 `warmup_tool_face()`，
@@ -329,7 +329,7 @@ if not _WARMUP.get("done"):
     logging.getLogger(__name__).warning(
         "[启动] 工具面未预热成功（%s），首条消息将懒加载", _WARMUP.get("error", "未知"))
 
-# ---------- Agent 实例（mimoagent 执行核，2026-09-30 一步到位） ----------
+# ---------- Agent 实例（mimoagent 执行核， 一步到位） ----------
 # 旧 TaskAgent/graph/nodes/llm 适配层已退役；对外契约不变（chat/run_agent）。
 # 技能读取/记忆/RAG 均已工具化（tools/skill_tools、memory_tools、knowledge）；
 # 记忆近史 + RAG 命中由 QDAgentService 自动预取（体验与旧注入管线等价）。
@@ -372,20 +372,20 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
             resp = loop.run_until_complete(coro)
         return resp.content or ""
     finally:
-        # 不再 close 共享 LLM 客户端（审计 P0-3）：全局唯一 OpenAILLM 的 AsyncOpenAI
+        # 不再 close 共享 LLM 客户端（审计）：全局唯一 OpenAILLM 的 AsyncOpenAI
         # 客户端绑定创建它的 event loop，任务级 close/复用会造成跨 loop 竞态与并发误杀。
-        # 连接池随进程存活，进程退出由 OS 回收；v1.3 记录的 "Event loop is closed"
+        # 连接池随进程存活，进程退出由 OS 回收； 记录的 "Event loop is closed"
         # 其根源正是跨 loop 复用 + 任务级 close 的组合，close 只会加重而非解决。
         loop.close()
 
 
 # ---------- 盘后回溯评估 Worker ----------
 try:
-    # 2026-09-14：worker 只能有一个——此前 `chain.evaluator` 与 `app.agent.chain.evaluator`
+    # worker 只能有一个——此前 `chain.evaluator` 与 `app.agent.chain.evaluator`
     # 是**两个模块实例**（sys.path 双路径导入 + 裸名/全名混用），
     # 各自的 `_eval_thread` 互不可见 ⇒ `is_alive()` 防重入失效 ⇒ 同进程双 worker、
     # 日志双份、每次盘后评估跑两遍。
-    # 2026-10-02：根治办法是**只保留一种导入口径**（现统一裸名），不是"选哪个名字"——
+    # 根治办法是**只保留一种导入口径**（现统一裸名），不是"选哪个名字"——
     # 只要两种写法并存，换哪个名字都会再长出第二份。护栏：qd_smoke.py::test_29。
     from .chain.evaluator import start_eval_worker
     start_eval_worker()

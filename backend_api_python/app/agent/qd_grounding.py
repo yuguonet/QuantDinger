@@ -19,18 +19,16 @@ from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-# ── P1-6 证据审查回合(2026-12-03)─────────────────────────────────
+#  证据审查回合()
 # 【为什么】主循环单轮 ReAct,论据不足时模型仍给结论 —— grounding 门只能
 #   拦"数字不可溯源/禁用承诺",拦不住"证据强度不足以支撑结论"。R3 根因:
 #   无多步推理/自审机制。本回合在 grounding 通过**之后**追加一次轻量反问:
 #   给每条工具语料打证据强度标签,让模型自报"结论最依赖哪几条、最弱哪条、
 #   是否需要暂不判断"。**不改 grounding 本身**,只是多一道软门。
-#
 # 【默认关(QD_EVIDENCE_REVIEW 显式 =1 才开)】理由:增量成本 1 次 LLM 调用
 #   (200 token 上下文,no_tools 轻量),但收益**未知**——必须先用 traces
 #   抽 100 条 run 做"开关 vs 关"的离线对比,统计"结论保守率"与"claim 偏离
 #   强度"差异,再上线。env 默认关避免未知收益直接上线。
-#
 # 【fail-open 纪律】任何异常(模型调用失败 / 解析失败 / 输出为空) ⇒ 静默
 #   跳过让 original status/message 原样返回,不阻塞主链。
 _EVIDENCE_REVIEW_ENV_KEY = "QD_EVIDENCE_REVIEW"
@@ -199,7 +197,7 @@ class GroundingMixin:
                 pass
             return ""
 
-    # ── 溯源分时埋点（QD_GROUND_TIMING=1 / 2026-10-16）──────────────
+    # 溯源分时埋点（QD_GROUND_TIMING=1 /）
     # 用户实测：复杂问题答案段 95 秒、期间零工具调用 ⇒ 需分辨
     # "规则判定慢" 还是 "重写轮（super().run 带全上下文）慢"。
     def _g_mark(self, tag: str, t0: float, extra: str = "") -> None:

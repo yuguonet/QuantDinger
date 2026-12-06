@@ -54,7 +54,7 @@ __all__ = [
     "classify_case_tags", "CASE_TAGS", "CASE_INJECT_TOP_K",
 ]
 
-# ── 阈值（env=运维可调；C8 家族：上线后用评测/命中率校准）──────────────────
+# 阈值（env=运维可调；C8 家族：上线后用评测/命中率校准）
 # 相似度下限：低于它一条不注（宁缺毋滥）。词面/向量共用一个阈值（都在 [0,1]）。
 CASE_SIM_MIN = float(os.getenv("CASE_SIM_MIN", "0.35") or "0.35")
 # 近重复判定：彼此相似度 > 该值只留最新已验证
@@ -63,10 +63,10 @@ CASE_DUP_SIM = float(os.getenv("CASE_DUP_SIM", "0.95") or "0.95")
 CASE_SCAN_LIMIT = 2000
 # pending 降权系数
 _PENDING_WEIGHT = 0.5
-# few-shot 注入条数上限（2026-10-10 接线；金例成本 ≤ 500 tokens/例的预算约束）
+# few-shot 注入条数上限（接线；金例成本 ≤ 500 tokens/例的预算约束）
 CASE_INJECT_TOP_K = int(os.getenv("CASE_INJECT_TOP_K", "3") or "3")
 
-# ── 任务 taxonomy（改进路线 E / 方案评估 §2.4：金例按任务类型选例的前提）──
+# 任务 taxonomy（改进路线 E / 方案评估 §2.4：金例按任务类型选例的前提）
 # 六类枚举固定顺序（诊断 → 选股 → 板块 → 大盘 → 交易 → 风控），分类结果按此序输出。
 CASE_TAGS: Tuple[str, ...] = (
     "诊个股", "选股", "板块复盘", "大盘研判", "交易确认", "止损复核",
@@ -126,9 +126,7 @@ def _warn_once(key: str, msg: str) -> None:
     logger.warning("[CaseMemory] %s", msg)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  存储（qd_agent_cases；additive schema，自动建表）
-# ═══════════════════════════════════════════════════════════════
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS qd_agent_cases (
@@ -178,16 +176,14 @@ def _ensure_schema(cur, conn) -> None:
         return
     cur.execute(_DDL)
     # 存量表补列（additive，幂等）：CREATE IF NOT EXISTS 不动旧表，
-    # 2026-12-04 新增 task_spec/uncovered 两列时旧表也必须补齐。
+    #  新增 task_spec/uncovered 两列时旧表也必须补齐。
     cur.execute("ALTER TABLE qd_agent_cases ADD COLUMN IF NOT EXISTS task_spec JSONB DEFAULT '{}'")
     cur.execute("ALTER TABLE qd_agent_cases ADD COLUMN IF NOT EXISTS uncovered JSONB DEFAULT '[]'")
     conn.commit()  # DDL 必须提交：连接是共享连接池的，不提交其他连接看不到这表
     _schema_ok = True
 
 
-# ═══════════════════════════════════════════════════════════════
 #  相似度（向量优先，词面兜底；都在 [0,1]）
-# ═══════════════════════════════════════════════════════════════
 
 _embedder = None
 _embedder_tried = False
@@ -247,9 +243,7 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return (dot / (na * nb)) if na and nb else 0.0
 
 
-# ═══════════════════════════════════════════════════════════════
 #  写入（record / 回填）
-# ═══════════════════════════════════════════════════════════════
 
 def record_case(task_summary: str, *, root_id: Optional[int] = None, level: str = "",
                 tags: Optional[List[str]] = None,
@@ -281,7 +275,7 @@ def record_case(task_summary: str, *, root_id: Optional[int] = None, level: str 
     except Exception as e:
         logger.debug("[CaseMemory] embedding 跳过: %s", e)
 
-    # v5 P1-3：EV-1 证据向量随案例入库（`outcome.evidence` 子键，**不加列**）
+    #  EV-1 证据向量随案例入库（`outcome.evidence` 子键，**不加列**）
     outcome = _build_outcome(confidence=confidence, evidence=evidence)
     try:
         with _get_conn() as conn:
@@ -344,9 +338,7 @@ def backfill_by_root(root_id: int, correct: Optional[bool],
         return 0
 
 
-# ═══════════════════════════════════════════════════════════════
 #  检索 + 注入
-# ═══════════════════════════════════════════════════════════════
 
 def retrieve_cases(query: str, top_k: int = 3,
                    tags: Optional[Sequence[str]] = None) -> List[dict]:
@@ -496,7 +488,7 @@ def _checklist_lines(ev: Optional[dict]) -> List[str]:
     if disc:
         out.append("    · 判别特征：" + "；".join(disc[:4]))
     if fals:
-        # 证伪条件 —— v5「证伪 gate」在注入侧的落地
+        # 证伪条件 —— 「证伪 gate」在注入侧的落地
         out.append("    · 证伪条件（出现即本例经验不成立）：" + "；".join(fals[:3]))
     if not disc and not fals:
         out.append("    · （本例尚未记录判别特征 —— 这是「没采集」，"
@@ -546,7 +538,7 @@ def format_case_injection(cases: Sequence[dict],
         if fmode:
             line += "坑：" + "；".join(fmode) + "。"
         if unc:
-            # 2026-12-04：同类任务上次的未覆盖交付要求——召回时提醒"上次漏过什么"，
+            # 同类任务上次的未覆盖交付要求——召回时提醒"上次漏过什么"，
             # 而不是只给工具链骨架。
             line += "当时未交付：" + "；".join(unc) + "。"
         lines.append(line)
@@ -556,9 +548,7 @@ def format_case_injection(cases: Sequence[dict],
     return "\n".join(lines)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  酿造候选信号④（plan_digest 聚类 ≥N 次且 correct 率高）
-# ═══════════════════════════════════════════════════════════════
 
 def query_brew_case_signals(min_cluster: int = CASE_CLUSTER_MIN,
                             min_labeled: int = CASE_CLUSTER_MIN_LABELED,

@@ -54,10 +54,9 @@ _EMA_DIVISOR = 50.0
 _EMA_MIN, _EMA_MAX = 0.10, 0.50
 
 # 进聚合的 verdict 白名单 —— **SQL 与测试共用同一份**，禁止在 SQL 里硬编码。
-# 2026-10-13 教训：只改 _VERDICT_SCORE 而漏掉 SQL 的 IN 列表 ⇒ delisted 根本进不了
+#  教训：只改 _VERDICT_SCORE 而漏掉 SQL 的 IN 列表 ⇒ delisted 根本进不了
 # 聚合，前面两处改动全部白做。抽成常量后由 tests/test_v5_p0_closure.py 守住。
-#
-# ★ 2026-10-14：真源已上移到 `chain/schema.py`（P3 条件校准是第二个消费方，
+# ★ 真源已上移到 `chain/schema.py`（ 条件校准是第二个消费方，
 #   两处各写一份必然分叉）。本模块顶部保留**原私有别名**做引用，不是抄一份 ——
 #   改口径请改 schema.py，本模块与外部测试读到的仍是同一个对象。
 
@@ -131,7 +130,7 @@ def _aggregate_domain(rows: List[dict]) -> List[dict]:
         if n <= 0:
             continue
         a["n"] = n
-        # delisted 已在分母里（n 含它）且计 0 分 ⇒ 自然拉低胜率（v4 G18）
+        # delisted 已在分母里（n 含它）且计 0 分 ⇒ 自然拉低胜率（G18）
         a["win_rate"] = round((a["hits"] + 0.5 * a["partial"]) / n, 4)
         out.append(a)
     return out
@@ -171,10 +170,10 @@ def collect_domain_stats() -> List[dict]:
         from app.utils.db import get_db_connection
     except ImportError:
         return []
-    # ★ 白名单来自模块常量，不在这里硬编码（改一处漏一处的教训，2026-10-13）。
+    # ★ 白名单来自模块常量，不在这里硬编码（改一处漏一处的教训）。
     #   SQL 侧先用同一常量做一次粗筛（省传输），真正的口径仍在 Python 侧。
     _in_list = ", ".join("'" + str(v) + "'" for v in _COUNTED_VERDICTS)
-    # ★ 2026-12-02：权重只吃主窗口（默认 T+3）——见 _weight_horizon docstring。
+    # ★ 权重只吃主窗口（默认 T+3）——见 _weight_horizon docstring。
     _hz = _weight_horizon()
     _hz_sql = "" if _hz == "ANY" else "  AND c.horizon = %s"
     sql = f"""

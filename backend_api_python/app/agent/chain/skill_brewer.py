@@ -36,7 +36,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from . import skill_registry as sr   # 阶段 1（2026-10-19）：身份/门禁/发布/登记单一真源
+from . import skill_registry as sr   # 阶段 1：身份/门禁/发布/登记单一真源
 
 _SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 _PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "skill_brew.txt"
@@ -45,7 +45,7 @@ _HUMAN_EDITED_MARK = "human-edited"
 _BREW_TEMPLATE: Optional[str] = None
 
 
-# ── 酿造/修订并发锁 + 版本历史（2026-09-24 提智 0.4）────────────────────
+# 酿造/修订并发锁 + 版本历史（提智 0.4）
 _BREW_LOCK_NAME = "skill_brew_revise"
 _BREW_LOCK_TTL = 1800          # 租约秒数：LLM 修订可耗数分钟；崩溃留锁由 TTL 过期自愈
 BREW_BAK_KEEP = 5              # .bak 归档保留份数（护栏 3 单版本 → 轮转历史）
@@ -149,10 +149,9 @@ def _extract_frontmatter_tools(skmd: str) -> list:
 
 # 元工具/沙箱内置：始终在场，写进 skill tools 白名单只是噪音（LLM 从日志推断时
 # 常把 list_tools/search_tools 混进来——它们是"查工具的工具"，不是数据能力）。
-#
-# 【2026-10-14·D-11 下沉】原为硬编码集合，违反"阈值/口径走 env 或配置层"红线
+# （·D-11 下沉）原为硬编码集合，违反"阈值/口径走 env 或配置层"红线
 # ⇒ 改为 `QD_META_TOOLS`（逗号分隔）可配，默认沿用原 6 个。
-# 【2026-10-19·阶段 1】实现再下沉 `skill_registry.meta_tools`（单一真源，门禁与
+# （·阶段 1）实现再下沉 `skill_registry.meta_tools`（单一真源，门禁与
 # 酿造共用）；本名保留为薄包装。
 _META_TOOLS_DEFAULT = sr._META_TOOLS_DEFAULT
 
@@ -229,7 +228,7 @@ def _generic_violation(skmd: str, sample_name: str = "") -> list:
     return sr.generic_violations(skmd, sample_name)
 
 
-# ── brew 触发 v2 常量（重设计 §2.5，2026-09-19；S6：字面量 → 命名常量）──
+# brew 触发  常量（重设计 §2.5，；S6：字面量 → 命名常量）
 # 姊妹常量在 chain/store.py 顶部：BREW_MIN_SIGNAL / BREW_WIN_RATE_FLOOR /
 # BREW_CONFIDENCE_CAP（信号通道门槛）。批 4 计划统一迁至 chain/constants.py。
 BREW_FAIL_COOLDOWN = 3      # 连续失败达到该值 → 冷却跳过（通道 3）
@@ -290,7 +289,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             c["_channel"] = "fallback"
             candidates.append(c)
             seen.add(name)
-        # 通道 3：案例聚类信号④（T1，2026-09-24）——案例库攒两周就能看出的高频模式，
+        # 通道 3：案例聚类信号④（T1）——案例库攒两周就能看出的高频模式，
         # 不必等技能统计跑起来（用户方案："更早的观察窗口"）。语义对齐通道 1（信号达标
         # 即酿，不看 last_brew_date），但同样受冷却门约束。fail-open：案例库不可用=通道缺席。
         try:
@@ -315,7 +314,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
         logger.info("[Brewer] 无酿造候选（trigger=%s）", trigger)
         return []
 
-    # 【2026-10-13 P1】原先这里要"优先复用主 agent 的 LLM 实例"，因为旧 create_llm()
+    # 原先这里要"优先复用主 agent 的 LLM 实例"，因为旧 create_llm()
     # 的 auto 解析链跟主 agent 不一致（实测 fallback 到不存在的模型 → 400）。
     # 统一出口 `app.agent.llm` 后 provider/model 只有一套解析逻辑，不存在两套
     # 解析链打架的问题，这段也就没有存在理由了 —— LLM 在真正调用处按需取。
@@ -326,7 +325,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
     low_tools = "（无数据）"
     try:
         from ..tools._base import ToolProvider
-        # ★ 2026-10-19 修：原来 get_default() 为 None 时自建 provider 且把
+        # ★  修：原来 get_default() 为 None 时自建 provider 且把
         #   package_prefix 硬编码成 "tools"（sys.path 时代写法）——生产模式顶层无 tools
         #   模块 ⇒ 扫描全失败、注册表为空 ⇒ 签名清单"不可用"，且 _validate_tools
         #   会把 LLM 输出的工具名全部当"编造"摘除（酿酒质量静默降级）。
@@ -338,7 +337,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             signatures = prescan_tools(provider, limit=40, query="")
         from .store import get_tool_weights as _gtw
         weights = _gtw()
-        # S5（2026-09-19）：阈值改用模块常量 LOW_WEIGHT_THRESHOLD（单一事实源），
+        # S5：阈值改用模块常量 LOW_WEIGHT_THRESHOLD（单一事实源），
         # 与 task_agent.py plan 提示处同源。「工具差」三源口径不同
         # （熔断=连续失败/权重=回测胜率/此处=低胜率名单）。
         low = sorted(n for n, w in weights.items() if w < LOW_WEIGHT_THRESHOLD)
@@ -349,7 +348,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
     template = _load_brew_template()
     results = []
     for cand in candidates:
-        # 链名归一（2026-09-30）：实体码链（stock+analyze+600929）与同构链合并，
+        # 链名归一：实体码链（stock+analyze+600929）与同构链合并，
         # skill 命名词根不得携带标的标识——否则每只股票各酿一个技能。
         from ..domain_registry import normalize_chain_name
         chain_name = normalize_chain_name(str(cand.get("chain_name") or ""))
@@ -383,7 +382,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             skill_name=skill_name,
         )
         try:
-            # 【2026-10-13 P1】旧实现用 asyncio.run 包 async generate，因此**不能在
+            # 旧实现用 asyncio.run 包 async generate，因此**不能在
             # 事件循环内**调用（RuntimeError → 记 llm_error 跳过）。统一出口是同步
             # `complete()`，这个限制消失：酿造现在在 eval worker 线程和事件循环里
             # 都能跑，不再因为上下文而静默跳过。
@@ -402,7 +401,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             results.append({"chain_name": chain_name, "status": "bad_format"})
             continue
 
-        # 通用性质量门（2026-09-30，提智扩展）：产物含六位实体码**或样本标的名称**
+        # 通用性质量门（提智扩展）：产物含六位实体码**或样本标的名称**
         # → 带提醒重酿一次；仍违规则丢弃不落盘（宁可不酿，也不固化绑定单股的技能）。
         _sample_name = str((digest or {}).get("stock_name") or "").strip()
         bad_codes = _generic_violation(skmd, _sample_name)
@@ -429,7 +428,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
         # frontmatter 里的 name 仅作展示，_scan_markdown 的 display 映射会兜住。
         final_name = skill_name
 
-        # ── 容量门（§4.3/§15.1，2026-10-19 阶段 1）──
+        # 容量门（§4.3/§15.1， 阶段 1）
         # 达上限 ⇒ 新候选转待审队列：不覆盖、不删除、不改写存量技能。
         if not sr.capacity_available():
             logger.info("[Brewer] 自动技能容量已满（cap=%d）⇒ chain=%s 转待审，不覆盖存量",
@@ -438,7 +437,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
                             "cap": sr.auto_skill_cap()})
             continue
 
-        # ── 生成验证关卡（§7，2026-10-19 阶段 1）──
+        # 生成验证关卡（§7， 阶段 1）
         # 格式 → 契约（工具真实性剔除，既有语义由此接管）→ 通用性 → 近重复；
         # 任一硬失败 ⇒ 不落盘（上方的泛化重试/格式预检保留为"带提醒重酿一次"的
         # 触发判据，本门禁是发布的最终裁决）。
@@ -467,9 +466,9 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
                   f"{_HUMAN_EDITED_MARK} 后请去除 auto- 前缀接管 -->\n")
         # B3：溯源注释放 frontmatter 之后，保证 _parse_skill_md 能读到 name/description/tools
         doc = _compose_skill_doc(header, skmd)
-        # ── 事务性发布（§7.6）：staging + 原子替换，失败不留半发布状态 ──
+        # 事务性发布（§7.6）：staging + 原子替换，失败不留半发布状态
         sr.publish_skill_doc(skill_dir / "SKILL.md", doc)
-        # ── 版本登记（§4.1：内容摘要版本 ID；fail-soft，DB 不可用不挡发布）──
+        # 版本登记（§4.1：内容摘要版本 ID；fail-soft，DB 不可用不挡发布）
         version = sr.content_digest(doc)
         sr.register_version(
             skill_id=final_name, version=version,
@@ -494,13 +493,11 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
     return results
 
 
-# ═══════════════════════════════════════════════════════════════
-#  auto- 技能迭代升级（重设计 §2.6，2026-09-19）
+#  auto- 技能迭代升级（重设计 §2.6）
 #  原则（D6）：全链复用——用户消息 → planner 选 auto_skill → 执行入库 → T+N 回测
 #  → 追责打分，整条链不改；本节只做"打分后旁支"：差技能 → 修订而非只降权。
-# ═══════════════════════════════════════════════════════════════
 
-# 修订提示词（2026-10-14 外置 prompts/skill_revise.md）：原 prompts/skill_revise.txt
+# 修订提示词（外置 prompts/skill_revise.md）：原 prompts/skill_revise.txt
 # 长期未接线后一度收进本模块常量，现已与酿造同规外置；Anthropic SKILL 纪律与
 # skill_brew 同源，修订侧只多「增量/不推翻结构/version minor+1」三条。
 from ..prompts import load_prompt as _load_prompt, load_prompt_doc as _load_prompt_doc
@@ -509,7 +506,7 @@ _ENGINEER_SYS = _load_prompt_doc("skill_engineer")
 
 LOW_WEIGHT_THRESHOLD = 0.7       # 与 planner 低权重告警同阈值（原 B3 硬编码收敛）
 REVISE_MAX_STREAK = 2            # 连续修订 N 轮仍差 → 转淘汰（护栏 5）
-# 判定最小样本（2026-09-24，护栏 5 语义②“带最小样本”）：修订后的新版本至少要攒到
+# 判定最小样本（护栏 5 语义②“带最小样本”）：修订后的新版本至少要攒到
 # 15 个已回测样本才作“仍差/回升”判定——evaluator 的 sample_scale 在 n≤15 时把权重
 # 拉向 1.0，样本不足时“权重仍低于阈值”根本观测不到，判了就是误杀。
 REVISE_JUDGE_MIN_SAMPLES = 15
@@ -548,13 +545,13 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
     m = re.search(r"from root_id=(\d+)", old_doc)
     since_id = int(m.group(1)) if m else None
 
-    # 护栏 1 真落地（2026-09-24，审计 A4）：原料 = 旧文档 + origin root_id **之后**的增量轨迹。
-    # 旧实现算了 since_id 却零引用、每轮把全量历史反复喂给修订器（重复强化/漂移）。
+    # 护栏 1 真落地（审计 A4）：原料 = 旧文档 + origin root_id **之后**的增量轨迹。
+    # since_id 只用于增量取轨迹，避免全量历史反复喂给修订器导致重复强化/漂移。
     digest = get_delta_digest(chain_name, since_root_id=since_id)
     if not digest or (digest["n_correct"] + digest["n_falsified"]) == 0:
         return {"chain_name": chain_name, "status": "no_delta"}
 
-    # 修订状态按 **skill_name** 键（2026-09-24 拆行）：与 layer='skill' 权重行同键，
+    # 修订状态按 **skill_name** 键（拆行）：与 layer='skill' 权重行同键，
     # 评价层才能按修订时刻截新版本样本（护栏 2 的另一半在 evaluator.update_weights）。
     skill_name = Path(skill_dir).name
     rev = get_skill_revision(skill_name)
@@ -563,7 +560,7 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
         f"  - [{r['exec_date']}] {'✓正确' if r['correct'] is True else ('✗错误' if r['correct'] is False else '未验证')}"
         f" 任务:{r['user_query'][:60]} 摘要:{r['summary'][:120]}"
         for r in digest["runs"])
-    # 修订提示词 = 模块常量 _REVISE_TEMPLATE（2026-10-14）：原 prompts/skill_revise.txt
+    # 修订提示词 = 模块常量 _REVISE_TEMPLATE：原 prompts/skill_revise.txt
     # 长期未接线且与 skill_brew 契约重复，已移 del/。此处直接 format，无文件 IO。
     try:
         prompt = _REVISE_TEMPLATE.format(
@@ -590,12 +587,12 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
     if "name:" not in new_doc or "description:" not in new_doc:
         return {"chain_name": chain_name, "status": "bad_format"}
 
-    # tools 白名单真实性校验（与首酿同规则；2026-10-19 起由发布门禁统一裁决，
+    # tools 白名单真实性校验（与首酿同规则； 起由发布门禁统一裁决，
     # 这里的直调保留为"修订版工具清洗"的既有行为，门禁会再跑一遍同函数 ⇒ 幂等）
     provider = None
     try:
         from ..tools._base import ToolProvider
-        # 2026-10-19 修：同首酿——原自建扫描把 package_prefix 硬编码成 "tools"，
+        #  修：同首酿——原自建扫描把 package_prefix 硬编码成 "tools"，
         # 生产模式全失败，空注册表会让 _validate_tools 把修订版工具名全部当编造摘除。
         # 统一 get_or_build()（前缀从 __module__ 推导，与主工具面同缓存）。
         provider = ToolProvider.get_or_build()
@@ -610,8 +607,8 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
                      lambda mm: mm.group(1) + new_version,
                      new_doc, count=1, flags=re.M)
 
-    # ── 发布门禁（§7，2026-10-19 阶段 1）：格式/契约/通用性（修订不跑近重复门——
-    #    与自身 active 版本比必中；重复性由首酿门禁与 maybe_revise 治理负责）──
+    # 发布门禁（§7， 阶段 1）：格式/契约/通用性（修订不跑近重复门——
+    #    与自身 active 版本比必中；重复性由首酿门禁与 maybe_revise 治理负责）
     gate = sr.validate_gates(
         new_doc, skill_id=Path(skill_dir).name,
         provider_tools=(provider.get_tool_names() if provider is not None else None),
@@ -623,7 +620,7 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
                 "issues": gate.issues[:5]}
     new_doc = gate.skmd
 
-    # 护栏 3：.bak 回滚点（2026-09-24 升级为轮转归档，保留 BREW_BAK_KEEP 份）
+    # 护栏 3：.bak 回滚点（升级为轮转归档，保留 BREW_BAK_KEEP 份）
     _snapshot_bak(skill_path)
 
     # 修订头注释：保留溯源，追加 revision 序号
@@ -633,10 +630,10 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
               f"chain={chain_name} | revision={rev['revision'] + 1} | "
               f"pre_weight={pre_weight if pre_weight is not None else 'NA'} | "
               f"{_HUMAN_EDITED_MARK} 后请去除 auto- 前缀接管 -->\n")
-    # ── 事务性发布（§7.6）：staging + 原子替换；失败不留半发布状态 ──
+    # 事务性发布（§7.6）：staging + 原子替换；失败不留半发布状态
     doc = _compose_skill_doc(header, new_doc)
     sr.publish_skill_doc(skill_path, doc)
-    # ── 新版本登记（§4.1：内容摘要版本 ID；fail-soft）──
+    # 新版本登记（§4.1：内容摘要版本 ID；fail-soft）
     version = sr.content_digest(doc)
     sr.register_version(
         skill_id=Path(skill_dir).name, version=version,
@@ -646,7 +643,7 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
         validation_state="validated", validation_report=gate.report,
         source_chain=chain_name, semver=new_version)
 
-    # 护栏 2 真落地（2026-09-24，设计 §3.17）：修订完成 → 权重重置 1.0、sample_count 归零
+    # 护栏 2 真落地（设计 §3.17）：修订完成 → 权重重置 1.0、sample_count 归零
     # （新版本重新积累）。旧实现这里写的是 set_brew_state(fail_streak=0)——**写错了行**，
     # skill 权重从未被重置（“声明了但没接线”）；顺带不再动酿造 fail_streak（与护栏 2 无关）。
     # low_streak **不**清零：护栏 5 语义是“权重回升（带最小样本）才清零”
@@ -717,7 +714,7 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
                 logger.info("[Brewer] %s 修订后样本不足（n=%d < %d）→ 暂缓判定与再修",
                             name, n, REVISE_JUDGE_MIN_SAMPLES)
                 continue
-            # 修订回归自愈（2026-09-24 提智 0.4c）：修后反而更差（w < 修订前 pre_weight）
+            # 修订回归自愈（提智 0.4c）：修后反而更差（w < 修订前 pre_weight）
             # → 自动还原最新 .bak + 告警（护栏 3 自动化；"M 天"窗口由最小样本门等价覆盖）。
             _pw = _load_pre_weight(skill_dir / "SKILL.md")
             if _pw is not None and w < _pw:

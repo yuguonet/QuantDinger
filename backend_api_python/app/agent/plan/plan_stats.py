@@ -32,7 +32,7 @@
 【差距 K 追加（2026-10）：任务→实际调用工具 配对通道】
     `record_task_calls()` 在 run 收口处把「用户问题 + 本轮真正调用过的工具」
     追加进 JSONL（`QD_PRESELECT_PAIRS_FILE`，默认 agent/traces/preselect_pairs.jsonl），
-    供周级离线算共现权重（见 `preselect_cooc.py`）。仍是先攒数、不改任何行为：
+    供周级离线算共现权重（见 `plan_cooc.py`）。仍是先攒数、不改任何行为：
     配对文件只被离线脚本读，在线预选完全不依赖它。
 """
 
@@ -43,14 +43,14 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence
 
-# ★ A-04（2026-10-14）：用户输入落盘前统一脱敏，与 `utils/tracing.py` 共用
+# ★ A-04：用户输入落盘前统一脱敏，与 `utils/tracing.py` 共用
 #   同一个入口（`utils.mask.mask_user_text`）——两个 sink 必须同一个开关，
 #   否则会出现「traces 脱了、preselect 没脱」的半边脱敏。
 from ..utils.mask import mask_user_text as _mask_user_text
 
 logger = __import__("logging").getLogger(__name__)
 
-# ★ 2026-10-13 P9：本模块已迁出 `tools/` 自发现目录（现 `app/agent/preselect/`），
+# ★ 本模块已迁出 `tools/` 自发现目录（现 `app/agent/plan/`），
 #   不再需要 `_NOT_TOOLS` 名单——根本不会被扫进注册表。
 #   此前名单只登记了 2 个名字，其余 5 个（`report` / `reset` / `record_selected` /
 #   `record_empty_face` / `empty_rate`）**实际一直被注册成模型可调工具**——
@@ -64,7 +64,7 @@ _SAMPLE_LIMIT = 50
 _WARN_MIN_SAMPLE = 20
 
 # `_LATENCY`：total / empty 是**空域率**的分子分母（只统计"本应给出工具面却没给"）。
-# （原 gate / gate_miss 计数随域特征闸门退役而删除，2026-12-05；空域率口径不变。）
+# （原 gate / gate_miss 计数随域特征闸门退役而删除，；空域率口径不变。）
 _LATENCY = {"total": 0, "empty": 0}
 _ROUTES: Counter = Counter()          # 触发原因 → 次数
 _DOMAINS: Counter = Counter()         # 兜底也没命中的 #domain → 次数
@@ -182,9 +182,9 @@ def aggregate_snapshots(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 def record_task_calls(query: str, tools: Sequence[str]) -> Optional[Dict[str, Any]]:
     """攒一对「任务 → 实际调用工具」，追加进 JSONL（差距 K 的在线攒数口）。
 
-    【定位】离线共现权重（`preselect_cooc.build_weights`）的原料。只写文件、
+    【定位】离线共现权重（`plan_cooc.build_weights`）的原料。只写文件、
     不读不判——在线行为零变化；读侧（周级脚本）拿不到/读不懂就退化，见
-    preselect_cooc 的退化规则。
+    plan_cooc 的退化规则。
 
     Args:
         query: 用户原始问题（qd_agent 传 collector.user_query，已剥 prefetch 注入块）。
@@ -313,5 +313,5 @@ def reset() -> None:
 __all__ = ["record_selected", "record_empty_face",
            "empty_rate", "report",
            "reset", "DECISION_NOTE", "record_task_calls", "pairs_path",
-           # O-7（2026-10-17 F23）：观测快照落盘 + 跨重启聚合
+           # O-7（F23）：观测快照落盘 + 跨重启聚合
            "stats_path", "snapshot", "load_snapshots", "aggregate_snapshots"]

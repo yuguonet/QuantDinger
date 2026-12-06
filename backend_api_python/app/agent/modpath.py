@@ -30,7 +30,7 @@ __all__ = ["PKG", "resolve", "import_module", "resolve_function_path"]
 # 本包的绝对名（`app.agent`）。顶层模块，`__package__` 即包根。
 PKG = __package__ or "app.agent"
 
-# 本包的**历史名**：P6 改名前的包根。认它只为兜住存量数据，
+# 本包的**历史名**： 改名前的包根。认它只为兜住存量数据，
 # 新写的数据一律用现包名，这条别名在存量数据清空后可删。
 _ALIAS_PKGS = ("app.agent_legacy",)
 

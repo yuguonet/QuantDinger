@@ -45,7 +45,7 @@ def _settle(future: Future, result=None, exc: Optional[BaseException] = None) ->
         pass  # 竞态下终态已被别处落下，目的已达成
 
 
-# ── F4 续跑凭据识别（2026-09-28 修 E7 读侧）────────────────
+# F4 续跑凭据识别（修 E7 读侧）
 # 已文档化事故：resume.py 落队的凭据 JSON 此前被 worker 当普通用户文本
 # 跑全新任务（finalize_failed 时 nodes.py 主动 enqueue），产出垃圾回复。
 # 修法：worker 取到消息先识别 type=agent_resume，改写成「续跑上下文
@@ -79,13 +79,13 @@ def _rewrite_resume_message(message: str) -> str:
     return "\n\n".join(parts)
 
 
-# ── 全局队列 + worker 线程池 ────────────────────────────────
+# 全局队列 + worker 线程池
 
 _task_queue: queue.Queue = queue.Queue(maxsize=256)
 _workers_started = False
 _worker_count = 0
 
-# ── 跨终端立即停止（2026-09-17 / A-02 止血① 2026-10-14）──
+# 跨终端立即停止（/ A-02 止血①）
 # 停止位是 **run 粒度**（不是 session 粒度）：每个 submit 分配一个 run_id，停止位
 # 登记在 run_id 上。原因——同会话可并发多个 run（多标签页 / cron 多 job），若按
 # session 登记，一个 run 超时 `request_stop(session)` 会把同会话**其他正常运行的
@@ -197,7 +197,7 @@ def submit(
     future: Future = Future()
     run_id = uuid.uuid4().hex  # per-run 标识（A-02 止血①：停止位按 run 粒度，互不误杀）
     try:
-        # 队列满时快速失败而不是无限挂起调用线程（SSE 请求会被拖死，审计 P2）
+        # 队列满时快速失败而不是无限挂起调用线程（SSE 请求会被拖死，审计）
         _task_queue.put({
             "message": message,
             "session_id": session_id,
@@ -260,13 +260,13 @@ def _worker_loop():
             loop = asyncio.new_event_loop()
             try:
                 # event_cb/step_checks/中断探针统一走 task_agent 会话钩子表
-                # （2026-09-24 提智 0.7 并发槽位收编：旧 _current_event_cb 全局槽 +
+                # （ 提智 0.7 并发槽位收编：旧 _current_event_cb 全局槽 +
                 # save/restore 模式多 worker 互踩，审计 B1）。
 
-                # 协作取消（2026-09-17 Ctrl+C 修复）：worker 线程收不到 SIGINT，
+                # 协作取消（Ctrl+C 修复）：worker 线程收不到 SIGINT，
                 # 主线程只能置 future 取消位；agent.run 的 step callback 是天然检查点——
                 # 每个 step 边界看一眼 future.cancelled()，命中即中止 run，
-                # 不再让已"中断"的任务继续烧 token（smolagents 每步都会调 callbacks）。
+                # 每个 step 边界检查取消位，避免已中断任务继续烧 token。
                 class _UserInterruptError(RuntimeError):
                     pass
 
@@ -280,7 +280,7 @@ def _worker_loop():
                         raise _UserInterruptError("user interrupted")
 
                 async def _run_with_events():
-                    # 2026-09-24 提智 0.7：并发槽位收编——原 _current_event_cb /
+                    #  提智 0.7：并发槽位收编——原 _current_event_cb /
                     # _user_step_callbacks / _INTERRUPT_CHECKS 均“赋值 + finally 恢复”，
                     # 多 worker 并发互踩（A 收尾抹掉 B 的注册 / 陈旧探针串会话误杀，审计 B1）。
                     # 现按 session 注册到 task_agent 会话钩子表 + 线程局部绑定当前 run。
@@ -288,9 +288,8 @@ def _worker_loop():
                     _sid = str(task["session_id"])
                     _ta_mod.bind_run_session(_sid)
 
-                    # 立即停止（2026-09-17）：工具级中断探针，触发源——会话停止位
-                    # （任意终端 request_stop，CLI Ctrl+C 归一到此）/ smolagents
-                    # interrupt_switch。工具守卫每次工具调用进入前执行探针 → step 内即停。
+                    # 立即停止：工具级中断探针，触发源——会话停止位
+                    # （任意终端 request_stop，CLI Ctrl+C 归一到此）。工具守卫每次工具调用进入前执行探针 → step 内即停。
                     def _interrupt_probe():
                         # 只查本 run 停止位 + interrupt_switch
                         # （future.cancelled() 对运行中任务恒 False）
@@ -311,7 +310,7 @@ def _worker_loop():
                     except _UserInterruptError:
                         raise
                     finally:
-                        # A-02 ③（2026-10-14）：**先置停止位、再处理钩子**（顺序，双保险）。
+                        # A-02 ③：**先置停止位、再处理钩子**（顺序，双保险）。
                         # 超时取消（CancelledError）：置停止位让孤儿 run 协作自停，并**保留**钩子
                         # （方向2，`_run_sync` 真正结束时清理，不在此注销）；正常/用户停止路径：
                         # 照常注销（避免泄漏）。
@@ -326,7 +325,7 @@ def _worker_loop():
                 resp = loop.run_until_complete(asyncio.wait_for(_run_with_events(), timeout=task["timeout"]))
                 _settle(future, result=resp.content or "")
             finally:
-                # 不 close 共享 LLM 客户端（审计 P0-3）：客户端绑定 event loop 且全局共享，
+                # 不 close 共享 LLM 客户端（审计）：客户端绑定 event loop 且全局共享，
                 # 任务级 close 会误杀并发 worker 的在途请求，且下一个任务在新 loop 上复用
                 # 已关闭的客户端会随机报 "Event loop is closed"。连接池随进程存活。
                 loop.close()
@@ -346,7 +345,7 @@ def _worker_loop():
                                    type(se).__name__, se)
                 _settle(future, result="")
             elif isinstance(e, asyncio.TimeoutError):
-                # 墙钟超时（2026-12-05 P0-2）：`wait_for` 超时在 py3.11+ 是内置
+                # 墙钟超时：`wait_for` 超时在 py3.11+ 是内置
                 # TimeoutError —— 旧实现落进 else 分支把异常塞回 future，调用方
                 # （CLI/前端）直接吃 traceback 崩（Run M 实测：子代理未封顶
                 # → 整轮 8 分钟 → TimeoutError 崩栈）。改为与"超时取消"

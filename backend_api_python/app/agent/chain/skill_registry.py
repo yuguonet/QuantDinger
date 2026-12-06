@@ -30,10 +30,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-#: 验证器版本（写入验证报告；重放实验按版本复现口径）
+#验证器版本（写入验证报告；重放实验按版本复现口径）
 VALIDATOR_VERSION = "gate-v1"
 
-# ── 生命周期状态机（§4.2）──────────────────────────────────────
+# 生命周期状态机（§4.2）
 LIFECYCLE_STATES = ("generated", "candidate", "validated", "active",
                     "rejected", "superseded", "disabled", "archived")
 _TRANSITIONS: Dict[str, set] = {
@@ -47,7 +47,7 @@ _TRANSITIONS: Dict[str, set] = {
     "archived": {"active"},               # 恢复由调用方重新过门禁（§15.6）
 }
 
-#: frontmatter 可选分面键（§5.1；缺失允许，不得因未声明淘汰技能）
+#frontmatter 可选分面键（§5.1；缺失允许，不得因未声明淘汰技能）
 _FACET_KEYS = ("domain_family", "object_type", "action", "market_state",
                "horizon", "perspective", "object_instance")
 
@@ -57,7 +57,7 @@ def can_transition(src: str, dst: str) -> bool:
     return dst in _TRANSITIONS.get(src, set())
 
 
-# ── 稳定身份（§4.1/§15.3/§14.5）────────────────────────────────
+# 稳定身份（§4.1/§15.3/§14.5）
 
 def normalize_skill_id(name: Any) -> str:
     """显示名/目录名/历史别名 → 稳定 skill_id（小写连字符；与 Anthropic 规范同口径）。"""
@@ -105,7 +105,7 @@ def display_name(skill_id: str) -> str:
     return str(skill_id or "")
 
 
-# ── 容量配置（§4.3/§15.1）──────────────────────────────────────
+# 容量配置（§4.3/§15.1）
 
 _AUTO_CAP_DEFAULT = 10
 
@@ -136,7 +136,7 @@ def _dup_jaccard_min() -> float:
         return 0.6
 
 
-# ── 分面解析（§5.1）────────────────────────────────────────────
+# 分面解析（§5.1）
 
 def parse_facets(meta: dict) -> Dict[str, str]:
     """从 frontmatter 解析可选分面（metadata.facets JSON/dict + 顶层分面键）。
@@ -164,7 +164,7 @@ def parse_facets(meta: dict) -> Dict[str, str]:
     return out
 
 
-# ── frontmatter 工具声明（从 skill_brewer 下沉，单一真源）───────
+# frontmatter 工具声明（从 skill_brewer 下沉，单一真源）
 
 def extract_frontmatter_tools(skmd: str) -> List[str]:
     """从 SKILL.md frontmatter 提取 tools 列表（legacy 顶层/规范 metadata 两种位置）。"""
@@ -213,7 +213,7 @@ def strip_unknown_tools(skmd: str, valid_tools) -> str:
     return re.sub(r"^([ \t]*tools:[ \t]*)(.*)$", _repl, skmd, count=1, flags=re.M)
 
 
-# ── 通用性检查（从 skill_brewer 下沉，单一真源）─────────────────
+# 通用性检查（从 skill_brewer 下沉，单一真源）
 
 def find_entity_codes(skmd: str) -> List[str]:
     """编译产物里的六位实体码（日期/溯源 id 先剥离防误伤）。"""
@@ -231,7 +231,7 @@ def generic_violations(skmd: str, sample_name: str = "") -> List[str]:
     return refs
 
 
-# ── 近重复检测（§7.4 / §4.3）───────────────────────────────────
+# 近重复检测（§7.4 / §4.3）
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]")
 
@@ -266,7 +266,7 @@ def near_duplicate_of(skmd_meta: dict, active_infos: Sequence[dict]) -> Optional
     return None
 
 
-# ── 验证门禁编排（§7）──────────────────────────────────────────
+# 验证门禁编排（§7）
 
 @dataclass
 class GateReport:
@@ -374,7 +374,7 @@ def validate_gates(skmd: str, *, skill_id: str, provider_tools=None,
                       declared_tools=declared)
 
 
-# ── 事务性发布（§7.6）──────────────────────────────────────────
+# 事务性发布（§7.6）
 
 def publish_skill_doc(skill_md_path, doc_text: str) -> None:
     """staging 写入 + 原子替换；失败不留半发布状态（旧 active 版本不受损）。"""
@@ -387,7 +387,7 @@ def publish_skill_doc(skill_md_path, doc_text: str) -> None:
     os.replace(staging, path)   # 同文件系统原子替换
 
 
-# ── registry DB 薄层（fail-soft；函数内惰性 import 便于测试注入）──
+# registry DB 薄层（fail-soft；函数内惰性 import 便于测试注入）
 
 def _db():
     from app.utils.db import get_db_connection

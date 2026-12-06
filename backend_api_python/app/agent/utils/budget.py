@@ -33,7 +33,7 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-# ── 两条预算线（env 可覆盖）；2026-12-04 删除单 run token 线（用户裁定）──
+# 两条预算线（env 可覆盖）； 删除单 run token 线（用户裁定）
 def run_tool_call_budget() -> int:
     return max(1, _int_env("AGENT_RUN_TOOL_CALL_BUDGET", 60))
 
@@ -42,7 +42,7 @@ def day_token_quota() -> int:
     return max(1000, _int_env("AGENT_DAY_TOKEN_QUOTA", 2_000_000))
 
 
-# ── 记账（进程内，按 key；多 worker 各自记账，不做跨进程聚合）──
+# 记账（进程内，按 key；多 worker 各自记账，不做跨进程聚合）
 _DAY_USAGE: Dict[str, int] = {}
 _DAY_STAMP: str = ""
 
@@ -109,9 +109,7 @@ def budget_wrapup_hint(reason: str) -> str:
     return load_prompt_doc("wrapup")["budget_hint"].format(reason=reason)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  计数器面板（原则 7：校验环自证在工作）
-# ═══════════════════════════════════════════════════════════════════════════
 # 汇总来源：trace 事件（verify_done / verify_skipped / budget_exceeded /
 # hallucination_blocked / replan）+ grounding 拒收。键名稳定，供周报脚本聚合。
 PANEL_KEYS = (

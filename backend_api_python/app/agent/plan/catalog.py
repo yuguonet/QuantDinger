@@ -6,7 +6,7 @@
 （build_skill_catalog[_topk] + §14.4 单一字符预算）。变更驱动：呈现策略
 （token 预算/折叠口径/Top-K 治理）随治理决策变，与 lint 规则无关。
 
-⚠ 依赖 domain_state（表/域识别/锚点）与 plan_io（_PRESELECT_FIXED_CHARS
+⚠ 依赖 domain_state（表/域识别/锚点）与 plan_io（_PLAN_FIXED_CHARS
   固定模板骨架），单向无环。
 """
 from __future__ import annotations
@@ -22,19 +22,17 @@ from ..log import logger
 from .domain_state import (
     DATA_DOMAIN_TOOLS, detect_domains,
 )
-from .plan_io import _PRESELECT_FIXED_CHARS
+from .plan_io import _PLAN_FIXED_CHARS
 
 __all__ = [
     "build_catalog", "build_catalog_grouped", "capability_domain",
-    "CAP_SECTION_NOTE", "shrink_catalog", "_preselect_catalog_limit",
+    "CAP_SECTION_NOTE", "shrink_catalog", "_plan_catalog_limit",
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
-    "build_skill_catalog", "build_skill_catalog_topk", "preselect_catalog_chars",
+    "build_skill_catalog", "build_skill_catalog_topk", "plan_catalog_chars",
 ]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  三、极简目录（给 LLM 看的候选清单）
-# ═══════════════════════════════════════════════════════════════════════════
 _CATALOG_LINE = "{name} | {desc} | 参数: {params}"
 
 
@@ -91,10 +89,8 @@ def _one_line(text: str, limit: int) -> str:
         return ""
     return first[:limit]
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  三之二、能力层（第三级：域内工具无覆盖时才用）
-# ═══════════════════════════════════════════════════════════════════════════
-# 分级口径（2026-10-01 用户裁定）：
+# 分级口径：
 #   一级 必选 = tools/ 顶层（common 域）+ mimo 原生 + 元工具，每轮全量下发；
 #   二级 域内 = tools/<子目录>（finance / knowledge…），按任务筛选后激活；
 #   三级 能力层 = capabilities/admission.json 准入函数，**域内工具优先**——
@@ -139,7 +135,7 @@ def _capability_folded_text(caps: Sequence[str], reps: int = 6) -> str:
 
     动机（O2 残留）：能力层 40 行全列 ≈2k 字符，工具数涨到 300 时爆的就是它；
     但 2026-10-11 试过缩成"另有 N 个"裸指针行 ⇒ 功能性断裂被 P14 回退
-    （`PRESELECT_SYSTEM` 要求"目录里找不到工具就删交付要素"，指针行不列名字
+    （`PLAN_SYSTEM` 要求"目录里找不到工具就删交付要素"，指针行不列名字
     ⇒ 模型既无法按名调用、又会删掉只能由能力层支撑的交付要素）。
 
     ★ 组面形态是两端之间的第三解：组名+计数+描述+**代表名仍列**（模型可点）
@@ -210,7 +206,7 @@ def shrink_catalog(query: str, names: Sequence[str],
          新增 `defaults` 形参：调用方给单标的默认代表集（见
          `single_target_default_tools`），无域词时走它。
       ③ 目录缩了 ≠ 不可达：调用方必须把 `parse_plan`/`lint_selection` 的
-         合法点名集保持**全量按需层**（qd_preselect._maybe_preselect_tools
+         合法点名集保持**全量按需层**（qd_plan._run_external_plan
          已分离 `names`（目录呈现）与 `valid`（合法点名）两个集合）——
          缩的只是 LLM 能看到什么，不是它能激活什么。
 
@@ -222,14 +218,13 @@ def shrink_catalog(query: str, names: Sequence[str],
     q = str(query or "").lower()
     if not q:
         return list(names)
-    # ── 域优先（2026-10-16 二次修正）──────────────────────────────────
-    # 首版用"工具名/描述关键词"打分 ⇒ 对 "分析002343" 这类**无关键词**的查询
-    # 完全无差异（46 个候选原样返回，四个不同 query 输出一模一样，实测发现）。
+    # 域优先（二次修正）
+    # 纯关键词打分对无关键词查询（如 "分析002343"）无区分度，故改按域分组：
     # 改为先按 detect_domains 命中的域分组：命中域**全收**（语义主力），
     # 未命中域只保代表作。
     doms = set(detect_domains(q))
     if not doms:
-        # 【2026-10-17】无域词：单标的默认代表集（"分析600519" 的唯一收窄信号）。
+        # 无域词：单标的默认代表集（"分析600519" 的唯一收窄信号）。
         # 连默认集都没有（非单标的、无锚点）⇒ 不缩，行为与改造前一致（fail-open：
         # 宁可全量也不要空目录——目录空 = 模型没有任何候选可选）。
         default_set = [n for n in (defaults or ()) if n in set(names)]
@@ -268,7 +263,7 @@ def _cap_keep(keep: Sequence[str], names: Sequence[str], limit: int) -> List[str
 
 
 # 工具名 → 细粒度数据域 的反转映射（DATA_DOMAIN_TOOLS 唯一事实源派生，勿单独维护）。
-# 2026-10-17：shrink_catalog 的 domain_of 默认值——此前没人传对（粗粒度 finance
+# shrink_catalog 的 domain_of 默认值——此前没人传对（粗粒度 finance
 # 对不上细粒度 quote），导致缩目录恒不生效。
 _TOOL_DOMAIN_MAP: Dict[str, str] = {}
 
@@ -282,7 +277,7 @@ def _tool_domain_map():
                 _TOOL_DOMAIN_MAP.setdefault(t, dom)
     return lambda n: _TOOL_DOMAIN_MAP.get(n, "")
 
-def _preselect_catalog_limit() -> int:
+def _plan_catalog_limit() -> int:
     """目录上限（`QD_PRESELECT_CATALOG_MAX`，默认 24；0/负 = 关闭预过滤）。"""
     import os as _os
     raw = (_os.getenv("QD_PRESELECT_CATALOG_MAX") or "24").strip()
@@ -303,7 +298,7 @@ def schema_chars_of(defs_by_name) -> int:
 
     【§14.4 口径边界（2026-10-19）】本函数是**工具 schema 专用**度量，回答
     "工具面本身多胖"；预选那一轮输入的**总字符预算**（工具目录 + 技能候选段 +
-    固定模板，不含选中后才加载的正文）由 `preselect_catalog_chars` 度量。
+    固定模板，不含选中后才加载的正文）由 `plan_catalog_chars` 度量。
     两者分工明确、不得混称：`QD_PRESELECT_TIER_CHARS` 仍是唯一阈值 env，
     不新增平行的技能字符阈值。
     """
@@ -320,7 +315,7 @@ def _preselect_tier_chars() -> int:
     0/负 = 恒触发分级（等价改造前「无条件收窄」的行为，回退开关）。
 
     【§14.4】本阈值只管**工具面分级触发**；技能候选的规模由 Top-K 计数
-    （`QD_PRESELECT_SKILL_TOPK`）治理、总输入由 `preselect_catalog_chars`
+    （`QD_PRESELECT_SKILL_TOPK`）治理、总输入由 `plan_catalog_chars`
     观测——三者各司其职，不存在第二个字符阈值。
     """
     raw = (os.getenv("QD_PRESELECT_TIER_CHARS") or "60000").strip()
@@ -345,9 +340,7 @@ def tier_catalog_enabled(defs_by_name) -> bool:
         return True
     return schema_chars_of(defs_by_name) > thr
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  五之二、技能目录（2026-10-17：skill 进预选层，排在工具之前）
-# ═══════════════════════════════════════════════════════════════════════════
+#  五之二、技能目录（skill 进预选层，排在工具之前）
 # 【为什么要有这一段】技能选择与工具选择原本是**两条互不知情的平行链**：
 #   技能 = prefetch 里 `_rank_skills` 关键词 top-1（qd_service.py）
 #   工具 = 预选器 LLM 点名（本模块，输入刻意剥掉 prefetch 注入块）
@@ -357,14 +350,13 @@ def tier_catalog_enabled(defs_by_name) -> bool:
 # 更硬的证据：7 个技能里有 3 个都声明适用"分析某只股票"（auto-agent /
 # auto-finance-analysis-stock / auto-stock-analyze），关键词 top-1 在真歧义上
 # 是硬伤——这正是语义判断（LLM）比 2-gram 打分强的地方。
-#
-# 【为什么不改模板】`PRESELECT_PROMPT` 是 v9 逐字对拍契约；条件段按 T6 先例
+# 【为什么不改模板】`PLAN_PROMPT` 是  逐字对拍契约；条件段按 T6 先例
 # （coding_hint）**完全在 Python 侧组装**：关掉时零痕迹，打开时拼进 catalog
 # 入参、位于工具目录**之前**（方法论先行）。契约字段（`"skill"`）由本段自带
 # 说明，不落模板 ⇒ 关停路径与改造前**逐位一致**。
 _SKILL_LINE = "{name} | {desc} | 声明工具: {tools}"
 
-#: 技能段段头（全量与 Top-K 两条路径共用同一契约文案——分叉必然漂移）。
+#技能段段头（全量与 Top-K 两条路径共用同一契约文案——分叉必然漂移）。
 _SKILL_CATALOG_HEAD = (
     "【技能候选·先选技能，再选工具】每行：技能名 | 适用场景 | 声明工具\n"
     "技能是方法论，优先于工具：先挑最匹配本任务的一个技能；没有匹配的就把\n"
@@ -374,9 +366,9 @@ _SKILL_CATALOG_HEAD = (
     "输出 JSON 时新增 \"skill\" 字段：填上面某个技能名，或 null。\n"
 )
 
-#: §14.1 可见性兜底指针：截断后告知尚有多少可用技能 + 发现路径 + 禁编造。
-#: 【为什么不列名】列了未展示的名 ⇒ 模型照抄幻觉名与真名无从分辨（P14 事故
-#: 同型：指针行只说"另有 N 个"不列名，正是当年能力层的修法）；只给计数与路径。
+#§14.1 可见性兜底指针：截断后告知尚有多少可用技能 + 发现路径 + 禁编造。
+#【为什么不列名】列了未展示的名 ⇒ 模型照抄幻觉名与真名无从分辨（ 事故
+#同型：指针行只说"另有 N 个"不列名，正是当年能力层的修法）；只给计数与路径。
 _SKILL_POINTER = (
     "另有 {n} 个可用技能未在本段展示（与本任务相关度未过门槛或探索轮换未至）。"
     "可用 search_resources(query, kind='skill') 查找、list_resources(kind='skill') 浏览全部；"
@@ -432,7 +424,7 @@ def build_skill_catalog(skills) -> Tuple[str, Dict[str, List[str]]]:
 
     Returns:
         (目录文本, 技能→声明工具映射)。映射供 `parse_plan(valid_skills=)`
-        与 `qd_preselect._merge_skill_declared` 消费，二者共用同一份字典，
+        与 `qd_plan._merge_skill_declared` 消费，二者共用同一份字典，
         不存在"目录里写了 A、补位按 B"的漂移。
     """
     if skills is None:
@@ -563,7 +555,7 @@ def build_skill_catalog_topk(skills, query: str, *, topk: Optional[int] = None,
 
     eligible = rank_skills_scored(query, skill_cands)
     meta["funnel"]["eligible"] = len(eligible)
-    # ★ 阶段5（2026-10-19）：技能效果反馈软重排（§14.3：新链是技能候选
+    # ★ 阶段5：技能效果反馈软重排（§14.3：新链是技能候选
     #   排序唯一反馈来源）。final = base × skill_events.weight_of(skill_id,
     #   version)；只调序不过滤（eligible 集合/注入门槛/探索位资格不变）；
     #   冷启动/低于门槛/DB 不可用 ⇒ 权重 1.0 ⇒ 与纯词面逐位一致；
@@ -619,11 +611,11 @@ def build_skill_catalog_topk(skills, query: str, *, topk: Optional[int] = None,
     return section, tmap, meta
 
 
-def preselect_catalog_chars(tool_catalog: str, skill_section: str) -> int:
+def plan_catalog_chars(tool_catalog: str, skill_section: str) -> int:
     """§14.4 单一预选目录字符预算：工具目录 + 技能候选段 + 固定模板骨架。
 
-    【口径】= len(工具目录) + len(技能段) + `_PRESELECT_FIXED_CHARS`
-    （PRESELECT_SYSTEM + PRESELECT_PROMPT 空槽 format 长度）。**不包含**
+    【口径】= len(工具目录) + len(技能段) + `_PLAN_FIXED_CHARS`
+    （PLAN_SYSTEM + PLAN_PROMPT 空槽 format 长度）。**不包含**
     选中后才加载的技能正文/资源，也不含 query/already/history 等会话变量
     （它们不是目录侧成本，Top-K/预算治理管不到也不该管）。
     与 `schema_chars_of`（工具 schema 专用口径，F14 冻结）分工：后者回答
@@ -631,5 +623,5 @@ def preselect_catalog_chars(tool_catalog: str, skill_section: str) -> int:
     仍是唯一阈值 env，不新增平行的技能字符阈值。
     """
     return (len(tool_catalog or "") + len(skill_section or "")
-            + _PRESELECT_FIXED_CHARS)
+            + _PLAN_FIXED_CHARS)
 

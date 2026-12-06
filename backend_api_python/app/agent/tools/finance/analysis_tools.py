@@ -16,9 +16,7 @@ from ._analysis_utils import (
     classify_vol_price, _VPR_LABELS_INTRADAY, _VPR_LABELS_BRIEF,
 )
 
-# ═══════════════════════════════════════════════════════════════
-# 批量执行包装器（2026-10-22 冗余收敛：8 处同型循环 → 单一契约）
-# ═══════════════════════════════════════════════════════════════
+# 批量执行包装器（冗余收敛：8 处同型循环 → 单一契约）
 
 def _batch_run(code_list: List[str], one: Callable[[str], Dict[str, Any]],
                supplement: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
@@ -49,9 +47,7 @@ def _batch_run(code_list: List[str], one: Callable[[str], Dict[str, Any]],
             results[code] = {"error": str(e)}
     return {"count": len(results), "data": results}
 
-# ═══════════════════════════════════════════════════════════════
 # 指标计算核心（纯 Python，无外部依赖）
-# ═══════════════════════════════════════════════════════════════
 
 def _ema(data: List[float], period: int) -> List[float]:
     """指数移动平均"""
@@ -583,7 +579,7 @@ def _detect_resonance(
     kdj_golden = any("金叉" in s for s in kdj_signals)
     kdj_death = any("死叉" in s for s in kdj_signals)
 
-    # ── 维度 1: 趋势共振（MACD）──
+    # 维度 1: 趋势共振（MACD）
     if macd_golden:
         bullish_scores.append(("趋势", 8))
         signals.append("MACD金叉（趋势看多）")
@@ -591,7 +587,7 @@ def _detect_resonance(
         bearish_scores.append(("趋势", 8))
         signals.append("MACD死叉（趋势看空）")
 
-    # ── 维度 2: 动量共振（KDJ）──
+    # 维度 2: 动量共振（KDJ）
     if kdj_golden:
         bullish_scores.append(("动量", 8))
         signals.append("KDJ金叉（动量看多）")
@@ -599,7 +595,7 @@ def _detect_resonance(
         bearish_scores.append(("动量", 8))
         signals.append("KDJ死叉（动量看空）")
 
-    # ── 维度 3: 超买超卖共振（RSI + KDJ + BOLL）──
+    # 维度 3: 超买超卖共振（RSI + KDJ + BOLL）
     oversold_count = 0
     overbought_count = 0
     if rsi6 <= 30:
@@ -628,7 +624,7 @@ def _detect_resonance(
         bearish_scores.append(("超买", 6))
         signals.append("RSI+KDJ 双重超买")
 
-    # ── 维度 4: 背离共振（MACD + RSI）──
+    # 维度 4: 背离共振（MACD + RSI）
     if macd_div == "bullish_div" and rsi_div == "bullish_div":
         bullish_scores.append(("背离", 10))
         signals.append(" MACD+RSI 双底背离共振")
@@ -648,7 +644,7 @@ def _detect_resonance(
         bearish_scores.append(("背离", 4))
         signals.append("RSI顶背离")
 
-    # ── 维度 5: 均线粘合共振 ──
+    # 维度 5: 均线粘合共振
     if ma_convergence.get("converged"):
         if kdj_golden or rsi6 < 40:
             bullish_scores.append(("粘合", 8))
@@ -659,7 +655,7 @@ def _detect_resonance(
         else:
             signals.append("均线粘合，方向待定")
 
-    # ── 维度 6: 乖离率极值 ──
+    # 维度 6: 乖离率极值
     if bias_ma20 > 10:
         bearish_scores.append(("乖离", 8))
         signals.append(f"乖离率MA20={bias_ma20}%，严重超涨")
@@ -673,7 +669,7 @@ def _detect_resonance(
         bullish_scores.append(("乖离", 4))
         signals.append(f"乖离率MA20={bias_ma20}%，超跌")
 
-    # ── 多重共振加成计算 ──
+    # 多重共振加成计算
     # 统计看多/看空各有多少个维度共振
     bull_dims = len(bullish_scores)
     bear_dims = len(bearish_scores)
@@ -731,9 +727,7 @@ def _detect_resonance(
         "bull_dims": bull_dims,
         "bear_dims": bear_dims,
     }
-# ═══════════════════════════════════════════════════════════════
 # Tool 函数（注册给 Agent 调用）
-# ═══════════════════════════════════════════════════════════════
 
 def _analyze_trend(codes: str) -> Dict[str, Any]:
     """技术趋势综合分析：趋势类(MA/MACD/BOLL) + 动量类(RSI/KDJ) + 量能类(OBV/MFI/CMF) + 波动率(ATR/HV)。
@@ -770,9 +764,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             latest = closes[-1]
             prev = closes[-2] if len(closes) >= 2 else latest
 
-            # ─────────────────────────────────────────────
             # 1. 均线系统
-            # ─────────────────────────────────────────────
             ma5 = _safe_round(sum(closes[-5:]) / 5)
             ma10 = _safe_round(sum(closes[-10:]) / 10)
             ma20 = _safe_round(sum(closes[-20:]) / 20)
@@ -799,9 +791,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             bias_ma20 = _safe_round((latest - ma20) / ma20 * 100, 2) if ma20 else 0
             ma_convergence = _calc_ma_convergence(closes)
 
-            # ─────────────────────────────────────────────
             # 2. 趋势类：MACD + BOLL
-            # ─────────────────────────────────────────────
             macd_result = _calc_macd(closes)
             macd_score = 50
             if isinstance(macd_result, dict) and "error" not in macd_result:
@@ -824,9 +814,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 boll_score = int(50 + (50 - pos) * 0.5)  # 下轨偏多，上轨偏空
                 boll_score = max(10, min(90, boll_score))
 
-            # ─────────────────────────────────────────────
             # 3. 动量/震荡类：RSI + KDJ
-            # ─────────────────────────────────────────────
             rsi_result = _calc_rsi(closes, [6, 12, 24])
             rsi_score = 50
             rsi6_val = 50
@@ -864,9 +852,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                     kdj_score = int(100 - j) if j != 50 else 50
             kdj_score = max(10, min(90, kdj_score))
 
-            # ─────────────────────────────────────────────
             # 4. 量能类：OBV + MFI + CMF
-            # ─────────────────────────────────────────────
             obv_result = _calc_obv(closes, volumes)
             mfi_result = _calc_mfi(highs, lows, closes, volumes)
             cmf_result = _calc_cmf(highs, lows, closes, volumes)
@@ -896,15 +882,11 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                     volume_score -= 10
             volume_score = max(10, min(90, volume_score))
 
-            # ─────────────────────────────────────────────
             # 5. 波动率类：ATR + 历史波动率
-            # ─────────────────────────────────────────────
             atr_result = _calc_atr(highs, lows, closes)
             hv_result = _calc_hist_volatility(closes)
 
-            # ─────────────────────────────────────────────
             # 6. 背离检测（MACD + RSI）
-            # ─────────────────────────────────────────────
             macd_divergence = "none"
             rsi_divergence = "none"
             if len(closes) >= 30:
@@ -937,18 +919,14 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                         if len(rsi_series) >= 20:
                             rsi_divergence = _detect_divergence(closes[-len(rsi_series):], rsi_series, 20)
 
-            # ─────────────────────────────────────────────
             # 7. 多指标共振检测
-            # ─────────────────────────────────────────────
             resonance = _detect_resonance(
                 macd_result, kdj_result, rsi_result, boll_result,
                 ma_score, bias_ma20, ma_convergence,
                 macd_divergence, rsi_divergence
             )
 
-            # ─────────────────────────────────────────────
             # 8. 综合评分（加权 + 共振修正）
-            # ─────────────────────────────────────────────
             base_score = int(
                 ma_score * 0.15 +
                 macd_score * 0.15 +
@@ -992,15 +970,13 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
 
             total_score = max(0, min(100, total_score))
 
-            # ── 多重共振过滤：无共振时强制中性 ──
+            # 多重共振过滤：无共振时强制中性
             # 只有 2 重+共振才给出明确方向，否则判为震荡
             bull_dims = resonance.get("bull_dims", 0)
             bear_dims = resonance.get("bear_dims", 0)
             has_resonance = bull_dims >= 2 or bear_dims >= 2
 
-            # ─────────────────────────────────────────────
             # 9. 趋势判定
-            # ─────────────────────────────────────────────
             if not has_resonance:
                 # 无多重共振 → 强制震荡，不给方向
                 overall, strength = "震荡（无共振）", "弱"
@@ -1020,9 +996,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             else:
                 overall, strength = "强烈看空", "强"
 
-            # ─────────────────────────────────────────────
             # 10. 信号汇总
-            # ─────────────────────────────────────────────
             all_signals = []
             highlights = []
             warnings = []
@@ -1095,9 +1069,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 if "收缩" in vol_trend:
                     all_signals.append(vol_trend)
 
-            # ─────────────────────────────────────────────
             # 11. 输出
-            # ─────────────────────────────────────────────
             change_pct = _safe_round((latest - prev) / prev * 100, 2) if prev else 0
 
             evaluation = {
@@ -1143,7 +1115,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
                 "trend_score": total_score,
                 "trend": overall,
                 "strength": strength,
-                # 评分模型自证（2026-10-17）：与 bull_bear_research 的五维加权模型
+                # 评分模型自证：与 bull_bear_research 的五维加权模型
                 # 区分，防下游把两套口径的分数当同一指标对比（实测同股 17 vs 52）。
                 "score_model": "trend_composite(共振+背离+量能+波动)",
                 "all_signals": all_signals,
@@ -1466,7 +1438,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
                     gap_size = _safe_round((prev_low - h[-1]) / prev_low * 100, 2)
                     patterns.append(f"向下跳空缺口（幅度{gap_size}%）")
 
-                    # ── 乌云盖顶（Dark Cloud Cover）──
+                    # 乌云盖顶（Dark Cloud Cover）
             if n >= 2:
                 po2, ph2, pl2, pc2 = o[-2], h[-2], l[-2], c[-2]
                 # ⚠️ 早期写成 `lo > lh`：lo 是**当日开盘**、lh 是**当日最高**，
@@ -1479,7 +1451,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
                         abs(lc - lo) > 0):  # 当日有实体
                     patterns.append("乌云盖顶（顶部反转）")
 
-            # ── 刺透形态（Piercing Pattern）──
+            # 刺透形态（Piercing Pattern）
             if n >= 2:
                 po2, ph2, pl2, pc2 = o[-2], h[-2], l[-2], c[-2]
                 # ⚠️ 早期写成 `lc > po2 and lc < (po2+pc2)/2`：前一根是阴线时
@@ -1493,7 +1465,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
                         abs(lc - lo) > 0):  # 当日有实体
                     patterns.append("刺透形态（底部反转）")
 
-            # ── 上升三法 / 下降三法 ──
+            # 上升三法 / 下降三法
             if n >= 5:
                 o1, c1 = o[-5], c[-5]
                 o5, c5 = o[-1], c[-1]
@@ -1527,7 +1499,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
                     if mid_ok:
                         patterns.append("下降三法（趋势中继看空）")
 
-            # ── 弃婴形态（Abandoned Baby）──
+            # 弃婴形态（Abandoned Baby）
             if n >= 3:
                 o1, h1, l1, c1 = o[-3], h[-3], l[-3], c[-3]
                 o2, h2, l2, c2 = o[-2], h[-2], l[-2], c[-2]
@@ -1641,9 +1613,7 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
 
     return _batch_run(code_list, _one, supplement=_supplement_vr)
 
-# ═══════════════════════════════════════════════════════════════
 # 图表形态识别（从 chart_patterns.py 合并）
-# ═══════════════════════════════════════════════════════════════
 
 def _find_pivots(highs: List[float], lows: List[float],
                  left: int = 5, right: int = 5) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
@@ -1703,9 +1673,7 @@ def _price_near(price: float, target: float, tolerance_pct: float = 3.0) -> bool
         return False
     return abs(price - target) / abs(target) * 100 <= tolerance_pct
 
-# ═══════════════════════════════════════════════════════════════
 # 缠论基础：顶底分型 + 笔
-# ═══════════════════════════════════════════════════════════════
 
 def _detect_chan_fractals(highs: List[float], lows: List[float],
                           closes: List[float]) -> Optional[Dict[str, Any]]:
@@ -1837,7 +1805,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
             peaks_l, troughs_l = _find_pivots(highs, lows, left=8, right=8)
             peaks_s, troughs_s = _find_pivots(highs, lows, left=3, right=3)
 
-            # ── 头肩顶 ──
+            # 头肩顶
             if len(peaks_l) >= 3:
                 for i in range(len(peaks_l) - 2):
                     p1, p2, p3 = peaks_l[i], peaks_l[i + 1], peaks_l[i + 2]
@@ -1859,7 +1827,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                                     patterns.append("头肩顶雏形（尚未跌破颈线）")
                                 break
 
-            # ── 头肩底 ──
+            # 头肩底
             if len(troughs_l) >= 3:
                 for i in range(len(troughs_l) - 2):
                     t1, t2, t3 = troughs_l[i], troughs_l[i + 1], troughs_l[i + 2]
@@ -1881,7 +1849,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                                     patterns.append("头肩底雏形（尚未突破颈线）")
                                 break
 
-            # ── 双顶 / 双底 ──
+            # 双顶 / 双底
             if len(peaks_l) >= 2:
                 for i in range(len(peaks_l) - 1):
                     p1, p2 = peaks_l[i], peaks_l[i + 1]
@@ -1912,7 +1880,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                                 patterns.append("双底/W底雏形（颈线未破）")
                             break
 
-            # ── 三角形整理 ──
+            # 三角形整理
             if len(peaks_s) >= 2 and len(troughs_s) >= 2:
                 rp = peaks_s[-4:] if len(peaks_s) >= 4 else peaks_s[-2:]
                 rt = troughs_s[-4:] if len(troughs_s) >= 4 else troughs_s[-2:]
@@ -1932,7 +1900,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                         elif p_slope < 0 and t_slope > 0:
                             patterns.append("对称三角形（收敛整理，等待方向选择）")
 
-            # ── 旗形 / 三角旗 ──
+            # 旗形 / 三角旗
             if len(closes) >= 30:
                 for start_i in range(max(0, len(closes) - 40), len(closes) - 10):
                     pole_end = start_i + 10
@@ -1962,7 +1930,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                                         patterns.append(f"下降三角旗（{d}旗杆+收敛旗面，中继看空）")
                                     break
 
-            # ── 楔形 ──
+            # 楔形
             if len(peaks_s) >= 2 and len(troughs_s) >= 2:
                 rp = peaks_s[-3:]
                 rt = troughs_s[-3:]
@@ -1974,7 +1942,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                     elif p_slope < 0 and t_slope < 0 and p_slope < t_slope:
                         patterns.append("下降楔形（看多，阻力下降快于支撑，终将突破）")
 
-            # ── 矩形整理 ──
+            # 矩形整理
             if len(peaks_s) >= 2 and len(troughs_s) >= 2:
                 rp = peaks_s[-3:]
                 rt = troughs_s[-3:]
@@ -1994,7 +1962,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                             else:
                                 patterns.append(f"矩形整理（箱体震荡，区间{_safe_round(support)}-{_safe_round(resistance)}）")
 
-            # ── 杯柄形态 ──
+            # 杯柄形态
             if len(troughs_l) >= 1 and len(closes) >= 40:
                 deepest = min(troughs_l, key=lambda t: t[1])
                 cup_idx = deepest[0]
@@ -2014,7 +1982,7 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
                                         patterns.append("杯柄形态（底部反转看多，突破杯口即确认）")
                                         signals.append(f"杯口阻力: {_safe_round((left_peak + right_peak) / 2)}")
 
-            # ── 缠论分型 ──
+            # 缠论分型
             chan_result = _detect_chan_fractals(highs, lows, closes)
             if chan_result:
                 patterns.extend(chan_result.get("patterns", []))
@@ -2077,7 +2045,7 @@ def _get_obv_analysis(codes: str) -> Dict[str, Any]:
             if "error" in obv_result:
                 return obv_result
 
-            # 量比统一走 volume_ratio_summary（2026-10-22）：盘中末根是未走完的
+            # 量比统一走 volume_ratio_summary：盘中末根是未走完的
             # 当日，裸除 5 日全天均量会系统性低估（实测 0.227 vs 归一化后约 1.27）。
             from ._analysis_utils import volume_ratio_summary
             _vs = volume_ratio_summary(volumes,
@@ -2115,7 +2083,7 @@ def _get_obv_analysis(codes: str) -> Dict[str, Any]:
     return _batch_run(code_list, _one)
 
 
-# 存在理由（2026-10-22 自 docstring 移出，注入瘦身）：实测「分析X股」任务里
+# 存在理由（自 docstring 移出，注入瘦身）：实测「分析X股」任务里
 # 模型无工具可算波动带/持有胜率时会挤到 bash 自行算（155s+128s 墙钟）。
 # 本工具一次给出，避免 shell 代算。
 def get_price_stats(codes: str, days: int = 120) -> dict:
@@ -2187,5 +2155,5 @@ def get_price_stats(codes: str, days: int = 120) -> dict:
         return _one(code_list[0])
     return _batch_run(code_list, _one)
 
-# ── OpenAI tool declarations ─────────────────────────────────
+# OpenAI tool declarations
 

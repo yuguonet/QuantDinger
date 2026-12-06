@@ -43,9 +43,9 @@ class _ProbeInterrupt(TerminatingException):
 _HOOKS: dict = {}          # session_id -> {event_cb, step_checks, probes, active_agent}
 _HOOKS_LOCK = threading.Lock()
 # 当前上下文的会话绑定（F7）：ContextVar 而非 threading.local。
-#   · `asyncio.to_thread` 每次调用 `copy_context()` ⇒ 绑定随上下文进工作线程，
+#   `asyncio.to_thread` 每次调用 `copy_context()` ⇒ 绑定随上下文进工作线程，
 #     线程池复用不残留上一次的 session_id；
-#   · 并发任务/协程间天然隔离，`set` 不跨任务泄漏。
+#   并发任务/协程间天然隔离，`set` 不跨任务泄漏。
 # 钩子字典本身仍按 session_id 存 `_HOOKS`（"活跃会话索引"）—— `_hooks_now()`
 # 用当前 session_id 去查，`unregister_run_hooks` 注销后立即查不到（语义同改造前）。
 _RUN_SESSION: contextvars.ContextVar = contextvars.ContextVar(

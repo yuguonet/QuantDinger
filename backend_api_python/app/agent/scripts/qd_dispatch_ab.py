@@ -59,7 +59,7 @@ except Exception:
 
 # 【必须在建模前加载 .env】否则首个 QDAgentService 建模时 OPENAI_BASE_URL/API_KEY
 # 缺失 → 先跑的臂全部请求挂死超时；跑到第二个 svc 时工具模块 import 已顺手把
-# dotenv 载入 → 后跑的臂"莫名其妙"成功——2026-10-10 三轮"先跑臂必炸"假象的根因。
+# dotenv 载入 → 后跑的臂"莫名其妙"成功—— 三轮"先跑臂必炸"假象的根因。
 from dotenv import load_dotenv  # noqa: E402
 load_dotenv(BACKEND_ROOT / ".env", override=False)
 
@@ -74,9 +74,7 @@ DEFAULT_TASKS = ["screen_01", "screen_04"]
 FALLBACK_BASELINE = {"must": ["has_screen_criteria", "has_numbers", "has_risk_note"]}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  判定（纯函数——smoke 覆盖，改阈值不重跑实验）
-# ═══════════════════════════════════════════════════════════════
 
 def _verdict(records: List[dict], cost_max: float = COST_MAX,
              quality_tol: float = QUALITY_TOL) -> dict:
@@ -110,9 +108,7 @@ def _verdict(records: List[dict], cost_max: float = COST_MAX,
             "cost_max": cost_max, "quality_tol": quality_tol}
 
 
-# ═══════════════════════════════════════════════════════════════
 #  实验臂
-# ═══════════════════════════════════════════════════════════════
 
 def _all_tool_names() -> List[str]:
     """生产工具面全名单（函数工具 + 元工具）——对照臂从这里摘 run_skill。"""
@@ -175,9 +171,7 @@ def _quality(task_id: str, query: str, answer: str, corpus: str) -> float:
     return float(B.score_answer(task, answer, corpus)["total"])
 
 
-# ═══════════════════════════════════════════════════════════════
 #  实验主流程
-# ═══════════════════════════════════════════════════════════════
 
 def run_experiment(queries: List[Tuple[str, str]], step_limit: int = 0,
                    model: str = "") -> dict:
@@ -228,9 +222,7 @@ def load_report(path: str) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-# ═══════════════════════════════════════════════════════════════
 #  CLI
-# ═══════════════════════════════════════════════════════════════
 
 def _print_report(rep: dict) -> None:
     v = rep.get("verdict") or {}

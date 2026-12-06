@@ -45,9 +45,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..log import logger  # noqa: F401  统一日志口径
 
-#: stdout 摘要里观测文本的默认预览长度（字符）。全文在落盘文件里。
+#stdout 摘要里观测文本的默认预览长度（字符）。全文在落盘文件里。
 DEFAULT_PREVIEW_CHARS = 600
-#: 观测日志与产物默认目录（相对 cwd=backend_api_python）
+#观测日志与产物默认目录（相对 cwd=backend_api_python）
 DEFAULT_OUT_DIR = "tmp/tool_output"
 
 
@@ -137,7 +137,7 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
     stamp = time.strftime("%Y%m%d_%H%M%S")
     fpath = out_dir_p / f"{name}_{fp}_{stamp}.txt"
     fpath.write_text(text, encoding="utf-8")
-    # 结构化产物（2026-12-04）：脚本消费的**首选**——python -c/json.load 直接解析，
+    # 结构化产物：脚本消费的**首选**——python -c/json.load 直接解析，
     # 不用猜文本格式（实测模型对 TSV/混合文本反复猜字段名，重试到超预算）。
     data_path = None
     if raw_json:
@@ -162,7 +162,7 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
         f"\n…[预览截断，全文 {len(text)} 字符见上方文件]"
     summary_lines = [
         f"[runner] tool={name} ok={ok} elapsed_ms={elapsed_ms} bytes={len(text.encode('utf-8'))}",
-        # 参数回显（2026-12-04）：模型据此立即看到参数是否生效，不再盲重试
+        # 参数回显：模型据此立即看到参数是否生效，不再盲重试
         "[runner] params_used=" + json.dumps(params or {}, ensure_ascii=False)[:300],
         f"[runner] saved={fpath}",
     ]
@@ -175,7 +175,7 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
         summary_lines.append(f"[runner] data={data_path}（结构化 JSON，脚本消费首选）")
     summary_lines += [
         f"[runner] preview<<\n{preview}{tail}\n>>",
-        # 读取纪律（2026-12-04 实测：模型 runner 用对了，但 cat/read 全文把省下的
+        # 读取纪律（ 实测：模型 runner 用对了，但 cat/read 全文把省下的
         # 上下文又搬回去；且猜文本格式反复重试）。产物读取方式在**工具自身输出面**
         # 声明（约束第 5 条：权威面=扫描+docstring/工具输出，不塞提示词文件）。
         "[runner] 读取提示：脚本消费用 data 那个 JSON（python -c \"import json;...\"）；"
@@ -274,7 +274,7 @@ def main(argv=None) -> int:
 
     if not args.tool:
         parser.error("缺少工具名（或用 --list 查看可用工具）")
-    # 位置宽容（2026-12-04）：只给 `@file` 时 argparse 会把它当 tool——此处回正为
+    # 位置宽容：只给 `@file` 时 argparse 会把它当 tool——此处回正为
     # params 文件（tool 在文件内 {"tool":...}）。模型两种写法都自然：
     #   `<tool> @params.json` 或  `@call.json`（文件带 tool）。
     if isinstance(args.tool, str) and args.tool.startswith("@"):
@@ -292,7 +292,7 @@ def main(argv=None) -> int:
         print(f"[runner] 参数 JSON 解析失败: {e}", file=sys.stderr)
         return 2
 
-    # ── 批模式（2026-12-05）：{"calls":[{tool,args},...]} 一次进程跑多工具 ──
+    # 批模式：{"calls":[{tool,args},...]} 一次进程跑多工具
     # 触发判据：顶层只带 calls 键且是 list ⇒ 批；单模式其余行为零改动。
     # 实测痛点：模型对 channel=runner 步逐工具开 bash 子进程（3 工具=3 次启动
     # +3 个参数文件），批模式一次进程跑完，每调用独立落盘同单模式文件名规范。
@@ -303,7 +303,7 @@ def main(argv=None) -> int:
             print(line)
         return 0 if batch.get("ok") else 1
 
-    # 入参形态宽容（2026-12-04）：模型天然把参数写成 LLM tool_call 形态
+    # 入参形态宽容：模型天然把参数写成 LLM tool_call 形态
     # {"tool":"x","args":{...}}（实测 run K 因此被当"幻觉参数"丢弃、默认参数执行、
     # 反复重试到超预算）。此处接受两种形态并统一成 (tool, 纯参数 dict)：
     #   ① 位置参数给了 tool + 文件是纯参数对象（原契约）

@@ -38,7 +38,7 @@
    （**只告警不动工具面**——用弱相关性去吹工具面，token 成本立刻上升）。
 6. **误杀比漏杀烦人**（旧系统裁决原则，沿用）：只要有任何相关信号就不裁。
 7. **本模块只放纯函数**，不碰 model、不碰 DB；LLM 调用由
-   `QDAgent._maybe_preselect_tools` 发起。
+   `QDAgent._run_external_plan` 发起。
 
 作者: QuantDinger / 2026-10-01（首版 LLM 路由器）→ 同日重构为 plan + lint
 """
@@ -51,16 +51,16 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..utils.text_match import names_in_text
-# ★ 2026-12-04 一级域化：domain_lexicon 已废（从 tool_preselect 入口 import
+# ★  一级域化：domain_lexicon 已废（从 tool_plan 入口 import
 #  即破；这里不再 import，域从 provider._domains 派生）。
 
 logger = logging.getLogger(__name__)
 
-# ── P7 拆分（2026-11-29）：兼容导出面 ───────────────────────────────────
+#  拆分：兼容导出面
 # 本模块现聚焦「门禁/快路由/兜底/lint」四大运行规则（变更驱动=预选策略）；
 # 表与域识别、倒排索引、plan 解析、目录呈现按变更轴拆出（见各模块头注）。
-# **外部调用面零变化**：历史名字全部 re-export 在此，`from .tool_preselect
-# import X` 与 `T.X` 访问照旧（v9 基线逐键对拍即以此为契约）。
+# **外部调用面零变化**：历史名字全部 re-export 在此，`from .tool_plan
+# import X` 与 `T.X` 访问照旧（基线逐键对拍即以此为契约）。
 from .domain_state import (  # noqa: F401
     DATA_DOMAINS, DATA_DOMAIN_TOOLS, DOMAIN_LABELS, MIN_FACE, MISSELECT_RATIO,
     _PREFERRED,
@@ -72,17 +72,17 @@ from .tool_index import (  # noqa: F401
     _INDEX_CACHE, _tokens, build_tool_index, get_tool_index, index_candidates,
 )
 from .plan_io import (  # noqa: F401
-    PRESELECT_PROMPT, PRESELECT_SYSTEM, _PRESELECT_FIXED_CHARS,
+    PLAN_PROMPT, PLAN_SYSTEM, _PLAN_FIXED_CHARS,
     _JSON_OBJECT_RE, _strip_fence,
-    build_preselect_messages, parse_plan, parse_selection, parse_skill_field,
+    build_plan_messages, parse_plan, parse_tool_names, parse_skill_field,
 )
 from .catalog import (  # noqa: F401
     CAP_SECTION_NOTE, _cap_keep, _capability_folded_text, _capability_symbol,
-    _preselect_catalog_limit, _preselect_skill_on, _preselect_skill_tools_max,
+    _plan_catalog_limit, _preselect_skill_on, _preselect_skill_tools_max,
     _preselect_skill_topk, _preselect_tier_chars, _render_skill_section,
     _SKILL_LINE, _SKILL_POINTER, _tool_domain_map, build_catalog, build_catalog_grouped,
     build_skill_catalog, build_skill_catalog_topk, capability_domain,
-    preselect_catalog_chars, schema_chars_of, shrink_catalog,
+    plan_catalog_chars, schema_chars_of, shrink_catalog,
     tier_catalog_enabled,
 )
 
@@ -90,24 +90,23 @@ __all__ = [
     "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE",
     "detect_domains", "names_in_text", "build_tool_index", "index_candidates",
     "build_catalog", "build_catalog_grouped",
-    "build_preselect_messages", "parse_selection", "parse_plan",
+    "build_plan_messages", "parse_tool_names", "parse_plan",
     "LintReport", "lint_selection", "apply_lint",
     "capability_domain", "CAP_SECTION_NOTE", "fallback_domain_tools",
     # T5 确定性快路由
     "single_target_anchor",
-    "shrink_catalog", "_preselect_catalog_limit",
+    "shrink_catalog", "_plan_catalog_limit",
     # F14（E3）：O-14 分级触发改判 schema 总字符数
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
     "single_target_default_tools", "_SINGLE_STOCK_DOMAINS",
 ]
 
-# ★ 本模块是「工具预选的管线」，不是工具面本身（2026-10-01）
+# ★ 本模块是「工具预选的管线」，不是工具面本身
 # 上面这些公开函数是给 QDAgent / smoke 直接 import 调用的，模型不需要也不应该
 # 调它们。此前它住在 `tools/`（自发现目录）下，因"公开+有 docstring"被全部注册
 # 进 common 域（必注入层）⇒ 每轮白下发 13 份 schema，且模型可能真去调
 # `apply_lint` / `lint_selection` 这类内部函数。
-#
-# ★★ 2026-10-13 P9：本模块已迁出 `tools/` 扫描目录（现 `app/agent/preselect/`），
+# ★★ 本模块已迁出 `tools/` 扫描目录（现 `app/agent/plan/`），
 #    不再需要 `_NOT_TOOLS` 名单——压根不会被扫到。名单方案的病根是"新增公开
 #    函数必须手工同步登记"，这条约定必被遗忘且忘了是静默的；移出目录才是根治。
 
@@ -135,7 +134,7 @@ def fallback_domain_tools(text: str, available_names: Iterable[str],
     avail = set(available_names or ())
     if not avail:
         return [], []
-    doms = detect_domains(text, plan)   # P5：有 plan 时吃语义域（声明/派生）
+    doms = detect_domains(text, plan)   # 有 plan 时吃语义域（声明/派生）
     if not doms:
         return [], []
     out: List[str] = []
@@ -149,9 +148,7 @@ def fallback_domain_tools(text: str, available_names: Iterable[str],
             break
     return out[:limit], doms
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  二·补 确定性拦截名单退役登记（2026-12-04 清理）
-# ═══════════════════════════════════════════════════════════════════════════
+#  二·补 确定性拦截名单退役登记（清理）
 # 旧「确定性快路由」（_FAST_ROUTE_DOMAINS / fast_route_tools）已删除：一级域化后
 # `detect_domains` 恒返回 [] ⇒ 它恒返回"无域命中"（功能休眠），留着只是死分支。
 # 指数治理表与 guard 亦已整体退役——docstring 已说清口径（technical_analysis
@@ -176,7 +173,7 @@ def _near_dup(a: str, b: str) -> bool:
 # knowledge——那些是多标的或非取数语境（"分析大盘"不会走单标的路径）。
 # 可用 QD_PRESELECT_SINGLE_DOMAINS 覆盖（逗号分隔）。
 _SINGLE_STOCK_DOMAINS: Tuple[str, ...] = (
-    "finance",   # 2026-12-04 一级域化：原 10 个子域整体并入 finance
+    "finance",   #  一级域化：原 10 个子域整体并入 finance
 )
 
 
@@ -207,18 +204,16 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
             out.append(pick)
     return out
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  五之三、预选补充域中文标签（2026-10-19 自 qd_preselect.py 迁入）
-# ═══════════════════════════════════════════════════════════════════════════
+#  五之三、预选补充域中文标签（自 qd_plan.py 迁入）
 # 【为什么迁这里】域词汇表是**预选管线知识**（DATA_DOMAINS 同家的中文面），
-# 不属于 qd_preselect 的 mixin 编排职责；qd_preselect 因此守住 ≤600 行单职责
+# 不属于 qd_plan 的 mixin 编排职责；qd_plan 因此守住 ≤600 行单职责
 # 预算（tests/test_v6_qd_agent_split）。纯函数 + 常量，零行为变化。
 
-#: 预选补充域 → 模型面中文标签。**派生别名**（2026-12-04 约束清理）：内容来自
-#: `tools/<域>/__init__` docstring（domain_state.init_domain_labels 原地填充），
-#: 本模块不再维护任何域名/标签字面表——旧版 14 条细粒度域硬编码表在一级域化后
-#: 已整表失配（全 miss、显示英文域名），属死代码（约束第 5/13 条）。
-#: ⚠ 对象身份与 DOMAIN_LABELS 相同：不要 `= dict(...)` 复制（会切断原地更新）。
+#预选补充域 → 模型面中文标签。**派生别名**（约束清理）：内容来自
+#`tools/<域>/__init__` docstring（domain_state.init_domain_labels 原地填充），
+#本模块不再维护任何域名/标签字面表——旧版 14 条细粒度域硬编码表在一级域化后
+#已整表失配（全 miss、显示英文域名），属死代码（约束第 5/13 条）。
+#⚠ 对象身份与 DOMAIN_LABELS 相同：不要 `= dict(...)` 复制（会切断原地更新）。
 PRESELECT_DOMAIN_CN = DOMAIN_LABELS
 
 
@@ -240,9 +235,7 @@ def preselect_additions(report: dict) -> dict:
     return out
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 #  七、Lint —— 确定性校正（不调 LLM，稳定性的真正来源）
-# ═══════════════════════════════════════════════════════════════════════════
 class LintReport:
     """校正结果（纯数据）。`coverage` 记录"哪个域缺覆盖"，`additions`/`pruned`
     记录"该往哪加/该裁什么"，`misselected` = 整体误判作废标记。"""
@@ -335,7 +328,7 @@ def lint_selection(
     face = set(selected or ())
     src = " ".join(x for x in (plan_text, query) if x).strip()
 
-    # ── R0：能力层让位（**域内工具优先**，2026-10-01 用户裁定）──
+    # R0：能力层让位（**域内工具优先**）
     # 能力层是三级兜底：只要域内（二级）存在同功能工具，模型却选了能力层，就让位。
     # 判据复用能力层自己的 near_dup_tool_names（功能等价，不只看名字），与
     # capabilities/func_overlap.py 的"工具层 > 能力层"同一口径——区别是那里在
@@ -353,8 +346,8 @@ def lint_selection(
                 % (len(rep.capability_yield),
                    [f"{x['capability']}→{x['yielded_to']}" for x in rep.capability_yield]))
 
-    # ── R1：数据域覆盖（词典，高置信·加法）──
-    # P5：加法路径吃全量语义域（L0 词面 ∪ plan 声明/派生域）——补位宁多不可断。
+    # R1：数据域覆盖（词典，高置信·加法）
+    # 加法路径吃全量语义域（L0 词面 ∪ plan 声明/派生域）——补位宁多不可断。
     for dom in detect_domains(src, plan):
         cands = DATA_DOMAIN_TOOLS.get(dom) or ()
         if set(cands) & face:
@@ -377,11 +370,11 @@ def lint_selection(
         rep.warnings.append("R1 覆盖补位 %d 个（宁多不可断）：%s" % (
             len(rep.additions), rep.additions))
 
-    # ── R4：零相关裁剪（减法）──
+    # R4：零相关裁剪（减法）
     if index and face and parsed and plan_text.strip():
         rel: Set[str] = set(protected_names or ())
         # 词典命中域的候选工具全集（本任务相关的域 ⇒ 其工具一律视为相关）。
-        # ⚠ P5：R4 只认**证据**（词面/索引/声明域），不吃派生域——用模型自选
+        # ⚠ R4 只认**证据**（词面/索引/声明域），不吃派生域——用模型自选
         # 工具反推的域给模型自选的工具作证是循环论证（见 detect_domains 头注）。
         for dom in detect_domains(src, plan, include_derived=False):
             rel |= set(DATA_DOMAIN_TOOLS.get(dom) or ())
@@ -402,7 +395,7 @@ def lint_selection(
                 rep.warnings.append(
                     "R4 零相关裁剪 %d 个（保留面 %d）" % (len(pruned), remain))
             else:
-                # ★ 2026-10-14 G2：中间分支（remain < MIN_FACE，但 ratio 未达
+                # ★  G2：中间分支（remain < MIN_FACE，但 ratio 未达
                 #   R4b 门槛、或 R1 已补位）原先**什么都不做** —— 不裁、不记、不告警。
                 #   后果：trace 里 `pruned: []` 会被读成"本轮没发现零相关工具"，
                 #   而事实是"发现了但决策被丢弃" ⇒ 观测与行为脱钩，预选质量统计失真。

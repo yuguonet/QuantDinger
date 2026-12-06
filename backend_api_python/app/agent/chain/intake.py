@@ -74,7 +74,7 @@ def _freeze_snapshot(*, decision_id: int, domain: str, model: str,
         from . import evaluation_store as _evs
         from . import condition_atoms as _ca
         ctx = context or {}
-        # ── Xₜ 市场状态原子（第 0 步，2026-12-03）：决策时点可见的最近收盘帧 ──
+        # Xₜ 市场状态原子（第 0 步）：决策时点可见的最近收盘帧
         _atoms = _ca.collect_atoms(exec_date)
         _ckey = ""
         _adata: Dict[str, Any] = {}

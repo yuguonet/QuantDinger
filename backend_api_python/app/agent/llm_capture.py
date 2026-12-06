@@ -169,7 +169,7 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
 
     installed = []
 
-    # ── Level 1：逻辑级（OpenAIChatModel.query）──────────────────
+    # Level 1：逻辑级（OpenAIChatModel.query）
     if "1" in level:
         from mimoagent.models.openai_chat import OpenAIChatModel
         _orig_query = OpenAIChatModel.query
@@ -238,7 +238,7 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
         OpenAIChatModel.query = patched_query
         installed.append("L1")
 
-    # ── Level 2：HTTP 尝试级（SDK Completions.create）────────────
+    # Level 2：HTTP 尝试级（SDK Completions.create）
     # 每次 tenacity 尝试 = 一次 create 调用；主循环非流式 ⇒ 计时覆盖
     # 完整请求-响应周期，可与服务端计费时刻对拍。
     if "2" in level:
