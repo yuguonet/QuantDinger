@@ -92,7 +92,7 @@ Agent 模块是 QuantDinger 的智能决策核心：接收自然语言输入（�
 │  flask_app.py(SSE) ←→ message_queue.py(线程池) ←→ agent.py(run_agent 同步入口) │
 │  agent.py 装配期 warmup_tool_face():把冷启动挪出消息路径                 │
 │  cron 由 cron/cron_worker.start_cron_worker 在 app/__init__ 启动        │
-│  eval worker 由 chain/evaluator.start_eval_worker 启动(装配期也触发)     │
+│  eval worker start_eval_worker():双调用点,模块单例+is_alive 防重入      │
 └────────────────────────────┬─────────────────────────────────────────────┘
                              ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
@@ -110,7 +110,7 @@ Agent 模块是 QuantDinger 的智能决策核心：接收自然语言输入（�
 │   4 空结果兜底(LimitsExceeded / Empty 分别处理)                        │
 │   5 grounding_gate:数字溯源拦截 + 独立预算重试                          │
 │   6 _plan_lint() 计划收尾轻校验(只告警)                                │
-│   7 _finish_collector → 追责入库 intake → 下编的经验留痕                │
+│   7 _spawn_tail(后台收尾):flush→intake 追责→C3P→案例留痕              │
 └────────────────────────────┬─────────────────────────────────────────────┘
                              ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
@@ -122,7 +122,7 @@ Agent 模块是 QuantDinger 的智能决策核心：接收自然语言输入（�
 │                            存储层                                         │
 │  decisions/claims/resolutions(追责) │ qd_agent_weights(权重)             │
 │  qd_agent_cases(案例记忆 + EV-1 载荷) │ pgvector(RAG) │ Redis │ JSONL     │
-│  qd_agent_traces(旧链路,仍在写)                                          │
+│  qd_agent_traces(执行追踪树;旧评估写路径已退役 O-2)                   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -271,7 +271,7 @@ backend_api_python/app/agent/
 ├── **qd_agent.py 的 P6 拆分产物**(执行核按职责拆开,不是散落的杂物):
 │   ├── qd_tool_face.py       # 工具面 get_model_query_kwargs(每轮现算)/ 启动期预加载
 │   ├── qd_preselect.py       # _maybe_preselect_tools(预选接线)
-│   ├── qd_aftercare.py       # _finish_collector / _intake_accountability / _record_case
+│   ├── qd_aftercare.py       # _spawn_tail(后台收尾)/ _intake_accountability / _record_case
 │   ├── qd_budgeting.py       # _account_budget 成本记账
 │   ├── qd_grounding.py       # grounding gate 数字溯源
 │   ├── qd_guards.py          # 观测型守卫
@@ -311,7 +311,7 @@ backend_api_python/app/agent/
 |---|---|---|
 | `qd_agent.py` | 执行核（**P6 已拆**） | `execute_action` 分层 fail-open 留在本文件；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2） |
 | `qd_tool_face.py` | 工具面 | ★ override `get_model_query_kwargs` **每轮现算**工具面 —— 整套分层的前提；工具面启动期预加载 |
-| `qd_aftercare.py` | 收尾三件 | `_finish_collector` → `_intake_accountability`（追责入库）→ `_record_case`（经验留痕） |
+| `qd_aftercare.py` | 收尾三件 | `_spawn_tail`（后台收尾总入口，QD_TAIL_ASYNC 异步）→ `_intake_accountability`（追责入库）→ `_c3p_pipeline` → `_record_case`（经验留痕） |
 | `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过、`pubfunc + docstring` = 工具；`_domains`（工具→域）由目录扫描派生，是预选域表的唯一输入 |
 | `preselect/tool_preselect.py` | 预选策略轴 + 兼容面 | 加法先于减法；快路由（单标的+finance）+ lint（零相关裁剪/整体作废） |
 | `preselect/domain_state.py` | 域装配 | `init_domain_tables`：按注册表目录分组派生域→候选表；`detect_domains` 恒返回 `[]`——词面路由退役，域判定唯一事实源 = 预选 LLM |
@@ -653,7 +653,7 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 
 | 环节 | 机制 |
 |---|---|
-| **写入** | `qd_agent._finish_collector` 后置 `_record_case` → `record_case()`；label 恒 `pending`，真值待 T+N 回填；失败坑/成本/plan_digest 齐落；**payload 已扩展为 EV-1**（下编 §13） |
+| **写入** | `_spawn_tail` 后台后置 `_record_case` → `record_case()`；label 恒 `pending`，真值待 T+N 回填；失败坑/成本/plan_digest 齐落；**payload 已扩展为 EV-1**（下编 §13） |
 | **检索/注入** | `qd_service._prefetch` → `retrieve_cases()` + `format_case_injection()`；`CASE_MEMORY_ENABLED` 总闸（默认开） |
 | **取舍** | `incorrect` **硬排除**（错误结论不许以 few-shot 自我复制）；`pending` 降权 0.5×；近重复（相似度>0.95）只留最新且已验证一条；成功例给骨架+坑，失败例只给坑 |
 | **分类** | `classify_case_tags` 六类：诊个股/选股/板块复盘/大盘研判/交易确认/止损复核；同型标签 ×1.2 只调序不过滤 |
@@ -716,7 +716,7 @@ QDAgent._run_inner()
   ├── 5 空结果兜底:LimitsExceeded→可读文案;Empty→轻推一次(独立预算)
   ├── 6 grounding_gate:数字溯源拦截,最多重试 N 次(独立预算)
   ├── 7 _plan_lint():计划残账告警
-  └── 8 _finish_collector → _intake_accountability(追责入库)→ _record_case(经验留痕)
+  └── 8 _spawn_tail(后台收尾):flush→intake(追责入库)→C3P→_record_case(经验留痕)
 ```
 
 > ⚠️ **顺序有讲究，别随便挪**：resolver 在最前（歧义要在花钱调工具之前拦截）；
@@ -1055,6 +1055,9 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | **`%m-%d` 丢年份** | 日期一律 `%Y-%m-%d` |
 | **统计推断三坑** | ① AUC 写成补角；② 平移置换只能平移"标签序列"，平移值序列零分布退化；③ **跨基数比较**（过滤后 n 变小/NaN 静默丢样本 ⇒ "过滤提升"多为假象） |
 | **★ 名义案例数 ≠ 独立簇数** | 同一只股连续几天的案例高度相关，UI 上「案例数 30」会让使用者高估置信度。**所有对外计数必须双报**（下编 §10.4） |
+| **★ stock_code/stock_name 列宽** | 迁移初版 VARCHAR(10)/VARCHAR(50)（`migrations/qd_traces.sql`、`agent_v3.sql`），与 `chain/store.py` 写入前 `[:32]`/`[:64]` 截断不匹配——多标的 `'600519,000858'`（11 字符）超宽触发 `StringDataRightTruncation`，`save_tree` fail-open 吞掉 ⇒ **整棵决策树静默丢失**。修复双轨：存量库跑 `migrations/qd_agent_traces_stock_code_varchar32.sql`（幂等 ALTER 放宽）；全新部署由 `chain_evaluation.sql` 直接建 `VARCHAR(32)/VARCHAR(64)`。**改列宽必须迁移与代码截断两侧同步** |
+| **★ 全新部署 DDL 口径** | docker-compose 只挂 `init.sql` + `chain_evaluation.sql`（后者 = 闭环表自包含合并 DDL，幂等可重跑）；其余 feature migration（agent_v3~v8、`qd_agent_weights*` 等）**不进** initdb。app 侧仅五组表有代码级 CREATE 兜底（experiences/cases/messages/pgvector/tail_recall）。**新增闭环表必须同步 chain_evaluation.sql**，否则全新 Docker 环境整条闭环断链（存量手工库不受影响） |
+| **eval worker 双启动点** | `agent.py` 装配期与 `app/__init__.py` 各调一次 `start_eval_worker()`——靠同模块单例 + `is_alive` 防重入（历史上双 import 曾造出双 worker）。改动任一处启动点前，先确认防重入前提仍成立 |
 
 ### 7.4 行为一致性（prompt 与代码会漂移）
 

@@ -264,7 +264,7 @@ class PlanMixin:
                 dom_names, query, _cooc_get_weights(),
                 index=get_tool_index(self._defs_by_name))
         except Exception as e:
-            logger.debug("[preselect] 共现排序跳过(fail-open): %s: %s",
+            logger.debug("[plan-cooc] 共现排序跳过(fail-open): %s: %s",
                          type(e).__name__, e)
 
         # ★ 设计 §3.2「域内优先」三处落实的**第①处**：目录分两段，能力层垫底。

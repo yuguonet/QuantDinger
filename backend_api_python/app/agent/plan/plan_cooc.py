@@ -17,7 +17,7 @@
 
 以下任一成立 ⇒ `rank_candidates` **原序返回**（候选集合、顺序都与加权前相同）：
   1. 权重文件不存在 / 损坏 / 版本不匹配（冷启动常态）；
-  2. 权重样本不足（total_pairs < min_pairs，默认 50，env `QD_PRESELECT_MIN_PAIRS`）；
+  2. 权重样本不足（total_pairs < min_pairs，默认 50，env `QD_PLAN_MIN_PAIRS`）；
   3. 查询的 token 与权重表零覆盖（这次问法没学到过）;
   4. 覆盖到 token 但候选集里没有任何工具共现（max_cooc == 0）；
   5. 任何异常（调用方 qd_agent 还有一层 fail-open try/except 兜底）。
@@ -68,8 +68,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "record_pairs_path", "weights_path", "load_pairs", "load_pairs_from_db",
-    "build_weights", "save_weights", "load_weights", "get_weights",
-    "rank_candidates", "heldout_recall", "eval_heldout", "main",
+    "build_weights", "build_and_save_weights", "save_weights", "load_weights",
+    "get_weights", "rank_candidates", "heldout_recall", "eval_heldout", "main",
 ]
 
 WEIGHTS_VERSION = 1
@@ -77,9 +77,9 @@ MIN_PAIRS_DEFAULT = 50          # 样本低于此数不产出权重（与 plan_s
 
 
 def _min_pairs() -> int:
-    """最小配对样本数（env `QD_PRESELECT_MIN_PAIRS` 覆盖）。"""
+    """最小配对样本数（env `QD_PLAN_MIN_PAIRS` 覆盖）。"""
     try:
-        return max(1, int(os.getenv("QD_PRESELECT_MIN_PAIRS", "") or MIN_PAIRS_DEFAULT))
+        return max(1, int(os.getenv("QD_PLAN_MIN_PAIRS", "") or MIN_PAIRS_DEFAULT))
     except ValueError:
         return MIN_PAIRS_DEFAULT
 
@@ -92,9 +92,9 @@ def record_pairs_path() -> Path:
 def weights_path() -> Path:
     """离线权重文件路径。
 
-    env `QD_PRESELECT_COOC_FILE` 覆盖；相对路径按本文件位置解析（与 cwd 无关）。
+    env `QD_PLAN_COOC_FILE` 覆盖；相对路径按本文件位置解析（与 cwd 无关）。
     """
-    raw = os.getenv("QD_PRESELECT_COOC_FILE") or "traces/preselect_cooc.json"
+    raw = os.getenv("QD_PLAN_COOC_FILE") or "traces/plan_cooc.json"
     p = Path(raw).expanduser()
     if not p.is_absolute():
         p = Path(__file__).resolve().parent.parent / p
@@ -126,7 +126,7 @@ def load_pairs(path: Optional[Path] = None) -> List[dict]:
                 if q and tools:
                     out.append({"query": q, "tools": tools})
     except Exception as e:
-        logger.warning("[preselect-cooc] 配对读取失败(按空处理): %s: %s",
+        logger.warning("[plan-cooc] 配对读取失败(按空处理): %s: %s",
                        type(e).__name__, e)
         return []
     return out
@@ -151,7 +151,7 @@ def load_pairs_from_db(limit: int = 5000) -> List[dict]:
                 "ORDER BY id DESC LIMIT %s", (limit,))
             rows = cur.fetchall()
     except Exception as e:
-        logger.warning("[preselect-cooc] DB 取配对失败(fail-open→空): %s: %s",
+        logger.warning("[plan-cooc] DB 取配对失败(fail-open→空): %s: %s",
                        type(e).__name__, e)
         return []
     out: List[dict] = []
@@ -222,7 +222,7 @@ def save_weights(weights: Optional[dict], path: Optional[Path] = None) -> bool:
         tmp.replace(p)                         # 原子换，防周级跑到一半被在线读到半份
         return True
     except Exception as e:
-        logger.warning("[preselect-cooc] 权重写盘失败(保留旧文件): %s: %s",
+        logger.warning("[plan-cooc] 权重写盘失败(保留旧文件): %s: %s",
                        type(e).__name__, e)
         return False
 
@@ -235,7 +235,7 @@ def load_weights(path: Optional[Path] = None) -> Optional[dict]:
     try:
         w = json.loads(p.read_text(encoding="utf-8"))
     except Exception as e:
-        logger.warning("[preselect-cooc] 权重文件损坏(退化为启发式): %s: %s",
+        logger.warning("[plan-cooc] 权重文件损坏(退化为启发式): %s: %s",
                        type(e).__name__, e)
         return None
     if not isinstance(w, dict) or w.get("version") != WEIGHTS_VERSION:
@@ -245,6 +245,45 @@ def load_weights(path: Optional[Path] = None) -> Optional[dict]:
     if not w.get("token_tool"):
         return None
     return w
+
+
+def build_and_save_weights(min_pairs: Optional[int] = None) -> dict:
+    """周级调度入口：合并两路配对 → build_weights → 原子落盘（供定时任务/手动）。
+
+    两路都是既有累积通道：
+      · 在线攒对 JSONL（`plan_stats.record_task_calls` 每 run 追加，见 pairs_path）；
+      · qd_agent_traces 历史（`load_pairs_from_db`，真实调用留痕）。
+    按 (query, sorted(tools)) 去重——同一 run 可能同时进两路，不去重会重复计数、
+    放大共现。样本不足/读空/异常 ⇒ build_weights 返回 None ⇒ 不落盘（保留旧权重，
+    读侧 get_weights 本就 fail-open 退化），只回报告。
+
+    Returns:
+        {"pairs": 去重后配对数, "built": bool, "saved": bool,
+         "weights_file": 权重路径, "tools": 学到的工具数, "tokens": 学到的 token 数}
+    """
+    merged: List[dict] = []
+    seen = set()
+    for src in (load_pairs(), load_pairs_from_db()):
+        for p in src or ():
+            q = str(p.get("query") or "").strip()
+            tools = [str(t).strip() for t in (p.get("tools") or []) if str(t).strip()]
+            if not q or not tools:
+                continue
+            key = (q, tuple(sorted(set(tools))))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append({"query": q, "tools": tools})
+    weights = build_weights(merged, min_pairs=min_pairs)
+    saved = save_weights(weights)
+    return {
+        "pairs": len(merged),
+        "built": bool(weights),
+        "saved": saved,
+        "weights_file": str(weights_path()),
+        "tools": len((weights or {}).get("tool_n") or {}),
+        "tokens": len((weights or {}).get("token_tool") or {}),
+    }
 
 
 # 权重缓存：按 (路径, mtime) 失效——每 run 至多 stat 一次，换权重文件立即生效
@@ -263,7 +302,7 @@ def get_weights(path: Optional[Path] = None) -> Optional[dict]:
             _WEIGHTS_CACHE["w"] = load_weights(p)
         return _WEIGHTS_CACHE["w"]  # type: ignore[return-value]
     except Exception as e:
-        logger.debug("[preselect-cooc] get_weights 跳过(fail-open): %s: %s",
+        logger.debug("[plan-cooc] get_weights 跳过(fail-open): %s: %s",
                      type(e).__name__, e)
         return None
 
@@ -312,7 +351,7 @@ def rank_candidates(names: Sequence[str], query: str,
         scored.sort()
         return [n for _, _, n in scored]
     except Exception as e:
-        logger.debug("[preselect-cooc] rank 跳过(fail-open→原序): %s: %s",
+        logger.debug("[plan-cooc] rank 跳过(fail-open→原序): %s: %s",
                      type(e).__name__, e)
         return out
 
@@ -377,7 +416,7 @@ def _core_names() -> set:
         core |= set(p.list_by_domain("common"))
         core |= set(p.get_meta_functions())
     except Exception as e:
-        logger.debug("[preselect-cooc] core(common/meta) 取失败: %s: %s",
+        logger.debug("[plan-cooc] core(common/meta) 取失败: %s: %s",
                      type(e).__name__, e)
     # F15b：经 upstream_compat —— 上游改名时显式告警（原 try/except pass 会静默丢核心工具）
     from ..upstream_compat import core_tool_names
@@ -417,7 +456,7 @@ def eval_heldout(pairs: Sequence[dict], *,
     """在已切分好的 held-out 段上做双口径召回评估。
 
     抽自 `main()` 的内联块（F23 2026-10-17），使周级脚本与批跑脚本
-    （`scripts/preselect_eval.py`）共用同一口径，避免两处各写一遍：
+    （`scripts/plan_eval.py`）共用同一口径，避免两处各写一遍：
 
     1. 先剔除**必选层/元工具**调用（预选只考核按需层，见 `_core_names`）；
     2. 对启发式面（必需）与共现加权面（有 weights 时）各算一次 `heldout_recall`。
@@ -460,9 +499,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="时间序切最后一段做 held-out（默认 20 对）")
     ap.add_argument("--k", type=int, default=8,
                     help="预选面大小（默认 8 = QD_PRESELECT_MAX 默认值）")
-    ap.add_argument("--out", default="", help="权重输出路径（默认 QD_PRESELECT_COOC_FILE）")
+    ap.add_argument("--out", default="", help="权重输出路径（默认 QD_PLAN_COOC_FILE）")
     ap.add_argument("--min-pairs", type=int, default=0,
-                    help="覆盖 QD_PRESELECT_MIN_PAIRS（默认 0=用全局）")
+                    help="覆盖 QD_PLAN_MIN_PAIRS（默认 0=用全局）")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     # 独立跑周级脚本时没人替我们加载 .env（run.py 才有）——与 run.py 同款兜底，

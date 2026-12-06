@@ -24,14 +24,14 @@
 
 【O-7 追加（2026-10-17 F23）：观测快照落盘】
     每 run 收口 `snapshot()` 把当前累计观测写一行 JSONL
-    （`QD_PRESELECT_STATS_FILE`，默认 agent/traces/preselect_stats.jsonl）；
+    （`QD_PLAN_STATS_FILE`，默认 agent/traces/plan_stats.jsonl）；
     读侧 `load_snapshots()` + `aggregate_snapshots()` 按进程（`boot_ts`）分组取
     末条再求和，**跨重启不丢不重** ⇒ 拿到真正的长期趋势（批跑见
-    `scripts/preselect_eval.py`）。仍是先攒数、不改任何在线行为。
+    `scripts/plan_eval.py`）。仍是先攒数、不改任何在线行为。
 
 【差距 K 追加（2026-10）：任务→实际调用工具 配对通道】
     `record_task_calls()` 在 run 收口处把「用户问题 + 本轮真正调用过的工具」
-    追加进 JSONL（`QD_PRESELECT_PAIRS_FILE`，默认 agent/traces/preselect_pairs.jsonl），
+    追加进 JSONL（`QD_PLAN_PAIRS_FILE`，默认 agent/traces/plan_pairs.jsonl），
     供周级离线算共现权重（见 `plan_cooc.py`）。仍是先攒数、不改任何行为：
     配对文件只被离线脚本读，在线预选完全不依赖它。
 """
@@ -76,10 +76,10 @@ _STARTED = time.time()
 def pairs_path() -> Path:
     """「任务→实际调用工具」配对 JSONL 的落盘路径。
 
-    env `QD_PRESELECT_PAIRS_FILE` 覆盖；相对路径按**本文件位置**解析
+    env `QD_PLAN_PAIRS_FILE` 覆盖；相对路径按**本文件位置**解析
     （tools/ → agent/），与 cwd 无关——周级脚本在哪个目录跑都能读到同一份。
     """
-    raw = os.getenv("QD_PRESELECT_PAIRS_FILE") or "traces/preselect_pairs.jsonl"
+    raw = os.getenv("QD_PLAN_PAIRS_FILE") or "traces/plan_pairs.jsonl"
     p = Path(raw).expanduser()
     if not p.is_absolute():
         p = Path(__file__).resolve().parent.parent / p
@@ -89,10 +89,10 @@ def pairs_path() -> Path:
 def stats_path() -> Path:
     """观测快照 JSONL 的落盘路径（O-7）。
 
-    env `QD_PRESELECT_STATS_FILE` 覆盖；相对路径按**本文件位置**解析（与
+    env `QD_PLAN_STATS_FILE` 覆盖；相对路径按**本文件位置**解析（与
     `pairs_path` 同款），与 cwd 无关——批跑脚本在哪个目录跑都能读到同一份。
     """
-    raw = os.getenv("QD_PRESELECT_STATS_FILE") or "traces/preselect_stats.jsonl"
+    raw = os.getenv("QD_PLAN_STATS_FILE") or "traces/plan_stats.jsonl"
     p = Path(raw).expanduser()
     if not p.is_absolute():
         p = Path(__file__).resolve().parent.parent / p
@@ -120,7 +120,7 @@ def snapshot() -> Optional[Dict[str, Any]]:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:
-        logger.warning("[preselect-stats] 快照写盘失败(fail-open): %s: %s",
+        logger.warning("[plan-stats] 快照写盘失败(fail-open): %s: %s",
                        type(e).__name__, e)
         return None
     rec["file"] = str(path)
@@ -146,7 +146,7 @@ def load_snapshots(path: Optional[Path] = None) -> List[Dict[str, Any]]:
                 if isinstance(rec, dict):
                     out.append(rec)
     except Exception as e:
-        logger.warning("[preselect-stats] 快照读回失败(fail-open→空): %s: %s",
+        logger.warning("[plan-stats] 快照读回失败(fail-open→空): %s: %s",
                        type(e).__name__, e)
     return out
 
@@ -211,7 +211,7 @@ def record_task_calls(query: str, tools: Sequence[str]) -> Optional[Dict[str, An
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:
-        logger.warning("[preselect-pairs] 配对写盘失败(fail-open): %s: %s",
+        logger.warning("[plan-pairs] 配对写盘失败(fail-open): %s: %s",
                        type(e).__name__, e)
         return None
     _PAIRS["n"] += 1

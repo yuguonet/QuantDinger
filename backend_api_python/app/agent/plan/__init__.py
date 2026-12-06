@@ -50,7 +50,7 @@ from .tool_plan import (
     PRESELECT_DOMAIN_CN, preselect_additions,
 )
 from .plan_cooc import (
-    build_weights, get_weights, heldout_recall, load_pairs,
+    build_weights, build_and_save_weights, get_weights, heldout_recall, load_pairs,
     load_pairs_from_db, load_weights, rank_candidates,
     record_pairs_path, save_weights, weights_path,
     # F23：held-out 双口径评估（口径单一真源）
@@ -91,7 +91,7 @@ __all__ = [
     # 组注册表（T7 group 单位唯一事实源）
     "CODING_NATIVE_TOOLS", "GROUP_DESC", "expand_overrides", "group_members",
     # 共现权重
-    "build_weights", "get_weights", "heldout_recall", "load_pairs",
+    "build_weights", "build_and_save_weights", "get_weights", "heldout_recall", "load_pairs",
     "load_pairs_from_db", "load_weights", "rank_candidates",
     "record_pairs_path", "save_weights", "weights_path",
     # F23：held-out 双口径评估（口径单一真源）

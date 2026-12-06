@@ -742,15 +742,26 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
 
 
 def refresh_skill_adapter() -> None:
-    """酿造后刷新运行中的 skill_adapter 缓存（长驻进程生效；cli 下次启动自然生效）。"""
+    """酿造后刷新运行中的技能适配器（长驻进程生效；cli 下次启动自然生效）。
+
+    刷新的是**真正被消费的对象**（根因修复）：
+      · 模块级单例 `agent.skills`（agent.py:116）——QDAgentService 构造时按此注入；
+      · QDAgentService 实例的 `skills` 属性（qd_service.py:968）——每次 chat 时
+        prefetch 读 `self.skills`（:1149-1296）、并在 :1469 回挂到会话 agent；
+      · `qd_service._EXECUTABLE_SKILLS_CACHE` 进程级白名单缓存——置 None 触发重扫。
+    旧实现错引一个**从未被设置/消费**的 `agent.skill_adapter` 属性 ⇒ isinstance
+    恒 False ⇒ 整个分支被跳过、连 warning 都不打（静默空操作）。
+    """
     try:
         from ..skills_adapter import QDSkillAdapter
         from .. import agent as agent_mod
-        adapter = getattr(agent_mod.agent, "skill_adapter", None)
-        if isinstance(adapter, QDSkillAdapter):
-            fresh = QDSkillAdapter(skills_dirs=list(adapter._default_dirs()))
-            agent_mod.agent.skill_adapter = fresh
-            logger.info("[Brewer] skill_adapter 已刷新: %d 个技能", len(fresh))
+        fresh = QDSkillAdapter()
+        agent_mod.skills = fresh                       # 模块级单例
+        if getattr(agent_mod, "agent", None) is not None:
+            agent_mod.agent.skills = fresh             # QDAgentService 实例（每次 chat 读）
+        from .. import qd_service as _qd_service_mod
+        _qd_service_mod._EXECUTABLE_SKILLS_CACHE = None   # 失效执行型白名单缓存，下次重扫
+        logger.info("[Brewer] skill_adapter 已刷新: %d 个技能", len(fresh))
     except Exception as e:
         logger.warning("[Brewer] skill_adapter 刷新失败（下次启动生效）: %s", e)
 

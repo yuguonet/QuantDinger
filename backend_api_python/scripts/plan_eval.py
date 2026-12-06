@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""preselect_eval —— 工具预选质量批跑闭环（F23 / O-7 + D-16）。
+"""plan_eval —— 工具候选质量批跑闭环（F23 / O-7 + D-16）。
 
 定位：把两条离线数据源合成一份可判定报告——
   1. `pairs` JSONL（在线攒的「任务→实际调用工具」）→ held-out 双口径召回
-     （`preselect_cooc.eval_heldout`，与周级脚本同一口径）；
+     （`plan_cooc.eval_heldout`，与周级脚本同一口径）；
   2. `stats` 快照 JSONL（O-7 落盘的观测计数器）→ 跨重启聚合
-     `empty_rate`（`preselect_stats.aggregate_snapshots`）。
+     `empty_rate`（`plan_stats.aggregate_snapshots`）。
 
 用法：
-    python scripts/preselect_eval.py [--pairs PATH | --db] [--stats PATH]
+    python scripts/plan_eval.py [--pairs PATH | --db] [--stats PATH]
                                      [--holdout 20] [--k 8] [--min-pairs 0]
 
 退出码：0=召回达标(pass95)，1=低于阈值，2=无评估样本（先攒数据）。
@@ -27,7 +27,7 @@ from pathlib import Path
 # 让脚本可独立运行（backend_api_python 作为根），与 calibrate_scores.py 同款
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.agent.preselect import (  # noqa: E402
+from app.agent.plan import (  # noqa: E402
     aggregate_snapshots, build_weights, eval_heldout, load_pairs,
     load_pairs_from_db, load_snapshots, stats_path,
 )
@@ -45,10 +45,10 @@ def main(argv=None) -> int:
     ap.add_argument("--k", type=int, default=8,
                     help="预选面大小（默认 8 = QD_PRESELECT_MAX 默认值）")
     ap.add_argument("--min-pairs", type=int, default=0,
-                    help="覆盖 QD_PRESELECT_MIN_PAIRS（默认 0=用全局）")
+                    help="覆盖 QD_PLAN_MIN_PAIRS（默认 0=用全局）")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
-    # 独立跑批时没人替我们加载 .env（与 preselect_cooc.main 同款兜底，仅 CLI 路径）
+    # 独立跑批时没人替我们加载 .env（与 plan_cooc.main 同款兜底，仅 CLI 路径）
     try:
         from dotenv import load_dotenv
         load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
