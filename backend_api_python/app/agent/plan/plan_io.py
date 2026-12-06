@@ -119,8 +119,8 @@ def build_plan_messages(
             逐字一致 ⇒ 关停路径零痕迹；非空时由调用方保证带尾换行（段后自然
             换行接工具目录标题）。技能契约字段（"skill"）的说明写在段内，
             与段同生共死——关停时不留下"要求输出一个不存在的字段"的死指令。
-        planner_context: 规划器专属上下文（主 agent system prompt + 域纪律 +
-            动态上下文）。作为**独立 system 消息**注入一次，不进 user 模板：
+        planner_context: 规划器专属上下文（域纪律 + 动态上下文；**不含执行器
+            qd_system**，避免基座污染）。作为**独立 system 消息**注入一次，不进 user 模板：
             user 模板的 `{query}` 占位符出现两次，若把上下文拼进 query 会被
             注入两遍，且受 query 的 800 字符截断切成半句。空串时 system 与
             改造前逐字一致 ⇒ 基线对拍零登记。

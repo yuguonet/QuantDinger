@@ -234,7 +234,8 @@ class PlanMixin:
             return report
 
         query = self._preselect_query(task)
-        # 规划器上下文：qd_system + 域纪律 + 动态上下文（resolve/memory/RAG/cases）。
+        # 规划器上下文：域纪律 + 动态上下文（resolve/memory/RAG/cases）；
+        # **不含执行器 qd_system**（防基座污染，见 qd_service 组装处）。
         # 只作为独立 system 段传给规划器（build_plan_messages(planner_context=...)），
         # 不拼进 query——user 模板的 {query} 出现两次，拼接会注入两遍且被
         # 800 字符截断切成半句。query 本身保持纯用户问题，供共现排序/域判断/兜底使用。

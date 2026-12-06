@@ -356,6 +356,20 @@ def tier_catalog_enabled(defs_by_name) -> bool:
 # 说明，不落模板 ⇒ 关停路径与改造前**逐位一致**。
 _SKILL_LINE = "{name} | {desc} | 声明工具: {tools}"
 
+# 执行型技能（frontmatter tools 含 run_skill，Agent 消费面=技能自身 run()）在目录行
+# 显式标注，让规划器据此「直接走 skill」而非手工展开其内部步骤（否则同一活跑两遍=双流水线）。
+_EXEC_SKILL_MARK = "（执行型→只写一次 run_skill 收口，勿展开内部步骤）"
+
+
+def _fmt_declared_tools(tools: List[str]) -> str:
+    """声明工具串（空=未声明）。含 run_skill ⇒ 追加执行型收口标记，只加标记不过滤。"""
+    if not tools:
+        return "（未声明）"
+    s = ",".join(tools)
+    if "run_skill" in set(tools):
+        s += _EXEC_SKILL_MARK
+    return s
+
 #技能段段头（全量与 Top-K 两条路径共用同一契约文案——分叉必然漂移）。
 _SKILL_CATALOG_HEAD = (
     "【技能候选·先选技能，再选工具】每行：技能名 | 适用场景 | 声明工具\n"
@@ -447,8 +461,7 @@ def build_skill_catalog(skills) -> Tuple[str, Dict[str, List[str]]]:
         tools = [str(t).strip() for t in (info.get("tools") or []) if str(t).strip()]
         tmap[name] = tools
         lines.append(_SKILL_LINE.format(
-            name=name, desc=desc,
-            tools=",".join(tools) if tools else "（未声明）"))
+            name=name, desc=desc, tools=_fmt_declared_tools(tools)))
     if not lines:
         return "", {}
     # 尾随空行：模板里 {skills} 与"候选工具目录"标题**同行**，段后必须换行
@@ -469,8 +482,7 @@ def _render_skill_section(shown, total: int) -> Tuple[str, Dict[str, List[str]]]
         tmap[c.name] = tools
         desc = _one_line(c.description, 60) or "（无说明）"
         lines.append(_SKILL_LINE.format(
-            name=c.name, desc=desc,
-            tools=",".join(tools) if tools else "（未声明）"))
+            name=c.name, desc=desc, tools=_fmt_declared_tools(tools)))
     hidden = max(0, int(total) - len(lines))
     if hidden > 0:
         lines.append(_SKILL_POINTER.format(n=hidden))

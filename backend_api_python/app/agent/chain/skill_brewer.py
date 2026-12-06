@@ -738,6 +738,13 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
         r = revise_skill(real_chain, str(skill_dir), pre_weight=w)
         results.append(r)
         # 修订尝试失败（llm_error/bad_format/no_delta）不计入 low_streak（见函数头语义）。
+    # SKILL.md 被改写（revised 发布 / restored 还原 .bak）⇒ 刷新运行中的适配器。
+    # 适配器扫描时把正文读进内存（SkillInfo.body → get_body / _docs），不刷新则
+    # 长驻进程里 read_skill 与技能目录一直是旧版，直到重启或某天有新酿才被连带刷新。
+    # 与 `maintenance._job_skill_brew`（brewed 才刷新）同口径：真有落盘才刷。
+    # （2026-12-07 ZCode 闭环复核补全）
+    if any(r.get("status") in ("revised", "restored") for r in results):
+        refresh_skill_adapter()
     return results
 
 

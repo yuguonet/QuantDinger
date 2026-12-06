@@ -1479,12 +1479,13 @@ class QDAgentService:
                 retriever=getattr(self, "retriever", None),
                 memory=getattr(self, "memory", None))
             _planner_ctx = _planner_context_text(_planner_prebuilt[0])
-            try:
-                from .prompts import load_prompt as _lp_sys
-                _sys_txt = _lp_sys("qd_system")
-            except Exception:
-                _sys_txt = ""
-            agent._planner_context = (_sys_txt + "\n\n" + _planner_ctx) if (_sys_txt and _planner_ctx) else (_sys_txt or _planner_ctx)
+            # ★ 规划器 system 只喂「域纪律 + 动态上下文」，**不再拼 qd_system 原文**。
+            #   qd_system.txt 是执行器 system（含 {{ tool_availability }} 等未渲染
+            #   Jinja 槽 + "plan 是唯一执行依据 / 重活分发走 runner" 等执行器行为指令）：
+            #   原文拼进规划器 system 会 ①{{ }} 槽泄漏、②把执行器口径污染给规划器
+            #   ⇒ 规划器照执行器口径展开流水线（双管线根因）。规划器自身纪律由
+            #   PLAN_SYSTEM（task_plan.yaml）完整提供，无需再接执行器基座。
+            agent._planner_context = _planner_ctx
             # ★★ skill 进预选：**预选先于 prefetch**。
             #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
             #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
