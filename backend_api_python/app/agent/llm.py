@@ -493,6 +493,26 @@ def _wrap_query_logging(model: Any) -> Any:
                 tool_names = ", ".join(names)
             except Exception:
                 pass
+            # ── 调试：LLM 正文 —— 2026-12-06 用户要求保留 ──
+            # seq=1（plan 层）全文一字不截断；seq>=2 截断 1200（workflow JSON 较长）。
+            try:
+                if seq == 1:
+                    _full_in = "\n".join(
+                        f"--- msg[{i}] role={_m.get('role')} ---\n{str(_m.get('content') or '')}"
+                        for i, _m in enumerate(messages or []) if isinstance(_m, dict))
+                    _full_out = str((payload or {}).get("content") or "")
+                    print(f"[LLM-FULL] seq=1 INPUT:\n{_full_in}", flush=True)
+                    print(f"[LLM-FULL] seq=1 OUTPUT:\n{_full_out}", flush=True)
+                else:
+                    _in_head = ""
+                    for _m in reversed(messages or []):
+                        if isinstance(_m, dict) and _m.get("role") in ("user", "system"):
+                            _in_head = str(_m.get("content") or "")[:300].replace("\n", " ")
+                            break
+                    _out_head = str((payload or {}).get("content") or "")[:1200].replace("\n", " ")
+                    print(f"[LLM] seq={seq} IN={_in_head} | OUT={_out_head}", flush=True)
+            except Exception:
+                pass
             return payload
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, str(e)[:160])

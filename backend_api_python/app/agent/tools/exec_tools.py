@@ -460,7 +460,8 @@ def call_capability(name: str, arguments: dict = None) -> Dict[str, Any]:
             entry = (mod_path, fn_name, timeout_s, max_chars)
             break
     if entry is None:
-        return {"error": f"能力不存在或未准入: {name}", "available": [m.get("name") for m in _admitted_meta()][:20]}
+        _available = [m.get("name") for m in _admitted_meta()][:20]
+        return {"error": f"能力不存在或未准入: {name}；可用能力: {_available}"}
 
     mod_path, fn_name, timeout_s, max_chars = entry
     try:

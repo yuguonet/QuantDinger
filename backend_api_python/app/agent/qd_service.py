@@ -432,6 +432,87 @@ def _case_block(message: str) -> tuple[str, dict, dict]:
                     "reason": f"注入异常（fail-open）: {e}"}, None
 
 
+def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id: str,
+                         retriever=None, memory=None) -> tuple[str, list[dict], list[dict], dict]:
+    """构造全部 [PLANNER_ONLY] 块（resolve / finance_discipline / memory / rag / case）。
+
+    单一入口：预选前（规划器）与 _prefetch（主 agent 任务）共用同一份构造结果，
+    解决"规划器读上下文但上下文由 prefetch 产出"的时序错位（prefetch 又依赖
+    预选产出的 skill_hint ⇒ 不能简单换序）。块函数均为纯读 + fail-open，重复
+    构造会二次查 memory/retriever ⇒ 这里构造一次，两处复用。
+
+    Returns:
+        (正文, blocks 留痕, capture_items, kinds 映射)。正文各段以 [PLANNER_ONLY]
+        标记开头，与 _prefetch 原拼装格式逐字一致；kinds 供调用方按 kind 拼接。
+    """
+    import re as _re
+
+    parts: list[str] = []
+    blocks: list[dict] = []
+    caps: list[dict] = []
+    kinds: dict[str, dict] = {}
+
+    if resolve_info and resolve_info.get("ran"):
+        try:
+            from .resolvers.bridge import context_block
+            _rb = context_block(resolve_info)
+        except Exception:
+            _rb = ""
+        if _rb:
+            parts.append("[PLANNER_ONLY]\n" + _rb)
+            _blk = {"kind": "resolve", "injected": True, "chars": len(_rb),
+                    "reason": "已识别实体/领域"}
+            kinds["resolve"] = {"text": _rb, "block": _blk, "cap": None}
+
+    _dom = str((resolve_info or {}).get("domain") or "").strip().lower()
+    if not _dom:
+        try:
+            from .chain.claims import classify_domain as _cd
+            _dom = str(_cd(message) or "").strip().lower()
+        except Exception:
+            _dom = ""
+    if _dom == "finance" or (resolve_info or {}).get("entity_code"):
+        _fd = _finance_discipline_block(_dom)
+        if _fd:
+            parts.append("[PLANNER_ONLY]\n" + _fd)
+            _blk = {"kind": "finance_discipline", "injected": True, "chars": len(_fd),
+                    "reason": "金融域纪律(排序势/资金定性/输出相对强弱,P1-A2外挂)"}
+            kinds["finance_discipline"] = {"text": _fd, "block": _blk, "cap": None}
+
+    _mem_txt, _mem_blk, _mem_cap = _memory_block(memory, message, session_id)
+    if _mem_txt:
+        parts.append("[PLANNER_ONLY]\n" + _mem_txt)
+    kinds["memory"] = {"text": _mem_txt, "block": _mem_blk, "cap": _mem_cap}
+
+    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id)
+    if _rag_txt:
+        parts.append("[PLANNER_ONLY]\n" + _rag_txt)
+    kinds["rag"] = {"text": _rag_txt, "block": _rag_blk, "cap": _rag_cap}
+
+    _case_txt, _case_blk, _case_cap = _case_block(message)
+    if _case_txt:
+        parts.append("[PLANNER_ONLY]\n" + _case_txt)
+    kinds["case"] = {"text": _case_txt, "block": _case_blk, "cap": _case_cap}
+
+    for _k in ("resolve", "finance_discipline", "memory", "rag", "case"):
+        _v = kinds.get(_k)
+        if not _v:
+            continue
+        if _v["block"]:
+            blocks.append(_v["block"])
+        if _v["cap"]:
+            caps.append(_v["cap"])
+    if not parts:
+        return "", blocks, caps, kinds
+    return "\n\n".join(parts), blocks, caps, kinds
+
+
+def _planner_context_text(planner_text: str) -> str:
+    """把 [PLANNER_ONLY] 标记正文转成注入规划器的纯上下文（去标记、保留正文）。"""
+    import re as _re
+    return _re.sub(r"\[PLANNER_ONLY\]\n", "", planner_text or "").strip()
+
+
 def _capture_sha(text: str) -> str:
     """前端经验捕获：对**脱敏前全文**算 hash —— 截断后的 hash 会随截断位漂移。"""
     import hashlib
@@ -887,7 +968,13 @@ class QDAgentService:
         self.retriever = retriever
         self.skills = skills
         self.agent_config = dict(agent_config or {})
-        self._env = get_environment({"environment_class": "local"})
+        # cwd 钉死 backend_api_python（2026-12-06 根因修复）：runner 批执行入口
+        # `python -m app.agent.tools._runner` 依赖 cwd=backend_api_python（app 包
+        # 在此目录下）。CLI 从项目根启动时 env cwd=启动目录 ⇒ ModuleNotFoundError，
+        # 模型对同一失败命令确定性重试（67 步螺旋病灶之一，实测 Error while find…）。
+        # 钉死后 tmp/batch.json 落盘路径与 runner 的 DEFAULT_OUT_DIR 口径一致。
+        self._env = get_environment({"environment_class": "local",
+                                     "cwd": str(_Path(__file__).resolve().parents[2])})
         self._sessions: dict[str, QDAgent] = {}
         # 会话级技能注入去重（2026-10-02 降 token）：同会话已注入过的技能
         # 只发一行指针，不再每轮重复灌正文（5 轮 × 3000 字的重复实测存在）
@@ -962,7 +1049,8 @@ class QDAgentService:
     # ── 自动预取（功能对账：RAG/记忆注入体验等价）──────────────
     def _prefetch(self, message: str, session_id: str,
                   resolve_info: Optional[dict] = None,
-                  skill_hint: str = "") -> tuple[str, dict]:
+                  skill_hint: str = "",
+                  planner_prebuilt: Optional[tuple] = None) -> tuple[str, dict]:
         """拼装上下文并返回 (注入后任务文本, 留痕报告)。
 
         留痕报告（2026-10-01）记录每个候选块：注入/丢弃 + 字符数 + 原因，
@@ -976,9 +1064,21 @@ class QDAgentService:
         skill_hint（2026-10-17 新增，skill 进预选）：预选器 LLM 从**技能目录**
         里点名的技能名，作强提示覆盖 `_rank_skills` 的关键词 top-1。空串 =
         没有提示 ⇒ 与改造前完全一致（关键词选择仍是唯一路径）。
+
+        planner_prebuilt（2026-12-06 新增）：预选前 `_planner_only_blocks` 的
+        构造结果 (正文, blocks, caps, kinds)。给出则复用（不二次查 memory/rag），
+        None 则本函数自构造——直调入口（smoke）行为不变。
         """
         import time as _time
         _t0 = _time.perf_counter()
+        # 规划器块：预选前已构造则复用，否则自构造（直调兼容）
+        if planner_prebuilt is None:
+            _pp_text, _pp_blocks, _pp_caps, _pp_kinds = _planner_only_blocks(
+                message, resolve_info, session_id,
+                retriever=getattr(self, "retriever", None),
+                memory=getattr(self, "memory", None))
+        else:
+            _pp_text, _pp_blocks, _pp_caps, _pp_kinds = planner_prebuilt
         parts: list[str] = []
         blocks: list[dict] = []
         # LLM 输入前端经验捕获（1118 P0-4）：与 parts 同步记「实际注入块」的
@@ -993,13 +1093,9 @@ class QDAgentService:
         force_tools: list[str] = []
         # 实体解析结果（2026-10-01）：标的/领域/时间口径进上下文。
         # 澄清（clarify）不在这里处理——它在 _run_sync 里**短路反问**，不进执行。
-        if resolve_info and resolve_info.get("ran"):
-            from .resolvers.bridge import context_block
-            _rb = context_block(resolve_info)
-            if _rb:
-                parts.append(_rb)
-                blocks.append({"kind": "resolve", "injected": True, "chars": len(_rb),
-                               "reason": "已识别实体/领域"})
+        if "resolve" in _pp_kinds:
+            parts.append("[PLANNER_ONLY]\n" + _pp_kinds["resolve"]["text"])
+            blocks.append(_pp_kinds["resolve"]["block"])
         _dom = str((resolve_info or {}).get("domain") or "").strip().lower()
         if not _dom:
             try:
@@ -1016,11 +1112,9 @@ class QDAgentService:
                 parts.append(_mr)
                 blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
                                "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
-            _fd = _finance_discipline_block(_dom)
-            if _fd:
-                parts.append(_fd)
-                blocks.append({"kind": "finance_discipline", "injected": True, "chars": len(_fd),
-                               "reason": "金融域纪律(排序势/资金定性/输出相对强弱,P1-A2外挂)"})
+            if "finance_discipline" in _pp_kinds:
+                parts.append("[PLANNER_ONLY]\n" + _pp_kinds["finance_discipline"]["text"])
+                blocks.append(_pp_kinds["finance_discipline"]["block"])
             _pc, _pc_blk = _prob_contract_block()
             if _pc:
                 parts.append(_pc)
@@ -1041,13 +1135,14 @@ class QDAgentService:
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。
         # 原始 message 仅作各种匹配（技能/记忆相关度）与回落，避免被增强文本污染。
         _user_q = str((resolve_info or {}).get("effective_input") or "").strip() or message
-        # ── memory block(单一入三出,已外置 _memory_block)
-        _mem_txt, _mem_blk, _mem_cap = _memory_block(self.memory, message, session_id)
-        if _mem_txt:
-            parts.append(_mem_txt)
-        blocks.append(_mem_blk)
-        if _mem_cap:
-            capture_items.append(_mem_cap)
+        # ── memory block(单一入三出,已外置 _memory_block;预选前构造复用)
+        _mem = _pp_kinds.get("memory") or {}
+        if _mem.get("text"):
+            parts.append("[PLANNER_ONLY]\n" + _mem["text"])
+        if _mem.get("block"):
+            blocks.append(_mem["block"])
+        if _mem.get("cap"):
+            capture_items.append(_mem["cap"])
         # ── skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
         #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/force_tools/
         #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
@@ -1284,20 +1379,22 @@ class QDAgentService:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
                                "reason": f"匹配异常（fail-open）: {e}"})
-        # ── rag block(单一入三出,已外置 _rag_block；P0-b 带 session_id 做跨会话过滤)
-        _rag_txt, _rag_blk, _rag_cap = _rag_block(self.retriever, message, session_id)
-        if _rag_txt:
-            parts.append(_rag_txt)
-        blocks.append(_rag_blk)
-        if _rag_cap:
-            capture_items.append(_rag_cap)
-        # ── case block(few-shot 金例,已外置 _case_block)
-        _case_txt, _case_blk, _case_cap = _case_block(message)
-        if _case_txt:
-            parts.append(_case_txt)
-        blocks.append(_case_blk)
-        if _case_cap:
-            capture_items.append(_case_cap)
+        # ── rag block(单一入三出,已外置 _rag_block;预选前构造复用)
+        _rag = _pp_kinds.get("rag") or {}
+        if _rag.get("text"):
+            parts.append("[PLANNER_ONLY]\n" + _rag["text"])
+        if _rag.get("block"):
+            blocks.append(_rag["block"])
+        if _rag.get("cap"):
+            capture_items.append(_rag["cap"])
+        # ── case block(few-shot 金例,已外置 _case_block;预选前构造复用)
+        _case = _pp_kinds.get("case") or {}
+        if _case.get("text"):
+            parts.append("[PLANNER_ONLY]\n" + _case["text"])
+        if _case.get("block"):
+            blocks.append(_case["block"])
+        if _case.get("cap"):
+            capture_items.append(_case["cap"])
         report = {
             "blocks": blocks,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
@@ -1374,6 +1471,22 @@ class QDAgentService:
                 agent.skills = self.skills
             except Exception:
                 pass
+            # ── [PLANNER_ONLY] 构造（2026-12-06）：**先于预选** ────────────
+            # 规划器 = 预选器（_maybe_preselect_tools 产 plan_text 供执行器），
+            # 它在 prefetch 之前跑；原实现从 prefetch 的 task 里抽上下文给
+            # 规划器 ⇒ 时序错位，属性读到空/上轮残留。这里独立构造一次，
+            # 既注入规划器，又传给 prefetch 复用（避免 memory/rag 二次检索）。
+            _planner_prebuilt = _planner_only_blocks(
+                message, resolve_info, session_id,
+                retriever=getattr(self, "retriever", None),
+                memory=getattr(self, "memory", None))
+            _planner_ctx = _planner_context_text(_planner_prebuilt[0])
+            try:
+                from .prompts import load_prompt as _lp_sys
+                _sys_txt = _lp_sys("qd_system")
+            except Exception:
+                _sys_txt = ""
+            agent._planner_context = (_sys_txt + "\n\n" + _planner_ctx) if (_sys_txt and _planner_ctx) else (_sys_txt or _planner_ctx)
             # ★★ skill 进预选（2026-10-17）：**预选先于 prefetch**。
             #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
             #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
@@ -1414,7 +1527,18 @@ class QDAgentService:
                 logger.debug("[skill-events] 选择事件记录跳过(fail-open): %s: %s",
                              type(e).__name__, e)
             task, prefetch_report = self._prefetch(message, session_id, resolve_info,
-                                                   skill_hint=skill_hint)
+                                                   skill_hint=skill_hint,
+                                                   planner_prebuilt=_planner_prebuilt)
+            # ── [PLANNER_ONLY] 从主 agent 任务里剥离（2026-12-06 用户裁定）──
+            # 只给规划器看，主 agent 照规划干即可。用构造阶段记录的正文明细
+            # **精确删除**，不用正则猜块边界：旧正则的 lookahead 只认
+            # [PLANNER_ONLY]/[用户问题]，遇到"记忆块→技能卡片→RAG 块"顺序会把
+            # 技能卡片连同 run_skill 提示、编排块一起误删，执行器因此不会派活。
+            for _pv in _planner_prebuilt[3].values():
+                _seg = _pv.get("text") or ""
+                if _seg:
+                    task = task.replace("[PLANNER_ONLY]\n" + _seg, "")
+            task = re.sub(r'\n{3,}', '\n\n', task).strip()
             # ★ 阶段4（续）：实际注入的技能（可能是关键词回落 top-1，非 planner
             #   点名）标记到事件——选中与注入是两个状态（§6.2 漏斗第③段）。
             try:

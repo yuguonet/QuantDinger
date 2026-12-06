@@ -234,6 +234,13 @@ class PreselectMixin:
             return report
 
         query = self._preselect_query(task)
+        # ── 规划器上下文注入（2026-12-06 用户裁定）────────────────────────
+        # qd_system + finance_discipline + 动态上下文（resolve/memory/RAG/cases）
+        # 只给规划器看——规划文本把纪律要求纳入执行流程，主 agent 照规划干就
+        # 自动遵守，不需要再看 system prompt + 纪律原文 + 动态上下文。
+        _planner_ctx = str(getattr(self, "_planner_context", "") or "").strip()
+        if _planner_ctx:
+            query = query + "\n\n【规划上下文——主 agent system prompt + 域纪律 + 动态上下文】\n" + _planner_ctx
         report["query"] = query[:200]
 
         # 三级分级：**域内优先于能力层**。
@@ -383,26 +390,15 @@ class PreselectMixin:
 
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
-        # v4 合并（2026-12-04）：结构化工作流（分级触发由 LLM 按 prompt 契约自选：
-        # deliverables≥2 或跨域 ⇒ workflow 对象；否则 null）。解析+幻觉防线已在
-        # parse_plan；这里只搬运进 report，由 qd_agent 渲染执行书 + 建 current_plan。
-        report["workflow"] = plan.get("workflow") or None
-        # 渐进式 plan（2026-12-05）：finish=执行完直接出结果；continue=执行完回炉
-        # 继续规划；abort=放弃并报错。由 qd_agent.run 的外层循环消费。
-        report["plan_next"] = str(plan.get("next") or "finish")
-        report["plan_reason"] = str(plan.get("reason") or "")
+        # 2026-12-06：plan 层产出 skill 级规划文本（去 JSON 骨架）。
+        # plan_text 全文注入执行器（替代 workflow 骨架渲染）。
+        report["plan_text"] = plan.get("plan_text") or ""
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账
         # "哪些是模型判断、哪些是技能要求"，混在一起会把补位算成模型的功劳。
         report["llm_selected"] = list(selected)
-        # 工作流步骤点名的工具并入激活集（步骤工具 ⊆ 白名单已在 parse_plan 校验；
-        # llm_selected 已冻结不受污染）
-        _wf_steps = (report["workflow"] or {}).get("steps") or []
-        _step_tools = {t for s in _wf_steps for t in (s.get("tools") or [])}
-        if _step_tools - set(selected):
-            selected = list(selected) + [t for t in sorted(_step_tools)
-                                        if t not in selected][:8]
+        # 2026-12-06：workflow 骨架已删，工具从 plan_text 反引号提取（parse_plan 已做）。
         # ★ 技能声明工具补位（2026-10-17）：排在"模型未点名"判空**之前**——
         #   声明工具是方法论合同，模型判了"纯问答"也不该断链路。
         report["skill"] = plan.get("skill") or ""

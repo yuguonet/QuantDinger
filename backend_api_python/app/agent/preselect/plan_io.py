@@ -29,7 +29,6 @@ from .domain_state import DATA_DOMAIN_TOOLS
 __all__ = [
     "PRESELECT_SYSTEM", "PRESELECT_PROMPT",
     "build_preselect_messages", "parse_selection", "parse_plan", "parse_skill_field",
-    "render_phases_exec_lines",
 ]
 
 
@@ -214,167 +213,91 @@ def parse_selection(text: str, valid_names: Sequence[str], max_tools: int) -> Li
     return out
 
 
-def _parse_workflow(parsed, valid_names: Sequence[str]) -> Optional[dict]:
-    """结构化工作流解析 + 幻觉防线（v4 合并，2026-12-04）。
-
-    分级触发不在此处判（调用方按 deliverables/domains 数判）——解析层只容错+校验：
-      ① 每步工具名对注册表白名单（同 tools 层幻觉过滤）；
-      ② 剔除幻觉名后工具为空的步保留（目标+验收仍在，只是无工具步）；
-      ③ acceptance 缺失降级为该步 goal（终审对账判据源，不能空）；
-      ④ steps ≤5、字段截断；非 dict/无 steps/无有效步 ⇒ None（退化为扁平 plan）；
-      ⑤ channel（2026-12-04）：取数通道白名单 {"runner","direct"}，缺省/非法 ⇒
-         "direct"。runner = 执行侧用通用执行器脚本一次聚合取数（结果落盘只回
-         摘要）；direct = 对话内直接调工具。仅声明通道，不校验工具是否支持批量
-         ——判定权在预选（plan 层），执行侧按声明渲染指令。
-
-    参数口径不进机器校验：每步 tools 的参 schema 由激活后的工具定义天然提供，
-    口径(caliber)是执行书给 agent 的文字指引——"验收死、路径活"的实现面。
-    """
-    if not isinstance(parsed, dict):
-        return None
-    wf = parsed.get("workflow")
-    if not isinstance(wf, dict):
-        return None
-    steps_raw = wf.get("steps")
-    if not isinstance(steps_raw, (list, tuple)) or not steps_raw:
-        return None
-    valid = set(valid_names or ())
-    steps: List[dict] = []
-    for s in list(steps_raw)[:5]:
-        if not isinstance(s, dict):
-            continue
-        goal = str(s.get("goal") or "").strip()[:200]
-        if not goal:
-            continue                      # 无目标的步无执行意义
-        tools = [str(t).strip() for t in (s.get("tools") or [])
-                 if str(t).strip() in valid][:8]   # ① 白名单
-        acc = str(s.get("acceptance") or goal).strip()[:300] or goal   # ③
-        channel = str(s.get("channel") or "direct").strip().lower()   # ⑤
-        if channel not in ("runner", "direct"):
-            channel = "direct"
-        steps.append({
-            "goal": goal,
-            "tools": tools,
-            "caliber": str(s.get("caliber") or "").strip()[:200],
-            "acceptance": acc,
-            "channel": channel,
-        })
-    if not steps:
-        return None
-    review = [str(r).strip()[:300] for r in (wf.get("review") or [])
-             if str(r).strip()][:8]
-    return {"steps": steps, "review": review}
-
-
-def render_phases_exec_lines(wf: dict) -> List[str]:
-    """阶段合同 → 执行书文本行（qd_agent 任务规格注入用；纯函数，可单测）。
-
-    只做 plan → 文本的搬运（框架不解析业务含义）；`channel=runner` 的步附加
-    取数通道指令（通用执行器一次聚合、结果落盘只回摘要），`direct` 不附加
-    （避免噪声）。契约与 `_parse_workflow` 的输出配套（steps 含 channel 键）。
-    2026-12-05 rename-first：旧名 render_workflow_exec_lines 保留 re-export
-    （历史调用方零改，搜旧名可找到本函数）。
-    """
-    out: List[str] = []
-    for i, s in enumerate((wf or {}).get("steps") or [], 1):
-        seg = f"  步骤{i} {s.get('goal', '')}"
-        if s.get("tools"):
-            seg += f" — 工具: {','.join(s['tools'])}"
-        if s.get("channel") == "runner":
-            # 2026-12-05 双合并指令（实测痛点）：模型曾逐工具开 bash 子进程、
-            # 逐只股票各调一次——多工具合并进一次 runner 批调用（calls 数组，
-            # 一次进程跑完，省 ≈2~3s/次子进程启动）；多标的 codes 逗号分隔
-            # 一次传完（工具层支持多只；逐只会复制整条取数管道打数据源限流）。
-            seg += (" — 取数: runner（该步多对象/多工具批取：写一个 "
-                    "batch.json：{\"calls\":[{\"tool\":\"<名>\",\"args\":{\"codes\":\"<全部标的逗号分隔>\",...}},...]}"
-                    "，然后 `python -m app.agent.tools._runner @batch.json` 一次跑完；"
-                    "结果落盘 tmp/tool_output/ 每调用一文件，stdout 只回摘要，"
-                    "细节用 data JSON 脚本消费。**禁止**逐工具各开一次 runner、"
-                    "或逐只股票各调一次——多标的合一次 codes 传入）")
-        if s.get("caliber"):
-            seg += f" — 口径: {s['caliber']}"
-        seg += f" — 验收: {s.get('acceptance', '')}"
-        out.append(seg)
-    if (wf or {}).get("review"):
-        out.append("终审判据: " + "; ".join(wf["review"]))
-    return out
-
-
-# ── 2026-12-05 rename-first：旧名兼容层（「工作流」→「阶段合同」）──────────
-# 命名裁定（用户同轮拍板）：steps 结构是**静态分阶段执行合同**（phases），
-# 不是 LangGraph 式运行时编排图——引擎消费层（编排器）未建，合同名不冒名。
-# 新代码用 render_phases_exec_lines；旧名 re-export 保历史调用方，搜旧名可定位。
-render_workflow_exec_lines = render_phases_exec_lines
-
-
 def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
-               *, valid_skills: Sequence[str] = ()) -> dict:
-    """解析外置 plan → {"goal", "deliverables", "domains", "tools"[, "skill"]}。
+                *, valid_skills: Sequence[str] = ()) -> dict:
+    """解析外置 plan（skill 级规划文本）→ {"goal", "deliverables", "domains",
+    "tools"[, "skill"], "plan_text"}。
 
-    与 `parse_selection` 的区别：本函数**保留 goal/deliverables**，因为 lint 的
-    R1 覆盖检查要看"交付承诺了什么信息"（判据来源）。退化路径（模型只回了裸数组）
-    仍然可用：此时 goal/deliverables 为空，linter 改用**用户问题**做域识别。
-
-    ★ `valid_skills`（2026-10-17 skill 进预选）：**关键字参数且默认空**——
-    不传时返回字典**不含 "skill" 键**，与 v9 基线逐键对拍的调用形态一字不差
-    （tests/_p9_preselect_baseline 用 `parse_plan(v, NAMES, 5)` 三参调用）。
-    传了才解析技能名，语义见 `parse_skill_field`。
+    2026-12-06：plan 层产出 skill 级规划文本（去 JSON 骨架）。从文本提取：
+    - tools：反引号包裹的 `工具名` 比对白名单
+    - deliverables：从"交付要求"/"使用场景"段提取
+    - domains/skill：从"## 规划元信息"段提取
+    - plan_text：全文（供 qd_agent 注入执行器）
     """
     body = _strip_fence(text)
-    parsed = None
-    try:
-        parsed = json.loads(body)
-    except Exception:
-        m = _JSON_OBJECT_RE.search(body)
-        if m:
-            try:
-                parsed = json.loads(m.group(0))
-            except Exception:
-                parsed = None
+    valid = set(valid_names or ())
+    _valid_doms = set(DATA_DOMAIN_TOOLS)
 
-    goal, deliverables = "", []
-    domains: List[str] = []
-    plan_next, plan_reason = "finish", ""
-    if isinstance(parsed, dict):
-        goal = str(parsed.get("goal") or parsed.get("task") or "")[:600]
-        dv = parsed.get("deliverables")
-        if isinstance(dv, (list, tuple)):
-            deliverables = [str(x)[:200] for x in dv if str(x).strip()][:12]
-        elif isinstance(dv, str) and dv.strip():
-            deliverables = [dv.strip()[:200]]
-        # P5（2026-11-28）：LLM 声明域——域名校验（幻觉域名一律丢弃），
-        # 与工具名幻觉过滤同构（方案 §3.2 通道一）。
-        doms = parsed.get("domains")
-        if isinstance(doms, (list, tuple)):
-            _valid_doms = set(DATA_DOMAIN_TOOLS)
-            domains = [str(d).strip() for d in doms
-                       if str(d).strip() in _valid_doms][:16]
-        # next/reason（2026-12-05，渐进式 plan）：finish=执行完可直接出结果；
-        # continue=执行完带结果回来继续规划；abort=放弃并报错出结果。
-        # 白名单外/缺失 ⇒ finish（与旧行为一致，v9 基线语义不变）。
-        _n = str(parsed.get("next") or "").strip().lower()
-        if _n in ("finish", "continue", "abort"):
-            plan_next = _n
-        plan_reason = str(parsed.get("reason") or "")[:200]
+    # ── 工具名提取：优先「## 工具清单」段（纯名列），回退调用语句（取括号前）──
+    # 2026-12-06：规划文本新增「## 工具清单」段（仿 SKILL.md frontmatter tools 字段），
+    #   机器提取的可靠来源；调用语句（`get_fund_flow(scope="stock",...)`）仍保留供
+    #   执行器照抄（防改入参），但提取工具名用清单段优先。
+    tools = []
+    _seen = set()
+    _sec = re.search(r'##\s*工具清单\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    if _sec:
+        for line in _sec.group(1).splitlines():
+            _m = re.match(r'`([^`]+)`', line.strip())
+            if _m:
+                _name = _m.group(1).strip()
+                if _name in valid and _name not in _seen:
+                    tools.append(_name)
+                    _seen.add(_name)
+    # 回退：从调用语句提取（取第一个左括号前的纯工具名）
+    if not tools:
+        _tool_re = re.compile(r'`([^`]+)`')
+        for m in _tool_re.finditer(body):
+            _raw = m.group(1).strip()
+            name = _raw.split("(", 1)[0].strip()
+            if name in valid and name not in _seen:
+                tools.append(name)
+                _seen.add(name)
+    tools = tools[:max_tools]
 
-    # ── 工作流（2026-12-04 v4 合并）：结构化执行书，分级触发 ────────────────
-    # 幻觉防线（比扁平 plan 多两层雷：步骤间依赖 + 参数口径）：
-    #   ① 每步工具名对注册表白名单（同 tools 层）；
-    #   ② 幻觉工具名整步剔除后若空 ⇒ 该步降级为"无工具步"（目标+验收仍在）；
-    #   ③ acceptance 字段缺失 ⇒ 降级为该步 goal（终审对账的判据来源，不能空）。
-    workflow = _parse_workflow(parsed, valid_names)
+    # ── deliverables：从"交付要求"/"使用场景"段提取 ────────────────────
+    deliverables = []
+    for _sec in ("交付要求", "交付物"):
+        _m = re.search(rf'{_sec}[：:]\s*(.+?)(?:\n|$)', body)
+        if _m:
+            deliverables = [d.strip() for d in re.split(r'[①②③④⑤⑥⑦⑧⑨⑩]', _m.group(1))
+                           if d.strip()][:12]
+            break
+    if not deliverables:
+        # 从"## 使用场景"段提取适用边界后的交付物关键词
+        _m = re.search(r'适用[：:]\s*(.+?)(?:\n|$)', body)
+        if _m:
+            deliverables = [_m.group(1).strip()[:200]][:1]
+
+    # ── domains/skill：从"## 规划元信息"段提取 ─────────────────────────
+    domains = []
+    skill = ""
+    _meta = re.search(r'##\s*规划元信息\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    if _meta:
+        _meta_text = _meta.group(1)
+        _dm = re.search(r'领域[：:]\s*(\S+)', _meta_text)
+        if _dm and _dm.group(1) in _valid_doms:
+            domains = [_dm.group(1)]
+        _sm = re.search(r'引用技能[：:]\s*(\S+)', _meta_text)
+        if _sm:
+            skill = _sm.group(1)
+        if valid_skills and skill not in valid_skills:
+            skill = ""
+
+    # ── goal：从"## 使用场景"段提取 ─────────────────────────────────────
+    goal = ""
+    _sc = re.search(r'##\s*使用场景\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    if _sc:
+        goal = _sc.group(1).strip()[:600]
 
     out = {
         "goal": goal,
         "deliverables": deliverables,
         "domains": domains,
-        "workflow": workflow,
-        "tools": parse_selection(text, valid_names, max_tools),
-        "next": plan_next,
-        "reason": plan_reason,
-        "parsed": isinstance(parsed, dict),
+        "tools": tools,
+        "plan_text": body.strip(),
+        "parsed": False,          # 不再是 JSON 解析
     }
     if valid_skills:
-        out["skill"] = parse_skill_field(parsed, body, valid_skills)
+        out["skill"] = skill
     return out
 

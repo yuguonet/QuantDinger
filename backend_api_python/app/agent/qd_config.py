@@ -169,6 +169,10 @@ _QD_COMPACT_NOTES = (
     "(6) any 【历史相似案例——仅作参考，不要照搬结构】 or [参考资料] injection blocks "
     "present in the conversation, verbatim and in full — never truncate or "
     "paraphrase them. "
+    "(7) an explicit inventory of data already fetched this run — tool name, "
+    "target codes, parameters and where the result lives (summary field or "
+    "on-disk path). Never re-fetch anything on this inventory: read the saved "
+    "result or its summary instead. "
     "Drop tool boilerplate, retries and failed attempts first."
 )
 # ── 第 (6) 条为什么必须写（v5 P1-C3，2026-10-13）──────────────────────────

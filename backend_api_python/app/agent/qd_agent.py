@@ -36,6 +36,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import time as _time
@@ -270,6 +272,28 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
+        # ── 无进展断路器（2026-12-05 67 步病灶）─────────────────────────
+        # mimo 循环只有步数/成本两个终止面；模型确定性重复（同工具同参连发，
+        # 无论成败）不在任何断路器内（实测 search_stocks 同查询 18 次全成功、
+        # bash 熔断后仍连发 13 次）。按参数指纹计数：连续 3 次同参 ⇒ 短路——不
+        # 执行、返回固定观测，把控制权从模型手里拿走。K=3 给足「换参 refine」
+        # 前奏（实测前 2 次在换参，第 3 次起纯重复）。
+        try:
+            _sha = hashlib.sha1(json.dumps(action.get("params", {}),
+                                         sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            _sha = ""
+        _streak = getattr(self, "_qd_call_streak", None) or {}
+        _prev = _streak.get(name)
+        _n = (_prev[1] + 1) if (_prev and _prev[0] == _sha) else 1
+        _streak[name] = (_sha, _n)
+        self._qd_call_streak = _streak
+        if _n >= 3:
+            return {"output": (f"[无进展断路] 工具 {name} 已连续 {_n} 次以完全相同参数"
+                               "调用且未产生新信息——停止重复。若需不同结果请改变"
+                               "参数/策略，或直接基于已有数据交付。"),
+                    "success": False,
+                    "metadata": {"tool": name, "no_progress": True, "streak": _n}}
         # ── 工具失败熔断（2026-12-05 用户拍板：严格，1 次失败即本轮禁用）──
         # 任一工具本轮报错 ⇒ 之后本轮不再执行它，观测如实回显"该维度未获取"，
         # 模型被要求如实上报或改用其他工具。QD_TOOL_FAIL_BAN=0 回退旧"连败提示"。
@@ -347,6 +371,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     "「该维度未获取」，不要再开新的探索。")
         else:
             self._qd_bash_streak = 0
+        # ── 每步调试输出：工具名+参数+观测正文，print 直出 stdout（不受日志级别过滤）。
+        #   2026-12-06 用户要求保留：还有很多问题待排查，暂不删。
+        _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
+        print(f"[STEP] tool={name} | args={json.dumps(action.get('params', {}), ensure_ascii=False, default=str)[:200]} | obs={_obs[:500]}", flush=True)
         return result
 
     # ── 参数级失败熔断（2026-12-05 write 螺旋病灶）────────────────────────
@@ -549,12 +577,12 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             hooks["active_agent"] = self
         try:
             # ── plan ↔ execute 循环（2026-12-05 用户拍板）──
-            # 正常：plan_next=finish ⇒ 一轮出结果；plan_next=continue ⇒ 带摘要回炉
-            # 继续规划；执行错误/未完成 ⇒ 无条件回炉（由 plan 决定继续/重做/放弃）。
-            # 上限 QD_PLAN_ROUNDS（默认 3）。老路径（无 plan）⇒ next 缺省 finish，行为不变。
+            # 2026-12-06：plan_next 字段已删（去 JSON 骨架）。回炉逻辑简化：
+            #   Idle（成功）⇒ 结束；非 Idle（失败/截断）⇒ 带摘要回炉重新规划。
+            #   上限 QD_PLAN_ROUNDS（默认 3）。
             self._replan_hint = ""       # 每条消息只带本轮产生的回炉摘要（防跨消息残留）
             # 自适应步数预算（2026-12-05）：显式 QD_STEP_LIMIT（>0）优先；否则由
-            # `_run_inner` 按 phases 数设 3×phase+2（上限 24），run 结束恢复原值。
+            # `_run_inner` 按规划文本步骤数设 3×step+2（上限 24），run 结束恢复原值。
             self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
             _cap = _plan_rounds_cap()
             _round = 0
@@ -562,25 +590,19 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             while True:
                 _round += 1
                 status, message = self._run_inner(task, **kwargs)
-                _rep = self.last_preselect_report or {}
-                _next = str(_rep.get("plan_next") or "finish")
                 _failed = status not in ("Idle",)
-                if _next == "abort":
-                    break
-                if not _failed and _next == "finish":
+                if not _failed:
                     break
                 if _round >= _cap:
                     break
-                # 回炉（渐进式 plan）：带完成摘要/错误，让预选层重新规划。
+                # 回炉：带完成摘要/错误，让规划层重新规划。
                 self._preselect_prerun = False
                 self._replan_hint = (
-                    f"第{_round}轮状态={status}；plan_next={_next}；"
-                    f"plan_reason={_rep.get('plan_reason') or ''}\n"
+                    f"第{_round}轮状态={status}；\n"
                     f"上一轮结论摘要：{(message or '')[:1500]}")
                 if self.trace is not None:
                     try:
-                        self.trace.emit("plan_replan", round=_round, status=status,
-                                        plan_next=_next)
+                        self.trace.emit("plan_replan", round=_round, status=status)
                     except Exception:
                         pass
             # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
@@ -621,6 +643,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_tool_calls = 0
         self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置）
         self._qd_format_streak = {}     # 参数级失败连败计数（每 run 重置）
+        self._qd_call_streak = {}       # 无进展断路器：同工具同参连发计数（每 run 重置）
         self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
@@ -637,69 +660,46 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             # 工具预选：必须在 tool_map / tool_availability 渲染**之前**跑，
             # 否则地图里看不到刚被点名激活的工具，模型会以为还得先去 search。
             self.last_preselect_report = self._maybe_preselect_tools(task)
-        # 任务规格搬运（2026-12-04）：预选的 plan（goal/deliverables）此前只被 trace
-        # 留痕即死，执行循环从未见过结构化任务规格——模型只能每步重读原始问法自理解。
-        # 框架只做搬运：交付物内容全部来自预选 LLM（可拔插层），框架不解析其中含义。
+        # 任务规格搬运（2026-12-06）：plan 层产出 skill 级规划文本（去 JSON 骨架）。
+        # plan_text 全文注入执行器——执行器照文本直接干活（和拿到 SKILL.md 一样）。
         _rep = self.last_preselect_report or {}
+        _plan_text = str(_rep.get("plan_text") or "").strip()
         _goal = str(_rep.get("goal") or "").strip()
         _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
-        _wf = _rep.get("workflow") or None
-        if _goal or _dels or _wf:
-            self._qd_task_spec = {"goal": _goal, "deliverables": _dels, "workflow": _wf}
+        if _plan_text or _goal or _dels:
+            self._qd_task_spec = {"goal": _goal, "deliverables": _dels, "plan_text": _plan_text}
             lines = []
-            if _goal:
+            if _plan_text:
+                # 规划文本全文注入（执行手册，替代 workflow 骨架渲染）
+                lines.append("【执行规划·本轮】（照此执行，步骤顺序可按数据实况调整；"
+                             "交付要求是硬判据，终审逐条核对）")
+                lines.append(_plan_text)
+            if _goal and not _plan_text:
                 lines.append(f"goal={_goal}")
             if _dels:
                 lines.append("交付要求（交付时须逐条覆盖）：")
                 lines += [f"  {i}. {d}" for i, d in enumerate(_dels, 1)]
-            # v4 合并（2026-12-04）：分阶段执行合同（phases，旧名 workflow）。
-            # 步骤顺序=建议（执行中可 update_plan 调整并留痕），每步验收=硬
-            # （终审逐条核对）。2026-12-05 rename-first：结构名从「工作流」归位
-            # 「phases 合同」——运行时编排器（消费此合同、按 channel 派活）未建，
-            # 合同名不冒「编排」之名；trace/JSON 键名 workflow 不动（数据 schema）。
-            if _wf and _wf.get("steps"):
-                self.current_plan = [
-                    {"step": i, "goal": s.get("goal", ""),
-                     "acceptance": s.get("acceptance", ""),
-                     "status": "pending"}
-                    for i, s in enumerate(_wf["steps"], 1)]
-                # 自适应步数预算（2026-12-05 用户拍板方案 1）：仅在未显式配置
-                # QD_STEP_LIMIT（原始值 0）时生效 —— 父本轮预算 = 3×phase+2
-                # （2 phase→8 步、5 phase→17 步，上限 24）。回炉轮重新 plan 后重算。
-                if int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
-                    self.config.step_limit = min(24, 3 * len(_wf["steps"]) + 2)
-                lines.append("【当次任务阶段合同】（步骤顺序是建议可按数据实况调整；"
-                             "每步验收是硬判据，终审逐条核对；channel=runner 的步"
-                             "按指令走通用执行器，不要逐个直接调工具）")
-                # 批量取证纪律（2026-12-05，实验层）：多标的批量取证走 runner 批执行，
-                # 父循环只收结论做汇总——父上下文不随逐票取数膨胀（账本：E 桶每步
-                # ~29k 复利、21 步全员 truncated）。纪律随任务规格下发（system 会话级
-                # 冻结，F9），零引擎改动；可证伪口径：runner 批调用次数与 E/D 桶
-                # steps 分布。模型不照做 ⇒ 升级 a/b（channel 代码通路/phase 工具分批）。
-                lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
-                             "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
-                             "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
-                             "父循环只收结论做汇总。"
-                             "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
-                             "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
-                             "多工具合进一次 runner 批调用（@batch.json）。"
-                             "【子任务契约】批内单工具连败 2 次即停、如实回报错误，"
-                             "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
-                             "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
-                             "一律由你（主 agent）决定。")
-                # 2026-12-04：渲染抽到 plan_io.render_phases_exec_lines（纯函数可单测），
-                # channel 字段决定是否附加 runner 取数指令（plan 层声明，执行侧照做）。
-                from .preselect.plan_io import render_phases_exec_lines
-                lines += render_phases_exec_lines(_wf)
-                # 渐进式 plan（2026-12-05）：next=continue 时告诉执行侧"先收口"；
-                # next=abort 时禁止继续取数、直接出结果并报错。finish 不注入（默认）。
-                _pn = str(_rep.get("plan_next") or "finish")
-                if _pn == "continue":
-                    lines.append("（本阶段完成后先收口：这是渐进式计划的当前阶段，"
-                                 "结论会返回规划器决定下一步；未获取维度如实标注。）")
-                elif _pn == "abort":
-                    lines.append("（规划器已判定无法完成：不要继续取数，直接出结果并"
-                                 "如实说明缺什么、为什么缺。）")
+            # 自适应步数预算：从规划文本提取步骤数（### N. 标题）
+            import re as _re
+            _step_count = len(_re.findall(r'^###\s+\d+\.', _plan_text or '', _re.M))
+            if _step_count > 0 and int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
+                    self.config.step_limit = min(24, 3 * _step_count + 2)
+            # 批量取证纪律（2026-12-05，实验层）：多标的批量取证走 runner 批执行，
+            # 父循环只收结论做汇总——父上下文不随逐票取数膨胀（账本：E 桶每步
+            # ~29k 复利、21 步全员 truncated）。纪律随任务规格下发（system 会话级
+            # 冻结，F9），零引擎改动；可证伪口径：runner 批调用次数与 E/D 桶
+            # steps 分布。模型不照做 ⇒ 升级 a/b（channel 代码通路/phase 工具分批）。
+            lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
+                         "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
+                         "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
+                         "父循环只收结论做汇总。"
+                         "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
+                         "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
+                         "多工具合进一次 runner 批调用（@batch.json）。"
+                         "【子任务契约】批内单工具连败 2 次即停、如实回报错误，"
+                         "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
+                         "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
+                         "一律由你（主 agent）决定。")
             self.add_message("user", "（任务规格·本轮）\n" + "\n".join(lines))
         if self.trace is not None:
             try:
