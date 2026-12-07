@@ -4,7 +4,7 @@ description: 从A股全市场筛选短中线标的。用户问"今天买什么�
 metadata:
   version: 1.0.0
   tags: market, screener, short_term, mid_term, a_share
-  tools: run_skill
+  tools: run_skill, scan_eltdx_auction
   entry_funcs: run, phase1, phase2, phase3, phase4, backfill
 ---
 

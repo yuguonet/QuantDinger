@@ -3,9 +3,9 @@
 ## 项目：QuantDinger
 - **本地**: D:/QuantDinger
 - **用途**: A股量化交易系统，小资金中短线快速复利,追求单位时间收益比
-- **技术栈**: Python 后端 (Flask + mimo agents + quantdinger) + Vue 前端 + PostgreSQL
-- **用户环境**: Windows10 + 40核 64G, D:\QuantDinger\, powershell, vscode, Python 3.12
-- **虚拟环境位置**: D:\QuantDinger\.venv
+- **调试技术栈**: Python 后端 (Flask + mimo agents + quantdinger) + Vue 前端 + PostgreSQL
+- **用户环境**: Windows10 + 64G, D:\QuantDinger, powershell, vscode, 虚拟环境 Python 3.12
+- **虚拟环境位置**: D:\QuantDinger\.venv 也就是当前系统根目录下.venv目录
 ## 关键设计文档
 - docs目录中及根目录/当前系统目录下
 
