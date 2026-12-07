@@ -212,13 +212,15 @@ def phase3(day: Optional[str] = None, p2: Optional[Dict[str, Any]] = None,
 
 
 def phase4(day: Optional[str] = None, p3: Optional[Dict[str, Any]] = None,
-           top_n: Optional[int] = None) -> Dict[str, Any]:
-    """Phase 4：LLM 深度分析评估，不改 Phase 1/2/3 的任何数值、排序与票数。
+           top_n: Optional[int] = None,
+           p2: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Phase 4：LLM 深度分析评估，不改 Phase 1/2 的任何数值、排序与票数。
 
     Args:
         day: 目标交易日 YYYY-MM-DD；None=current_data_day()
-        p3: 已有 phase3() 结果；None 时用 phase2(day) 组装（不重复跑 phase1，
-            避免触发历史池覆盖）
+        p3: 已有 phase3() 结果；提供时其 signals 原样带回
+        p2: 已有 phase2() 结果；p3 缺省时用其 ranked/market 等组装 r3，
+            不重跑 phase3（signals 为空，需标签者走 phase3 或 with_intraday）
         top_n: 评估只数；None 取 QD_SCR_P4_TOP_N
 
     Returns:
@@ -226,13 +228,28 @@ def phase4(day: Optional[str] = None, p3: Optional[Dict[str, Any]] = None,
          "signals", "facts", "assessments", "meta", "missing", "error"}
         facts=逐票事实快照（LLM 唯一输入源）；assessments=逐票定性评估，
         LLM 失败按票标 llm_ok=False，不阻塞其余票。
+        signals 仅在 p3 提供时非空；p2 组装路径为空（phase2 不产 signals）。
     """
     import importlib
     from app.utils.trading_calendar import current_data_day
 
     d = str(day or current_data_day())[:10]
     try:
-        r3 = p3 if p3 is not None and p3.get("ok") else phase3(d)
+        if p3 is not None and p3.get("ok"):
+            r3 = p3
+        else:
+            r2 = p2 if p2 is not None and p2.get("ok") else \
+                phase2(d, p1=phase1(d, persist=False))
+            if not r2.get("ok"):
+                return {"ok": False, "day": d, "count": 0, "codes": [], "market": {},
+                        "boards": {}, "ranked": {}, "signals": {}, "facts": {},
+                        "assessments": [], "missing": [],
+                        "error": f"phase2 失败: {r2.get('error', '')}"}
+            r3 = {"ok": True, "day": d, "count": r2.get("count", 0),
+                  "codes": r2.get("codes", []), "market": r2.get("market", {}),
+                  "boards": r2.get("boards", {}), "ranked": r2.get("ranked", {}),
+                  "signals": {}, "missing": list(r2.get("missing") or []),
+                  "error": ""}
         if not r3.get("ok"):
             return {"ok": False, "day": d, "count": 0, "codes": [], "market": {},
                     "boards": {}, "ranked": {}, "signals": {}, "facts": {},
@@ -315,7 +332,7 @@ def run(codes: str = "", day: Optional[str] = None,
     # Phase 4：LLM 深度评估 → verdict。默认自动跑，交付包含逐票定性结论。
     if with_assess:
         try:
-            _p4 = phase4(day=d, p3=None, top_n=None)
+            _p4 = phase4(day=d, p2=p2, top_n=None)
             if _p4.get("ok"):
                 out["assessments"] = _p4.get("assessments", [])
                 out["facts"] = _p4.get("facts", {})

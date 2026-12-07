@@ -468,13 +468,24 @@ def phase4(day: str, rows: List[Dict[str, Any]], market: Dict[str, Any],
     retries = _cfg("QD_SCR_P4_RETRIES", 1, int)
 
     snap = build_facts(day, rows, market, session, n)
-    assessments = []
+    # 并行 LLM 评估（2026-12-07）：原串行 for 循环 5 只 × ~50s = 250s 占总量 80%。
+    # 每只 evaluate_one 独立无依赖（不同票、不同 fact payload），ThreadPoolExecutor
+    # 并行后墙钟 ≈ 单只耗时（~50s）而非 5×50s。complete() 是线程安全的（openai SDK
+    # 客户端连接池共享，调用间无共享状态）。
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    tasks = []
     for code in snap["codes"]:
         fact = snap["facts"].get(code)
         if not fact:
             continue
-        assessments.append(evaluate_one(code, fact, timeout_s, retries))
-    ok_count = sum(1 for a in assessments if a.get("llm_ok"))
+        tasks.append((code, fact))
+    assessments = [None] * len(tasks)
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 5)) as pool:
+        futures = {pool.submit(evaluate_one, code, fact, timeout_s, retries): i
+                   for i, (code, fact) in enumerate(tasks)}
+        for fut in as_completed(futures):
+            assessments[futures[fut]] = fut.result()
+    ok_count = sum(1 for a in assessments if a and a.get("llm_ok"))
     return {"ok": True, "day": day, "facts": snap["facts"],
             "assessments": assessments,
             "meta": {"caliber": "phase4_llm_assessment", "as_of": day,

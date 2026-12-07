@@ -40,6 +40,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time as _time
 from typing import Any, Callable
 from abc import ABCMeta
@@ -256,6 +257,63 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self.add_action_interceptor(self._trading_confirm_guard)
         if self.config.danger_guard:
             self.add_action_interceptor(self._danger_guard)
+        # bash 文件操作拦截器（2026-12-07）：MiMo-Code bash 描述已写"DO NOT use
+        # for file operations"，但模型仍用 cat/grep/find 读文件——描述是建议，
+        # 拦截器是强制。命中文件操作模式 ⇒ 返回错误指引专用工具。
+        self.add_action_interceptor(self._bash_fileop_guard)
+        # write 参数容错（2026-12-07）：模型偶尔把 content 传成 list（实测
+        # "content must be of type string, got list"）——强制拍平为 string。
+        self.add_action_interceptor(self._write_param_fix)
+
+    # ── bash 文件操作拦截器（2026-12-07）──────────────────────────────────
+    # MiMo-Code bash 描述已写"DO NOT use for file operations"，但模型仍用
+    # cat/grep/find 读文件（实测 1.log #13-#21 连续 9 次 bash 螺旋）。描述是
+    # 建议，拦截器是强制：命中文件操作模式 ⇒ 返回错误指引专用工具。
+    # 拦截面：cat/grep/find/head/tail/sed/awk/echo 作用于文件路径（非管道/非
+    # /dev/null）。管道场景（grep pattern file | head）放行——模型可能在过滤
+    # runner 输出而非读文件。fail-open：解析失败不拦。
+    _BASH_FILEOP_CMDS = frozenset({"cat", "grep", "find", "head", "tail",
+                                    "sed", "awk", "echo", "less", "more"})
+    _BASH_FILEOP_PATH_RE = re.compile(
+        r"(?:^|\s)(?:cat|grep|find|head|tail|sed|awk|echo|less|more)\s+"
+        r"([\"\']?)([\w./\\\-]+)\1"
+    )
+
+    def _bash_fileop_guard(self, action: dict) -> Optional[dict]:
+        if action.get("tool") != "bash":
+            return None
+        cmd = str((action.get("params") or {}).get("command") or "")
+        if not cmd:
+            return None
+        # 只看主命令（管道前段）：`cat file | ...` 拦，`... | grep file` 放行
+        first_seg = cmd.split("|")[0].split(";")[0].strip()
+        m = self._BASH_FILEOP_PATH_RE.search(first_seg)
+        if not m:
+            return None
+        path = m.group(2)
+        # 排除 /dev/null、系统路径、runner 输出目录（模型合法 cat runner 结果）
+        if path.startswith("/dev/") or path.startswith("/proc/"):
+            return None
+        return {
+            "error": (f"bash 不应用于文件操作（{m.group(1)} {path}）。"
+                      "读文件用 `read` 工具，搜内容用 `grep` 工具，"
+                      "找文件用 `glob` 工具。bash 仅用于终端操作"
+                      "（git/npm/python 脚本/runner 批调用）。"),
+            "retriable": False,
+        }
+
+    # ── write 参数容错（2026-12-07）──────────────────────────────────────
+    # 模型偶尔把 content 传成 list（实测 "content must be of type string,
+    # got list"）——强制拍平为 string，不让参数序列化错误浪费一轮。
+    def _write_param_fix(self, action: dict) -> Optional[dict]:
+        if action.get("tool") != "write":
+            return None
+        params = action.get("params") or {}
+        content = params.get("content")
+        if isinstance(content, (list, tuple)):
+            params["content"] = "\n".join(str(x) for x in content)
+            action["params"] = params
+        return None
 
     # 事件钩子：审计轨迹（闭环②）
     def execute_action(self, action: dict) -> dict:
