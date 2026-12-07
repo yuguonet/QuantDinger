@@ -479,13 +479,33 @@ def phase4(day: str, rows: List[Dict[str, Any]], market: Dict[str, Any],
         if not fact:
             continue
         tasks.append((code, fact))
+    if not tasks:
+        return {"ok": True, "day": day, "facts": snap["facts"],
+                "assessments": [],
+                "meta": {"caliber": "phase4_llm_assessment", "as_of": day,
+                         "top_n": snap["meta"]["top_n"], "n_assessed": 0,
+                         "n_ok": 0, "n_failed": 0, "session": session,
+                         "decision": False, "missing": snap["meta"]["missing"]}}
     assessments = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=min(len(tasks), 5)) as pool:
         futures = {pool.submit(evaluate_one, code, fact, timeout_s, retries): i
                    for i, (code, fact) in enumerate(tasks)}
         for fut in as_completed(futures):
-            assessments[futures[fut]] = fut.result()
-    ok_count = sum(1 for a in assessments if a and a.get("llm_ok"))
+            try:
+                assessments[futures[fut]] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                code = tasks[futures[fut]][0]
+                logger.warning("[SCR-P4] %s 并行评估异常: %s: %s",
+                               code, type(exc).__name__, exc)
+                assessments[futures[fut]] = {
+                    "code": code, "llm_ok": False, "verdict": "证据不足",
+                    "dims": {}, "conflicts": [], "pseudo_signals": [],
+                    "actionable": {"buyable": False, "reason": "", "watch": []},
+                    "horizons": [], "confidence": 0.0,
+                    "unknowns": ["LLM 评估异常：%s: %s" % (type(exc).__name__, exc)],
+                }
+    assessments = [a for a in assessments if a]
+    ok_count = sum(1 for a in assessments if a.get("llm_ok"))
     return {"ok": True, "day": day, "facts": snap["facts"],
             "assessments": assessments,
             "meta": {"caliber": "phase4_llm_assessment", "as_of": day,

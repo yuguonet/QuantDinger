@@ -67,7 +67,7 @@ def _job_auto_evaluate(run_date: date, state: dict) -> Any:
 def _job_stat_mining(run_date: date, state: dict) -> Any:
     """daily：统计层 T+3 切片挖掘 + 解读（只读 DB + 落自家 evidence；数据不足自报跳过）。"""
     from .stat_mining import run as _run, interpret as _interp
-    sm = _run(horizon="T+3")
+    sm = _run(horizon="T+1")
     interp = _interp(sm)
     logger.info("[maintenance] stat_mining 解读: %s", interp.get("summary"))
     for _a in interp.get("alerts") or []:

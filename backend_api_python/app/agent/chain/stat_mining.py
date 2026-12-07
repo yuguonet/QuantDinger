@@ -83,9 +83,8 @@ def _fetch(cutoff: str, horizon: str, whitelist: List[str]) -> List[Dict[str, An
       SELECT decision_id, as_of, verdict, NULLIF(condition_key, '') AS ock
       FROM qd_agent_evaluation_outcomes
       WHERE horizon = %s
-        AND resolved_at IS NOT NULL
         AND canonical
-        AND verdict = ANY(%s)
+        AND verdict = ANY(%s)          -- 有判定即已判定；resolved_at 自 ~2026-10-28 起未可靠回填，弃用
         AND as_of >= %s
     ),
     dck AS (
@@ -106,7 +105,7 @@ def _fetch(cutoff: str, horizon: str, whitelist: List[str]) -> List[Dict[str, An
 
 
 # ---------------------------------------------------------------- core
-def run(run_date: Optional[str] = None, horizon: str = "T+3") -> Dict[str, Any]:
+def run(run_date: Optional[str] = None, horizon: str = "T+1") -> Dict[str, Any]:
     try:
         cfg = _load_config()
     except Exception as e:  # noqa: BLE001
@@ -166,10 +165,8 @@ def run(run_date: Optional[str] = None, horizon: str = "T+3") -> Dict[str, Any]:
         return _insufficient(f"窗口 {cutoff}~{rd} 内无 resolved canonical {horizon} outcome")
     if not usable:
         return _insufficient("condition_key 全空/unknown（Xt 未采集或退化，见 stat_mining 头）")
-    if days < min_days:
-        return _insufficient(f"独立交易日 {days} < min_distinct_days {min_days}")
-    if len(usable) < min_slice_n:
-        return _insufficient(f"可用切片样本 {len(usable)} < min_slice_n {min_slice_n}")
+    # min_distinct_days / min_slice_n **只 gate「显著」，不 gate「输出」**：
+    # 只要存在真实样本就产出描述性切片（significant=False），达阈才标显著。
 
     # —— 切片统计 ——
     buckets: Dict[str, Dict[str, Any]] = {}
@@ -188,7 +185,7 @@ def run(run_date: Optional[str] = None, horizon: str = "T+3") -> Dict[str, Any]:
         lift_pp = (hit_rate - base_rate) * 100.0
         lo, hi = _wilson(hits, n, z)
         mde_met = abs(lift_pp) >= mde_pp
-        sig = (n >= min_slice_n and mde_met
+        sig = (n >= min_slice_n and d >= min_days and mde_met
                and (lo > base_rate or hi < base_rate))
         slices.append({
             "run_date": rd, "horizon": horizon, "slice_key": "condition_key",
@@ -200,8 +197,10 @@ def run(run_date: Optional[str] = None, horizon: str = "T+3") -> Dict[str, Any]:
         })
     slices.sort(key=lambda x: x["lift_pp"], reverse=True)
     report["slices"] = slices
-    if not any(s["significant"] for s in slices):
-        report["notes"].append("本窗无显著切片（预注册：连续 stop_loss_weeks 周无信号 ⇒ 如实判无可测效应）")
+    if slices and not any(s["significant"] for s in slices):
+        report["notes"].append(
+            f"本窗仅描述性切片（未达显著）：显著需 n>={min_slice_n} 且独立日>={min_days} 且 "
+            f"|lift|>={mde_pp:g}pp 且 CI 排除基线；连续 stop_loss_weeks 周无显著 ⇒ 如实判无可测效应")
 
     _write(report, sm, horizon, rd)
     return report
@@ -279,7 +278,7 @@ if __name__ == "__main__":
     import argparse
     _ap = argparse.ArgumentParser(prog="stat_mining.py", description="②统计层 T+3 切片挖掘（只读）")
     _ap.add_argument("--date", default="", help="run_date YYYY-MM-DD（默认今天）")
-    _ap.add_argument("--horizon", default="T+3", help="默认 T+3（须在 horizons_active）")
+    _ap.add_argument("--horizon", default="T+1", help="默认 T+1（须在 horizons_active）")
     _a = _ap.parse_args()
     # CLI 直跑：.env 未由 run.py 加载 ⇒ 此处补（override=False，生产无副作用）
     try:

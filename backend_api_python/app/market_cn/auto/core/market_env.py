@@ -112,30 +112,36 @@ def market_flow_gate(as_of: Optional[str] = None,
         "trade_date": s.get("trade_date"),
     }
 
-    weak = (
-        net1_yi <= r["net1_yi_halt"]
-        or net_pct <= r["net_pct_halt"]
-        or net_sum_yi <= r["net5_yi_halt"]
-        or outflow_days >= r["outflow_days_halt"]
-    )
-    soft = (
-        net1_yi <= r["net1_yi_reduce"]
-        or net_pct <= r["net_pct_reduce"]
-        or net_sum_yi <= r["net5_yi_reduce"]
-        or outflow_days >= r["outflow_days_reduce"]
-    )
+    # reason 自证: 四个判据读数全部列出并标命中项, 任一条件都能从日志反推 (net5 是 halt 主因, 不可省)
+    halt_hits = [
+        ("net1", net1_yi <= r["net1_yi_halt"], f"net1<={r['net1_yi_halt']}"),
+        ("pct", net_pct <= r["net_pct_halt"], f"pct<={r['net_pct_halt']}"),
+        ("net5", net_sum_yi <= r["net5_yi_halt"], f"net5<={r['net5_yi_halt']}"),
+        ("outflow_days", outflow_days >= r["outflow_days_halt"],
+         f"outflow_days>={r['outflow_days_halt']}"),
+    ]
+    reduce_hits = [
+        ("net1", net1_yi <= r["net1_yi_reduce"], f"net1<={r['net1_yi_reduce']}"),
+        ("pct", net_pct <= r["net_pct_reduce"], f"pct<={r['net_pct_reduce']}"),
+        ("net5", net_sum_yi <= r["net5_yi_reduce"], f"net5<={r['net5_yi_reduce']}"),
+        ("outflow_days", outflow_days >= r["outflow_days_reduce"],
+         f"outflow_days>={r['outflow_days_reduce']}"),
+    ]
+    weak = any(h for _, h, _ in halt_hits)
+    soft = any(h for _, h, _ in reduce_hits)
+    view = (f"dir={direction} net1={net1_yi:.1f}亿 pct={net_pct:.1f}% "
+            f"net5={net_sum_yi:.1f}亿 outflow_days={outflow_days}")
     if weak:
         mode, ok = "halt", False
-        reason = (f"资金面弱 halt dir={direction} net1={net1_yi:.1f}亿 "
-                  f"pct={net_pct:.1f}% outflow_days={outflow_days}")
+        reason = (f"资金面弱 halt {view} "
+                  f"命中=[{','.join(t for _, h, t in halt_hits if h)}]")
     elif soft:
         mode, ok = "reduce", True
-        reason = (f"资金面偏弱 reduce dir={direction} net={net_yi:.1f}亿 "
-                  f"pct={net_pct:.1f}% outflow_days={outflow_days}")
+        reason = (f"资金面偏弱 reduce {view} "
+                  f"命中=[{','.join(t for _, h, t in reduce_hits if h)}]")
     else:
         mode, ok = "full", True
-        reason = (f"资金面正常 dir={direction} net={net_yi:.1f}亿 "
-                  f"pct={net_pct:.1f}% outflow_days={outflow_days}")
+        reason = f"资金面正常 {view}"
 
     return {"mode": mode, "ok": ok, "reason": reason,
             "source": "fund_flow_api", "metrics": metrics, "rules": r}

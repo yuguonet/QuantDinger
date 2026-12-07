@@ -42,7 +42,7 @@ import logging
 import os
 import re
 import time as _time
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 from abc import ABCMeta
 
 # ⚠ 本模块**没有**沿用项目 `from log import logger` 的写法：cli 直跑与单元测试两种
@@ -257,27 +257,22 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self.add_action_interceptor(self._trading_confirm_guard)
         if self.config.danger_guard:
             self.add_action_interceptor(self._danger_guard)
-        # bash 文件操作拦截器（2026-12-07）：MiMo-Code bash 描述已写"DO NOT use
-        # for file operations"，但模型仍用 cat/grep/find 读文件——描述是建议，
+        # bash 文件操作拦截器：MiMo-Code bash 描述已写"DO NOT use for file
+        # operations"，但模型仍用 cat/grep/find 读文件——描述是建议，
         # 拦截器是强制。命中文件操作模式 ⇒ 返回错误指引专用工具。
         self.add_action_interceptor(self._bash_fileop_guard)
         # write 参数容错（2026-12-07）：模型偶尔把 content 传成 list（实测
         # "content must be of type string, got list"）——强制拍平为 string。
         self.add_action_interceptor(self._write_param_fix)
 
-    # ── bash 文件操作拦截器（2026-12-07）──────────────────────────────────
-    # MiMo-Code bash 描述已写"DO NOT use for file operations"，但模型仍用
-    # cat/grep/find 读文件（实测 1.log #13-#21 连续 9 次 bash 螺旋）。描述是
-    # 建议，拦截器是强制：命中文件操作模式 ⇒ 返回错误指引专用工具。
-    # 拦截面：cat/grep/find/head/tail/sed/awk/echo 作用于文件路径（非管道/非
-    # /dev/null）。管道场景（grep pattern file | head）放行——模型可能在过滤
-    # runner 输出而非读文件。fail-open：解析失败不拦。
     _BASH_FILEOP_CMDS = frozenset({"cat", "grep", "find", "head", "tail",
-                                    "sed", "awk", "echo", "less", "more"})
-    _BASH_FILEOP_PATH_RE = re.compile(
-        r"(?:^|\s)(?:cat|grep|find|head|tail|sed|awk|echo|less|more)\s+"
-        r"([\"\']?)([\w./\\\-]+)\1"
-    )
+                                    "sed", "awk", "less", "more"})
+    _BASH_HEAD_RE = re.compile(
+        r"^\s*(?P<cmd>" + "|".join(sorted(_BASH_FILEOP_CMDS | {"echo"}))
+        + r")\b(?P<rest>.*)$",
+        re.DOTALL)
+    _BASH_TOKEN_RE = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
+    _BASH_EXCLUDE = ("/dev/", "/proc/", "tmp/tool_output/", "tmp/skill_output/")
 
     def _bash_fileop_guard(self, action: dict) -> Optional[dict]:
         if action.get("tool") != "bash":
@@ -285,22 +280,74 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         cmd = str((action.get("params") or {}).get("command") or "")
         if not cmd:
             return None
-        # 只看主命令（管道前段）：`cat file | ...` 拦，`... | grep file` 放行
-        first_seg = cmd.split("|")[0].split(";")[0].strip()
-        m = self._BASH_FILEOP_PATH_RE.search(first_seg)
-        if not m:
-            return None
-        path = m.group(2)
-        # 排除 /dev/null、系统路径、runner 输出目录（模型合法 cat runner 结果）
-        if path.startswith("/dev/") or path.startswith("/proc/"):
-            return None
+        for seg in re.split(r"&&|\|\||;|\n", cmd):
+            head = seg.split("|", 1)[0]
+            m = self._BASH_HEAD_RE.match(head)
+            if not m:
+                continue
+            name = m.group("cmd")
+            rest = m.group("rest")
+            if name == "echo":
+                target = self._bash_echo_write_target(rest)
+                if target and not self._bash_path_excluded(target):
+                    return self._bash_fileop_deny(name, target, write=True)
+                continue
+            operand = self._bash_first_operand(rest)
+            if operand and not self._bash_path_excluded(operand):
+                return self._bash_fileop_deny(name, operand, write=False)
+        return None
+
+    def _bash_first_operand(self, rest: str) -> str:
+        """第一个非选项、非纯数实参（去引号）；无实参返回 ""。"""
+        for tok in self._BASH_TOKEN_RE.findall(rest):
+            t = tok.strip()
+            if not t or t.startswith("-"):
+                continue
+            if re.fullmatch(r"[-+]?\d+(\.\d+)?", t):
+                continue
+            if re.fullmatch(r"[<>]+", t):
+                continue
+            return t.strip("\"'")
+        return ""
+
+    def _bash_echo_write_target(self, rest: str) -> str:
+        cleaned = re.sub(r"\$\(\(.*?\)\)", "", rest)
+        toks = self._BASH_TOKEN_RE.findall(cleaned)
+        for i, tok in enumerate(toks):
+            if tok.startswith(("'", '"')):
+                continue
+            m = re.search(r"(?<!\\)(?:\d)?>>?", tok)
+            if not m:
+                continue
+            tail = tok[m.end():]
+            if tail.startswith("&"):
+                continue
+            if tail:
+                return tail.strip("\"'")
+            if i + 1 < len(toks):
+                nxt = toks[i + 1]
+                if not nxt.startswith("&"):
+                    return nxt.strip("\"'")
+        return ""
+
+    def _bash_path_excluded(self, path: str) -> bool:
+        """放行面：系统路径（前缀）+ runner/技能产物目录（子串，绝对相对皆可）。"""
+        p = path.replace("\\", "/")
+        if p.startswith("/dev/") or p.startswith("/proc/"):
+            return True
+        return any(x in p for x in self._BASH_EXCLUDE[2:])
+
+    def _bash_fileop_deny(self, cmd: str, operand: str, write: bool) -> dict:
+        hint = ("写文件用 `write` 工具。" if write else
+                "读文件用 `read` 工具，搜内容用 `grep` 工具，"
+                "找文件用 `glob` 工具。")
         return {
-            "error": (f"bash 不应用于文件操作（{m.group(1)} {path}）。"
-                      "读文件用 `read` 工具，搜内容用 `grep` 工具，"
-                      "找文件用 `glob` 工具。bash 仅用于终端操作"
+            "error": (f"bash 不应用于文件操作（{cmd} {operand[:40]}）。"
+                      f"{hint}bash 仅用于终端操作"
                       "（git/npm/python 脚本/runner 批调用）。"),
             "retriable": False,
         }
+
 
     # ── write 参数容错（2026-12-07）──────────────────────────────────────
     # 模型偶尔把 content 传成 list（实测 "content must be of type string,
