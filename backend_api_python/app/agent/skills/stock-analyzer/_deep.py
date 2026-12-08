@@ -283,6 +283,13 @@ _REPORT_GUIDE = {
                       "日线强+分时 weak_to_divergence=日内转分歧（等确认再买）。",
 }
 _DEEP_WORKERS = 16
+#: deep 总墙钟（秒，入口起算含同步前置）。外层 run.py::_DEADLINE_S=45 是 _gather
+#: 十二路并发的统一墙钟，deep 只是其中一路；旧池墙钟 max(30, _FETCH_TIMEOUT_S*2)=40s
+#: 只覆盖池内取数，不含 resolve_names/_market_state/same_time_batch/intraday_shape_batch
+#: 同步前置与 attach/build_report/序列化收尾——前置+收尾 >5s 时 deep 总时长必超外层
+#: 45s，被外层判死后旧路径直接全灭（trace 12992，2026-12-08）。压到 37s 总预算，
+#: 给外层留 8s 余量；超时由 run.py 的降级装配兕底，不再依赖「刚好赶上」。
+_DEEP_TOTAL_WALL_S = 37.0
 _DEEP_BUDGET_CHARS = 44500
 _DEEP_BUDGET_ENV = "QD_STOCK_ANALYZER_DEEP_BUDGET"
 def _deep_budget() -> int:
@@ -553,6 +560,7 @@ def deep_analyze(codes: str, limit: int = 8, with_flow: bool = True,
             tech 的收盘/涨跌停已按 rt 修正（MA/RSI 等历史指标仍基于 bar）。
             **有 rt 就不必再主对话重拉实时行情**。
     """
+    t0 = time.time()      # 总墙钟锚（含同步前置，见 _DEEP_TOTAL_WALL_S 注释）
     strategy = select_strategy()
     errors: list = []
     missing: list = []
@@ -679,7 +687,8 @@ def deep_analyze(codes: str, limit: int = 8, with_flow: bool = True,
     ex = ThreadPoolExecutor(max_workers=min(_DEEP_WORKERS, len(items)))
     try:
         futs = {ex.submit(_one, it): str(it.get("code") or "") for it in items}
-        for fut in as_completed(futs, timeout=max(30.0, _FETCH_TIMEOUT_S * 2)):
+        # 池墙钟 = 总墙钟余额（入口绝对计时，同步前置耗时已在预算内扣除；5s 下限防 0/负）
+        for fut in as_completed(futs, timeout=max(5.0, _DEEP_TOTAL_WALL_S - (time.time() - t0))):
             done.add(fut)
             _code = futs[fut]
             try:

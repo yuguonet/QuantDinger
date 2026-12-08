@@ -478,9 +478,21 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
     #    ★ 主 verdict 仍只取主窗口（G24：一 claim 一票）；附加窗口的 verdict
     #      供分层诊断（短期反转/趋势型信号区分），不进权重。
     _wd: Dict[str, Any] = {}
+    _today = date.today()
     for _lab, _wa in (actual.get("windows") or {}).items():
         if not isinstance(_wa, dict) or _wa.get("truncated"):
             continue
+        # 附加窗口「未成熟（exit 在未来）」⇒ 跳过：该窗口尚无收盘 K 线，rank 必回退方向
+        # （universe_too_small），纯 fail-soft 噪音，且会往 deviation 塞无意义的"未来窗口回退"。
+        # 仅作用于附加诊断窗口；主判窗口不受影响（G24 一 claim 一票）。
+        if exec_date is not None:
+            try:
+                from app.utils.trading_calendar import nth_trading_day as _ntd
+                _lab_exit = _ntd(exec_date, label_spec.hold_days(_lab) or 3)
+            except Exception:
+                _lab_exit = None
+            if _lab_exit is not None and _lab_exit > _today:
+                continue
         _wdev = compute_deviation(claim, _wa)
         _wrank = _rank_of(claim, exec_date, _lab)
         _wv = verdict_by_rule(claim, _wa, _wdev, rank=_wrank)

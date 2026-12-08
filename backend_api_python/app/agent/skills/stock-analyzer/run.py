@@ -11,8 +11,9 @@ analyze() 不自建取证链，deep 负责把单票全维证据（日线技术�
   ② 支撑/压力位多方法聚合与交叉验证（`_levels.build_levels`）：均线/枢轴/波段/
      区间/缺口/密集区/涨停起点/关键位引擎 8 类方法互相印证，每侧给 1-2 个价位并
      附推敲演算痕迹（聚合了几类方法、30 日触碰几次、最近守住没有）；
-  ③ 全周期多维投票（T+1/T+3/T+5/T+10/T+20 × model/structure/volume/flow/market/
-     sector/tape 七维）：方向必须 ≥2 维同向且与反向差值 ≥2 才成立。
+  ③ 三档多维投票（T+1/T+3/T+5 × model/structure/volume/flow/market/
+      sector/tape 七维）：方向必须 ≥2 维同向且与反向差值 ≥2 才成立。
+      T+10/T+20 不逐档投票（2026-12-08 砍掉算完即弃的死计算），长档由 trend_outlook 承载。
      tape 维含事件证据（解禁供给压力，日历源 `get_lockup_expiry`）；
      触发条件的时间口径按 `session`（盘前/盘中/盘后/非交易日）区分，不拿盘中诊断当次日预案。
   ④ 三项补充事实（不改变七维投票、_DIMS 与 confidence）：`market_outlook` 把底层已标定
@@ -66,30 +67,34 @@ from ...log import logger
 from . import _board_rank, _cap_regime, _extra_facts, _inner, _levels, _mtf_guard, _trend
 from ._inner import env_float as _env_float, env_int as _env_int
 
-#: 全周期档位（顺序即输出顺序）；天数不在此硬编码，取 `label_spec.HOLDS`
-_HORIZONS: Tuple[str, ...] = ("T+1", "T+3", "T+5", "T+10", "T+20")
+#: 输出即计算的档位（顺序即输出顺序）；天数不在此硬编码，取 `label_spec.HOLDS`。
+#: 2026-12-08 砍掉 T+10/T+20 逐档投票：旧五档算完只输出三档，长档两档投票
+#: 算完即弃、无任何消费方（输出由 trend_outlook 承载），纯死计算。
+_HORIZONS: Tuple[str, ...] = ("T+1", "T+3", "T+5")
+
+#: 各档支撑可达性阈值键（%）：本档内合理回撤能到的最远支撑（last_defense 挂载门槛）
+_REACH_PCT_KEYS: Dict[str, str] = {"T+1": "sup_reach_t1_pct",
+                                   "T+3": "sup_reach_t3_pct", "T+5": "sup_reach_t5_pct"}
 
 _ANALYZE_REPORT_GUIDE = {
     "OUTPUT_FORM": (
-        "先按当前数据时点用一句话给结论，再给 execution_core 四要素，最后是极简依据；不重列完整表格。"
-        "四要素直接读 execution_core：买点/卖点是条件触发参考价（不是下单指令），"
-        "hold_days 是预计持仓时间，risk_reward_ratio 是持仓风险收益比；任一为 NULL 就写未知并点明缺什么。"
-        "horizons 只有 T+1/T+3/T+5 三档，每档最多一行「方向（置信度）｜触发｜证伪」，证据只取最关键 1-2 条；"
-        "T+10/T+20 不逐档给触发/证伪，只按 trend_outlook 的日线趋势一句话陈述；"
-        "market_outlook/cap_regime/board_rank/九块补证事实是经验收集用，正文最多各一句带过，不改变七维投票结论。"
-        "不给命令式买卖或仓位指令；价位只作为条件情景，不保证买卖结果。"
+        "正文只放五块：①三态决策（买/卖/等待 + 一句理由，直接读 decision.state/reason，"
+        "买=弱转强+空间≥10%+概率≥7:3，卖=强转分歧/转弱三分目标，等待=突破位真突破vs诱多验证）"
+        "②形态分型+强弱语境一句（今日分时/大盘/板块三层强弱合成）③四要素 ④三档各一行"
+        "（方向｜触发｜证伪）⑤关键价位（压力/支撑各 1-2 个，标注验证与否）+缺口一句。"
+        "价位必须落在强弱里才有意义——11.52 是突破还是高位出货，取决于今日分时强弱"
+        "（收盘vsVWAP/均线/尾盘资金）、大盘强弱（指数vs开盘+大盘资金）、板块强弱（板块涨跌+板块资金）。"
+        "其余全部留在结构化字段（strength/basis/votes/九块补证/资金细节/筹码细节），不写进正文。"
+        "不重列完整表格、不逐维复述投票、不复述每块补证细节。"
+        "degraded=true 时开头加半句「本份为降级诊断」；tier 非 normal 时开头报形态分型+证据。"
     ),
     "CORE_FOUR": (
-        "全自动场景只关心四要素，必须逐项给出：买点（放量站上何价才转多的触发参考）、"
-        "卖点（收盘跌破何价的止损参考，偏空时附反抽压力减仓参考）、预计持仓时间（hold_days 天）、"
-        "持仓风险收益比（risk_reward_ratio=(最近压力−现价)/(现价−最近止损)，价外记不适用）。"
-        "四要素来自 levels/horizons 派生，是条件触发参考价、不是买卖指令；缺验证价位写未知不猜。"
+        "四要素直接读 execution_core：买点/卖点（条件触发参考价，非下单指令）、"
+        "hold_days（预计持仓）、risk_reward_ratio；任一为 None 写未知并点明缺什么，一条带过。"
     ),
     "LENGTH": (
-        "结论全文控制在 {max_chars} 字以内（含四要素、三档与风险）；四要素各一行，"
-        "三档各一行且每档证据最多 2 条，按 basis 顺序取最关键，不要逐维复述。"
-        "正文只放结论与可执行条件，长篇解释留给结构化字段做经验收集。"
-        "宁可短而可执行，不要长而面面俱到。"
+        "结论全文控制在 {max_chars} 字以内；五块各一行到两行，宁可短而可执行，"
+        "不要长而面面俱到；长篇解释留给结构化字段。"
     ),
     "FLOW_DRIVER": (
         "资金驱动只分析 20 日以内（flow_driver.sequence），按逐日「资金净额×涨幅」形态"
@@ -129,16 +134,20 @@ _ANALYZE_REPORT_GUIDE = {
         "只为关键缺失事实检索；同一事实最多检索一次，整份报告最多检索 2 次。"
         "优先一手来源；标的、日期或来源无法核实时，注明未知，不补猜、不重复查询。"
     ),
+    "PRESENT_CALIBER": (
+        "矛盾守则：资金数字必带口径标签——量价方向净额（flow/七维）与日频资金（flow_daily/九块）"
+        "是两口径，同周期两口径并列时分别标注，禁止合并成无标签「5日资金」；"
+        "四要素中数值与「不适用/未知」互斥，只取其一，禁止并列；"
+        "T+1 的把握%（confidence）与 P(T+1涨) 是两个口径（把握=evidence×一致度折价，P=标定概率），"
+        "并列时各带口径标签；档间方向不一致不是矛盾（各档条件不同：短档贴现价、长档看结构），"
+        "照实分档写，禁止强行统一或相互改写。"
+    ),
 }
 
 #: 各档置信度上限（T+1 有标定故最高；越远越不确定）。可被 env 覆盖
 _CONF_CAP_DEFAULT: Dict[str, float] = {
-    "T+1": 0.90, "T+3": 0.72, "T+5": 0.68, "T+10": 0.58, "T+20": 0.50,
+    "T+1": 0.90, "T+3": 0.72, "T+5": 0.68,
 }
-
-#: 输出层强调的短档；长档（T+10/T+20）仍逐档计算但只由 trend_outlook 承载。
-#: 分清「内部全档计算」与「输出强调档」，五档计算能力不因收敛而删除。
-_SHORT_HORIZONS: Tuple[str, ...] = ("T+1", "T+3", "T+5")
 
 #: 结论全文字符上限（只约束 LLM 写作，不改事实字段）。env 可覆盖。
 _REPORT_MAX_CHARS_DEFAULT = 400
@@ -165,16 +174,16 @@ _VOTE_THRESHOLDS: Dict[str, Any] = {
     "break_ma20_pct": -3.0,
     "chase_dist_ma20_pct": 10.0,
     "sup_far_below_pct": -5.0,
-    # structure 维：长档
+    # structure 维：T+5 档
     "t5_pos_up_min": 50.0,
     "t5_pos_dn_max": 40.0,
     "t5_dist_cap_pct": 10.0,
-    "t10t20_pos_up_min": 60.0,
-    "t10_pos_dn_max": 30.0,
-    "t10_below_ma20_pct": -5.0,
-    "t20_dist_min_pct": 0.0,
-    "t20_dist_max_pct": 15.0,
-    "t20_below_ma20_pct": -8.0,
+    # 支撑可达性（%）：本档内合理回撤能到的最远支撑，last_defense 挂载门槛。
+    # 2026-12-08 用户裁定：002197 的 9.13 距 -19.63%，「跌破 9.13」不是 T+5
+    # 内的参考事件，不挂本档防线，只作长档/极端情景参考。
+    "sup_reach_t1_pct": -6.0,
+    "sup_reach_t3_pct": -10.0,
+    "sup_reach_t5_pct": -15.0,
     # volume 维
     "vr_rel_strong": 2.0,
     "vr_strong": 1.5,
@@ -238,9 +247,19 @@ def _report_guide() -> Dict[str, str]:
     return guide
 
 
-def _brief_view(horizons: List[Dict[str, Any]], trend: Dict[str, Any]) -> str:
-    """三档 + 长档的一句话骨架，供写作直接照抄；不新增事实，只压字数。"""
+def _brief_view(horizons: List[Dict[str, Any]], trend: Dict[str, Any],
+                tier: str = "normal", tier_evidence: Optional[List[str]] = None,
+                decision: Optional[Dict[str, Any]] = None) -> str:
+    """三档 + 长档的一句话骨架，供写作直接照抄；不新增事实，只压字数。
+
+    分型行（2026-12-08）：不同形态不同分析，一句话先报形态再报结论；
+    三态决策行（2026-12-08）：买/卖/等待 + 一句理由，正文①直接照抄。
+    """
     lines = []
+    if decision and decision.get("state"):
+        lines.append(f"三态决策：{decision['state']}（{decision.get('reason') or '—'}）")
+    if tier and tier != "normal":
+        lines.append(f"形态分型：{tier}（{'；'.join(tier_evidence or [])}）")
     for v in horizons:
         conf = f"（{v['confidence']}）" if v.get("confidence") else ""
         lines.append(f"{v['h']} {v['dir']}{conf}｜触发：{v.get('trigger') or '—'}｜证伪：{v.get('invalidate') or '—'}")
@@ -588,7 +607,7 @@ def _v_model(h: str, pred: Dict[str, Any]) -> Dict[str, Any]:
 
 def _v_structure(h: str, tech: Dict[str, Any],
                  levels: Dict[str, Any]) -> Dict[str, Any]:
-    """structure 维：均线结构 / 位置 / 乖离，长档看更粗的结构。"""
+    """structure 维：均线结构 / 位置 / 乖离（T+5 档看更粗的结构；T+10/T+20 分支已随长档投票砍除）。"""
     if not tech:
         return {"vote": None, "why": ["技术面缺数"], "applicable": True}
     sup0 = (levels.get("supports") or [None])[0]
@@ -612,26 +631,13 @@ def _v_structure(h: str, tech: Dict[str, Any],
                 ("追高过热", None if (dist20 is None and rsi is None)
                  else ((dist20 or 0) >= th["chase_dist_ma20_pct"] or (rsi or 0) >= th["rsi_overbought"])),
                 ("远离支撑", None if sup_d is None else sup_d < th["sup_far_below_pct"])]
-    elif h == "T+5":
+    else:  # T+5（2026-12-08 随长档投票砍除 T+10/T+20 分支）
         bull = [("均线多头", stack),
                 ("20日位置≥50", None if pos20 is None else pos20 >= th["t5_pos_up_min"]),
                 ("乖离≤10%", None if dist20 is None else dist20 <= th["t5_dist_cap_pct"])]
         bear = [("均线非多头", _neg(stack)),
                 ("20日位置≤40", None if pos20 is None else pos20 <= th["t5_pos_dn_max"]),
                 ("价格在MA20下方", None if dist20 is None else dist20 < 0)]
-    elif h == "T+10":
-        bull = [("均线多头", stack),
-                ("20日位置≥60", None if pos20 is None else pos20 >= th["t10t20_pos_up_min"])]
-        bear = [("均线非多头", _neg(stack)),
-                ("20日位置≤30", None if pos20 is None else pos20 <= th["t10_pos_dn_max"]),
-                ("MA20下方超5%", None if dist20 is None else dist20 <= th["t10_below_ma20_pct"])]
-    else:
-        bull = [("均线多头", stack),
-                ("20日位置≥60", None if pos20 is None else pos20 >= th["t10t20_pos_up_min"]),
-                ("乖离0~15%", None if dist20 is None
-                 else th["t20_dist_min_pct"] <= dist20 <= th["t20_dist_max_pct"])]
-        bear = [("均线非多头", _neg(stack)),
-                ("MA20下方超8%", None if dist20 is None else dist20 <= th["t20_below_ma20_pct"])]
     vote, why, un = _weigh(bull, bear)
     return {"vote": vote, "why": why, "applicable": True}
 
@@ -725,16 +731,47 @@ def _v_sector(h: str, sc: Dict[str, Any]) -> Dict[str, Any]:
     return {"vote": vote, "why": [head], "applicable": True}
 
 
+def _exhaustion_conflict(tech: Dict[str, Any], risk_flags: List[str]) -> List[str]:
+    """透支/超买对立信号（prediction 冲突检测，2026-12-08 用户裁定）。
+
+    标定分说涨、盘面说透支时，结论层必须显性写冲突，不能把对立证据埋在
+    basis 里只输出「看多（把握39%）」——低把握要有依据（002197 实锤：
+    p_up=0.759 对 RSI82.6/距MA20 +51.9%/6 连板，报告却看不出冲突在哪）。
+    """
+    th = _VOTE_THRESHOLDS
+    out: List[str] = []
+    rsi = tech.get("rsi14")
+    if isinstance(rsi, (int, float)) and rsi >= th["rsi_overbought"]:
+        out.append(f"RSI{rsi}超买")
+    d20 = tech.get("dist_ma20_pct")
+    if isinstance(d20, (int, float)) and d20 >= th["chase_dist_ma20_pct"]:
+        out.append(f"距MA20 +{d20}%乖离")
+    streak = tech.get("zt_streak") or 0
+    if streak >= th["zt_streak_hot"]:
+        out.append(f"{streak}连板")
+    zt10 = tech.get("zt_10d") or 0
+    if zt10 >= th["zt10_hot"]:
+        out.append(f"10日{zt10}次涨停")
+    if any(("拉高出货" in r or "脉冲" in r) for r in risk_flags or []):
+        out.append("拉高出货线索")
+    return out
+
+
 def _v_tape(h: str, patterns: List[Dict], patterns_ok: bool, seal: Dict[str, Any],
             tech: Dict[str, Any], risk_flags: List[str], events: Dict[str, Any],
-            up_ok: bool, down_ok: bool) -> Dict[str, Any]:
+            up_ok: bool, down_ok: bool,
+            intraday: Optional[Dict[str, Any]] = None,
+            intraday_fresh: bool = False) -> Dict[str, Any]:
     """tape 维：K 线形态 / 封板结构 / 连板透支 / 拉高出货线索 / 解禁供给压力。
 
     patterns_ok=False（形态识别未跑或异常）⇒ 形态条件算缺数；
     patterns_ok=True 且空列表 = 确实无形态（已知事实，不是缺数）。
+    分时结构（2026-12-08 用户裁定：分钟数据不得算完就扔）：分钟线新鲜时
+    日内均线排列与开盘区间突破进 T+1/T+3 投票；陈旧/缺数不算（条件置 None，
+    不伪造、不当反向证据）。
     """
-    if not tech and not patterns and not seal:
-        return {"vote": None, "why": ["形态/封板/涨停史均缺数"], "applicable": True}
+    if not tech and not patterns and not seal and not intraday_fresh:
+        return {"vote": None, "why": ["形态/封板/涨停史/分时均缺数"], "applicable": True}
     tag = (seal or {}).get("tag")
     tier = (seal or {}).get("seal_tier")
     zt_streak = tech.get("zt_streak")
@@ -743,6 +780,14 @@ def _v_tape(h: str, patterns: List[Dict], patterns_ok: bool, seal: Dict[str, Any
     strong_seal = tag in ("one_word", "open0", "open1_2") and tier in ("thick", "vthick")
     weak_seal = tag in ("open3_5", "open6p") or tier == "thin"
     pat_cond = (None if not patterns_ok else (len(patterns) >= 1 and up_ok))
+    # 分时条件：仅新鲜分钟线参与（opening_range/intraday_ma 同源 build_intraday）；
+    # 陈旧/缺数时**不放进条件列表**——放 None 会被 _weigh 写成「（缺数）…」
+    # 出现在 why 里，读起来像有分时数据（2026-12-08 实测踩过）
+    op = (intraday or {}).get("opening_range") or {}
+    ima = (intraday or {}).get("intraday_ma") or {}
+    align = ima.get("align") if intraday_fresh else None
+    brk_up = bool(op.get("breakout_up")) if intraday_fresh else None
+    brk_dn = bool(op.get("breakout_down")) if intraday_fresh else None
     if h in ("T+1", "T+3"):
         bull = [("突破/启动形态", pat_cond),
                 ("强封（一字/厚封单）", None if tag in (None, "none", "unknown") else strong_seal)]
@@ -750,6 +795,9 @@ def _v_tape(h: str, patterns: List[Dict], patterns_ok: bool, seal: Dict[str, Any
                 ("高位连板≥2", None if zt_streak is None else zt_streak >= _VOTE_THRESHOLDS["zt_streak_hot"]),
                 ("近期解禁（≤20日，占比≥1%）", _lockup_bear(events, _VOTE_THRESHOLDS["lockup_window_short_days"])),
                 ("拉高出货线索", bool(pump))]
+        if intraday_fresh:
+            bull += [("日内均线多头", align == "多头"), ("开盘区间向上突破", brk_up)]
+            bear += [("日内均线空头", align == "空头"), ("开盘区间向下破位", brk_dn)]
     else:
         bull = [("形态确认（≥2）", None if not patterns_ok else (len(patterns) >= 2 and up_ok))]
         bear = [("涨停透支（10日≥3次）", None if zt10 is None else zt10 >= _VOTE_THRESHOLDS["zt10_hot"]),
@@ -761,6 +809,8 @@ def _v_tape(h: str, patterns: List[Dict], patterns_ok: bool, seal: Dict[str, Any
         head.append("形态:" + "、".join(str(p.get("pattern")) for p in patterns[:4]))
     if tag and tag not in ("none", "unknown"):
         head.append(f"封板:{tag}/{tier or '未知'}")
+    if intraday_fresh:
+        head.append(f"分时:均线{align or '—'}/开盘{'↑' if brk_up else '↓' if brk_dn else '—'}")
     return {"vote": vote, "why": head + why, "applicable": True}
 
 
@@ -780,8 +830,166 @@ def _votes(h: str, ctx: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         "market": _v_market(h, ctx["tech"]),
         "sector": _v_sector(h, sc),
         "tape": _v_tape(h, ctx["patterns"], ctx["patterns_ok"], ctx["seal"],
-                        ctx["tech"], ctx["risk_flags"], ctx["events"], up_ok, down_ok),
+                        ctx["tech"], ctx["risk_flags"], ctx["events"], up_ok, down_ok,
+                        ctx.get("intraday"), ctx.get("intraday_fresh", False)),
     }
+
+
+def _morphology_tier(ctx: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """形态分型（2026-12-08 用户裁定：不同形态不同分析）。
+
+    统一投票公式对 6 连板空间龙和回调低吸票输出同样的「看多把握X%」，
+    等于没分析——A 股短线的形态差异（透支/龙头/跟风/低吸）必须走不同
+    判定逻辑与输出模板。判定顺序即优先级（先透支后龙头：高位透支的
+    连板股是高抛对象，不是低吸对象）：
+
+      exhausted    高位透支（RSI超买/乖离追高/连板≥2）→ 高抛/离场优先
+      space_leader 空间龙（连板≥3，市场合力选出）→ 分歧低吸（封板结构+板块效应主导）
+      pullback     回调低吸（贴 MA20 且 5 日缩量）→ 支撑验证低吸
+      follower     跟风（板块在动、个股 α 弱）→ 只做跟随，不独立给方向
+      normal       其余 → 七维投票（原有路径）
+    """
+    tech = ctx["tech"] or {}
+    sc = ctx["sc"] or {}
+    th = _VOTE_THRESHOLDS
+    zt_streak = tech.get("zt_streak") or 0
+    rsi = tech.get("rsi14")
+    d20 = tech.get("dist_ma20_pct")
+
+    # 1) 透支优先：无论连板多高，透支结构都是高抛对象
+    bits: List[str] = []
+    if isinstance(rsi, (int, float)) and rsi >= th["rsi_overbought"]:
+        bits.append(f"RSI{rsi}超买")
+    if isinstance(d20, (int, float)) and d20 >= th["chase_dist_ma20_pct"]:
+        bits.append(f"距MA20 +{d20}%乖离")
+    if zt_streak >= th["zt_streak_hot"]:
+        bits.append(f"{zt_streak}连板")
+    if bits:
+        return "exhausted", bits
+
+    # 2) 空间龙：连板≥3（龙头是市场合力打出来的，只做龙头不做杂毛）
+    if zt_streak >= 3:
+        return "space_leader", [f"{zt_streak}连板（市场合力选出，只做龙头）"]
+
+    # 3) 回调低吸：贴 MA20（0~5%）且 5 日量能萎缩（缩量回调到支撑）
+    vol5 = ctx.get("vol5_ratio")
+    if (isinstance(d20, (int, float)) and 0 <= d20 <= 5.0
+            and isinstance(vol5, (int, float)) and vol5 <= th["vol5_shrink"]):
+        return "pullback", [f"贴MA20 {d20}%且5日缩量（vol5={vol5}）"]
+
+    # 4) 跟风：板块在动但个股 α 弱（跟涨不跟强）
+    alpha = sc.get("alpha_pct") if sc.get("ok") else None
+    if isinstance(alpha, (int, float)) and abs(alpha) < _alpha_pct():
+        return "follower", [f"板块α={alpha}%（跟涨不跟强，只做跟随）"]
+
+    return "normal", []
+
+
+def _tier_view(h: str, tier: str, ev_lines: List[str], ctx: Dict[str, Any],
+               cap: float, evidence: float) -> Dict[str, Any]:
+    """分型专属判定：不同形态走不同判定逻辑与输出模板（normal 不走这里）。
+
+    证据纪律不变：价位只用 levels 经验证支撑/压力；缺数答未知；透支/分歧
+    条件全部来自已算出的事实，不编造。
+    """
+    tech = ctx["tech"] or {}
+    seal = ctx["seal"] or {}
+    sc = ctx["sc"] or {}
+    levels = ctx["levels"] or {}
+    sup = _level_ref(levels, "sup")
+    res = _level_ref(levels, "res")
+    sup_t, res_t = _ref_txt(sup), _ref_txt(res)
+    near = levels.get("nearest_support")
+    near_t = _ref_txt(near) if near else None
+    price = (ctx.get("price") or tech.get("close"))
+    tag = (seal or {}).get("tag")
+    tier_seal = (seal or {}).get("seal_tier")
+
+    view: Dict[str, Any] = {"h": h, "days": _days(h), "dir": "未知", "p_up": None,
+                            "confidence": 0.0, "agree": 0.0, "votes": {}, "basis": [],
+                            "unknown": [], "trigger": "", "invalidate": "", "reason": ""}
+    view["basis"].append("形态分型：" + "；".join(ev_lines))
+
+    # 强弱语境（2026-12-08）：价位落在强弱矩阵里才有意义——11.52 是突破还是
+    # 高位出货，取决于今日分时/大盘/板块强弱，不取决于价位本身
+    st = ctx.get("strength") or {}
+    stk, mkt, sec = st.get("stock") or {}, st.get("market") or {}, st.get("sector") or {}
+    _iv = stk.get("intraday") or {}
+    if _iv.get("fresh"):
+        view["basis"].append(
+            f"今日分时：收盘{'高于' if (_iv.get('price_vs_vwap_pct') or 0) > 0 else '低于'}VWAP "
+            f"{_iv.get('price_vs_vwap_pct')}%、均线{_iv.get('align') or '—'}、"
+            f"尾盘3分钟净额{_iv.get('tail_net_wan')}万")
+    view["basis"].append(f"大盘：{mkt.get('index_bias') or '—'}，"
+                         f"资金{mkt.get('fund_direction') or '—'}，涨停{mkt.get('zt_count')}家"
+                         f"/炸板率{mkt.get('broken_rate')}%")
+    if sec.get("my_board_flow"):
+        view["basis"].append(f"板块：{sec['my_board_flow'].get('name')} 今日主力净额"
+                             f"{sec['my_board_flow'].get('main_net')}万")
+    elif sec.get("strong"):
+        view["basis"].append(f"板块：强板 {('、'.join(sec['strong'][:2])) or '—'}"
+                             f"（本股板块资金缺数）")
+
+    if tier == "exhausted":
+        # 透支：高抛/离场优先——获利盘厚 + 超买 + 连板高，短线对手盘是接盘
+        view["dir"] = "看空"
+        view["reason"] = "高位透支结构：获利盘厚、超买/乖离/连板透支，短线胜率结构恶化"
+        if h == "T+1" and ctx["pred"].get("ok"):
+            view["p_up"] = ctx["pred"].get("p_up")
+            view["basis"].append(f"注意：标定分仍看多（p_up={ctx['pred'].get('p_up')}），"
+                                 f"与透支结构冲突——透支证伪优先，不以标定分为持仓依据")
+        view["trigger"] = f"反抽 {res_t} 不破且量能不济 → 减仓/高抛参考"
+        view["invalidate"] = ("放量滞涨（收长上影/跌破分时均线）或收盘破近端支撑 → "
+                              "透支证伪成立，转向")
+        if near_t:
+            view["invalidate"] = f"收盘跌破 {near_t}（近端验证支撑）→ 透支转空确认"
+        view["confidence"] = round(cap * evidence * 0.8, 2)
+    elif tier == "space_leader":
+        # 空间龙：分歧低吸——封板结构（换手合力）+ 板块效应主导，不猜顶
+        strong_seal = tag in ("one_word", "open0", "open1_2") and tier_seal in ("thick", "vthick")
+        weak_seal = tag in ("open3_5", "open6p") or tier_seal == "thin"
+        _stock_board = ((sc.get("boards") or [{}])[0].get("name")
+                        if sc.get("boards") else None)
+        in_main = bool(_stock_board) and _stock_board in (ctx.get("strong_boards") or [])
+        board_ok = bool(sc.get("ok")) and (sc.get("label") != "自弱")
+        if strong_seal and board_ok and in_main:
+            view["dir"] = "看多"
+            view["reason"] = "空间龙+强封（换手合力）+主线板块效应 → 分歧低吸"
+            view["trigger"] = "分歧转一致：回踩不破分时均线/换手充分后回封"
+            view["invalidate"] = "封单骤减/开板次数增多，或跌破分时均线"
+        elif weak_seal:
+            view["dir"] = "看空"
+            view["reason"] = "空间龙但封板结构弱（开板多/封单薄）→ 分歧转一致失败"
+            view["trigger"] = f"反抽 {res_t} 不破 → 减仓参考"
+            view["invalidate"] = "跌破分时均线或封单继续萎缩"
+        else:
+            view["dir"] = "中性"
+            view["reason"] = "空间龙但封板结构未知——分歧方向待确认，只看不追"
+            view["trigger"] = "换手充分回封（强封确认）才参与"
+            view["invalidate"] = "跌破分时均线"
+        view["confidence"] = round(cap * evidence * 0.7, 2)
+    elif tier == "follower":
+        # 跟风：只做跟随，不独立给方向（龙头动向才是它的 alpha）
+        view["dir"] = "证据不足"
+        view["reason"] = "跟风股（板块在动、个股α弱）：跟随龙头的品种，不独立做"
+        view["trigger"] = "仅当龙头确认走强且本股放量跟上（α转正）才跟随"
+        view["invalidate"] = "龙头断板/板块转弱 → 跟风最先掉队"
+        view["confidence"] = 0.0
+    elif tier == "pullback":
+        # 回调低吸：支撑验证 + 缩量（惜售）才低吸
+        view["dir"] = "看多" if near_t else "证据不足"
+        view["reason"] = ("缩量回调到 MA20 支撑（惜售），低吸前提是支撑不破"
+                          if near_t else "缩量回调但近端无验证支撑，低吸锚未知")
+        view["trigger"] = (f"回踩 {near_t} 不破且量能回补 → 低吸参考"
+                           if near_t else "放量站上 {res_t}（低吸锚未知时的替代触发）")
+        view["invalidate"] = f"收盘跌破 {near_t}（支撑失守）→ 低吸逻辑证伪"
+        if not near_t:
+            view["invalidate"] = f"收盘跌破 {sup_t}（支撑失守）→ 低吸逻辑证伪"
+        view["confidence"] = round(cap * evidence * 0.75, 2)
+    else:  # 防御兜底（理论上 _morphology_tier 已覆盖全部形态）
+        view["dir"] = "未知"
+        view["reason"] = "形态分型兜底未知，走七维投票"
+    return view
 
 
 def _decide(votes: Dict[str, Dict[str, Any]]) -> Tuple[str, str, float]:
@@ -814,24 +1022,15 @@ def _decide(votes: Dict[str, Dict[str, Any]]) -> Tuple[str, str, float]:
 
 # ─────────────────────────── 单档视图 ───────────────────────────
 
-def _level_ref(levels: Dict[str, Any], h: str, side: str) -> Optional[Dict[str, Any]]:
-    """按周期挑锚定价位：短档（T+1/T+3/T+5）取排序首位（verified→方法数→距离），
-    只有长档（T+10/T+20）优先更粗的级别（ma20/ma60/lo60/枢轴）。
+def _level_ref(levels: Dict[str, Any], side: str) -> Optional[Dict[str, Any]]:
+    """该侧排序首位锚定价位（verified→方法数→距离）；三档同口径。
 
-    2026-11-26 修正：此前 T+5 误随长档用粗锚定，而 SKILL 只把 ma20/ma60/lo60
-    级优先权给 T+10/T+20，T+5 属输出短档，其触发/证伪与 T+1/T+3 同口径。
+    2026-12-08 随 T+10/T+20 投票砍除长档粗锚优先权（ma20/ma60/lo60/枢轴）——
+    长档不再逐档取锚，粗锚分支成了无人消费的死代码。T+5 与 T+1/T+3 同口径
+    （2026-11-26 修正后一直如此）。
     """
     rows = levels.get("supports" if side == "sup" else "resists") or []
-    if not rows:
-        return None
-    if h in _SHORT_HORIZONS:
-        return rows[0]
-    coarse = ("ma20", "ma60", "lo60", "hi60", "枢轴P")
-    for r in rows:
-        full = " ".join(r.get("methods") or []) + " " + (r.get("name") or "")
-        if any(k in full for k in coarse):
-            return r
-    return rows[0]
+    return rows[0] if rows else None
 
 
 def _ref_txt(r: Optional[Dict[str, Any]]) -> str:
@@ -858,6 +1057,15 @@ def _horizon_view(h: str, ctx: Dict[str, Any], cap: float, evidence: float) -> D
         view["reason"] = "技术面缺数，结构与价位均不可判"
         return view
 
+    # 形态分型分流（2026-12-08 用户裁定：不同形态不同分析）——
+    # 非 normal 形态走专属判定逻辑与输出模板，不套统一投票公式
+    tier = ctx.get("tier") or "normal"
+    if tier != "normal":
+        tv = _tier_view(h, tier, ctx.get("tier_evidence") or [], ctx, cap, evidence)
+        if h == "T+1" and ctx["pred"].get("ok") and tv.get("p_up") is None:
+            tv["p_up"] = ctx["pred"].get("p_up")
+        return tv
+
     votes = _votes(h, ctx)
     view["votes"] = {k: v["vote"] for k, v in votes.items() if v.get("applicable", True)}
     view["unknown"] = [k for k, v in votes.items() if v.get("applicable", True) and v["vote"] is None]
@@ -877,36 +1085,86 @@ def _horizon_view(h: str, ctx: Dict[str, Any], cap: float, evidence: float) -> D
     elif h == "T+1":
         view["basis"].append(f"P(T+1涨)=未知（{ctx['pred'].get('reason')}）")
 
-    sup = _level_ref(ctx["levels"], h, "sup")
-    res = _level_ref(ctx["levels"], h, "res")
+    sup = _level_ref(ctx["levels"], "sup")
+    res = _level_ref(ctx["levels"], "res")
     sup_t, res_t = _ref_txt(sup), _ref_txt(res)
+    near = ctx["levels"].get("nearest_support")
+    near_t = _ref_txt(near) if near else None
     stop_t = sup_t
     last_defense = None
-    if h in _SHORT_HORIZONS and dir_ != "看空":
-        near = ctx["levels"].get("nearest_support")
-        if near and sup and near.get("px") != sup.get("px"):
-            stop_t = _ref_txt(near)
-            last_defense = sup_t
+    far_note = None
+    if dir_ != "看空":
+        # 6% 契约（_levels 已筛 nearest_support）：止损只认近端验证支撑；
+        # 近端没有 ⇒ 止损参考答未知，远端支撑只作 last_defense 参考，不冒充止损。
+        # 旧路径 near=None 时回落 rows[0] 远锚：-19% 的 ma10 被写成「最近防线」，
+        # 触发/证伪/四要素全被远锚带偏（trace 12999：止损 9.13 vs 现价 11.33）。
+        if near_t:
+            stop_t = near_t
+            if sup and near.get("px") != sup.get("px"):
+                last_defense = sup_t
+        else:
+            stop_t = "未知（6% 内无验证支撑）"
+            # 可达性门槛：远支撑超出本档可达范围 ⇒ 不挂本档防线，只作长档参考
+            # （T+1 -6% / T+3 -10% / T+5 -15%；002197 的 9.13 距 -19.63% 不作 T+5 参考）
+            reach_key = _REACH_PCT_KEYS.get(h)
+            reach = _VOTE_THRESHOLDS.get(reach_key, -15.0) if reach_key else -15.0
+            if sup and sup.get("dist_pct") is not None and sup["dist_pct"] >= reach:
+                last_defense = sup_t
+            elif sup:
+                far_note = sup_t
     if dir_ == "看多":
-        view["trigger"] = f"回踩 {sup_t} 不破且量能转强，或放量站上 {res_t}"
-        view["invalidate"] = f"收盘跌破 {stop_t}"
+        pull = near_t
+        view["trigger"] = (f"回踩 {pull} 不破且量能转强，或放量站上 {res_t}" if pull
+                           else f"放量站上 {res_t}（近端无验证支撑，回踩锚未知）")
+        view["invalidate"] = (f"收盘跌破 {stop_t}" if near_t
+                               else "证伪锚未知（6% 内无验证支撑）")
     elif dir_ == "看空":
         view["trigger"] = f"反抽 {res_t} 不破且量能不济"
         view["invalidate"] = f"放量站上 {res_t}"
     else:
         view["trigger"] = f"放量站上 {res_t} 才看多"
-        view["invalidate"] = f"收盘跌破 {stop_t} 转空"
+        view["invalidate"] = (f"收盘跌破 {stop_t} 转空" if near_t
+                               else "转空证伪锚未知（6% 内无验证支撑）")
     if last_defense:
         view["last_defense"] = last_defense
-        view["invalidate"] += f"；再破 {last_defense} 则下一支撑需重估"
+        view["invalidate"] += (f"；再破 {last_defense} 则下一支撑需重估" if near_t
+                               else f"；远端最后防线 {last_defense}（超短档止损范围，破位需重估）")
+    elif far_note:
+        view["invalidate"] += (f"；远端支撑 {far_note} 超出本档可达范围，"
+                               f"仅作长档/极端情景参考，不作本档证伪锚")
+
+    model_vote = (votes.get("model") or {}).get("vote")
+    exhaustion = _exhaustion_conflict(ctx["tech"], ctx["risk_flags"])
+    # 三档统一显性化（2026-12-08 用户裁定）：只要存在透支/超买对立证据就写冲突——
+    # T+1 凭标定分对立，T+3/T+5 凭 structure/tape 已计入的对立条件（RSI/乖离/连板），
+    # 不再埋进 basis 只输出「看多（把握X%）」
+    conflict = bool(exhaustion)
+    if conflict:
+        # 冲突显性化（2026-12-08 用户裁定）：看多方证据 vs 盘面透支，结论层
+        # 必须写明对立证据与证伪优先条件，不能只输出「看多（把握39%）」。
+        bull_case = (f"标定分看多（p_up={ctx['pred'].get('p_up')}）"
+                     if h == "T+1" and ctx["pred"].get("ok")
+                     else "结构/盘面投票仍偏多（透支信号只压票未反转）")
+        view["conflict"] = {
+            "bull_case": bull_case,
+            "counter": "、".join(exhaustion) + "（透支/超买对立证据）",
+            "resolution": "短档以透支证伪优先：RSI 回落至 70 以下、乖离收敛至 10% 以内、"
+                          "或放量滞涨（收长上影/跌破分时均线）即转空",
+        }
+        if dir_ in ("看多", "中性"):
+            view["invalidate"] += "；透支证伪：" + view["conflict"]["resolution"]
 
     strength = agree if dir_ in ("看多", "看空") else 0.0
     view["confidence"] = round(cap * evidence * strength, 2)
+    if conflict:
+        # 冲突折价：模型置信与盘面透支对立，短档把握再打 8 折（basis 可查）
+        view["confidence"] = round(view["confidence"] * 0.8, 2)
     return view
 
 
 def _execution_core(horizons: List[Dict[str, Any]], levels: Dict[str, Any],
-                    price: Optional[float]) -> Dict[str, Any]:
+                    price: Optional[float],
+                    tech: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """全自动四要素：买点/卖点/预计持仓时间/持仓风险收益比。
 
     买/卖点都是**条件触发参考价**，不是下单指令；取不到就写 None + 原因，不猜。
@@ -926,7 +1184,9 @@ def _execution_core(horizons: List[Dict[str, Any]], levels: Dict[str, Any],
 
     supports = levels.get("supports") or []
     resists = levels.get("resists") or []
-    near = levels.get("nearest_support") or (supports[0] if supports else None)
+    # 6% 契约：近端无验证支撑 ⇒ 止损参考未知，不回退排序首位远锚（旧 `or supports[0]`
+    # 会把 -19% 的 ma10 当「最近止损」，risk 虚大、RR 失真成 0.09 一类假数）。
+    near = levels.get("nearest_support")
     top = resists[0] if resists else None
 
     def _pt(r: Optional[Dict[str, Any]], kind: str) -> Optional[Dict[str, Any]]:
@@ -937,6 +1197,15 @@ def _execution_core(horizons: List[Dict[str, Any]], levels: Dict[str, Any],
 
     buy_kind = ("放量站上转多触发" if primary.get("dir") in ("看多", "证据不足")
                 else "放量站上（转多确认，当前偏空不参与）")
+    if primary.get("dir") in ("看多", "证据不足") and isinstance(tech, dict):
+        # 追高闸（trace 12999）：乖离 MA20 ≥10% 或 RSI ≥75 时突破买点须自标追高风险，
+        # 否则「RSI82.6 超买、乖离 +51.9%」的同份报告里四要素却写「买点=放量站上 11.52」，
+        # 自相矛盾。价位保留（条件触发参考仍成立），风险标签同元素携带。
+        th = _VOTE_THRESHOLDS
+        d20, rsi = tech.get("dist_ma20_pct"), tech.get("rsi14")
+        if ((d20 is not None and d20 >= th["chase_dist_ma20_pct"])
+                or (rsi is not None and rsi >= th["rsi_overbought"])):
+            buy_kind += "（追高风险大：乖离/超买，回踩确认优先）"
     sell_kind = ("收盘跌破止损参考" if primary.get("dir") != "看空"
                  else "收盘跌破（偏空延续）；反抽压力为减仓参考")
     core["buy_point"] = _pt(top, buy_kind)
@@ -953,7 +1222,14 @@ def _execution_core(horizons: List[Dict[str, Any]], levels: Dict[str, Any],
             else:
                 core["risk_reward_ratio"] = "不适用（现价不在止损与压力之间）"
     if core["risk_reward_ratio"] is None:
-        core["risk_reward_ratio"] = "未知（缺现价或验证价位）"
+        # 分因归因（002197 实跑：现价 11.36 明明在，却写「缺现价或验证价位」——
+        # 泛化文案把两个不同缺口混在一起，写作层无法向用户解释缺的是什么）
+        if not (isinstance(price, (int, float)) and price > 0):
+            core["risk_reward_ratio"] = "未知（缺现价）"
+        elif near is None or near.get("px") is None:
+            core["risk_reward_ratio"] = "未知（缺近端验证支撑作止损参考，6% 契约内无验证价位）"
+        else:
+            core["risk_reward_ratio"] = "未知（缺压力位）"
 
     core["caliber"] = (
         "四要素由 horizons/levels 派生，买点卖点是条件触发参考价、不是买卖指令；"
@@ -1212,7 +1488,14 @@ def _render(out: Dict[str, Any]) -> str:
             "closed": "非交易日", "unknown": "时段未知"}.get(out.get("session"), "")
     core = out.get("execution_core") or {}
     head = (f"{out.get('code', '')} {out.get('name', '')}｜{out.get('as_of') or ''}"
-            + (f" {sess}" if sess else "") + f"｜证据完整度 {out.get('evidence')}")
+            + (f" {sess}" if sess else "")
+            + f"｜证据完整度 {out.get('evidence')}")
+    tier = out.get("tier")
+    if tier and tier != "normal":
+        head += f"｜形态 {tier}（{'；'.join(out.get('tier_evidence') or [])}）"
+    dec = out.get("decision") or {}
+    if dec.get("state"):
+        head += f"｜决策 {dec['state']}"
 
     lines = [head]
     lines.append("四要素：")
@@ -1401,11 +1684,16 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
         from ._extra_facts import build_flow_daily
         return build_flow_daily(code)
 
+    def _t_sector_flow():
+        from ...tools.finance.fund_flow_tools import get_fund_flow
+        return get_fund_flow(scope="sector", indicator="今日")
+
     tasks = {"deep": _t_deep, "sector": _t_sector, "market": _t_market, "lockup": _t_lockup,
              "chip": _t_chip, "flow_rhythm": _t_flow_rhythm,
              "intel": _t_intel, "capital": _t_capital,
              "intraday": _t_intraday, "multiframe": _t_multiframe,
-             "valuation": _t_valuation, "flow_daily": _t_flow_daily}
+             "valuation": _t_valuation, "flow_daily": _t_flow_daily,
+             "sector_flow": _t_sector_flow}
     if deep:
         tasks["dragon"] = _t_dragon
 
@@ -1443,17 +1731,279 @@ def _aux_field(name: str, fn, missing: List[str]) -> Dict[str, Any]:
         return {"ok": False, "reason": f"{name} 取数失败"}
 
 
-def analyze(code: str, deep: bool = False,
+def _fallback_card(code: str, missing: List[str]) -> Optional[Dict[str, Any]]:
+    """deep 基座失败时的单票降级装配（2026-12-08）。
+
+    旧路径 all-or-nothing：deep 一路超时 ⇒ analyze 直接返回「装配失败」，同批
+    已到手的 sector/market/lockup/九块补证证据连同本地可算的技术面/支撑压力
+    全部丢弃，输出全未知表（trace 12992 实锤）。这里用 `_deep._one` 同一套
+    `_deps` 构件重建最小卡：
+
+      · 日线三级复用（deep 暂存 `take_bars` → 60s 缓存 → 自拉），取不到 ⇒ None
+        ——连降级地基都没有，调用方维持「装配失败」返回；
+      · name/实时快照/涨停池/资金流/标定分五路并发补齐（墙钟 `_FETCH_TIMEOUT_S`）；
+        标定分走单票 `predict_one` 而非 `attach_prediction`（后者要完整 row，且其
+        `_market_klines` 冷启 bestip 扫描实测可达 74s——放波里受墙钟切断，超时如实缺）；
+      · tech/patterns 本地计算，rt 对账/封板/拉高出货识别与 deep 同款函数。
+
+    仍缺的维度（分时同刻校准/分时形态/多周期）如实缺，missing 留痕——降级只救
+    「有证据却全灭」，不伪造维度，缺数不猜。
+    """
+    bars = _bars_for(code)
+    if not bars:
+        missing.append("降级装配：日线取不到（deep 暂存/60s 缓存/自拉均空）")
+        return None
+    from ._deps import (resolve_names, fetch_rt_map, zt_index, flow_summary,
+                        tech_summary, apply_rt_overlay, seal_summary,
+                        pump_dump_risk, _detect_patterns, _FETCH_TIMEOUT_S)
+    from ._helpers import predict_one
+    wave = _run_wave({
+        "name_map": lambda: resolve_names([code]),
+        "rt": lambda: fetch_rt_map([code]).get(code),
+        "zt_row": lambda: zt_index().get(code),
+        "flow": lambda: flow_summary(code),
+        "pred": lambda: predict_one(code, bars, "neutral"),
+    }, missing, _FETCH_TIMEOUT_S)
+    name = (wave.get("name_map") or {}).get(code) or ""
+    try:
+        ts = tech_summary(bars, code, name)
+        tech = {k: v for k, v in ts.items() if k != "ok"} if ts.get("ok") else None
+        if tech is None:
+            missing.append(f"降级装配·技术指标: {ts.get('reason') or '缺失'}")
+    except Exception as e:
+        tech = None
+        missing.append(f"降级装配·技术指标: {type(e).__name__}: {e}")
+    try:
+        patterns = _detect_patterns(bars) or []
+    except Exception as e:
+        patterns = []
+        missing.append(f"降级装配·形态识别: {type(e).__name__}: {e}")
+    row: Dict[str, Any] = {"code": code, "name": name, "missing": [],
+                           "tech": tech, "patterns": patterns,
+                           "flow": wave.get("flow")}
+    apply_rt_overlay(row, wave.get("rt"), code=code, name=name)
+    try:
+        row["seal"] = seal_summary(
+            sealed=(row.get("rt") or {}).get("limit_up"),
+            zt_streak=(tech or {}).get("zt_streak") or 0,
+            zt_row=wave.get("zt_row"), rt=row.get("rt"))
+    except Exception as e:
+        row["seal"] = {}
+        missing.append(f"降级装配·封板结构: {type(e).__name__}: {e}")
+    try:
+        row["flow_risks"] = pump_dump_risk(row.get("flow") or {},
+                                           tech=row.get("tech"), rt=row.get("rt"))
+    except Exception as e:
+        row["flow_risks"] = []
+        missing.append(f"降级装配·拉高出货识别: {type(e).__name__}: {e}")
+    pred = wave.get("pred")
+    if isinstance(pred, dict) and pred.get("ok"):
+        row["p_up"] = pred.get("p_up")
+        row["exp_ret_bp"] = pred.get("exp_ret_bp")
+        row["pred_model"] = pred.get("model")
+        row["suggest_dir"] = pred.get("suggest_dir")
+    elif isinstance(pred, dict):
+        missing.append(f"降级装配·标定分: {pred.get('reason') or '缺失'}")
+    return row
+
+
+def _strength_matrix(tech: Dict[str, Any], intraday: Dict[str, Any],
+                     flow_rhythm: Dict[str, Any], market: Dict[str, Any],
+                     sector: Dict[str, Any], sector_flow: Dict[str, Any],
+                     chg: Optional[float]) -> Dict[str, Any]:
+    """强弱矩阵（2026-12-08 用户裁定：价位必须落在强弱语境里才有意义）。
+
+    11.52 是突破还是高位出货，取决于四层强弱，不是价位本身：
+      · 个股：相对大盘超额（rs_d0/rs_5d）+ 当日分时强弱（收盘 vs VWAP、均线排列、
+        尾盘资金节奏）+ 5 日资金方向；
+      · 大盘：指数日内强弱（vs 开盘）+ 大盘资金方向 + 涨停/炸板温度；
+      · 板块：所属板块强弱（strong/weak_sectors）+ 板块当日资金净额。
+    T+0（今日强弱）靠分时段，T+1 靠今日收盘强度延续——两层合成才稳。
+    全部来自已取证字段，缺数如实 None，不猜。
+    """
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    iv = intraday or {}
+    vwap = iv.get("vwap") or {}
+    ima = iv.get("intraday_ma") or {}
+    op = iv.get("opening_range") or {}
+    tail = (flow_rhythm or {}).get("tail_streak") or []
+    tail_net = round(sum(float(x.get("wan") or 0) for x in tail[-3:]), 1) if tail else None
+
+    stock = {
+        "rs_d0": _num(tech.get("rs_d0")),
+        "rs_5d": _num(tech.get("rs_5d")),
+        "chg_today": _num(chg),
+        "intraday": {
+            "price_vs_vwap_pct": _num((vwap or {}).get("price_vs_vwap_pct")),
+            "align": (ima or {}).get("align"),
+            "breakout_up": bool((op or {}).get("breakout_up")),
+            "breakout_down": bool((op or {}).get("breakout_down")),
+            "tail_net_wan": tail_net,
+            "fresh": bool(iv.get("ok")),
+        },
+    }
+
+    idx_rows = market.get("index_intraday") or []
+    vs_opens = [r.get("vs_open_pct") for r in idx_rows if r.get("vs_open_pct") is not None]
+    if vs_opens and all(v > 0 for v in vs_opens):
+        index_bias = "偏强"
+    elif vs_opens and all(v < 0 for v in vs_opens):
+        index_bias = "偏弱"
+    else:
+        index_bias = "震荡"
+    fd = market.get("fund_flow_days") or {}
+    market_blk = {
+        "index_bias": index_bias,
+        "fund_direction": fd.get("direction"),
+        "zt_count": market.get("zt_count"),
+        "broken_rate": market.get("broken_rate"),
+    }
+
+    sfl = sector_flow if isinstance(sector_flow, dict) else {}
+    boards = (sfl.get("boards") or []) if sfl.get("boards") else []
+    my_board = None
+    for b in boards:
+        nm = b.get("name")
+        if nm and ((sector.get("industry_board") and nm == sector.get("industry_board"))
+                   or (sector.get("boards") and nm in [x.get("name") for x in sector.get("boards") or []])):
+            my_board = {"name": nm, "main_net": b.get("main_net")}
+            break
+    sector_blk = {
+        "strong": [b.get("name") for b in (market.get("strong_sectors") or [])][:3],
+        "weak": [b.get("name") for b in (market.get("weak_sectors") or [])][:3],
+        "my_board_flow": my_board,
+    }
+    return {"stock": stock, "market": market_blk, "sector": sector_blk}
+
+
+def _decision_view(ctx: Dict[str, Any], levels: Dict[str, Any]) -> Dict[str, Any]:
+    """三态决策：买 / 卖 / 等待（2026-12-08 用户裁定：个股分析的真正意义）。
+
+    买 = 买在弱转强：空间 ≥10%（10% 以下不考虑）+ 涨跌概率 ≥7:3（p_up≥0.7 或
+      投票多空比）+ 弱转强信号（今日分时从弱转强：收盘高于 VWAP + 均线多头 + 向上突破）；
+      真突破成立时敢追——突破当日追买、甚至突破位上方 2-3% 追买都符合（各项指标成立）。
+    卖 = 卖在强转分歧/转弱，三个子目标按强弱细分：
+      ① 减亏：多面验证走下跌趋势（分时转弱+资金流出+破支撑）→ 快卖不等 MA20 止损；
+      ② 保本：有回抽机会（反抽压力不破+量能尚可）→ 留一留；
+      ③ 止盈：多面验证走分歧（放量滞涨/封单减/连板断）→ 保证利润，不等回落几个点再跑。
+    等待 = 突破位附近（现价距压力 ≤3%）的真突破 vs 诱多判定：看突破位附近量能+资金
+      +站稳 VWAP——真突破（量能放大+资金流入+站稳）当日敢追；诱多（量能不济/资金
+      流出/冲高回落）不追，等回落验证。
+    全部条件来自已取证字段，缺数如实 None，不猜。
+    """
+    tech = ctx["tech"] or {}
+    st = ctx.get("strength") or {}
+    stk = st.get("stock") or {}
+    iv = stk.get("intraday") or {}
+    mkt = st.get("market") or {}
+    pred = ctx["pred"] or {}
+    tier = ctx.get("tier") or "normal"
+    price = ctx.get("price")
+    th = _VOTE_THRESHOLDS
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    # ── 空间与概率（买的硬条件）──
+    res = (levels.get("resists") or [None])[0]
+    space_pct = None
+    if isinstance(res, dict) and price:
+        space_pct = round((float(res["px"]) - float(price)) / float(price) * 100, 2)
+    p_up = pred.get("p_up") if pred.get("ok") else None
+    votes = ctx.get("_votes") or {}
+    _plus = sum(1 for v in votes.values() if v == 1)
+    _minus = sum(1 for v in votes.values() if v == -1)
+    prob_ratio = round(_plus / max(1, _plus + _minus), 2) if (_plus + _minus) else None
+
+    # ── 强弱信号 ──
+    fresh = bool(iv.get("fresh"))
+    vwap_pct = _num(iv.get("price_vs_vwap_pct"))
+    align = iv.get("align")
+    brk_up = bool(iv.get("breakout_up"))
+    weak_to_strong = bool(fresh and vwap_pct is not None and vwap_pct > 0
+                          and align == "多头" and brk_up)
+    strong_to_weak = bool(fresh and ((vwap_pct is not None and vwap_pct < 0)
+                                      or align == "空头" or bool(iv.get("breakout_down"))))
+    flow_out = bool((ctx.get("flow") or {}).get("ok")
+                    and float(((ctx.get("flow") or {}).get("recent") or {}).get("net_5d_wan") or 0) < 0)
+    stall = any(("拉高出货" in r or "脉冲" in r or "背离" in r) for r in ctx.get("risk_flags") or [])
+
+    dec: Dict[str, Any] = {"state": "等待", "reason": "", "conditions": [],
+                           "space_pct": space_pct, "prob": {"p_up": p_up, "ratio": prob_ratio}}
+    cond = dec["conditions"]
+
+    if tier == "exhausted":
+        # 透支结构：默认卖，子目标按强弱细分
+        if strong_to_weak or flow_out:
+            dec["state"] = "卖"
+            dec["reason"] = "强转弱确认（分时转弱+资金流出）→ 减亏优先：不等 MA20 止损，快卖"
+            cond.append("多面验证走下跌趋势：分时转弱+资金净流出")
+        elif stall:
+            dec["state"] = "卖"
+            dec["reason"] = "分歧确认（放量滞涨/拉高出货）→ 止盈优先：保证利润，不等回落几个点再跑"
+            cond.append("多面验证走分歧：放量滞涨/封单减")
+        else:
+            dec["state"] = "卖"
+            dec["reason"] = "高位透支+仍有回抽机会 → 保本优先：反抽压力不破可留一留，破位即走"
+            cond.append("有回抽机会：反抽压力不破+量能尚可")
+        cond.append(f"空间 {space_pct}%（压力 {res.get('px') if isinstance(res, dict) else '—'}）")
+    elif tier == "space_leader":
+        if weak_to_strong and space_pct is not None and space_pct >= 10:
+            dec["state"] = "买"
+            dec["reason"] = "弱转强+空间≥10%：分歧低吸成立，真突破时当日敢追（含突破位上方追）"
+            cond.append(f"空间 {space_pct}% ≥10%（10% 以下不考虑）")
+            cond.append(f"涨跌概率 {p_up}（p_up≥0.7 或投票多空比≥7:3 才买）")
+        elif stall or strong_to_weak:
+            dec["state"] = "卖"
+            dec["reason"] = "空间龙转弱/分歧：封单减或分时转弱 → 止盈优先"
+            cond.append("分歧确认：封单减/放量滞涨/分时转弱")
+        else:
+            dec["state"] = "等待"
+            dec["reason"] = "空间龙但弱转强未成立：等分歧转一致（换手充分回封）"
+            cond.append("弱转强未确认：等回踩不破分时均线/换手充分回封")
+    else:  # normal / pullback / follower
+        if weak_to_strong and space_pct is not None and space_pct >= 10 \
+                and (p_up is not None and p_up >= 0.7 or prob_ratio is not None and prob_ratio >= 0.7):
+            dec["state"] = "买"
+            dec["reason"] = "弱转强+空间≥10%+概率≥7:3：买入条件成立"
+            cond.append(f"空间 {space_pct}% ≥10%；概率 p_up={p_up}/多空比 {prob_ratio} ≥7:3")
+        elif isinstance(space_pct, (int, float)) and space_pct is not None and 0 < space_pct <= 3:
+            dec["state"] = "等待"
+            dec["reason"] = (f"现价距压力 {space_pct}%：真突破 vs 诱多判定——"
+                             "看突破位附近量能+资金+站稳 VWAP；真突破（量能放大+资金流入+站稳）"
+                             "当日敢追，诱多（量能不济/资金流出/冲高回落）不追")
+            cond.append("突破验证：量能放大+资金流入+站稳 VWAP 才追")
+        elif strong_to_weak or flow_out:
+            dec["state"] = "卖"
+            dec["reason"] = "走弱确认（分时转弱+资金流出）→ 减亏优先，不等 MA20 止损"
+            cond.append("多面验证走弱：分时转弱+资金净流出")
+        else:
+            dec["state"] = "等待"
+            dec["reason"] = "无明确弱转强/走弱信号：等待，不猜"
+            cond.append("弱转强或走弱信号均未成立")
+    return dec
+
+
+def analyze(code: str = "", deep: bool = False,
             prev_horizons: Optional[Dict[str, Any]] = None) -> dict:
     """对单只 A 股做 T+1~T+20 全周期多维诊断（deep 为证据基座）。
 
     输出分周期方向（看多/看空/中性/证据不足/未知）、置信度、触发/证伪条件、
     经 8 类方法交叉验证的 1-2 个支撑位与压力位（含演算痕迹）、板块/概念涨跌幅
-    修正（β/α 拆分）与多维投票依据。五档逐档计算保留，horizons 只输出 T+1/T+3/T+5
-    三档，长档由 trend_outlook 承载；brief 是照抄即可的一句话骨架。
+    修正（β/α 拆分）与多维投票依据。三档（T+1/T+3/T+5）逐档投票；T+10/T+20
+    不逐档计算（2026-12-08 砍掉算完即弃的死投票），长档由 trend_outlook 承载；
+    brief 是照抄即可的一句话骨架。
 
     Args:
-        code: 6 位股票代码
+        code: 6 位股票代码（缺省空串：走结构化引导报错，不裸抛 TypeError）
         deep: True 追加慢速源（多周期结构 + 龙虎榜席位），默认 False
         prev_horizons: 可选，上一轮同票三档结论（{h: {dir, stop}}），传入时产出
             consistency 比对；缺省不触发。不读库、不写库，由调用方按需提供。
@@ -1477,30 +2027,56 @@ def analyze(code: str, deep: bool = False,
     """
     code = str(code or "").strip()
     if not code:
-        return AnalyzerResult({"error": "code 不能为空"})
+        # 空参曾是裸 TypeError（skill_run 直传 fn(**kwargs) 时绑定即炸，trace 12992
+        # 首派烧掉一轮 LLM）。给默认值后走到函数体：结构化报错 + 正确调法指引，
+        # 下一轮改参重派（参数不同不命中同轮去重）即可直进。
+        return AnalyzerResult({
+            "error": "code 不能为空（analyze 是单票诊断，必须给 6 位股票代码）",
+            "hint": ("调用方式: arguments='{\"fn\": \"analyze\", \"kwargs\": "
+                     "{\"code\": \"002197\"}}'；deep=true 可选（追加多周期与龙虎榜，更慢）；"
+                     "code 不要平铺在 arguments 顶层"),
+        })
 
     gathered, missing = _gather(code, deep=bool(deep))
     deep_res = gathered.get("deep") or {}
     card = (deep_res.get("analyzed") or [None])[0]
+    degraded = False
     if not isinstance(card, dict):
-        reason = "；".join(str(e) for e in (deep_res.get("errors") or [])[:2]) or "deep 基座未返回证据卡"
-        return AnalyzerResult({
-            "report_guide": _report_guide(),
-            "code": code, "error": f"证据装配失败：{reason}",
-            "missing": missing + list(deep_res.get("missing") or []),
-            "horizons": [{"h": h, "days": _days(h), "dir": "未知", "confidence": 0.0,
-                          "reason": "证据装配失败，无法推演", "trigger": "", "invalidate": ""}
-                         for h in _SHORT_HORIZONS],
-        })
+        # deep 基座失败不再全灭（2026-12-08，用户裁定：外部护栏与协议不动，韧性
+        # 收在技能包内）：本地降级装配救回半份诊断——旧路径把同批已到手的 11 路证据
+        # 连同本地可算的技术面/支撑压力一起扔掉。连日线都取不到才维持「装配失败」
+        # 返回；降级卡缺分时同刻校准/分时形态/多周期，如实缺不伪造。
+        card = _fallback_card(code, missing)
+        if card is None:
+            reason = "；".join(str(e) for e in (deep_res.get("errors") or [])[:2]) or "deep 基座未返回证据卡"
+            return AnalyzerResult({
+                "report_guide": _report_guide(),
+                "code": code, "error": f"证据装配失败：{reason}",
+                "missing": missing + list(deep_res.get("missing") or []),
+                "horizons": [{"h": h, "days": _days(h), "dir": "未知", "confidence": 0.0,
+                              "reason": "证据装配失败，无法推演", "trigger": "", "invalidate": ""}
+                             for h in _HORIZONS],
+            })
+        degraded = True
+        missing.append("deep 基座失败，已降级本地装配：缺 deep 卡侧分时同刻校准与分时形态"
+                       + ("与多周期结构（card mtf）" if deep else "")
+                       + "；九块补证（multiframe/flow_daily 等）与板块/大盘/解禁照常取证"
+                         "（成功与否见各自留痕）；标定分/实时对账/资金流经降级波尽力补挂；"
+                         "evidence 走低属预期，缺数不猜")
 
-    missing = missing + [str(m) for m in (deep_res.get("missing") or [])] + \
+    _dm = (deep_res.get("missing") or [])
+    # 降级轮里 deep 侧留痕描述的是**已失败的尝试**，降级波可能已补挂同名证据
+    # （flow/rt/标定分）——不加标记会让写作层把「资金流超时缺数」当现状，
+    # 与同段引用的降级补挂数字自相矛盾（trace 12999）。正常轮不加标记。
+    _dm_tag = "[deep失败侧·或已被降级补挂] " if degraded else ""
+    missing = missing + [f"{_dm_tag}{m}" for m in _dm] + \
               [str(m) for m in (card.get("missing") or [])]
     for err in (deep_res.get("errors") or []):
         missing.append(f"deep:{err}")
 
     extra: Dict[str, Dict[str, Any]] = {}
     for name in ("chip", "flow_rhythm", "intel", "capital",
-                 "intraday", "multiframe", "valuation", "flow_daily"):
+                 "intraday", "multiframe", "valuation", "flow_daily", "sector_flow"):
         val = gathered.get(name)
         if isinstance(val, dict):
             extra[name] = val
@@ -1573,18 +2149,36 @@ def analyze(code: str, deep: bool = False,
     patterns_ok = "形态识别" not in miss_text and "日线缺失" not in miss_text
 
     risk_flags = [str(r) for r in (card.get("rt_risks") or []) + (card.get("flow_risks") or [])]
+    price = rt.get("price") or tech.get("close")
+    tier, tier_evidence = _morphology_tier({
+        "tech": tech, "sc": sector, "levels": levels, "vol5_ratio": vol5_ratio})
     ctx = {
         "tech": tech, "flow": flow, "pred": pred, "patterns": patterns,
         "patterns_ok": patterns_ok, "events": events,
         "seal": seal, "sc": sector, "guards": guards, "levels": levels,
         "vol5_ratio": vol5_ratio, "chg": chg if isinstance(chg, (int, float)) else None,
         "risk_flags": risk_flags, "bars_n": len(bars),
+        # 分时进投票（2026-12-08）：仅分钟线日期=今天才新鲜，陈旧/缺数不算
+        "intraday": extra["intraday"],
+        "intraday_fresh": bool((extra["intraday"] or {}).get("ok")
+                               and str((extra["intraday"] or {}).get("date") or "")[:10]
+                               == time.strftime("%Y-%m-%d")),
+        # 形态分型（2026-12-08）：不同形态不同分析，判定层按 tier 分流
+        "tier": tier, "tier_evidence": tier_evidence,
+        "price": price,
+        "strong_boards": [b.get("name") for b in (market.get("strong_sectors") or [])],
+        # 强弱矩阵（2026-12-08）：价位必须落在强弱语境里，判定层引用
+        "strength": _strength_matrix(tech, extra["intraday"], extra["flow_rhythm"],
+                                    market, sector, extra["sector_flow"], chg),
     }
 
     evidence, have, counted = _evidence(card, sector, missing)
     cap_map = _conf_cap()
-    horizons_all = [_horizon_view(h, ctx, cap_map.get(h, 0.5), evidence) for h in _HORIZONS]
-    horizons = [v for v in horizons_all if v["h"] in _SHORT_HORIZONS]
+    # 三态决策层（2026-12-08）：吃 T+1 投票 + 强弱矩阵 + 分型 + 价位
+    ctx["_votes"] = {k: v["vote"] for k, v in _votes("T+1", ctx).items()
+                     if v.get("applicable", True)}
+    horizons = [_horizon_view(h, ctx, cap_map.get(h, 0.5), evidence) for h in _HORIZONS]
+    decision = _decision_view(ctx, levels)
 
     market_model = pred.get("model") if isinstance(pred.get("model"), dict) else {}
     market_p_up = market_model.get("market_p_up")
@@ -1596,7 +2190,6 @@ def analyze(code: str, deep: bool = False,
     }
     if not market_outlook["ok"]:
         market_outlook["reason"] = "大盘预测分缺失"
-    price = rt.get("price") or tech.get("close")
     wave = _run_wave({
         "flow_driver": lambda: _extra_facts.build_flow_driver(code, bars),
         "cap_regime": lambda: _cap_regime.build(code, price, market),
@@ -1607,8 +2200,8 @@ def analyze(code: str, deep: bool = False,
     cap_regime = wave.get("cap_regime") or {"ok": False, "reason": "cap_regime 未取证"}
     board_rank = wave.get("board_rank") or {"ok": False, "reason": "board_rank 未取证"}
     trend_outlook = wave.get("trend_outlook") or {"ok": False, "reason": "trend_outlook 未取证"}
-    execution_core = _execution_core(horizons, levels, price)
-    brief = _brief_view(horizons, trend_outlook)
+    execution_core = _execution_core(horizons, levels, price, tech)
+    brief = _brief_view(horizons, trend_outlook, tier, tier_evidence, decision)
     consistency = _consistency_view(horizons, prev_horizons)
     stop_pressure = _aux_field(
         "stop_pressure",
@@ -1620,6 +2213,7 @@ def analyze(code: str, deep: bool = False,
     session = _session()
     out = {
         "report_guide": _report_guide(),
+        "decision": decision,
         "brief": brief,
         "execution_core": execution_core,
         "code": code,
@@ -1659,6 +2253,9 @@ def analyze(code: str, deep: bool = False,
         "session_note": _SESSION_NOTE.get(session, ""),
         "levels": levels,
         "horizons": horizons,
+        "tier": tier,
+        "tier_evidence": tier_evidence,
+        "strength": ctx["strength"],
         "evidence": evidence,
         "evidence_dims": {"have": have, "counted": counted},
         "risks": _risks(card, tech, sector, events),
@@ -1678,6 +2275,9 @@ def analyze(code: str, deep: bool = False,
     }
     if consistency is not None:
         out["consistency"] = consistency
+    if degraded:
+        # 名实相符：正常路径不带该键；降级轮才标注，写作层据此提示证据打折。
+        out["degraded"] = True
     if deep and gathered.get("dragon") is not None:
         out["dragon"] = gathered.get("dragon")
     if isinstance(card.get("mtf"), dict):
@@ -1687,7 +2287,7 @@ def analyze(code: str, deep: bool = False,
     return AnalyzerResult(out)
 
 
-def deep_cards(codes: str, limit: int = 8, with_flow: bool = True,
+def deep_cards(codes: str = "", limit: int = 8, with_flow: bool = True,
                with_patterns: bool = True, with_mtf: bool = False,
                budget: int = None) -> dict:
     """deep 层地基：批量装配全部证据维度（rank 行 + 满卡），按 p_up 降序返回。
@@ -1702,7 +2302,7 @@ def deep_cards(codes: str, limit: int = 8, with_flow: bool = True,
         with_flow: 是否取资金流（口径=量价方向净额，非主力）
         with_patterns: 是否识别 K 线形态
         with_mtf: 是否取多周期结构（需分钟源，更慢）
-        budget: 整份返回值的字符预算；缺省 QD_SCREENER_DEEP_BUDGET
+        budget: 整份返回值的字符预算；缺省 QD_STOCK_ANALYZER_DEEP_BUDGET
 
     Returns:
         dict: analyzed_rank[]（全部票的横向可比字段，不截断）/
