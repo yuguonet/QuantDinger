@@ -38,8 +38,10 @@ Phase 4（LLM 深度分析评估，见下）：为 top N 候选装配事实快�
   vs_open_pct）；涨停/跌停/炸板家数与炸板率；板块今日强弱（行业资金流按涨跌分桶）；
   `mood/mood_score`（描述性情绪分，阈值走 env）；`intraday_bias`（偏强/震荡/偏弱，
   指数相对开盘 + 当日资金）；`cautious`（偏弱 或 近3日连续流出 ⇒ 走弱环境标记）
-- daily 块：近5日大盘资金方向序列（`fund_flow_days`，direction_seq 看持续性；
-  窗口锥定目标日 as_of，历史回放不会把「现在」的资金方向错配给目标日）；
+- daily 块：`fund_flow_days` 含 direction_seq（近5日方向序列，看持续性）、
+  last_day_net_yi（末日单日净额，亿）、net5_sum_yi（近5日净额合计，亿）——
+  末日单日值不得写成「5日累计」，两者口径不同不得互替；窗口锚定目标日 as_of，
+  历史回放不会把「现在」的资金方向错配给目标日；
   历史日的当日净额 `fund_flow_day`（kline_1m 全天定稿口径，realtime 块资金对
   历史日恒 None，两块口径不同不得混用）
 - 进程内 memo TTL `QD_SCR_MKT_TTL`（默认 60s，键含目标交易日）

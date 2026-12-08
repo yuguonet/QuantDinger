@@ -1205,7 +1205,7 @@ class QDAgentService:
                 _finance_ctx = has_entity or bool(_FINANCE_GATE.search(msg_l))
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
                               and _finance_ctx)
-                _primary_ok = bool(best) and (hint_used or _bm25_auto or
+                _primary_ok = (not getattr(self, "_qd_plan_g", False)) and bool(best) and (hint_used or _bm25_auto or
                                               (not _engine_used and best_score >= _SKILL_INJECT_MIN))
                 seen = self._skill_seen_for(session_id)
 
@@ -1236,7 +1236,7 @@ class QDAgentService:
                             _inject_list.append(_cn)
                     except re.error:
                         continue
-                if _bm25_used and _finance_ctx:
+                if (not getattr(self, "_qd_plan_g", False)) and _bm25_used and _finance_ctx:
                     for m in _bm25:
                         _mn = str(m.get("name") or "")
                         if (not _mn or _mn in _inject_list
@@ -1525,6 +1525,11 @@ class QDAgentService:
             except Exception as e:
                 logger.debug("[skill-events] 选择事件记录跳过(fail-open): %s: %s",
                              type(e).__name__, e)
+            # F（2026-12-07）：plan 判无（skill=""）⇒ 本轮 prefetch 降级 rank-only，不再因
+            #   BM25/关键词近似自动注入技能卡片；否则「模式G 动态 skill」与「近似技能卡片」
+            #   双技能并存、架空 plan 的"唯一技能选择器"地位。
+            self._qd_plan_g = not str(
+                (getattr(agent, "last_plan_report", None) or {}).get("skill") or "").strip()
             task, prefetch_report = self._prefetch(message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
                                                    planner_prebuilt=_planner_prebuilt)

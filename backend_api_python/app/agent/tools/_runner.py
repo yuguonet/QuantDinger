@@ -396,10 +396,21 @@ def _read_params_text(raw_params: str) -> str:
         return raw_params
     p = raw_params[1:]
     candidates = [p]
+    try:
+        _backend = str(Path(__file__).resolve().parents[3])   # backend_api_python 根（_runner.py 在 app/agent/tools/）
+    except Exception:
+        _backend = ""
     if os.name == "nt" and p.startswith("/"):
         candidates.append(p.lstrip("/"))                 # 相对 cwd
         tail = p[len("/tmp/"):] if p.startswith("/tmp/") else os.path.basename(p)
         candidates.append(os.path.join(tempfile.gettempdir(), tail))  # git-bash /tmp ≈ TEMP
+    elif _backend:
+        # 相对/裸文件名：补「backend_api_python 根 / tmp 子目录」候选——兼容 git-bash 写、
+        # 原生 Windows Python 读时二者 cwd 不一致（实测 `@batch.json` / `@tmp/batch.json` 找不到）。
+        bname = os.path.basename(p)
+        candidates += [os.path.join(_backend, p),
+                       os.path.join(_backend, "tmp", p),
+                       os.path.join(_backend, "tmp", bname)]
     last = None
     for c in candidates:
         try:

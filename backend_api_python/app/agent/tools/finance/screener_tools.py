@@ -131,7 +131,11 @@ def search_stocks(
             stocks_raw = result.get("dataList", [])
             total = result.get("total", len(stocks_raw))
             stocks = [_parse_stock_item(s) for s in stocks_raw]
-            _r = {"source": "eastmoney", "keyword": query, "market": market, "total": total, "count": len(stocks), "stocks": stocks}
+            _r = {"source": "eastmoney", "keyword": query, "market": market,
+                  "total": total, "count": len(stocks), "stocks": stocks,
+                  "hint": "一次调用即返回全市场候选（已达本接口上限）；请勿换关键词/条件"
+                          "反复调用本工具——要多题材/多维度请改用 runner 批执行(@batch.json)"
+                          "或 get_sector_stocks 板块成分；候选已够时直接进入技术面/资金面验证。"}
             import json
             return _r
         elif source == "eastmoney":

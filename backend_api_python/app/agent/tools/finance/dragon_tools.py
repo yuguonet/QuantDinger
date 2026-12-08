@@ -131,14 +131,27 @@ def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: i
 
     Args:
         date: 交易日期 YYYY-MM-DD，默认今天
-        pool_type: zt=涨停池, dt=跌停池, broken=炸板池, all=全部（其它值会被忽略，只返回 {date}）
+        pool_type: zt=涨停池, dt=跌停池, broken=炸板池, all=全部（非法值返回 success=False + error，不静默）
         min_continuous_days: 仅 zt 有效，最少连板天数，0=全部
 
     Returns:
         {"date": "YYYY-MM-DD", "zt": {"count": N, "stocks": [{code, name, ...}]}}
         —— stocks 列表在二级键下（zt/dt/broken），不要对返回值直接切片/迭代；
-        无效 pool_type 或无数据时对应键缺失，取值前用 .get() 并判空。
+        无数据时对应键缺失，取值前用 .get() 并判空；非法 pool_type 直接返回
+        {"success": False, "error", "valid_values"}（不再静默回 {date}）。
     """
+    # 参数校验前置（先于数据源 import）：非法枚举显式报错，避免"静默只回 {date}、
+    # 模型以为拿到了"——历史 bug：planner 写 pool_type="limit_up" 时拿到空却当成功。
+    _VALID_POOL_TYPES = ("zt", "dt", "broken", "all")
+    pool_type = (pool_type or "zt").strip().lower()
+    if pool_type not in _VALID_POOL_TYPES:
+        return {
+            "success": False,
+            "error": f"pool_type 非法值 '{pool_type}'；合法值: "
+                     "zt(涨停)/dt(跌停)/broken(炸板)/all(全部)",
+            "valid_values": list(_VALID_POOL_TYPES),
+        }
+
     from datetime import datetime
     from app.market_cn.dragon_limit import (
         get_zt_pool as _zt, get_dt_pool as _dt, get_broken_board as _broken,
@@ -147,7 +160,6 @@ def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: i
     if not date:
         date = datetime.now().strftime("%Y-%m-%d")
 
-    pool_type = (pool_type or "zt").strip().lower()
     result: Dict[str, Any] = {"date": date}
 
     if pool_type in ("zt", "all"):

@@ -259,14 +259,26 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
                 _seen.add(name)
     tools = tools[:max_tools]
 
-    # deliverables：从"交付要求"/"使用场景"段提取
+    # deliverables：优先取「## 交付物」段下 `- bullet` 逐行（双模式新模板格式）；
+    #   回退旧「交付物：①②同句」；再回退「适用：」。缺此 bullet 分支 → 新模式
+    #   交付物恒空 → _qd_task_spec.deliverables 空 → 覆盖核对整段静默跳过。
     deliverables = []
-    for _sec in ("交付要求", "交付物"):
-        _m = re.search(rf'{_sec}[：:]\s*(.+?)(?:\n|$)', body)
-        if _m:
-            deliverables = [d.strip() for d in re.split(r'[①②③④⑤⑥⑦⑧⑨⑩]', _m.group(1))
-                           if d.strip()][:12]
-            break
+    _dsec = re.search(r'##\s*交付物\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    if _dsec:
+        for line in _dsec.group(1).splitlines():
+            s = line.strip()
+            if s[:1] in ("-", "*", "•", "·"):
+                d = s[1:].strip()
+                if d and not d.startswith("#"):
+                    deliverables.append(d[:200])
+        deliverables = deliverables[:12]
+    if not deliverables:
+        for _key in ("交付要求", "交付物"):
+            _m = re.search(rf'{_key}[：:]\s*(.+?)(?:\n|$)', body)
+            if _m:
+                deliverables = [d.strip() for d in re.split(r'[①②③④⑤⑥⑦⑧⑨⑩]', _m.group(1))
+                               if d.strip()][:12]
+                break
     if not deliverables:
         # 从"## 使用场景"段提取适用边界后的交付物关键词
         _m = re.search(r'适用[：:]\s*(.+?)(?:\n|$)', body)
@@ -282,7 +294,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         _dm = re.search(r'领域[：:]\s*(\S+)', _meta_text)
         if _dm and _dm.group(1) in _valid_doms:
             domains = [_dm.group(1)]
-        _sm = re.search(r'引用技能[：:]\s*(\S+)', _meta_text)
+        _sm = re.search(r'引用技能[：:]\s*([A-Za-z0-9_-]+)', _meta_text)   # 只取技能名 token，遇全角/括注等非名符号即停（防「…（与上面一致）」括注污染）
         if _sm:
             skill = _sm.group(1)
         if valid_skills and skill not in valid_skills:

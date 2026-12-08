@@ -372,12 +372,12 @@ def _fmt_declared_tools(tools: List[str]) -> str:
 
 #技能段段头（全量与 Top-K 两条路径共用同一契约文案——分叉必然漂移）。
 _SKILL_CATALOG_HEAD = (
-    "【技能候选·先选技能，再选工具】每行：技能名 | 适用场景 | 声明工具\n"
-    "技能是方法论，优先于工具：先挑最匹配本任务的一个技能；没有匹配的就把\n"
-    "JSON 的 skill 字段填 null（技能名必须逐字来自本段，禁止编造）。\n"
-    "选了某技能后，它「声明工具」里你没点到的会自动补进工具面（按声明顺序，"
-    "受工具面容量约束），无需重复点名。\n"
-    "输出 JSON 时新增 \"skill\" 字段：填上面某个技能名，或 null。\n"
+    "【技能候选·选 skill（方法论优先于工具，防不相干技能带偏）】"
+    "每行：技能名 | 适用场景 | 不适用 | 声明工具\n"
+    "先判「适用场景」是否**正是本任务这一类**：命中且「不适用」不冲突 ⇒ 走模式 S 选它；"
+    "若技能标了「不适用」正对本任务、或只是沾边 ⇒ 判无匹配、走模式 G 自己规划。\n"
+    "选了某技能后，它「声明工具」里你没点到的会自动补进工具面（按声明顺序，受工具面容量约束），无需重复点名。\n"
+    "输出「## 规划元信息」里的 `引用技能：`：命中填技能名，无匹配填「无」（逐字来自本段，禁止编造）。\n"
 )
 
 #§14.1 可见性兜底指针：截断后告知尚有多少可用技能 + 发现路径 + 禁编造。
@@ -458,6 +458,9 @@ def build_skill_catalog(skills) -> Tuple[str, Dict[str, List[str]]]:
         if not name:
             continue
         desc = _one_line(str(info.get("description") or ""), 60) or "（无说明）"
+        _bd = _one_line(str(info.get("boundary") or ""), 40)
+        if _bd:
+            desc = desc + "｜不适用:" + _bd
         tools = [str(t).strip() for t in (info.get("tools") or []) if str(t).strip()]
         tmap[name] = tools
         lines.append(_SKILL_LINE.format(
@@ -481,6 +484,9 @@ def _render_skill_section(shown, total: int) -> Tuple[str, Dict[str, List[str]]]
         tools = [str(t).strip() for t in (c.declared_tools or []) if str(t).strip()]
         tmap[c.name] = tools
         desc = _one_line(c.description, 60) or "（无说明）"
+        _bd = _one_line(getattr(c, "boundary", "") or "", 40)
+        if _bd:
+            desc = desc + "｜不适用:" + _bd
         lines.append(_SKILL_LINE.format(
             name=c.name, desc=desc, tools=_fmt_declared_tools(tools)))
     hidden = max(0, int(total) - len(lines))

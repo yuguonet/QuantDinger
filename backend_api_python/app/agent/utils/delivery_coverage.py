@@ -65,9 +65,13 @@ def _deliverable_covered(d: str, text: str) -> str:
     # 且命中处 ±40 字符内有数字 ⇒ covered。中文交付措辞不逐字复现答案
     # （"资金流向" vs 答案写"资金今日净流入"），精确子串过严；二元组+邻近数字
     # 是可判定的结构代理。全部组合缺席 ⇒ missing（有词无数字同样 missing）。
-    seg = re.search(r"[一-鿿]{2,}", d)
-    if seg:
-        bigrams = {seg.group(0)[i:i + 2] for i in range(len(seg.group(0)) - 1)}
+    # 收集**全部**中文段（不止首个）的二元组——避免"针对 600519 这类强势股…"只取到首段
+    # "针对"而漏判后面真正有意义的段。改语义须同步 tests/test_delivery_coverage.py。
+    bigrams = set()
+    for seg in re.finditer(r"[一-鿿]{2,}", d):
+        s = seg.group(0)
+        bigrams |= {s[i:i + 2] for i in range(len(s) - 1)}
+    if bigrams:
         for bg in sorted(bigrams, key=len, reverse=True):
             i = t.find(bg)
             if i >= 0:
@@ -102,9 +106,11 @@ def delivery_verdicts(text: str, deliverables: list) -> List[Dict]:
                         "verdict": "covered" if found >= n else "missing",
                         "required": n, "found": found})
             continue
-        seg = re.search(r"[一-鿿]{2,}", d)
-        if seg:
-            bigrams = {seg.group(0)[i:i + 2] for i in range(len(seg.group(0)) - 1)}
+        bigrams = set()
+        for seg in re.finditer(r"[一-鿿]{2,}", d):
+            s = seg.group(0)
+            bigrams |= {s[i:i + 2] for i in range(len(s) - 1)}
+        if bigrams:
             verdict = "missing"
             for bg in sorted(bigrams, key=len, reverse=True):
                 i = t.find(bg)

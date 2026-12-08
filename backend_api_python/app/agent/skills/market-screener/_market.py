@@ -75,9 +75,12 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
     realtime 块（盘中实时滚动，收盘后=当日最终值）：当日资金净额、指数日内强弱、
         涨停/跌停/炸板计数与炸板率、板块今日强弱、mood/mood_score、intraday_bias、
         cautious —— 全部派生自实时快照/实时池。
-    daily 块（日线/多日历史口径）：近5日大盘资金方向序列（market_flow_summary，
-        读库历史+当日，窗口锚定目标日 as_of）；历史日的当日净额以 fund_flow_day
-        补（kline_1m 全天定稿口径，realtime 块资金对历史日恒 None）。
+    daily 块（日线/多日历史口径）：fund_flow_days 含近5日方向序列 direction_seq、
+        末日单日净额 last_day_net_yi(亿)、近5日净额合计 net5_sum_yi(亿)。
+        market_flow_summary.net_yi 是末日单日值，不是 5 日累计，故不沿用裸 net_yi
+        字段名（曾致下游误读成「近5日累计」）；两者口径不同不得互替。
+        历史日的当日净额以 fund_flow_day 补（kline_1m 全天定稿口径，
+        realtime 块资金对历史日恒 None）。
 
     早盘（10:00 前）涨停/炸板计数未成熟时，realtime 块里的先行信号 = 指数相对开盘
     强弱 + 当日资金方向（同为描述性事实，非入场规则）。
@@ -187,8 +190,14 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
     try:
         from app.market_cn.fund_flow_api import market_flow_summary
         ms = market_flow_summary(days=5, as_of=d) or {}
-        fund_days = {"direction": ms.get("direction"), "net_yi": ms.get("net_yi"),
-                     "direction_seq": ms.get("direction_seq")}
+        hist_net = [float(h["net_yi"]) for h in (ms.get("history") or [])
+                    if h.get("net_yi") is not None]
+        fund_days = {
+            "direction": ms.get("direction"),
+            "direction_seq": ms.get("direction_seq"),
+            "last_day_net_yi": ms.get("net_yi"),
+            "net5_sum_yi": round(sum(hist_net), 2) if hist_net else None,
+        }
         if not is_today:
             row = next((r for r in (ms.get("history") or [])
                         if str(r.get("trade_date") or "")[:10] == d), None)

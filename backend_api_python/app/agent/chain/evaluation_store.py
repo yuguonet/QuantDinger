@@ -820,6 +820,22 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                                  as_of_override: Optional[date] = None) -> Optional[str]:
     if not _need_db() or not claim_id or not resolution_id:
         return None
+    # resolved_at 语义 = 结果数据日(actual_as_of)。调用方(account_store)传 None 时在此兜齐；
+    # 否则 upsert 以「首次判定即固化」会把 resolved_at / outcome_available_at 永久固化为 NULL
+    # （~2026-10-28 起近期 outcome 该列全空之根因）。
+    if resolved_at is None and actual_as_of is not None:
+        _d = None
+        if isinstance(actual_as_of, datetime):
+            _d = actual_as_of.date()
+        elif isinstance(actual_as_of, date):
+            _d = actual_as_of
+        else:
+            try:
+                _d = date.fromisoformat(str(actual_as_of)[:10])
+            except Exception:
+                _d = None
+        if _d is not None:
+            resolved_at = datetime.combine(_d, datetime.min.time())
     try:
         with _db() as conn:
             cur = conn.cursor()

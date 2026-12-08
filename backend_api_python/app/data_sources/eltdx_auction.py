@@ -19,9 +19,15 @@ eltdx_auction — 通达信集合竞价全量拉取 + CNStock 落库（写侧作
   2. 实测点时间_label：早盘 09:15:00~09:24:57（末点 09:24:57，09:25 成交在
      snapshot_0925）；尾盘 14:57:01~14:59:58（沪深主板实测）。过滤用
      [09:15:00, 09:25:00] ∪ [14:57:00, 15:00:00]，字符串比较即可。
-  3. auction_data() 不接受代码列表（实测 ProtocolError），只能逐票调；
-     用 TdxClient(pool_size=N) + ThreadPoolExecutor 并发（实测 pool=4 比
-     pool=1 快约 1.7 倍，16 票全成功）。
+  3. auction_data() 不接受代码列表（实测 ProtocolError），只能逐票调。
+     当日全量 fetch_all 走批量路径：auction_data 单票内部 4 次往返
+     （握手/series/撮合/快照），其中握手复用 day、撮合用 opening_match_today
+     批量、昨收用 get_snapshots 分批（实测 5585 码单次触发 7709 断流），
+     只剩 series(0x056a) 逐票并发（无批量 API）⇒ 往返 4→1。
+     eltdx 批量内部并发上限 = pool_size，故默认 pool_size 由 4 提到 8
+     （60 票实测 pool=1→6.3s / 4→9.7s抖动 / 8→3.4s / 16→4.5s / 24 超时）。
+     历史日 pre_close 来自 all_history.price_base_raw_f32，批量快照取不到
+     当日昨收 ⇒ 历史日仍走 fetch_one 逐票，避免语义漂移。
   4. 主键 (trade_date, symbol, time_seconds)：重跑/补采幂等覆盖；
      0925 表主键 (trade_date, symbol)。
   5. 全 A 代码表 codes.all_a_shares() 实测 5585 个，格式 'sh600000'/'sz000001'
@@ -40,7 +46,8 @@ eltdx_auction — 通达信集合竞价全量拉取 + CNStock 落库（写侧作
     落库允许 snapshot 缺失（该行字段为 NULL），不要伪造。
   - 15:00 收盘价 ≠ 日线 close：实测 002579 日线 close=22.32 只是 14:57 末笔连续竞价，
     真收盘价 22.37 在 15:00 撮合笔里（price_delta_raw=+5 分）。分析收盘必须用 close 表。
-  - 阈值（并发/超时/批次）全部走 env，禁止硬编码。
+  - 阈值（并发/超时/批次）全部走 env，禁止硬编码。QD_ELTDX_POOL_SIZE=8 /
+    SNAPSHOT_BATCH=200 / MATCH_BATCH=200 / SERIES_WORKERS=pool*2。
 ═══════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
@@ -77,7 +84,22 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _pool_size() -> int:
-    return max(1, _env_int("QD_ELTDX_POOL_SIZE", 4))
+    return max(1, _env_int("QD_ELTDX_POOL_SIZE", 8))
+
+
+def _snapshot_batch() -> int:
+    """当日快照批量大小：实测全量 5585 单次 get_snapshots 触发 7709 断流，须分批。"""
+    return max(1, _env_int("QD_ELTDX_SNAPSHOT_BATCH", 200))
+
+
+def _match_batch() -> int:
+    """撮合批量大小：opening_match_* 单批码数（内部并发上限仍受 pool_size 约束）。"""
+    return max(1, _env_int("QD_ELTDX_MATCH_BATCH", 200))
+
+
+def _series_workers() -> int:
+    """竞价 series 逐票并发线程数（series 无批量 API，只能并发逐票）。"""
+    return max(1, _env_int("QD_ELTDX_SERIES_WORKERS", _pool_size() * 2))
 
 
 def _timeout() -> float:
@@ -265,9 +287,148 @@ def fetch_one(code: str, day: str, cli=None) -> Dict[str, Any]:
                 pass
 
 
+def _pct(price: Optional[float], base: Optional[float]) -> Optional[float]:
+    """与 eltdx.helpers._pct 同口径（涨跌幅百分数）。"""
+    if price is None or not base:
+        return None
+    return (price - base) / base * 100.0
+
+
+def _series_point_rows(full: str, symbol: str, day: str,
+                       points: Iterable[Any]) -> List[Dict[str, Any]]:
+    """竞价过程点 → 落库行（过滤非竞价窗口）。当日/历史共用。"""
+    out: List[Dict[str, Any]] = []
+    for p in points:
+        label = (p.get("time_label") or "")[:8]
+        if not _is_auction(label):
+            continue
+        out.append({
+            "trade_date": day, "symbol": symbol, "code": full,
+            "phase": _phase(label), "time_label": label,
+            "time_seconds": _int(p.get("time_seconds")),
+            "price": _num(p.get("price")),
+            "price_milli": _int(p.get("price_milli")),
+            "matched_volume": _num(p.get("matched_volume")),
+            "unmatched_volume": _num(p.get("unmatched_volume")),
+            "unmatched_signed_raw": _int(p.get("unmatched_signed_raw")),
+            "unmatched_direction_raw": _int(p.get("unmatched_direction_raw")),
+        })
+    return out
+
+
+def _snap_row_from_tick(tick: Any, day: str, full: str, symbol: str,
+                        pre_close: Optional[float]) -> Dict[str, Any]:
+    """09:25 撮合 tick → 快照行，与 auction_data 当日口径一致。"""
+    price = _num(_tick_get(tick, "price"))
+    amount = _tick_get(tick, "trade_amount_yuan")
+    return {
+        "trade_date": day, "symbol": symbol, "code": full,
+        "pre_close_price": pre_close,
+        "open_price": price,
+        "open_volume": _num(_tick_get(tick, "volume")),
+        "open_amount": round(float(amount), 2) if amount is not None else None,
+        "open_change_pct": _pct(price, pre_close),
+        "match_price": price,
+        "match_volume": _num(_tick_get(tick, "volume")),
+        "order_count": _int(_tick_get(tick, "order_count")),
+        "status_raw": _int(_tick_get(tick, "status_raw")),
+        "side": _tick_get(tick, "side") or "",
+        "event_kind": _tick_get(tick, "event_kind") or "",
+    }
+
+
+def _fetch_open_batch(cli, all_codes: List[str], day: str):
+    """当日通道批量拉：撮合批量 + 昨收快照批量 + series 逐票并发。
+
+    auction_data 单票内部 4 次往返（握手/series/撮合/快照），这里握手复用 day、
+    撮合与快照改为批量，只剩 series 逐票 → 往返 4→1。eltdx 批量 API 内部并发
+    上限 = pool_size，故需调大 QD_ELTDX_POOL_SIZE 才吃满。
+    """
+    from eltdx import to_jsonable
+
+    total = len(all_codes)
+    series_rows: List[Dict[str, Any]] = []
+    snap_rows: List[Dict[str, Any]] = []
+    failed: List[Dict[str, str]] = []
+    t0 = time.perf_counter()
+
+    mb = _match_batch()
+    match_by_code: Dict[str, Any] = {}
+    match_fail: set = set()
+    for i in range(0, total, mb):
+        chunk = all_codes[i:i + mb]
+        try:
+            got = cli.trades.opening_match_today(chunk, batch_size=mb)
+            for c in chunk:
+                tick = (got or {}).get(c)
+                if tick is not None:
+                    match_by_code[c] = tick
+        except Exception as e:
+            match_fail.update(chunk)
+            for c in chunk:
+                failed.append({"code": c, "error": "match: %s: %s" % (type(e).__name__, e)})
+        if (i + len(chunk)) % 1000 == 0 or i + len(chunk) >= total:
+            logger.info("[eltdx] 撮合批量 %d/%d: 命中 %d, %.1fs",
+                        min(i + len(chunk), total), total, len(match_by_code),
+                        time.perf_counter() - t0)
+
+    sb = _snapshot_batch()
+    pre_by_symbol: Dict[str, Optional[float]] = {}
+    quote_fail: set = set()
+    for i in range(0, total, sb):
+        chunk = all_codes[i:i + sb]
+        try:
+            qs = cli.quotes.get_snapshots(chunk) or []
+            for q in qs:
+                pre_by_symbol[str(_tick_get(q, "code") or "")] = _num(_tick_get(q, "pre_close_price"))
+        except Exception as e:
+            quote_fail.update(chunk)
+            for c in chunk:
+                failed.append({"code": c, "error": "quote: %s: %s" % (type(e).__name__, e)})
+
+    def _series_one(code: str):
+        full, symbol = _norm_code(code)
+        try:
+            s = cli.auctions.series(full, None)
+            return _series_point_rows(full, symbol, day, (to_jsonable(s).get("points")) or []), None
+        except Exception as e:
+            return [], "%s: %s" % (type(e).__name__, e)
+
+    series_fail: set = set()
+    workers = _series_workers()
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_series_one, c): c for c in all_codes}
+        for i, fut in enumerate(as_completed(futs), 1):
+            code = futs[fut]
+            rows, err = fut.result()
+            if err:
+                series_fail.add(code)
+                failed.append({"code": code, "error": "series: " + err})
+            series_rows.extend(rows)
+            if i % 500 == 0 or i == total:
+                logger.info("[eltdx] 竞价 series %d/%d: 过程点 %d, %.1fs",
+                            i, total, len(series_rows), time.perf_counter() - t0)
+
+    # 与 fetch_one 语义逐一对齐：任一路失败 ⇒ 整票不落（原 error 票不落）；
+    # 三路全成功但当日尚无撮合 ⇒ 落一行字段全 NULL 的快照行（fetch_one 恒产
+    # row，12-03 实盘 5586 快照中 121 票 open_price 为空即此类 NULL 行）。
+    for c in all_codes:
+        if c in match_fail or c in quote_fail or c in series_fail:
+            continue
+        full, symbol = _norm_code(c)
+        snap_rows.append(_snap_row_from_tick(
+            match_by_code.get(c), day, full, symbol, pre_by_symbol.get(symbol)))
+    return series_rows, snap_rows, failed
+
+
 def fetch_all(day: str, codes: Optional[Iterable[str]] = None,
               limit: Optional[int] = None) -> Dict[str, Any]:
-    """全 A（或指定 codes）并发拉竞价，返回 {series, snapshots, stats}。"""
+    """全 A（或指定 codes）拉竞价，返回 {series, snapshots, stats}。
+
+    当日走批量路径（撮合+快照批量、series 逐票并发）；历史日 auction_data 的
+    pre_close 取自 all_history.price_base_raw_f32，批量快照拿不到当日昨收，
+    故历史日仍走 fetch_one 逐票，避免语义漂移。
+    """
     with _client() as cli:
         if codes is None:
             all_codes = list(cli.codes.all_a_shares())
@@ -276,30 +437,33 @@ def fetch_all(day: str, codes: Optional[Iterable[str]] = None,
     if limit is not None:
         all_codes = all_codes[:max(0, int(limit))]
     total = len(all_codes)
-    series_rows: List[Dict[str, Any]] = []
-    snap_rows: List[Dict[str, Any]] = []
     failed: List[Dict[str, str]] = []
     t0 = time.perf_counter()
-    workers = max(1, _pool_size() * 2)
     with _client() as cli:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(fetch_one, code, day, cli): code for code in all_codes}
-            for i, fut in enumerate(as_completed(futs), 1):
-                code = futs[fut]
-                try:
-                    r = fut.result()
-                except Exception as e:
-                    r = {"error": "%s: %s" % (type(e).__name__, e)}
-                if r.get("error"):
-                    failed.append({"code": code, "error": r["error"]})
-                    continue
-                series_rows.extend(r.get("series") or [])
-                if r.get("snapshot"):
-                    snap_rows.append(r["snapshot"])
-                if i % 500 == 0 or i == total:
-                    logger.info("[eltdx] 竞价拉取 %d/%d: 过程点 %d, 快照 %d, 失败 %d, %.1fs",
-                                i, total, len(series_rows), len(snap_rows),
-                                len(failed), time.perf_counter() - t0)
+        if _is_today(day):
+            series_rows, snap_rows, failed = _fetch_open_batch(cli, all_codes, day)
+        else:
+            series_rows: List[Dict[str, Any]] = []
+            snap_rows: List[Dict[str, Any]] = []
+            workers = _series_workers()
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(fetch_one, code, day, cli): code for code in all_codes}
+                for i, fut in enumerate(as_completed(futs), 1):
+                    code = futs[fut]
+                    try:
+                        r = fut.result()
+                    except Exception as e:
+                        r = {"error": "%s: %s" % (type(e).__name__, e)}
+                    if r.get("error"):
+                        failed.append({"code": code, "error": r["error"]})
+                        continue
+                    series_rows.extend(r.get("series") or [])
+                    if r.get("snapshot"):
+                        snap_rows.append(r["snapshot"])
+                    if i % 500 == 0 or i == total:
+                        logger.info("[eltdx] 竞价拉取 %d/%d: 过程点 %d, 快照 %d, 失败 %d, %.1fs",
+                                    i, total, len(series_rows), len(snap_rows),
+                                    len(failed), time.perf_counter() - t0)
     return {
         "series": series_rows,
         "snapshots": snap_rows,

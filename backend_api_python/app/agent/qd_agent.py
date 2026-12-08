@@ -101,11 +101,11 @@ _WRAPUP_SUMMARY_PROMPT = _load_prompt_doc("wrapup")["summary"]
 
 # 结构化闭合核对
 # 【为什么】框架此前唯一的收尾校验是 grounding（数字溯源）——散文式回答
-#   （不含可溯源数字）可以直接通过。预选 LLM 产出的 deliverables 是结构化
-#   任务规格，但从未被消费。核对做成：最终文本对 deliverables 逐条做词面
+#   （不含可溯源数字）可以直接通过。plan 层产出的 deliverables 是结构化
+#   技能 deliverables 是结构化交付要求，但从未被消费。核对做成：最终文本对 deliverables 逐条做词面
 #   覆盖判定，未覆盖即续跑。判定是抽象的（通用词表+标识串），领域词零硬编码。
 _DELIVERY_CHECK_PROMPT = (
-    "（交付核对）你的上一轮回答未覆盖任务规格中的以下交付要求：{items}。"
+    "（交付核对）你的上一轮回答未覆盖技能中的以下交付要求：{items}。"
     "请补交付后收尾；环境描述只是铺垫，不构成任务完成。"
 )
 def _last_assistant_text(messages: list) -> str:
@@ -475,6 +475,27 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     "「该维度未获取」，不要再开新的探索。")
         else:
             self._qd_bash_streak = 0
+        # 换参螺旋断路（补盲区）：同参短路只拦「完全相同参数」、bash 断路只认 bash——
+        # search_stocks 之类「换着关键词/条件反复调」（参数在变）两边都漏，实测 1.log
+        # 换题材 search 10+ 次不收敛。这里按「连续同名工具（不分参数）」计数：非 bash
+        # 工具连续 ≥5 次 ⇒ 注入一次「停止换参穷举」提示（不硬短路、每工具本轮至多一次）。
+        _lt = getattr(self, "_qd_last_tool", "")
+        _ls = (getattr(self, "_qd_last_tool_streak", 0) + 1) if name == _lt else 1
+        self._qd_last_tool = name
+        self._qd_last_tool_streak = _ls
+        if name != "bash" and _ls >= 5:
+            _noti = getattr(self, "_qd_spiral_notified", None)
+            if _noti is None:
+                _noti = set()
+                self._qd_spiral_notified = _noti
+            if name not in _noti:
+                _noti.add(name)
+                self.add_message(
+                    "user",
+                    f"（换参螺旋断路）你已连续 {_ls} 次调用 {name}（换着参数反复试）却未见收敛——"
+                    "停止换关键词/换条件穷举。改用一次批量（runner/多 codes 一次传完）、"
+                    "或从已有结果直接交付；缺的维度在结论里如实标注「该维度未获取」，"
+                    "不要再开新一轮相同工具的换参试探。")
         # 每步调试输出：工具名+参数+观测正文，print 直出 stdout（不受日志级别过滤）。
         #    用户要求保留：还有很多问题待排查，暂不删。
         _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
@@ -640,7 +661,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     pass
             raise
         # 结构化闭合核对：模型输出无工具调用（即将 Idle 收工）前，
-        # 把最终文本与**本轮任务规格**（预选 LLM 产出的 deliverables）做覆盖对账——
+        # 把最终文本与**本轮技能**（plan 层产出的 deliverables）做覆盖对账——
         # 框架此前缺的就是这次对账。参照物是结构化的（不是事后撞正则），
         # 未覆盖 ⇒ 注入续跑指令再走一轮（每轮至多一次）。
         #  收尾（评审切片，署名：Loomy agent）：逐条判定明细落
@@ -653,6 +674,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     _last_assistant_text(self.messages), spec["deliverables"])
                 uncovered = [v["deliverable"] for v in verdicts
                              if v["verdict"] == "missing"]
+                _cont = getattr(self, "_qd_continuation_used", False)
+                # 每次 Idle 收工前都记「本轮最终未覆盖」——续跑后会再核一次覆盖此值
+                # （补齐=None / 仍缺=列表），供 run 判断「Idle + 未覆盖 ⇒ 回炉 plan 出新 skill」；
+                # 否则 run 读到的是"续跑前旧 uncovered"，会对已补齐的轮次误判回炉。
+                self._qd_uncovered = uncovered or None
                 if verdicts and self.trace is not None:
                     try:
                         self.trace.emit(
@@ -661,14 +687,12 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                             covered=sum(1 for v in verdicts
                                         if v["verdict"] == "covered"),
                             uncovered=[str(u)[:60] for u in uncovered[:12]],
-                            continuation=bool(uncovered)
-                            and not getattr(self, "_qd_continuation_used", False),
+                            continuation=bool(uncovered) and not _cont,
                         )
                     except Exception:
                         pass
-                if uncovered and not getattr(self, "_qd_continuation_used", False):
+                if uncovered and not _cont:
                     self._qd_continuation_used = True
-                    self._qd_uncovered = uncovered   # 留给收尾写案例记忆
                     self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
                         items="；".join(uncovered)))
                     return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
@@ -693,17 +717,31 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             status, message = "empty", ""
             while True:
                 _round += 1
-                status, message = self._run_inner(task, **kwargs)
-                _failed = status not in ("Idle",)
+                # I（瘦身）：第1轮传完整 prefetch task（含记忆/RAG/技能卡，模型首轮需要）；
+                #   第2轮起只传回炉摘要（上一轮结论/未覆盖）——避免整 task 逐轮重追加造成
+                #   token 复利 + 旧技能卡残留（history 里首轮 task 仍在，模型据它接着做）。
+                _cur_task = task if _round == 1 else (f"（续跑第{_round}轮）{self._replan_hint}")
+                status, message = self._run_inner(_cur_task, **kwargs)
+                _uncovered = getattr(self, "_qd_uncovered", None) or []
+                # Idle=成功但交付核对仍有未覆盖 ⇒ 也回炉（让 plan 层出新 skill 补交付）；
+                # 非 Idle（失败/截断）本就回炉。二者同受 QD_PLAN_ROUNDS 同一上限管。
+                _failed = status not in ("Idle",) or bool(_uncovered)
                 if not _failed:
                     break
                 if _round >= _cap:
                     break
-                # 回炉：带完成摘要/错误，让规划层重新规划。
+                # 回炉：带完成摘要 / 错误 / 未覆盖项，让规划层重新规划。
                 self._plan_prerun = False
-                self._replan_hint = (
-                    f"第{_round}轮状态={status}；\n"
-                    f"上一轮结论摘要：{(message or '')[:1500]}")
+                if _uncovered:
+                    self._replan_hint = (
+                        f"第{_round}轮 Idle 但交付核对未覆盖："
+                        f"{'；'.join(str(u) for u in _uncovered[:8])}；\n"
+                        f"请针对这些缺口重新规划（必要时改选/新出一份 skill）。\n"
+                        f"上一轮结论摘要：{(message or '')[:1200]}")
+                else:
+                    self._replan_hint = (
+                        f"第{_round}轮状态={status}；\n"
+                        f"上一轮结论摘要：{(message or '')[:1500]}")
                 if self.trace is not None:
                     try:
                         self.trace.emit("plan_replan", round=_round, status=status)
@@ -751,7 +789,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
-        self._qd_task_spec = None      # 任务规格搬运：预选产出的 goal/deliverables
+        self._qd_task_spec = None      # 技能搬运：plan 层产出的 goal/deliverables
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
@@ -759,52 +797,69 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_tool_fail_notified: dict = {}    # 本轮已提示过的工具（防反复骚扰）
         self._qd_bash_streak = 0                  # bash 螺旋断路器（每轮重置）
         self._qd_bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
+        self._qd_last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
+        self._qd_last_tool_streak = 0
+        self._qd_spiral_notified = set()          # 已注入换参螺旋提示的工具（每轮重置）
         if not self._plan_prerun_done():   # skill 进预选：service 已预跑 reset+预选（技能提示必须先于 prefetch）⇒ 跳过；这里再 reset 会清掉预选激活成果
             self.reset_run_activation()     # 按 run 清空按需层激活（防跨 run schema 泄漏）
             # 工具预选：必须在 tool_map / tool_availability 渲染**之前**跑，
             # 否则地图里看不到刚被点名激活的工具，模型会以为还得先去 search。
             self.last_plan_report = self._run_external_plan(task)
-        # 任务规格搬运：plan 层产出 skill 级规划文本（去 JSON 骨架）。
-        # plan_text 全文注入执行器——执行器照文本直接干活（和拿到 SKILL.md 一样）。
+        # 技能搬运：plan 层产出 skill 级规划文本（去 JSON 骨架）。
+        # 2026-12-07 架构裁定：plan 层=选/生成 skill，主 agent=按 skill 干活。
+        # plan_text 即本轮 skill 内容（有 skill 选 skill，无 skill 出动态 skill）。
+        # 主 agent 只认 skill：skill 给什么就做什么，不考虑问题与答案的关系。
         _rep = self.last_plan_report or {}
         _plan_text = str(_rep.get("plan_text") or "").strip()
+        _skill = str(_rep.get("skill") or "").strip()
         _goal = str(_rep.get("goal") or "").strip()
         _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
-        if _plan_text or _goal or _dels:
-            self._qd_task_spec = {"goal": _goal, "deliverables": _dels, "plan_text": _plan_text}
+        if _plan_text or _goal or _dels or _skill:
+            self._qd_task_spec = {"goal": _goal, "deliverables": _dels,
+                                  "plan_text": _plan_text, "skill": _skill}
             lines = []
-            if _plan_text:
-                # 规划文本全文注入执行器
-                lines.append("【执行规划·本轮】（照此执行，步骤顺序可按数据实况调整；"
-                             "交付要求是硬判据，终审逐条核对）")
+            if _skill:
+                # 模式 S（有现成技能）：主 agent 只认技能，**不贴 plan_text 手册**——
+                # plan_text 在“有技能”时是越界产能，贴它=手册冒充技能→双流水线。
+                lines.append("【技能·本轮】（用下面指定的技能干活；技能给什么就做什么，"
+                             "勿手工重跑该技能内部步骤）")
+                lines.append(
+                    "- 执行型（技能卡片「声明工具」含 run_skill、标「执行型」）⇒ 调 "
+                    "`run_skill(name=%r, arguments='{}')`（**不给 fn** ⇒ 走技能默认入口，勿写死 run；"
+                    "非 run 入口技能如 predict_market/analyze 靠此生效），按返回包 "
+                    "report_guide/market/boards/top/rest 直接写结论，"
+                    "**禁止**再逐票 quote/technical_analysis 重验、禁止手工重跑其内部取数。" % _skill)
+                lines.append(
+                    "- 方法论型（未标执行型）⇒ `read_skill(name=%r)` 读正文，按正文方法执行。" % _skill)
+            elif _plan_text:
+                # 模式 G（无现成技能）：plan_text 即本轮新造 skill 正文，注入执行。
+                lines.append("【技能·本轮】（本轮生成的技能；skill 给什么就做什么；"
+                             "步骤顺序可按数据实况调整；交付要求是硬判据，终审逐条核对）")
                 lines.append(_plan_text)
-            if _goal and not _plan_text:
+            elif _goal:
                 lines.append(f"goal={_goal}")
             if _dels:
                 lines.append("交付要求（交付时须逐条覆盖）：")
                 lines += [f"  {i}. {d}" for i, d in enumerate(_dels, 1)]
-            # 自适应步数预算：从规划文本提取步骤数（### N. 标题）
+            # 自适应步数预算：仅模式 G 的 plan_text 带 ### N. 步骤时按步数放大。
             import re as _re
-            _step_count = len(_re.findall(r'^###\s+\d+\.', _plan_text or '', _re.M))
+            _step_count = 0 if _skill else len(_re.findall(r'^###\s+\d+\.', _plan_text or '', _re.M))
             if _step_count > 0 and int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
-                    self.config.step_limit = min(24, 3 * _step_count + 2)
-            # 批量取证纪律（实验层）：多标的批量取证走 runner 批执行，
-            # 父循环只收结论做汇总——父上下文不随逐票取数膨胀（账本：E 桶每步
-            # ~29k 复利、21 步全员 truncated）。纪律随任务规格下发（system 会话级
-            # 冻结，F9），零引擎改动；可证伪口径：runner 批调用次数与 E/D 桶
-            # steps 分布。模型不照做 ⇒ 升级 a/b（channel 代码通路/phase 工具分批）。
-            lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
-                         "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
-                         "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
-                         "父循环只收结论做汇总。"
-                         "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
-                         "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
-                         "多工具合进一次 runner 批调用（@batch.json）。"
-                         "【子任务契约】批内单工具连败 2 次即停、如实回报错误，"
-                         "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
-                         "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
-                         "一律由你（主 agent）决定。")
-            self.add_message("user", "（任务规格·本轮）\n" + "\n".join(lines))
+                self.config.step_limit = min(24, 3 * _step_count + 2)
+            # 派遣纪律只在模式 G（手工取数）下下发；模式 S 由技能内部处理，勿再催手工 runner。
+            if not _skill:
+                lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
+                             "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
+                             "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
+                             "父循环只收结论做汇总。"
+                             "不要在对话里逐票串行调十几次取数工具——那会把上下文滚到"
+                             "上限、半途被截断。**双合并**：多标的 codes 逗号一次传完，"
+                             "多工具合进一次 runner 批调用（@batch.json）。"
+                             "【子任务契约】批内单工具连败 2 次即停、如实回报错误，"
+                             "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
+                             "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
+                             "一律由你（主 agent）决定。")
+            self.add_message("user", "（技能·本轮）\n" + "\n".join(lines))
         if self.trace is not None:
             try:
                 self.trace.emit("tool_plan", **self.last_plan_report)

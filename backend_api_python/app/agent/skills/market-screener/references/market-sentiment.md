@@ -14,7 +14,7 @@
 | `broken_count` / `broken_rate` | 炸板家数 / 炸板率 | 同上 |
 | `intraday_bias` | 指数相对开盘的强弱（偏强 / 偏弱） | 盘中实时有效 |
 | `cautious` | 是否进入谨慎模式 | 收盘后有效 |
-| `fund_flow_days` | 近 5 日大盘资金方向序列 | 收盘后有效 |
+| `fund_flow_days` | 近5日资金：`direction_seq` 方向序列、`last_day_net_yi` 末日单日净额(亿)、`net5_sum_yi` 近5日净额合计(亿)；末日单日值不得当成5日累计 | 收盘后有效 |
 | `session` | 盘前 / 盘中 / 盘后 / 休市 | 恒有效 |
 
 ## 早盘预判（10:00 前）

@@ -83,7 +83,11 @@ _REPORT_GUIDE: Dict[str, str] = {
         "会重跑一次流水线，只回该票完整行）；仍不要逐只 quote / technical_analysis。"
     ),
     "FLOW": (
-        "market 已含大盘资金方向与板块资金；若用户明确问高低切换/资金性质，"
+        "market 已含大盘资金方向与板块资金；fund_flow_days 口径："
+        "last_day_net_yi=末日单日净额(亿)、net5_sum_yi=近5日净额合计(亿)、"
+        "direction_seq=近5日方向序列、direction=末日方向——禁止把末日单日值写成5日累计；"
+        "realtime.fund_flow_yi=盘中快照(亿)，与 daily 口径不同，不得并列当成同一口径。"
+        "若用户明确问高低切换/资金性质，"
         "按系统纪律另调一次 get_market_flow_state（≤1 轮），不要逐只取数。"
     ),
     "CHIPS": (

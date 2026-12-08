@@ -104,6 +104,7 @@ class Candidate:
     lifecycle_state: Optional[str] = None
     declared_tools: List[str] = field(default_factory=list)
     body_uri: Optional[str] = None
+    boundary: str = ""                     # SKILL.md「不适用/边界」摘要（技能候选专用）
     # 工具专属（技能候选恒空）
     tool_domain: Optional[str] = None
     schema: Optional[dict] = None
@@ -148,6 +149,7 @@ def build_skill_candidates(adapter) -> List[Candidate]:
             facets=_facets_for(info), source="skills_adapter",
             declared_tools=[str(t).strip() for t in (info.get("tools") or [])
                             if str(t).strip()],
+            boundary=str(info.get("boundary") or ""),
         ))
     versions = _active_versions([c.id for c in out])
     if versions:

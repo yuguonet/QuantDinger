@@ -68,6 +68,32 @@ class SkillInfo:
     entry_funcs: List[str] = field(default_factory=list)
 
 
+def _extract_boundary(body: str, description: str = "") -> str:
+    """从 SKILL.md 抽「不适用/边界」摘要（≤60 字，找不到返回空串=零痕迹）。
+
+    先取正文「不适用/边界」段；抽不到再回退 description 里的「不含X/不做X/不涉及X」
+    短语（如 market-screener 的「不含个股分析」就写在 description，光扫正文会白丢）。
+    供 catalog 拼进技能候选行，让 plan 看得出"这技能不做某类任务"。
+    """
+    import re
+
+    def _clean(x: str) -> str:
+        return re.sub(r'^[\-\*\s>]+', '', x).replace('**', '').strip()[:60]
+
+    if body:
+        m = re.search(r'不适用[^\n]{0,10}?[:：]\s*([^\n]{1,160})', body)
+        if m:
+            return _clean(m.group(1))
+        m = re.search(r'\*{0,2}边界\*{0,2}\s*[:：]\s*([^\n]{1,160})', body)
+        if m:
+            return _clean(m.group(1))
+    if description:
+        m = re.search(r'(不含|不做|不涉及|不涵盖|不支持|不负责)[^，。；;,.!?！？]{1,60}', description)
+        if m:
+            return _clean(m.group(0))
+    return ""
+
+
 @dataclass
 class SkillSection:
     """SKILL.md 中的一个段落（按 ## 标题切分）。"""
@@ -741,6 +767,9 @@ class QDSkillAdapter:
                 "tags": info.tags,
                 "type": info.skill_type,
                 "tools": list(info.tools or []),
+                # 不适用/边界（正文抽取）：让预选技能目录能看到"不做X"，避免相邻技能误选。
+                "boundary": _extract_boundary(getattr(info, "body", "") or "",
+                                                 getattr(info, "description", "") or ""),
                 # 依赖合同状态透出（加键不删键，消费方零回归）。
                 # 不在此处过滤 unavailable——过滤会让预选/酿造/评估各处悄然丢技能，
                 # 违背 fail-loudly；要不要淘汰由消费方读键决定。

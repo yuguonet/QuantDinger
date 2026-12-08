@@ -15,26 +15,36 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# 默认阈值; direction 用 fund_flow_api 口径 (inflow/outflow/flat)
+# 阈值标定基准: kline_1m 量价方向近似口径 (单日净额 ~±千亿级)。
+# 全部走 env 可覆盖 (QD_MARKET_ENV_*), 缺省值取 51 日样本的分位稳健档:
+#   halt≈p18~p20 / reduce≈p28; 回测 50 样本 halt 42% 次日中位 -1.2% vs full 40% +0.18%。
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 DEFAULT_RULES = {
     # D-1 净占比 % (net / turnover * 100); 更负 = 弱
-    "net_pct_halt": -5.0,
-    "net_pct_reduce": -2.0,
-    # D-1 单日净额 (亿元) — 2026-09-28 纸面验证: ≤-50 亿组胜率 67% vs full 82%
-    "net1_yi_halt": -50.0,
-    "net1_yi_reduce": -10.0,
+    "net_pct_halt": _env_num("QD_MARKET_ENV_NET_PCT_HALT", -6.0),
+    "net_pct_reduce": _env_num("QD_MARKET_ENV_NET_PCT_REDUCE", -4.0),
+    # D-1 单日净额 (亿元)
+    "net1_yi_halt": _env_num("QD_MARKET_ENV_NET1_HALT", -600.0),
+    "net1_yi_reduce": _env_num("QD_MARKET_ENV_NET1_REDUCE", -300.0),
     # 近 N 日 outflow 天数 (direction_seq)
-    "outflow_days_halt": 4,
-    "outflow_days_reduce": 3,
+    "outflow_days_halt": _env_num("QD_MARKET_ENV_OUTFLOW_DAYS_HALT", 5.0),
+    "outflow_days_reduce": _env_num("QD_MARKET_ENV_OUTFLOW_DAYS_REDUCE", 4.0),
     # 近 N 日净额合计 (亿元); 更负 = 弱
-    "net5_yi_halt": -300.0,
-    "net5_yi_reduce": -100.0,
+    "net5_yi_halt": _env_num("QD_MARKET_ENV_NET5_HALT", -1500.0),
+    "net5_yi_reduce": _env_num("QD_MARKET_ENV_NET5_REDUCE", -1200.0),
 }
 
 

@@ -274,11 +274,14 @@ def market_state() -> Dict[str, Any]:
     fund_days: Dict[str, Any] = {}
     try:
         from app.market_cn.fund_flow_api import market_flow_summary
-        ms = market_flow_summary(days=5) or {}
+        ms = market_flow_summary(days=5, as_of=day) or {}
+        hist_net = [float(h["net_yi"]) for h in (ms.get("history") or [])
+                    if h.get("net_yi") is not None]
         fund_days = {
             "direction": ms.get("direction"),
-            "net_yi": ms.get("net_yi"),
             "direction_seq": ms.get("direction_seq"),  # 近5日逐日方向，看持续性
+            "last_day_net_yi": ms.get("net_yi"),
+            "net5_sum_yi": round(sum(hist_net), 2) if hist_net else None,
         }
     except Exception as e:
         src_errors.append(f"大盘资金多日源失败: {type(e).__name__}: {e}")
@@ -387,7 +390,7 @@ def market_state() -> Dict[str, Any]:
         "broken_rate": broken_rate,
         # ── 早盘预判块（2026-10-30）：指数日内强弱 + 大盘资金多日方向 ──
         "index_intraday": index_rows,       # [{code,name,change_pct,vs_open_pct}]
-        "fund_flow_days": fund_days,        # {direction, net_yi, direction_seq}
+        "fund_flow_days": fund_days,        # {direction, direction_seq, last_day_net_yi, net5_sum_yi}
         "intraday_bias": bias,              # 描述性标签：偏强/震荡/偏弱
         "cautious": cautious,               # True=走弱环境，下游收紧选股（非入场规则）
         "source_errors": src_errors,
