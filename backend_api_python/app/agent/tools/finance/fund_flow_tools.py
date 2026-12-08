@@ -109,9 +109,10 @@ def _fund_flow_boards_view(src: dict) -> dict:
 
 def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
                   indicator: str = "今日") -> dict:
-    """资金流向统一入口：个股返回「价格方向净额」，板块/大盘返回远端板块汇总净额。
+    """资金流向入口：scope=stock|stock_daily|market|sector|concept；days仅stock_daily；indicator=今日|5日|10日仅板块/概念
 
-    字段名沿用上游 main_net/main_pct，但不含东财四档主力/机构/散户单型拆分：
+    个股返回「价格方向净额」，板块/大盘返回远端板块汇总净额。字段名沿用上游
+    main_net/main_pct，但不含东财四档主力/机构/散户单型拆分：
     日线口径是 kline_1m 量价方向近似（涨计流入、跌计流出），远端板块/大盘
     同样是板块汇总。对外只能写「资金净额」「全市场净离场」，不得写
     「主力净流入/主力净流出」。

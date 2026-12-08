@@ -134,7 +134,7 @@ def _slope(timestamp: Any, net_yi: Optional[float],
 
 
 def get_market_flow_state(indicator: str = "今日", days: int = 30) -> dict:
-    """大盘与行业/概念资金的结构化判定事实（只读，一次调用给出全部轴线）。
+    """大盘资金结构化判定：indicator=今日|5日|10日(板块时间维度)，days=本地全天历史窗口(交易日上限)
 
     Args:
         indicator: 板块时间维度，"今日" | "5日" | "10日"。
@@ -144,7 +144,7 @@ def get_market_flow_state(indicator: str = "今日", days: int = 30) -> dict:
         market        远端盘中板块汇总口径：净额/净占比/方向/分母说明。
         boards        行业与概念各自的板块级聚合（宽度、守恒比、Top/Bottom）。
         rotation      守恒比硬约束与 rotation_allowed；不足阈值禁止判「高低切换」。
-        local_history 本地 kline_1m 全天多日方向、分位参照与新鲜度。
+        local_history 本地 kline_1m 全天逐日净额、多日方向、分位参照与新鲜度。
         slope         至少 30 分钟窗口的净额变化率；窗口不足明确不可用。
         breadth       板块级宽度（非全市场涨跌家数）。
         warnings      数据缺失与口径边界，缺失维度不得读成 0。
@@ -267,6 +267,11 @@ def get_market_flow_state(indicator: str = "今日", days: int = 30) -> dict:
             "direction": hist.get("direction"),
             "net_yi": hist.get("net_yi"),
             "direction_seq": hist.get("direction_seq"),
+            "daily_nets": [
+                {"trade_date": r.get("trade_date"), "net_yi": _num(r.get("net_yi")),
+                 "net_pct": _num(r.get("net_pct")), "direction": r.get("direction")}
+                for r in rows
+            ],
             "net_yi_percentiles": _percentiles(nets),
             "net_pct_percentiles": _percentiles(pcts),
             "comparable_with_market": False,
