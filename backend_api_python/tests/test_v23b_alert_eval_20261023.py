@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import pytest
 
-from app.agent.cron import alert_eval as ae
+# 2026-11-28 迁移：alert_eval 真身在 app.tasks（薄壳上的 setattr 不传导，必须导真身）
+from app.tasks import alert_eval as ae
 
 
 @pytest.fixture

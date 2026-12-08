@@ -61,7 +61,10 @@ def test_real_skills_parse_from_metadata_and_no_legacy_toplevel():
     # （SKILL.md description 同文），属有意图的技能元数据变更；期望随元数据同步，
     # 防「技能改了 tags 没人登记」的静默漂移。
     assert ms.tags == ["market", "screener", "short_term", "mid_term", "a_share"]
-    assert len(ms.tools) == 12
+    # 2026-12-07 锚点同步（P6 依赖合同修复，用户批准）：market-screener 的
+    # tools 声明从内部工具平铺收窄为「执行器消费面」——run_skill（技能自身 run()
+    # 流水线）+ 正文引用的 scan_eltdx_auction；内部 phase 工具不再是声明面。
+    assert ms.tools == ["run_skill", "scan_eltdx_auction"]
     # 迁移完成后：任何技能都不应再报"非标准顶层字段"
     assert all(
         not any("非标准顶层字段" in i for i in issues)
@@ -99,7 +102,7 @@ def test_brew_prompt_and_revise_template_encode_anthropic_frontmatter_contract()
 
 # ── 提示词外置：模块内不再硬编码长 prompt ─────────────────────────
 def test_hardcoded_prompts_are_externalized_to_prompts_dir():
-    """tool_preselect / wrapup / evidence / judge / skill_engineer / func_overlap
+    """task_plan / wrapup / evidence / judge / skill_engineer / func_overlap
     的提示词必须来自 prompts/，禁止写回 .py 常量字面量。"""
     from app.agent.prompts import load_prompt, load_prompt_doc
     # 可加载
@@ -107,7 +110,7 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     assert len(load_prompt("evidence_extract")) > 50
     assert len(load_prompt("verdict_judge")) > 50
     assert len(load_prompt("skill_revise")) > 50
-    pre = load_prompt_doc("tool_preselect")
+    pre = load_prompt_doc("tool_plan")
     assert "外部规划器" in pre["system"] and "{query}" in pre["user"]
     eng = load_prompt_doc("skill_engineer")
     assert "技能工程师" in eng["brew_system"]
@@ -120,7 +123,7 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1] / "app" / "agent"
     anchors = {
-        root / "preselect" / "tool_preselect.py": "工具面标准（两条同时成立",
+        root / "plan" / "tool_plan.py": "工具面标准（两条同时成立",
         root / "qd_agent.py": "请**只依据上面已经拿到的工具输出**",
         root / "chain" / "c3p.py": "禁止输出任何概率、胜率、置信度字段",
         root / "chain" / "resolver.py": "宁可判宽不判严",

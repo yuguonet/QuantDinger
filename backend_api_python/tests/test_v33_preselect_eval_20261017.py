@@ -21,8 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.preselect import preselect_stats as PS
-from app.agent.preselect import preselect_cooc as PC
+from app.agent.plan import plan_stats as PS
+from app.agent.plan import plan_cooc as PC
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -103,18 +103,19 @@ def test_load_snapshots_missing_file_returns_empty(tmp_path, monkeypatch):
 # ── ⑤ 跨重启聚合 ────────────────────────────────────────────────────────
 def test_aggregate_snapshots_cross_restart():
     recs = [
-        {"boot_ts": 1.0, "total": 2, "empty": 1, "gate_skip": 0, "gate_miss": 0},
-        {"boot_ts": 1.0, "total": 4, "empty": 1, "gate_skip": 1, "gate_miss": 2},  # 同进程末条
-        {"boot_ts": 2.0, "total": 3, "empty": 0, "gate_skip": 0, "gate_miss": 1},
-        {"boot_ts": 2.0, "total": 6, "empty": 2, "gate_skip": 0, "gate_miss": 1},  # 重启后末条
+        {"boot_ts": 1.0, "total": 2, "empty": 1},
+        {"boot_ts": 1.0, "total": 4, "empty": 1},   # 同进程末条
+        {"boot_ts": 2.0, "total": 3, "empty": 0},
+        {"boot_ts": 2.0, "total": 6, "empty": 2},   # 重启后末条
     ]
     agg = PS.aggregate_snapshots(recs)
     assert agg["boots"] == 2
-    # 末条求和：boot1(total4,empty1,gate1,gm2) + boot2(total6,empty2,gate0,gm1)
+    # 末条求和：boot1(total4,empty1) + boot2(total6,empty2)
     assert agg["total"] == 10 and agg["empty"] == 3
-    assert agg["gate_skip"] == 1 and agg["gate_miss"] == 3
     assert agg["empty_rate"] == round(3 / 10, 4)
-    assert agg["gate_miss_rate"] == round(3 / (10 + 3), 4)
+    # 历史 JSONL 里仍带 gate_skip/gate_miss 键（闸门时代落盘）——聚合须忽略
+    legacy = [dict(r, gate_skip=1, gate_miss=2) for r in recs]
+    assert PS.aggregate_snapshots(legacy) == agg
 
 
 def test_aggregate_snapshots_empty():
@@ -198,7 +199,7 @@ def test_preselect_eval_main_exit2_no_data(tmp_path, monkeypatch, capsys):
 
 # ── ⑧ 公开面导出 ────────────────────────────────────────────────────────
 def test_public_api_exports():
-    from app.agent import preselect as P
+    from app.agent import plan as P
     for name in ("stats_path", "snapshot", "load_snapshots", "aggregate_snapshots"):
         assert hasattr(P, name), name
         assert name in P.__all__, name

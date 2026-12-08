@@ -269,8 +269,8 @@ def test_modpath_resolve_rules():
 def test_modpath_import_module_and_function_path():
     from app.agent import modpath
 
-    m = modpath.import_module("preselect.preselect_cooc")
-    assert m.__name__ == "app.agent.preselect.preselect_cooc"
+    m = modpath.import_module("plan.plan_cooc")
+    assert m.__name__ == "app.agent.plan.plan_cooc"
     fp = modpath.resolve_function_path("cron.cron_tools.some_job")
     assert fp == ("app.agent.cron.cron_tools", "some_job")
     fp2 = modpath.resolve_function_path("app.market_cn.auto.f")

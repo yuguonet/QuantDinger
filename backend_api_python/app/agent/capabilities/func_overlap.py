@@ -129,7 +129,7 @@ def llm_judge_pairs(unsure: List[Tuple[Dict, Dict]]) -> Dict[str, str]:
     if not unsure:
         return {}
     try:
-        from app.agent.llm import resolve_provider
+        from ..llm import resolve_provider
         resolve_provider()  # 配置不全（无 key / 未知 provider）会抛，走下面 except
     except Exception as e:
         logger.info("[func_overlap] 无 LLM，unsure 对按 different 保留: %s", e)
@@ -146,7 +146,7 @@ def llm_judge_pairs(unsure: List[Tuple[Dict, Dict]]) -> Dict[str, str]:
     prompt = _load_prompt_doc("func_overlap")["judge_pairs"].format(
         pairs="\n".join(lines))
     try:
-        from app.agent.llm import complete
+        from ..llm import complete
         resp = complete([{"role": "user", "content": prompt}])
         text = (resp.content or "").strip()
         # 捞 JSON 数组

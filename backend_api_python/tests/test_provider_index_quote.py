@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """provider_index 指数实时行情（index_quote）单元测试（零真实联网/连库）。
 
-验证腾讯 / mootdx 的 fetch_index_quote 在 code= 与 codes=[...] 双入口下都正确：
+验证腾讯 / eltdx 的 fetch_index_quote 在 code= 与 codes=[...] 双入口下都正确：
   · 腾讯：qt.gtimg.cn 单 HTTP 多股，解析字段（含「手→股」换算）对齐；
-  · mootdx：cli.quotes 逐码，code=/codes= 归一后都能返回。
+  · eltdx：cli.quotes.get_depth 原生批量，code=/codes= 归一后都能返回。
 
-mock 掉 urllib / get_client，不触真实网络与 TDX 服务器（2026-10-27 接通批量入口配套）。
+mock 掉 urllib / new_client，不触真实网络与 TDX 服务器。
 """
 import urllib.request
 
@@ -89,65 +89,68 @@ def test_tencent_index_quote_default_list(monkeypatch):
     assert len(out.get("rows") or []) >= 8
 
 
-# ── mootdx（mock _get_client）──────────────────────────────────
+# ── eltdx（mock new_client）────────────────────────────────────
 
 def _fake_client(rows_map):
-    class _Row:
-        def __init__(self, d):
-            self._d = d
-        def get(self, k, d=None):
-            return self._d.get(k, d)
-    class _Iloc:
-        def __init__(self, d):
-            self._d = d
-        def __getitem__(self, i):
-            return _Row(self._d)
-    class _Df:
-        def __init__(self, d):
-            self._d = d
-        @property
-        def empty(self):
-            return False
-        @property
-        def iloc(self):
-            return _Iloc(self._d)
+    """eltdx 客户端替身：只需支持 with 上下文 + quotes.get_depth(原生批量)。"""
+    class _Quotes:
+        @staticmethod
+        def get_depth(codes):
+            records = []
+            for full in codes:
+                d = rows_map.get(full[2:])
+                if d:
+                    records.append(d)
+            return {"records": records}
+
     class _Cli:
-        def quotes(self, symbol):
-            return _Df(rows_map[symbol])
+        quotes = _Quotes()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
     return _Cli()
 
 
-def test_mootdx_index_quote_codes(monkeypatch):
+def test_eltdx_index_quote_codes(monkeypatch):
     monkeypatch.setattr(
-        "app.data_sources.provider_index.mootdx._get_client",
+        "app.data_sources.provider_index.eltdx.new_client",
         lambda: _fake_client({
-            "000001": {"name": "上证", "price": 3200.0, "last_close": 3190.0,
-                       "open": 3195.0, "high": 3210.0, "low": 3180.0, "vol": 100.0},
-            "399006": {"name": "创业", "price": 2100.0, "last_close": 2090.0,
-                       "open": 2095.0, "high": 2110.0, "low": 2080.0, "vol": 50.0},
+            "000001": {"code": "000001", "last_price": 3200.0, "last_close_price": 3190.0,
+                       "open_price": 3195.0, "high_price": 3210.0, "low_price": 3180.0,
+                       "total_hand": 100.0, "amount": 123456.0},
+            "399006": {"code": "399006", "last_price": 2100.0, "last_close_price": 2090.0,
+                       "open_price": 2095.0, "high_price": 2110.0, "low_price": 2080.0,
+                       "total_hand": 50.0, "amount": 65432.0},
         }))
-    from app.data_sources.provider_index.mootdx import fetch_index_quote
+    from app.data_sources.provider_index.eltdx import fetch_index_quote
     out = fetch_index_quote(codes=["000001", "399006"])
     rows = out.get("rows") or []
     assert len(rows) == 2 and {r["code"] for r in rows} == {"000001", "399006"}
 
 
-def test_mootdx_index_quote_code_single(monkeypatch):
+def test_eltdx_index_quote_code_single(monkeypatch):
     monkeypatch.setattr(
-        "app.data_sources.provider_index.mootdx._get_client",
+        "app.data_sources.provider_index.eltdx.new_client",
         lambda: _fake_client({
-            "000300": {"name": "沪深300", "price": 4000.0, "last_close": 3990.0,
-                       "open": 3995.0, "high": 4010.0, "low": 3980.0, "vol": 80.0},
+            "000300": {"code": "000300", "last_price": 4000.0, "last_close_price": 3990.0,
+                       "open_price": 3995.0, "high_price": 4010.0, "low_price": 3980.0,
+                       "total_hand": 80.0, "amount": 100000.0},
         }))
-    from app.data_sources.provider_index.mootdx import fetch_index_quote
+    from app.data_sources.provider_index.eltdx import fetch_index_quote
     out = fetch_index_quote(code="000300")
     rows = out.get("rows") or []
     assert len(rows) == 1 and rows[0]["code"] == "000300"
 
 
-def test_mootdx_index_quote_client_unavailable(monkeypatch):
-    monkeypatch.setattr(
-        "app.data_sources.provider_index.mootdx._get_client", lambda: None)
-    from app.data_sources.provider_index.mootdx import fetch_index_quote
+def test_eltdx_index_quote_client_unavailable(monkeypatch):
+    def _dead():
+        raise RuntimeError("eltdx down")
+
+    monkeypatch.setattr("app.data_sources.provider_index.eltdx.new_client", _dead)
+    from app.data_sources.provider_index.eltdx import fetch_index_quote
     out = fetch_index_quote(codes=["000001"])
-    assert out.get("rows") == [] and "mootdx 不可用" in (out.get("error") or "")
+    assert out.get("rows") == [] and "eltdx down" in (out.get("error") or "")

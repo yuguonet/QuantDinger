@@ -10,7 +10,7 @@
   · 已注册 kind 的 CAPS 与 PENDING_KINDS 互斥；
   · 参数校验（多参）发生在取数之前；
   · 成功 / 失败信封形状正确，失败原因可追溯（不伪装成空数据）；
-  · index_kline 把 timeframe 透传给 get_providers（5m 时 mootdx 被降级）。
+  · index_kline 把 timeframe 透传给 get_providers（5m 时 eltdx 不提供错位 volume）。
 """
 
 import pytest
@@ -105,7 +105,7 @@ def test_coordinate_failure_keeps_reason(monkeypatch):
 
 def test_first_source_down_second_takes_over(monkeypatch):
     """★ 多源回退：首源抛异常 ⇒ 次源顶上（"源坏了随时换"的最直接证明）。"""
-    dead = Fake("mootdx", 10, raises=RuntimeError("tdx down"))
+    dead = Fake("eltdx", 10, raises=RuntimeError("tdx down"))
     live = Fake("tencent", 20, results=[{"rows": [{"i": 1}]}])
     _patch(monkeypatch, [dead, live])
     out = C.coordinate("index_quote")
@@ -114,7 +114,7 @@ def test_first_source_down_second_takes_over(monkeypatch):
 
 
 def test_index_kline_passes_timeframe_to_provider_selection(monkeypatch):
-    """index_kline 把 timeframe 透传给 get_providers（5m 时 mootdx 被降到 sina 之后）。"""
+    """index_kline 把 timeframe 透传给 get_providers（5m 时 eltdx 不提供，由 sina 承担）。"""
     seen = {}
 
     def fake_get(kind, timeframe=None):
@@ -231,8 +231,8 @@ def test_index_quote_codes_uses_batch_path(monkeypatch):
 
 
 def test_index_quote_codes_batch_fail_falls_back_serial(monkeypatch):
-    """腾讯批量对某码返回空（RST 窗）⇒ 重试池由 mootdx 串行（code=）兜底补回，
-    且兜底源标记正确（验证 mootdx fetch_index_quote 已兼容 code= 注入）。"""
+    """腾讯批量对某码返回空（RST 窗）⇒ 重试池由 eltdx 串行（code=）兜底补回，
+    且兜底源标记正确（验证 eltdx fetch_index_quote 已兼容 code= 注入）。"""
     monkeypatch.setattr(C, "BATCH_PAUSE", 0)
     monkeypatch.setattr(C, "BATCH_RETRY_PAUSE", 0)
 
@@ -245,7 +245,7 @@ def test_index_quote_codes_batch_fail_falls_back_serial(monkeypatch):
             return {"rows": [], "error": "RST 突发窗"}   # 腾讯整批失败（真实形态）
 
     class _SerialMootdx:
-        name = "mootdx"
+        name = "eltdx"
         priority = 20
         def fetch(self, kind, **params):
             assert "code" in params, "串行兜底必须按 code= 注入"
@@ -254,9 +254,9 @@ def test_index_quote_codes_batch_fail_falls_back_serial(monkeypatch):
     _patch(monkeypatch, [_BatchTencent(), _SerialMootdx()])
     out = C.coordinate("index_quote", codes=["000001", "399006"])
     rows = {r["code"]: r for r in out["data"]["rows"]}
-    assert rows["399006"]["rows"] and rows["000001"]["rows"]   # 两码均由 mootdx 补回
-    assert rows["000001"]["source"] == "mootdx"               # 兜底源标记正确
-    assert rows["399006"]["source"] == "mootdx"
+    assert rows["399006"]["rows"] and rows["000001"]["rows"]   # 两码均由 eltdx 补回
+    assert rows["000001"]["source"] == "eltdx"               # 兜底源标记正确
+    assert rows["399006"]["source"] == "eltdx"
 
 
 def test_index_quote_code_single_routes_to_single_run(monkeypatch):

@@ -20,7 +20,7 @@ import os
 import pytest
 
 from app.agent.utils import tracing as tracing_mod
-from app.agent.preselect import preselect_stats as ps_mod
+from app.agent.plan import plan_stats as ps_mod
 from app.agent.utils.mask import mask_user_text, user_input_mask_enabled
 
 
@@ -117,7 +117,7 @@ def test_both_sinks_share_the_same_mask_entry():
 def test_no_sink_calls_raw_mask_text_directly():
     """源码层守卫：sink 里不许出现绕过开关的裸 `mask_text(` 调用。"""
     import ast
-    for rel in ("app/agent/utils/tracing.py", "app/agent/preselect/preselect_stats.py"):
+    for rel in ("app/agent/utils/tracing.py", "app/agent/plan/plan_stats.py"):
         src = (os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/" + rel)
         with open(src, encoding="utf-8") as f:
             tree = ast.parse(f.read())

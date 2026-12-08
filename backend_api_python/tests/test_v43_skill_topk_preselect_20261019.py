@@ -10,7 +10,7 @@
   ② **可见性兜底（§14.1/P14）**：截断后段内追加指针——尚有多少可用技能、经
      `search_resources(query, kind='skill')` 发现 / `read_skill()` 读取；不得暗示可编造未展示名称。
      未展示技能仍全量可查（不缩 `search_resources(query, kind='skill')` 全集）。
-  ③ **单一字符预算（§14.4）**：`preselect_catalog_chars(tool_catalog, skill_section)`
+  ③ **单一字符预算（§14.4）**：`plan_catalog_chars(tool_catalog, skill_section)`
      = 工具目录 + 技能段 + 固定模板骨架（system + user 空槽）。不新增技能字符平行
      阈值；`QD_PRESELECT_TIER_CHARS` 仍是唯一阈值 env；`schema_chars_of` 保持
      工具 schema 专用口径（F14 冻结），本函数是其"预选输入总预算"伴生度量。
@@ -22,7 +22,7 @@
      不强制 planner 的 `skill` 结果、不视为成功使用；零曝光/曝光未选中不是负向样本。
   ⑤ **空池不填充（§15.2）**：无达标技能时允许 null，不做最低填充；长尾经发现兜底可达。
 
-接线：`qd_preselect._maybe_preselect_tools` 单一入口调 `build_skill_catalog_topk`
+接线：`qd_plan._run_external_plan` 单一入口调 `build_skill_catalog_topk`
 （k≤0 内部委托旧全量函数），report 记
 `skill_catalog{mode/topk/total/shown/hidden/chars/funnel/explore}` 与
 `preselect_chars`（影子对照字段，阶段 4 事件链消费）。
@@ -47,11 +47,13 @@ from types import SimpleNamespace
 import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
-QD_PRESELECT = BACKEND / "app" / "agent" / "qd_preselect.py"
-TOOL_PRESELECT = BACKEND / "app" / "agent" / "preselect" / "tool_preselect.py"
+QD_PRESELECT = BACKEND / "app" / "agent" / "qd_plan.py"
+# 2026-11-29 P7 拆分：QD_PRESELECT_TIER_CHARS 与 build_skill_catalog_topk
+# 迁往 catalog.py（守卫跟函数走），本常量指向新家。
+TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "catalog.py"
 
 from app.agent.chain import skill_registry as sr
-from app.agent.preselect import candidate_index as ci
+from app.agent.plan import candidate_index as ci
 
 # 【为什么用「分析600519」】① 含 6 位代码 ⇒ 过域特征闸门；② 无域词命中 ⇒
 # 不走确定性快路由（快路由 2026-10-16 上线、早于 skill 进预选，命中时 LLM
@@ -120,8 +122,8 @@ def _clean_env(monkeypatch):
 
 def test_topk_caps_section_growth():
     """3 → 12 个达标技能：展示数恒为 K-1 常规位，段长只差指针计数位数。"""
-    from app.agent.preselect import build_skill_catalog_topk
-    from app.agent.preselect.tool_preselect import _SKILL_POINTER
+    from app.agent.plan import build_skill_catalog_topk
+    from app.agent.plan.tool_plan import _SKILL_POINTER
 
     few = _FakeSkills([_skill(f"auto-s{i}", _eligible_desc()) for i in range(3)])
     many = _FakeSkills([_skill(f"auto-s{i}", _eligible_desc()) for i in range(12)])
@@ -142,7 +144,7 @@ def test_topk_caps_section_growth():
 
 def test_topk_zero_env_uses_legacy_full_catalog(monkeypatch):
     """QD_PRESELECT_SKILL_TOPK=0 ⇒ 旧 build_skill_catalog 全量路径（回退铁律）。"""
-    from app.agent.preselect import build_skill_catalog, build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog, build_skill_catalog_topk
 
     skills = _FakeSkills([_skill("auto-agent", _eligible_desc()),
                           _skill("auto-backtest", "策略回测与参数对照")])
@@ -161,7 +163,7 @@ def test_topk_zero_env_uses_legacy_full_catalog(monkeypatch):
 
 def test_visibility_pointer_keeps_longtail_discoverable():
     """长尾技能稳定排在 Top-K 外：指针给计数与发现路径，全集仍可查可读。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     items = [_skill(f"auto-hot{i}", _eligible_desc()) for i in range(3)]
     items += [_skill("auto-tail-a", "可转债套利与期权对冲策略"),
@@ -181,7 +183,7 @@ def test_visibility_pointer_keeps_longtail_discoverable():
 
 def test_no_pointer_when_nothing_hidden():
     """全部达标技能都已展示 ⇒ 不出指针（不制造无关 token）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     skills = _FakeSkills([_skill("auto-only", _eligible_desc())])
     sec, _tmap, meta = build_skill_catalog_topk(skills, _QUERY)
@@ -192,28 +194,28 @@ def test_no_pointer_when_nothing_hidden():
 # 三、单一预选目录字符预算（§14.4）
 # ═══════════════════════════════════════════════════════════════════
 
-def test_preselect_catalog_chars_single_budget():
+def test_plan_catalog_chars_single_budget():
     """预算 = 工具目录 + 技能段 + 固定模板骨架；确定性；签名只收文本（正文进不来）。"""
     import inspect
 
-    from app.agent.preselect import preselect_catalog_chars
-    from app.agent.preselect.tool_preselect import _PRESELECT_FIXED_CHARS
+    from app.agent.plan import plan_catalog_chars
+    from app.agent.plan.tool_plan import _PLAN_FIXED_CHARS
 
-    params = list(inspect.signature(preselect_catalog_chars).parameters)
+    params = list(inspect.signature(plan_catalog_chars).parameters)
     assert params == ["tool_catalog", "skill_section"], \
         "签名只收目录/段文本 ⇒ 选中后才加载的技能正文结构上不可能进计数（§14.4）"
     cat, sec = "候选工具目录（每行：工具名 | 说明 | 参数）：\nget_a | 取数\n", "技能段A"
-    base = preselect_catalog_chars(cat, sec)
-    assert base == len(cat) + len(sec) + _PRESELECT_FIXED_CHARS
-    assert preselect_catalog_chars(cat, sec) == base, "同输入同输出（确定性）"
-    assert preselect_catalog_chars(cat, sec + "多加一行技能") > base, \
+    base = plan_catalog_chars(cat, sec)
+    assert base == len(cat) + len(sec) + _PLAN_FIXED_CHARS
+    assert plan_catalog_chars(cat, sec) == base, "同输入同输出（确定性）"
+    assert plan_catalog_chars(cat, sec + "多加一行技能") > base, \
         "增减技能候选必须反映在统一计数中"
-    assert preselect_catalog_chars(cat, "") == len(cat) + _PRESELECT_FIXED_CHARS
+    assert plan_catalog_chars(cat, "") == len(cat) + _PLAN_FIXED_CHARS
 
 
 def test_topk_section_excludes_loaded_body():
     """目录段只有名|场景|声明工具，不含技能正文（正文选中后才加载）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     skills = _FakeSkills([_skill("auto-agent", _eligible_desc(),
                                  tools=["agent_get_kline"])])
@@ -244,7 +246,7 @@ def _explore_skills():
 
 def test_explore_rotates_and_is_bounded(monkeypatch):
     """探索位轮换：a→b→空置（同一技能不在曝光窗口内重复获得无限优先级）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     _patch_registry(monkeypatch, states={}, recent={"auto-new-a", "auto-new-b"})
     skills = _explore_skills()
@@ -263,7 +265,7 @@ def test_explore_rotates_and_is_bounded(monkeypatch):
 
 def test_explore_gated_by_min_score_and_lifecycle(monkeypatch):
     """低相关 / 非 active 技能永不因探索位进入候选（§14.1/§14.2 验收）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     _patch_registry(monkeypatch,
                     states={"auto-off": "disabled"},
@@ -284,7 +286,7 @@ def test_explore_gated_by_min_score_and_lifecycle(monkeypatch):
 
 def test_explore_fail_closed_when_registry_unknown(monkeypatch):
     """发布状态不可知（DB 不可用）⇒ 不探索（宁可不曝光，不放过期资格）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     _patch_registry(monkeypatch, states={}, recent=None)   # None = 不可用
     skills = _explore_skills()
@@ -295,7 +297,7 @@ def test_explore_fail_closed_when_registry_unknown(monkeypatch):
 
 def test_explore_does_not_force_selection(monkeypatch):
     """探索位只扩大候选可见性：planner 显式 null 时 skill 为空（不自动选中）。"""
-    from app.agent.preselect import build_skill_catalog_topk, parse_plan
+    from app.agent.plan import build_skill_catalog_topk, parse_plan
 
     _patch_registry(monkeypatch, states={}, recent={"auto-new-a"})
     skills = _explore_skills()
@@ -319,7 +321,7 @@ def _plan_skill_json(skill):
 
 def test_empty_pool_no_minimum_fill():
     """无达标技能 ⇒ 无技能行、不做最低填充；指针保留（长尾可发现）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     skills = _FakeSkills([_skill("auto-backtest", "策略回测与参数对照")])
     sec, tmap, meta = build_skill_catalog_topk(skills, _QUERY)
@@ -335,7 +337,7 @@ def test_min_score_boundary_is_inclusive():
     词面分 = 查询 token 在技能文本中的命中数（去重）。本夹具描述只含"分""析"
     两个命中 token（不含"分析"二元组、不含代码）⇒ 恰好压线。
     """
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     skills = _FakeSkills([_skill("auto-edge", "分与析两个字的说明，别的都不涉及")])
     sec, tmap, meta = build_skill_catalog_topk(skills, _QUERY)
@@ -345,7 +347,7 @@ def test_min_score_boundary_is_inclusive():
 
 def test_empty_skills_no_section_at_all():
     """无技能 ⇒ 整段不出现（与旧 fail-open 同形状：不是空标题占位）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     sec, tmap, meta = build_skill_catalog_topk(None, _QUERY)
     assert (sec, tmap) == ("", {}) and meta["mode"] == "topk" and meta["total"] == 0
@@ -441,7 +443,7 @@ def test_meta_candidates_snapshot_for_events():
     事件链按它算 eligible_but_not_exposed / exposed_not_selected；版本在选择时
     冻结 ⇒ 快照必须带 version（None = registry 不可用，留空不猜）。
     """
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     skills = _FakeSkills([_skill(f"auto-hot{i}", _eligible_desc()) for i in (1, 2, 3, 4)]
                          + [_skill("auto-tail", "可转债套利与期权对冲策略")])
@@ -457,12 +459,12 @@ def test_meta_candidates_snapshot_for_events():
 
 
 def test_wiring_uses_topk_and_budget_without_touching_f14():
-    """`_maybe_preselect_tools` 必须接 Top-K + 单一预算；F14 门控原样保留。"""
+    """`_run_external_plan` 必须接 Top-K + 单一预算；F14 门控原样保留。"""
     node = _func_node(QD_PRESELECT.read_text(encoding="utf-8"),
-                      "_maybe_preselect_tools")
+                      "_run_external_plan")
     body = ast.unparse(node)
     assert "build_skill_catalog_topk" in body, "Top-K 接线被摘 ⇒ 治理静默失效"
-    assert "preselect_catalog_chars" in body, "单一字符预算必须留痕（影子对照）"
+    assert "plan_catalog_chars" in body, "单一字符预算必须留痕（影子对照）"
     assert "tier_catalog_enabled" in body, "F14 分级门控不得被本阶段改动"
     # k<=0 的回退委托在 Top-K 函数内部（单一入口，调用方无分叉）
     tp_src = TOOL_PRESELECT.read_text(encoding="utf-8")
@@ -481,7 +483,7 @@ def test_report_records_shadow_fields(monkeypatch):
     items += [_skill("auto-tail", "可转债套利与期权对冲策略")]
     s = _stand(tools, skills=_FakeSkills(items),
                response=_plan_skill_json("auto-hot1"))
-    rep = s._maybe_preselect_tools(_QUERY)
+    rep = s._run_external_plan(_QUERY)
     sc = rep["skill_catalog"]
     assert sc["mode"] == "topk" and sc["topk"] == 4
     assert sc["shown"] and sc["hidden"] == 2
@@ -491,7 +493,7 @@ def test_report_records_shadow_fields(monkeypatch):
     assert rep["skill"] == "auto-hot1"
 
 
-# ── stand（与 v17j 同款：PreselectMixin + ToolFaceMixin + 假模型）──
+# ── stand（与 v17j 同款：PlanMixin + ToolFaceMixin + 假模型）──
 
 def _def(name: str) -> dict:
     return {"function": {"name": name, "description": f"[test] {name}",
@@ -533,10 +535,10 @@ class _FakeModel:
 
 
 def _stand(tools: dict, *, skills=None, response: str = "") -> object:
-    from app.agent.qd_preselect import PreselectMixin
+    from app.agent.qd_plan import PlanMixin
     from app.agent.qd_tool_face import ToolFaceMixin
 
-    class _S(PreselectMixin, ToolFaceMixin):
+    class _S(PlanMixin, ToolFaceMixin):
         def _text_of(self, resp):
             return str(resp)
 
@@ -544,7 +546,6 @@ def _stand(tools: dict, *, skills=None, response: str = "") -> object:
     s.tool_registry = _Reg(tools)
     s.config = SimpleNamespace(
         tool_preselect=True, tool_tier_mode="tiered",
-        preselect_gate=True, preselect_hints=None,
         preselect_max_tools=8, extra_core_tools=[],
         on_demand_tools=[], max_active_domain_tools=20)
     s._activated = []

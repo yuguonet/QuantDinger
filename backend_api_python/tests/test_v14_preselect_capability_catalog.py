@@ -4,9 +4,9 @@
 两条缺陷都是**改回去很诱人**的那类，必须用测试锁住，否则下一轮"省 token"
 又会把它们改掉：
 
-① **能力层不进预选目录**（`qd_preselect.py` 调 `build_catalog_grouped` 第三参传 `[]`）
+① **能力层不进预选目录**（`qd_plan.py` 调 `build_catalog_grouped` 第三参传 `[]`）
    诱人之处：改回 `[]` 立省 2,802 字符/轮（+67.6% 目录体积）。
-   为什么不能改：`PRESELECT_SYSTEM` 明写「目录里找不到对应工具就删掉该交付要素」，
+   为什么不能改：`PLAN_SYSTEM` 明写「目录里找不到对应工具就删掉该交付要素」，
    而能力层是域内无覆盖时的**唯一兜底** ⇒ 不列名字 = 既无法按名调用、也会被整条
    删掉交付要素。省下的 token 换不来一条被误删的交付要素。
 
@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-QDPRESELECT = ROOT / "app" / "agent" / "qd_preselect.py"
+QDPRESELECT = ROOT / "app" / "agent" / "qd_plan.py"
 ADMISSION = ROOT / "app" / "agent" / "capabilities" / "admission.json"
 CAP_MARK = "## 能力层（低优先级）"
 
@@ -35,7 +35,7 @@ CAP_MARK = "## 能力层（低优先级）"
 # ① 能力层必须进预选目录
 # ──────────────────────────────────────────────────────────────
 def _build_catalog_grouped_calls() -> list:
-    """qd_preselect.py 里所有 build_catalog_grouped(...) 调用节点。"""
+    """qd_plan.py 里所有 build_catalog_grouped(...) 调用节点。"""
     tree = ast.parse(QDPRESELECT.read_text(encoding="utf-8-sig"))
     out = []
     for node in ast.walk(tree):
@@ -54,7 +54,7 @@ def test_preselect_passes_capability_names():
     但语义完全不同；AST 直接读第三参的**表达式本身**。
     """
     calls = _build_catalog_grouped_calls()
-    assert calls, "qd_preselect.py 里找不到 build_catalog_grouped 调用（函数被改名？）"
+    assert calls, "qd_plan.py 里找不到 build_catalog_grouped 调用（函数被改名？）"
 
     for c in calls:
         assert len(c.args) >= 3, (
@@ -66,7 +66,7 @@ def test_preselect_passes_capability_names():
             assert third.elts, (
                 "build_catalog_grouped 第三参是空容器 ⇒ 能力层不进预选目录。"
                 "这是 2026-10-11「目录瘦身」的退法，2026-10-13 P14 已论证为功能性断裂："
-                "PRESELECT_SYSTEM 会因此删掉只能由能力层支撑的交付要素。")
+                "PLAN_SYSTEM 会因此删掉只能由能力层支撑的交付要素。")
         assert not (isinstance(third, ast.Constant) and third.value in ("", None)), (
             "第三参为空常量 ⇒ 能力层不进目录")
 
@@ -75,17 +75,17 @@ def test_no_dangling_capability_pointer_line():
     """删掉的手工指针行不得回流。
 
     能力层已列进目录第二段后，那行「能力层另有 N 个…按名调用」既冗余又与
-    PRESELECT_SYSTEM 冲突（它反而强调"不在下方目录"，而能力层现在就在下方）。
+    PLAN_SYSTEM 冲突（它反而强调"不在下方目录"，而能力层现在就在下方）。
     """
     src = QDPRESELECT.read_text(encoding="utf-8-sig")
     assert "能力层另有" not in src, (
-        "qd_preselect.py 里出现了手工拼的『能力层另有 N 个』指针行。"
+        "qd_plan.py 里出现了手工拼的『能力层另有 N 个』指针行。"
         "能力层已由 build_catalog_grouped 生成第二段，这行是重复信息且与目录矛盾。")
 
 
 def test_build_catalog_grouped_emits_second_section():
     """行为判据：传了 capability_names 就必须真的产出第二段，且排在域内之后。"""
-    from app.agent.preselect.tool_preselect import build_catalog_grouped
+    from app.agent.plan.tool_plan import build_catalog_grouped
 
     defs = {
         "dom_tool_a": {"function": {"name": "dom_tool_a",
@@ -104,7 +104,7 @@ def test_build_catalog_grouped_emits_second_section():
 
 def test_build_catalog_grouped_still_skips_empty_caps():
     """能力层为空时仍不得生成第二段（零准入/加载失败时别凭空给模型一段可幻觉空间）。"""
-    from app.agent.preselect.tool_preselect import build_catalog_grouped
+    from app.agent.plan.tool_plan import build_catalog_grouped
 
     defs = {"a": {"function": {"name": "a", "description": "A",
                                "parameters": {"properties": {}}}}}

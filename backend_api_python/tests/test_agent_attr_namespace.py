@@ -29,7 +29,7 @@ LEGACY_DIR = Path(__file__).resolve().parent.parent / "app" / "agent"
 QD_AGENT_SOURCES = (
     "qd_agent.py",      # 执行核主干（QDAgent 本体）
     "qd_tool_face.py",  # ToolFaceMixin
-    "qd_preselect.py",  # PreselectMixin
+    "qd_plan.py",  # PlanMixin
     "qd_guards.py",     # GuardMixin
     "qd_budgeting.py",  # BudgetMixin
     "qd_aftercare.py",  # AftercareMixin

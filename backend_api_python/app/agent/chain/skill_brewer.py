@@ -386,7 +386,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             # 事件循环内**调用（RuntimeError → 记 llm_error 跳过）。统一出口是同步
             # `complete()`，这个限制消失：酿造现在在 eval worker 线程和事件循环里
             # 都能跑，不再因为上下文而静默跳过。
-            from app.agent.llm import complete
+            from ..llm import complete
             resp = complete([
                 {"role": "system", "content": _ENGINEER_SYS["brew_system"]},
                 {"role": "user", "content": prompt},
@@ -409,7 +409,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             logger.warning("[Brewer] chain=%s 编译产物违反泛化（%s），带提醒重酿一次",
                            chain_name, bad_codes[:3])
             try:
-                from app.agent.llm import complete
+                from ..llm import complete
                 resp = complete([
                     {"role": "system", "content": _ENGINEER_SYS["brew_system"]},
                     {"role": "user", "content": prompt +
@@ -574,7 +574,7 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
         logger.warning("[Brewer] 修订模板占位符不匹配 chain=%s: %s", chain_name, e)
         return {"chain_name": chain_name, "status": "bad_template", "error": str(e)}
     try:
-        from app.agent.llm import complete
+        from ..llm import complete
         resp = complete([
             {"role": "system", "content": _ENGINEER_SYS["revise_system"]},
             {"role": "user", "content": prompt},

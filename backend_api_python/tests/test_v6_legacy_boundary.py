@@ -101,8 +101,7 @@ def test_legacy_absolute_imports_resolve() -> None:
     `app/__init__.py`、`app/market_cn/auto/*` 的生产依赖，任一断裂都是大病。
     """
     from app.agent.flask_app import agent_v2_bp                 # /api/agent/* 全站路由
-    from app.agent import cron as cron_pkg     # 包本体可达
-    import app.agent.cron.cron_worker                            # 定时任务调度器
+    from app.tasks.worker import start_cron_worker               # 定时任务调度器（已迁入 app.tasks）
     from app.agent.tools.finance import screener_tools           # 前端选股 API
     from app.agent.chain.evaluator import start_eval_worker      # 盘后评估 worker
     # 【2026-10-13 P1】原来是 `from llm import create_llm`。旧自建 llm/ 包已退役，
@@ -113,8 +112,7 @@ def test_legacy_absolute_imports_resolve() -> None:
     assert callable(start_eval_worker)
     assert callable(QDSkillAdapter)
     assert hasattr(screener_tools, "search_stocks")
-    assert hasattr(app.agent.cron.cron_worker, "start_cron_worker")
-    assert cron_pkg is not None
+    assert callable(start_cron_worker)
 
 
 def test_legacy_reachable_by_full_package_name() -> None:

@@ -8,7 +8,7 @@
       否则被让位的能力能绕过工具层直接生效 —— 违反「工具层 > 能力层」裁定。
   G2  lint R4 的中间分支（remain<MIN_FACE 但未达 R4b）必须**留痕**，
       行为可以不变，但"发现了零相关却什么都不记"会让观测与行为脱钩。
-  G6  parse_selection 兜底的裸子串匹配要加词边界（前缀误捞）。
+  G6  parse_tool_names 兜底的裸子串匹配要加词边界（前缀误捞）。
   G7② call_capability 返回的标注键 name 不得被能力返回值覆盖（留痕失真）。
   G5  成本闸词表与域词典必须**单源派生**，否则同一个决策两个事实源。
 
@@ -22,11 +22,9 @@ import types
 import pytest
 
 from app.agent.capabilities import loader as _loader
-from app.agent.preselect.tool_preselect import (
-    DATA_DOMAINS,
-    _DEFAULT_HINTS,
+from app.agent.plan.tool_plan import (
     lint_selection,
-    parse_selection,
+    parse_tool_names,
 )
 from app.agent.tools import exec_tools as _ct
 from app.agent.tools._base import ToolProvider
@@ -196,7 +194,7 @@ def test_lint_mid_branch_leaves_a_trace() -> None:
 # ────────────────────────────────────────────────────────────────── G6
 
 
-def test_parse_selection_fallback_is_word_boundary_aware() -> None:
+def test_parse_tool_names_fallback_is_word_boundary_aware() -> None:
     """G6【低】兜底的目录逐字扫描必须按词边界匹配，不能裸子串。
 
     `get_fund_flow` 是 `get_fund_flow_daily` 的前缀 ⇒ 正文只提后者时两者都被捞进，
@@ -204,15 +202,15 @@ def test_parse_selection_fallback_is_word_boundary_aware() -> None:
     """
     valid = ["get_fund_flow", "get_fund_flow_daily"]
     text = "建议用 get_fund_flow_daily 看主力资金"
-    got = parse_selection(text, valid, max_tools=10)
+    got = parse_tool_names(text, valid, max_tools=10)
     assert got == ["get_fund_flow_daily"], (
         f"兜底子串匹配把前缀名一起捞了：{got}（应为 ['get_fund_flow_daily']）")
 
 
-def test_parse_selection_still_matches_plain_mention() -> None:
+def test_parse_tool_names_still_matches_plain_mention() -> None:
     """G6 反向：加词边界后，正文里的独立提及仍要捞得到（防过度收紧）。"""
     valid = ["get_fund_flow", "get_fund_flow_daily"]
-    got = parse_selection("建议用 get_fund_flow 看资金", valid, max_tools=10)
+    got = parse_tool_names("建议用 get_fund_flow 看资金", valid, max_tools=10)
     assert got == ["get_fund_flow"], f"独立提及捞不到了：{got}"
 
 
@@ -220,20 +218,9 @@ def test_parse_selection_still_matches_plain_mention() -> None:
 
 
 def test_gate_hints_are_derived_from_domain_dictionary() -> None:
-    """G5【中低】成本闸词表必须覆盖域词典 —— 同一个决策不能有两个事实源。
+    """G5【已退役·2026-12-05】域特征闸门（_DEFAULT_HINTS 词表）随闸门整体退役。
 
-    实测（2026-10-14）：域词典 129 词里有 100 个不在闸门词表里（现价/北向/收盘/
-    形态/支撑/macd…），这些查询**根本进不了** plan+lint 质量路径，只吃盲兜底。
-    修法是单源派生：闸门 = 通用词 ∪ 域词典，新增域词自动进闸门，不再手工并行维护。
+    原断言"域词典词 ⊆ 闸门词表"在一级域化后本就空转（DATA_DOMAINS 关键词元组
+    恒为 ()，空集对空集恒真）；闸门退役后词表已删除，本用例同步移除——
+    保留此登记防止用历史口径复活断言。词面路由的责任已归预选 LLM + lint。
     """
-    domain_words = {w for _d, kws, _t in DATA_DOMAINS for w in kws}
-    missing = sorted(domain_words - set(_DEFAULT_HINTS))
-    assert not missing, (
-        f"域词典里有 {len(missing)} 个词不在成本闸词表 ⇒ 这些查询走不到预选质量路径："
-        f"{missing[:30]}{' …' if len(missing) > 30 else ''}")
-
-
-def test_gate_hints_still_contain_generic_words() -> None:
-    """G5 反向：派生后通用词（对比/统计/查一下…）仍要在，不能只剩域词。"""
-    for w in ("对比", "统计", "查一下", "stock", "数据"):
-        assert w in _DEFAULT_HINTS, f"通用闸门词 {w!r} 在派生后丢失了"

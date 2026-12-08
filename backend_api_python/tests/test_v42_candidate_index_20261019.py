@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.agent.preselect import candidate_index as ci
+from app.agent.plan import candidate_index as ci
 from app.agent.chain import skill_registry as sr
 
 

@@ -17,6 +17,14 @@
 元工具 = "查工具的工具"（list_tools/search_tools）与沙箱内置（final_answer /
 python_interpreter），它们不由 `ToolProvider` 注册 ⇒ `provider.get_meta_names()`
 只覆盖 format_result/web_search 这类，**盖不全**。所以只能显式配置，不能假装推导。
+
+【2026-11-28 收口：白名单真源再收敛一层】
+手工字典 `skill_run.EXECUTABLE_SKILLS` 已删除，改为**全自动发现**：
+`QDSkillAdapter._build_executable_skills_map()` 扫描技能目录里的 `run.py`，
+按导出函数生成映射。真源从「skill_run.py 里的手工字典」变成
+「**技能目录本身**」（目录即技能，零配置）。`skill_run.EXECUTABLE_SKILLS`
+改为 PEP 562 `__getattr__` 懒导出，仅作旧消费者兼容层，**不再是真源**。
+因此 `qd_service._executable_skills()` 不得再 import skill_run（否则真源又分叉）。
 """
 from __future__ import annotations
 
@@ -103,7 +111,7 @@ def test_validate_tools_provider_none_is_noop():
     assert sb._validate_tools(_SKMD, None) == _SKMD
 
 
-# ── ② 白名单单一真源：包内相对导入，不造第二个模块实例 ──────────
+# ── ② 白名单单一真源：全自动发现，包内相对导入，不造第二个模块实例 ──────────
 @pytest.fixture()
 def _reset_cache():
     qs._EXECUTABLE_SKILLS_CACHE = None
@@ -115,10 +123,23 @@ def _reset_cache():
 
 
 def test_executable_skills_matches_single_source(_reset_cache):
+    """真源 = 技能目录（自动发现）⇒ 两处读到的映射必须完全一致。"""
     from app.agent.scripts.skill_run import EXECUTABLE_SKILLS as WL
     got = qs._executable_skills()
     assert got == dict(WL), "取到的白名单必须等于真源（不是抄一份）"
     assert "market-screener" in got and "strategy-debug" in got
+
+
+def test_qd_service_does_not_read_skill_run(_reset_cache):
+    """qd_service 不得回读 skill_run 的懒导出（否则真源又分叉成两处）。
+
+    2026-11-28：真源是技能目录本身；skill_run.EXECUTABLE_SKILLS 只是
+    PEP 562 兼容层。qd_service 若 import 它 ⇒ 一份名单两个来源 ⇒ 会漂移。
+    """
+    src = Path(qs.__file__).read_text(encoding="utf-8")
+    assert "from .scripts.skill_run import" not in src, (
+        "qd_service 不得 import skill_run.EXECUTABLE_SKILLS —— "
+        "真源必须是 QDSkillAdapter 自动发现（否则白名单又变成两处维护）")
 
 
 def test_executable_skills_creates_no_duplicate_module(_reset_cache):
@@ -130,7 +151,6 @@ def test_executable_skills_creates_no_duplicate_module(_reset_cache):
     shadows = [k for k in sys.modules
                if (k == "skill_run" or k.endswith(".skill_run")) and not k.startswith("app.")]
     assert not shadows, f"出现影子模块实例（应按包路径导入）: {shadows}"
-    assert "app.agent.scripts.skill_run" in sys.modules, "应走包内相对导入"
 
 
 def test_no_spec_from_file_location_in_qd_service():
@@ -219,7 +239,7 @@ def test_executable_lookup_hits_after_normalization():
 # ── ④ 技能卡片 ↔ 工具激活解耦（2026-10-14）────────────────────────
 # 回归背景：prefetch 注入执行型技能时，分发卡片点名 `run_skill`，但 `run_skill`
 # 是**按需工具**（QD_ON_DEMAND_TOOLS 默认含它，见 qd_config），而工具预选看的是
-# **剥掉注入后的用户原始问题**（qd_preselect._preselect_query）⇒ 预选看不到技能、
+# **剥掉注入后的用户原始问题**（qd_plan._preselect_query）⇒ 预选看不到技能、
 # 不会点 run_skill ⇒ 模型实测白花一轮 `search_tools` 才发现（trace step1 第 4 个
 # tool_call）。修复：`_prefetch` 把卡片点名的工具写进 `report["skill_force_tools"]`，
 # 由 agent 在预选后激活（见 qd_agent._run_inner）。

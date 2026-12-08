@@ -27,7 +27,7 @@ from pathlib import Path
 # 【2026-10-13·P5】legacy 目录**不再进 sys.path**，包内一律相对导入，
 # 因此测试也改用绝对导入 `app.agent.*`（与包外生产代码同款）。
 from app.agent.qd_guards import GuardMixin
-from app.agent.qd_preselect import PreselectMixin
+from app.agent.qd_plan import PlanMixin
 from app.agent.qd_tool_face import ToolFaceMixin
 from app.agent.qd_budgeting import BudgetMixin
 from app.agent.qd_aftercare import AftercareMixin
@@ -43,7 +43,7 @@ SPLIT_MODULES = (
     "qd_config",       # QDAgentConfig + 上下文窗口/压缩阈值口径
     "qd_guards",       # 危险面守卫 + 交易确认闸
     "qd_budgeting",    # 成本记账 + 硬熔断
-    "qd_preselect",    # 工具预选（点名 + lint + 域兜底）
+    "qd_plan",    # 工具预选（点名 + lint + 域兜底）
     "qd_tool_face",    # 工具分层 / 注册 / 预热 / 地图
     "qd_aftercare",    # 轨迹收尾 / 追责 / C3P / 案例记忆
     "qd_grounding",    # 数字溯源门
@@ -60,7 +60,7 @@ REQUIRED_MEMBERS = (
     "_maybe_register_capabilities", "_tool_map_text", "_tool_availability_text",
     "get_model_query_kwargs", "_active_tool_definitions",
     # 预选
-    "_maybe_preselect_tools", "_preselect_query", "_finish_preselect",
+    "_run_external_plan", "_preselect_query", "_finish_preselect",
     "_empty_route",
     # 守卫
     "_trading_confirm_guard", "_danger_guard", "_deny",
@@ -73,23 +73,15 @@ REQUIRED_MEMBERS = (
     "_observation_corpus", "_grounding_violation", "_emit_action_step",
     "trace_prefetch",
 )
-
-
 # ═══════════════════════════════════════════════════════════════
 #  ① 结构：拆分真的发生了
 # ═══════════════════════════════════════════════════════════════
 
-def test_qd_agent_source_is_slimmed() -> None:
-    """qd_agent.py 必须是瘦执行核，不能又长回上帝类。
+# 2026-12-04 用户裁定：文件长度约束全部废除——
+#   · test_qd_agent_source_is_slimmed（qd_agent ≤420 行）已删
+#   · test_no_module_exceeds_single_responsibility_budget（qd_* ≤600 行）已删
+#   拆分本身（模块存在/独立可导入/契约不变）仍受下方测试守护。
 
-    1486 行 → 目标 ≤ 420 行。留余量是给文件头注释（那些注释是有价的：
-    每条都记着一次实测事故），别为了凑行数删注释。
-    """
-    src = (_LEGACY_DIR / "qd_agent.py").read_text(encoding="utf-8")
-    n = src.count("\n") + 1
-    assert n <= 420, (
-        f"qd_agent.py 又长到 {n} 行（拆分目标 ≤420）—— "
-        f"说明有逻辑被塞回执行核了，请放回对应的 qd_* 职责模块")
 
 
 def test_split_modules_exist_and_importable() -> None:
@@ -104,13 +96,6 @@ def test_split_modules_exist_and_importable() -> None:
         mod = importlib.import_module("app.agent." + name)
         assert mod.__doc__ and len(mod.__doc__) > 30, (
             f"{name}.py 缺少文件头注释（说明职责与易错点，见本仓注释规范）")
-
-
-def test_no_module_exceeds_single_responsibility_budget() -> None:
-    """单个职责模块也不许超过 600 行 —— 否则只是把上帝类换成了上帝模块。"""
-    for name in SPLIT_MODULES:
-        n = (_LEGACY_DIR / f"{name}.py").read_text(encoding="utf-8").count("\n") + 1
-        assert n <= 600, f"{name}.py {n} 行 > 600：职责还要再切一刀"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -178,6 +163,47 @@ def test_mro_places_mixins_before_mimo_core() -> None:
     assert names[0] == "QDAgent"
 
 
+def test_capability_tables_are_nonempty_and_match_mro() -> None:
+    """P2-9 能力表(2026-12-03):显式能力表 _CAPABILITY_MIXINS 须与 MRO mixin 序一致。
+
+    metaclass 已在 class 创建时把表内 mixin 拼到 bases 之前 ⇒ 表序 == MRO mixin 序。
+    守卫两条:①表非空、表内每张表一一对应一个 Mixin 类;②表序与 QDAgent.__mro__
+    中 MimocodeAgent 之前出现的 mixin 序完全一致(防"改了表忘了 metaclass 同步" /
+    "改了 metaclass 忘改表")。
+    """
+    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    qd_agent = importlib.import_module("app.agent.qd_agent")
+    agent_cls = qd_agent.QDAgent
+
+    caps = getattr(agent_cls, "_CAPABILITY_MIXINS", ())
+    caps_names = [c.__name__ for c in caps]
+    assert caps, "QDAgent._CAPABILITY_MIXINS 为空 —— 能力表被抹掉,退化为隐式 mixin 顺序"
+    for c in caps:
+        assert c.__name__.endswith("Mixin"), f"表内 {c.__name__} 不是 Mixin 类"
+
+    mro_names = [c.__name__ for c in agent_cls.__mro__]
+    core_at = mro_names.index("MimocodeAgent")
+    mro_mixins = [n for n in mro_names[:core_at] if n.endswith("Mixin")]
+    assert mro_mixins == caps_names, (
+        f"能力表序 {caps_names} 与 MRO mixin 序 {mro_mixins} 不一致")
+
+
+def test_capability_tables_explicit_attributes() -> None:
+    """P2-9 六张表显式声明、全是 Mixin 子类(单文件可查/可单测)。"""
+    qd_agent = importlib.import_module("app.agent.qd_agent")
+    agent_cls = qd_agent.QDAgent
+    expected = {
+        "TOOLS_FACE": "ToolFaceMixin", "PRESELECT": "PlanMixin",
+        "GUARDS": "GuardMixin", "BUDGET": "BudgetMixin",
+        "AFTERCARE": "AftercareMixin", "GROUNDING": "GroundingMixin",
+    }
+    for attr, expected_cls in expected.items():
+        cls = getattr(agent_cls, attr, None)
+        assert cls is not None, f"QDAgent.{attr} 未声明"
+        assert cls.__name__ == expected_cls, (
+            f"QDAgent.{attr} = {cls.__name__} ≠ {expected_cls}")
+
+
 # ═══════════════════════════════════════════════════════════════
 #  ③ 行为：搬过去的纯逻辑仍然正确（不看实现看结果）
 # ═══════════════════════════════════════════════════════════════
@@ -189,7 +215,6 @@ def test_empty_route_classification() -> None:
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
     f = qd_agent.QDAgent._empty_route
-    assert f({"reason": "无领域特征，跳过预选(闸门)"}) == "gate"
     assert f({"reason": "模型未点名(可能是纯问答)"}) == "no_pick"
     assert f({"reason": "lint 判定整体误判，已作废"}) == "lint_void"
     assert f({"reason": "预选调用失败(fail-open): Timeout"}) == "call_error"
@@ -210,7 +235,7 @@ def test_deny_output_shape() -> None:
     assert out["metadata"]["danger_denied"] is True
 
 
-class _FakeSelf(GuardMixin, PreselectMixin):
+class _FakeSelf(GuardMixin, PlanMixin):
     """替身：**继承**被测 mixin，只补它们真正读到的那几个属性。
 
     用替身而不是真造 QDAgent（真造要 model + env + 工具面冷启动 3s），
@@ -392,9 +417,14 @@ def test_budget_accumulates_across_steps() -> None:
     assert s._qd_run_tokens == 2000, s._qd_run_tokens
     assert s._qd_run_steps_total == 2, s._qd_run_steps_total
 
-    # 累计到超预算必须熔断（软收尾：LimitsExceeded，不硬崩）
+    # 累计到超预算必须熔断（软收尾：LimitsExceeded，不硬崩）。
+    # 2026-12-04 单 run token 熔断线删除后，改用仍活着的工具调用线自证
+    #（默认预算 60；_qd_run_tokens 记账保留但不再构成闸）。
     from mimoagent.agents.base import LimitsExceeded
-    s._last_request_tokens = 10 ** 9
+    s.messages = [{"role": "assistant", "content": "",
+                   "tool_calls": [{} for _ in range(5)]}]
+    s._last_request_tokens = 1000
+    s._qd_run_tool_calls = 60          # 站在预算线上，下一步 +5 ⇒ 65 > 60
     try:
         s._account_budget()
         raise AssertionError("超预算没熔断 —— 成本记账失效")

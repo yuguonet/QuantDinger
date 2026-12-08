@@ -17,7 +17,7 @@ def _agent_with_responses(monkeypatch, responses):
     agent.trace = None
     agent.config = SimpleNamespace(grounding_gate=True, grounding_max_retries=1)
     agent._maybe_turn_compact = lambda: 0
-    agent._preselect_prerun_done = lambda: True
+    agent._plan_prerun_done = lambda: True
     agent._make_collector = lambda task: None
     agent._dynamic_context_text = lambda task: task
     agent._spawn_tail = lambda message, status, trace: None

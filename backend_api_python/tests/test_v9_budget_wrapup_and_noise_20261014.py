@@ -246,25 +246,16 @@ def test_plan_lint_warns_only_on_abnormal_status(caplog) -> None:
 
 
 # ── P2b：preselect-empty 统计口径 ──────────────────────────────────
-
-def test_preselect_gate_not_counted_in_empty_rate() -> None:
-    ps = importlib.import_module("app.agent.preselect.preselect_stats")
-    ps.reset()
-    try:
-        ps.record_empty_face(query="你好，介绍一下自己", route="gate")
-        assert ps.empty_rate() == 0.0, "闸门有意跳过不该计入空域率"
-        rep = ps.report()
-        assert rep["total"] == 0 and rep["gate_skip"] == 1
-    finally:
-        ps.reset()
+# （原 test_preselect_gate_not_counted_in_empty_rate：route="gate" 单列计数，
+#   随域特征闸门退役删除 2026-12-05——空域率口径不变，只留 no_pick/lint_void 等。）
 
 
 def test_preselect_empty_face_no_warning_on_single_sample(caplog) -> None:
-    ps = importlib.import_module("app.agent.preselect.preselect_stats")
+    ps = importlib.import_module("app.agent.plan.plan_stats")
     ps.reset()
     try:
         with caplog.at_level(logging.WARNING,
-                             logger="app.agent.preselect.preselect_stats"):
+                             logger="app.agent.plan.plan_stats"):
             ps.record_empty_face(query="帮我看看", route="no_pick")
         assert not [r for r in caplog.records if "preselect-empty-face" in r.getMessage()], \
             "单样本(1/1=100%)不该 WARNING（无最小样本下限）"

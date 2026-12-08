@@ -26,8 +26,8 @@ import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
 QD_CONFIG = BACKEND / "app" / "agent" / "qd_config.py"
-QD_PRESELECT = BACKEND / "app" / "agent" / "qd_preselect.py"
-TOOL_PRESELECT = BACKEND / "app" / "agent" / "preselect" / "tool_preselect.py"
+QD_PRESELECT = BACKEND / "app" / "agent" / "qd_plan.py"
+TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "tool_plan.py"
 
 
 # ── 共用 stand（与 v17h 同款：假注册表 + ToolFaceMixin stand）────────────
@@ -160,7 +160,7 @@ def test_reverse_knob_restores_bash_to_core():
 
 def test_schema_chars_of_counts_serialized_defs():
     """成本度量口径：defs 全量 JSON 字符数（与探针 75,299 同口径）。"""
-    from app.agent.preselect.tool_preselect import schema_chars_of
+    from app.agent.plan.tool_plan import schema_chars_of
 
     defs = {"a": _def("a"), "b": _def("b")}
     assert schema_chars_of(defs) == len(json.dumps(defs, ensure_ascii=False))
@@ -169,7 +169,7 @@ def test_schema_chars_of_counts_serialized_defs():
 
 def test_tier_trigger_compares_against_char_threshold(monkeypatch):
     """触发判据：schema 字符数 > 阈值 ⇒ 启用分级；≤ ⇒ 退回全量目录。"""
-    from app.agent.preselect.tool_preselect import tier_catalog_enabled
+    from app.agent.plan.tool_plan import tier_catalog_enabled
 
     defs = {"a": _def("a")}                      # 小面
     small = schema_chars_of_import(defs)
@@ -181,7 +181,7 @@ def test_tier_trigger_compares_against_char_threshold(monkeypatch):
 
 def test_tier_trigger_zero_means_always_on(monkeypatch):
     """0/负 = 恒分级（等价改造前行为，回退开关）。"""
-    from app.agent.preselect.tool_preselect import tier_catalog_enabled
+    from app.agent.plan.tool_plan import tier_catalog_enabled
 
     monkeypatch.setenv("QD_PRESELECT_TIER_CHARS", "0")
     assert tier_catalog_enabled({"a": _def("a")}) is True
@@ -189,22 +189,22 @@ def test_tier_trigger_zero_means_always_on(monkeypatch):
 
 def test_default_threshold_is_60k(monkeypatch):
     """默认阈值 60000 字符 ⇒ 当前工具面（实测 75,299）必然触发（与现状一致）。"""
-    from app.agent.preselect.tool_preselect import _preselect_tier_chars
+    from app.agent.plan.tool_plan import _preselect_tier_chars
 
     monkeypatch.delenv("QD_PRESELECT_TIER_CHARS", raising=False)
     assert _preselect_tier_chars() == 60000
 
 
 def test_shrink_is_gated_on_tier_trigger():
-    """接线不变量：qd_preselect 必须经 tier 触发判据门控 shrink_catalog。"""
+    """接线不变量：qd_plan 必须经 tier 触发判据门控 shrink_catalog。"""
     src = QD_PRESELECT.read_text(encoding="utf-8")
-    body = ast.unparse(_func_node(src, "_maybe_preselect_tools"))
+    body = ast.unparse(_func_node(src, "_run_external_plan"))
     assert "tier_catalog_enabled" in body, \
         "分级目录必须由 schema 字符数触发（E3），不得无条件生效"
 
 
 def schema_chars_of_import(defs):
-    from app.agent.preselect.tool_preselect import schema_chars_of
+    from app.agent.plan.tool_plan import schema_chars_of
     return schema_chars_of(defs)
 
 

@@ -3,7 +3,7 @@
 
 钉的四件事，都是"改完容易悄悄退化"的那类：
 
-  1. **数据域词典单源**：全仓只允许 `preselect/tool_preselect.py::DATA_DOMAINS` 一份。
+  1. **数据域词典单源**：全仓只允许 `plan/tool_plan.py::DATA_DOMAINS` 一份。
      此前 `tools/finance/domain_meta.py::_DATA_DOMAINS` 是第二份，且**早已与活的
      分叉**（realtime_quote vs quote、fund_flow vs fundflow，还引用了已下线的
      index_daily / day_series）—— 同一件事两个事实源，改一处漏一处。
@@ -79,7 +79,8 @@ def _assigned_names(py: Path) -> set:
 
 
 def test_data_domain_dict_has_exactly_one_source() -> None:
-    """全仓只允许**一份**数据域词典，且必须在 `preselect/tool_preselect.py`。
+    """全仓只允许**一份**数据域词典，且必须在 `plan/domain_state.py`
+    （2026-11-29 P7 拆分：域表随「域与文本识别」轴迁出 tool_plan，守卫随事实走）。
 
     ★ 这是本次要根治的核心：`tools/finance/domain_meta.py` 里那份与活的早已分叉
       （域名拼法不同、还含已下线工具名），两套并行 = 同一个决策两个事实源。
@@ -90,8 +91,9 @@ def test_data_domain_dict_has_exactly_one_source() -> None:
         for n in ("DATA_DOMAINS", "_DATA_DOMAINS"):
             if n in names:
                 hits.append((py.relative_to(_BACKEND).as_posix(), n))
-    assert hits == [("app/agent/preselect/tool_preselect.py", "DATA_DOMAINS")], (
-        f"数据域词典的定义处应为唯一一处 `preselect/tool_preselect.py::DATA_DOMAINS`，"
+    assert hits == [("app/agent/plan/domain_state.py", "DATA_DOMAINS")], (
+        f"数据域词典的定义处应为唯一一处 `preselect/domain_state.py::DATA_DOMAINS`"
+        f"（2026-11-29 P7 拆分随迁），"
         f"实际：{hits}\n第二份词典迟早与活的漂移（历史上已经漂过："
         f"realtime_quote vs quote、fund_flow vs fundflow，还带已下线的 index_daily）")
 

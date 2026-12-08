@@ -17,11 +17,11 @@ _BACKEND = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # ★ 必须是 agent：新版 app/agent 目录已建起来，它下面也有 tools/ 包，
 #   把新版目录塞进 sys.path 会让裸名 `tools` 命中新版，旧模块直接消失。
 # 【2026-10-13·P5】不再把 legacy 目录塞进 sys.path，改用绝对导入。
-from app.agent.preselect import (  # noqa: E402
+from app.agent.plan import (  # noqa: E402
     build_weights, get_weights, heldout_recall, load_pairs, load_weights,
     rank_candidates, save_weights, weights_path,
 )
-from app.agent.preselect import preselect_stats as PS  # noqa: E402
+from app.agent.plan import plan_stats as PS  # noqa: E402
 
 
 def _pairs_repeat(query: str, tools: list, n: int) -> list:
@@ -178,9 +178,10 @@ def test_not_tools_coverage():
     from app.agent.tools._base import ToolProvider
 
     registered = set(ToolProvider.get_or_build().get_tool_names())
-    for mod_name in ("tool_preselect", "preselect_cooc", "preselect_stats"):
-        mod = importlib.import_module(f"app.agent.preselect.{mod_name}")
-        assert mod.__name__ == f"app.agent.preselect.{mod_name}", mod.__name__
+    for mod_name in ("tool_plan", "domain_state", "tool_index",
+                        "plan_io", "catalog", "plan_cooc", "plan_stats"):
+        mod = importlib.import_module(f"app.agent.plan.{mod_name}")
+        assert mod.__name__ == f"app.agent.plan.{mod_name}", mod.__name__
         pub = {n for n, o in vars(mod).items()
                if inspect.isfunction(o) and getattr(o, "__module__", "") == mod.__name__
                and not n.startswith("_")}

@@ -35,11 +35,12 @@ import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
 QD_SERVICE = BACKEND / "app" / "agent" / "qd_service.py"
-TOOL_PRESELECT = BACKEND / "app" / "agent" / "preselect" / "tool_preselect.py"
+# 2026-11-29 P7 拆分：build_skill_catalog_topk 迁往 catalog.py（守卫跟函数走）。
+TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "catalog.py"
 
 from app.agent.chain import skill_events as se
 from app.agent.chain import skill_registry as sr
-from app.agent.preselect import candidate_index as ci
+from app.agent.plan import candidate_index as ci
 
 # 与 v43 同款查询：含 6 位代码过域闸门、无域词不过快路由、词面高相关。
 _QUERY = "分析600519"
@@ -238,7 +239,7 @@ def _four_hot():
 
 def test_topk_meta_and_snapshot_carry_feedback(fb, monkeypatch):
     """meta.feedback + candidates 快照的 fb_weight/fb_samples/final_score/version。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     _patch_registry(monkeypatch, states={}, recent=None)
     fb["auto-hot1"] = {"weight": 0.9, "eligible_count": 20}
@@ -261,7 +262,7 @@ def test_topk_meta_and_snapshot_carry_feedback(fb, monkeypatch):
 
 def test_topk_off_matches_lexical_baseline(fb, monkeypatch):
     """开关关 ⇒ 展示序与阶段 3 纯词面逐位一致（回退铁律）。"""
-    from app.agent.preselect import build_skill_catalog_topk
+    from app.agent.plan import build_skill_catalog_topk
 
     monkeypatch.setenv("QD_SKILL_FEEDBACK_RANK", "0")
     _patch_registry(monkeypatch, states={}, recent=None)

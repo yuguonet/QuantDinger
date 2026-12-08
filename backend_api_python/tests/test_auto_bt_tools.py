@@ -24,7 +24,7 @@ import pytest
 from app.agent.capabilities.scanner import is_write_name
 from app.agent.tools.finance import auto_bt_tools as T
 
-_SKILL_RUN = Path(__file__).resolve().parents[1] / "app/agent/skills/auto-backtest/run.py"
+_SKILL_RUN = Path(__file__).resolve().parents[1] / "app/agent/skills/auto-backtest/scripts/run.py"
 
 
 @pytest.fixture(autouse=True)
@@ -165,8 +165,9 @@ def test_bridge_busy_normalized_before_bridge_error(monkeypatch):
 
 def test_skill_registered_in_whitelist():
     from app.agent.scripts.skill_run import EXECUTABLE_SKILLS
+    # 2026-12-03 Anthropic SKILL 迁移：可执行代码住 scripts/ 子目录，裸名随迁
     assert EXECUTABLE_SKILLS.get("auto-backtest") == \
-        ("skills.auto-backtest.run", ("run",), "run")
+        ("skills.auto-backtest.scripts.run", ("run",), "run")
 
 
 def test_skill_run_dispatches_scope_all(monkeypatch):

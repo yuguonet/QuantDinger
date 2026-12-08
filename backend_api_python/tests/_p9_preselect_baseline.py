@@ -112,13 +112,12 @@ def _jsonable(o):
 
 def collect() -> dict:
     """采集当前实现的全部可观测输出。"""
-    from app.agent.preselect import tool_preselect as T
+    from app.agent.plan import tool_plan as T
 
     out: dict = {}
 
-    # ① 词典与域识别
+    # ① 词典与域识别（has_hint 已随域特征闸门退役删除 2026-12-05）
     out["domains"] = {q: T.detect_domains(t) for q, t in _QUERIES.items()}
-    out["has_hint"] = {q: T.has_domain_hint(t) for q, t in _QUERIES.items()}
     out["names_in_text"] = {q: T.names_in_text(t, NAMES) for q, t in _QUERIES.items()}
     out["check_domain_dict"] = T.check_domain_dict(NAMES)
     out["preferred"] = {d: T.DATA_DOMAIN_TOOLS[d][0] for d in T.DATA_DOMAIN_TOOLS}
@@ -144,14 +143,37 @@ def collect() -> dict:
 
     # ④ 提示词
     out["messages"] = {
-        q: T.build_preselect_messages(t, cat, 5, already=["search_tools"],
+        q: T.build_plan_messages(t, cat, 5, already=["search_tools"],
                                       history_hint="低权重: get_order_book")
         for q, t in _QUERIES.items()
     }
-    out["messages_no_hist"] = T.build_preselect_messages("测试", cat, 3)
+    out["messages_no_hist"] = T.build_plan_messages("测试", cat, 3)
+
+    # ④b J（技能目录段守护，2026-12-07）：此前技能段（头+行格式）在对拍圈外，改它
+    #   对拍仍 0 差异。用合成 skills（含 boundary 与执行型标记）跑 build_skill_catalog +
+    #   build_plan_messages(skills=...) 采集，把技能候选段纳入精确对拍。
+    try:
+        from app.agent.plan.catalog import build_skill_catalog
+
+        class _FakeSkills:
+            def list_skills(_self):
+                return [
+                    {"name": "demo-exec", "description": "演示批量执行型技能",
+                     "tools": ["run_skill"], "boundary": "不做个股深度诊断"},
+                    {"name": "demo-diag", "description": "针对持仓成本做诊断",
+                     "tools": ["get_realtime_quote"], "boundary": "不做选股、不做标的推荐"},
+                ]
+
+        _sk_txt, _sk_tmap = build_skill_catalog(_FakeSkills())
+        out["skill_catalog"] = _sk_txt
+        out["skill_tmap"] = {k: sorted(v) for k, v in _sk_tmap.items()}
+        out["messages_with_skills"] = T.build_plan_messages(
+            "演示问题", cat, 4, already=["search_tools"], skills=_sk_txt)
+    except Exception as _e:
+        out["skill_catalog_error"] = f"{type(_e).__name__}: {_e}"
 
     # ⑤ 解析（容错链）
-    out["parse_selection"] = {k: T.parse_selection(v, NAMES, 5) for k, v in _RAW.items()}
+    out["parse_tool_names"] = {k: T.parse_tool_names(v, NAMES, 5) for k, v in _RAW.items()}
     out["parse_plan"] = {k: T.parse_plan(v, NAMES, 5) for k, v in _RAW.items()}
 
     # ⑥ lint（四条规则各覆盖一遍）

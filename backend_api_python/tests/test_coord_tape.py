@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """coord_tape 契约测试（分笔/盘口族）。
 
-核心是 **杀首选源仍可用**（v3 §7 验收第 1 条）：mootdx（priority=10）挂掉后，
+核心是 **杀首选源仍可用**（v3 §7 验收第 1 条）：eltdx（priority=10）挂掉后，
 tencent（priority=20）必须顶上 —— 这是全方案"源坏了随时换"的最直接证明。
 """
 import inspect
@@ -39,14 +39,14 @@ def _patch(monkeypatch, providers):
 
 
 def test_orderbook_has_two_sources():
-    """orderbook 是真多源（mootdx + sina + tencent + eastmoney_dc）；ticks_today 也是多源——如实。"""
-    assert [p.name for p in get_providers("orderbook")] == ["mootdx", "sina", "tencent", "eastmoney_dc"]
-    assert [p.name for p in get_providers("ticks_today")] == ["mootdx", "sina", "tencent", "eastmoney_dc"]
+    """orderbook 是真多源（eltdx + sina + tencent + eastmoney_dc）；ticks_today 也是多源——如实。"""
+    assert [p.name for p in get_providers("orderbook")] == ["eltdx", "sina", "tencent", "eastmoney_dc"]
+    assert [p.name for p in get_providers("ticks_today")] == ["eltdx", "sina", "tencent", "eastmoney_dc"]
 
 
 def test_kill_top_source_tencent_takes_over(monkeypatch):
-    """★ 杀首选源：mootdx 抛异常 ⇒ tencent 顶上。"""
-    dead = Fake("mootdx", 10, {"orderbook": True}, raises=RuntimeError("tdx down"))
+    """★ 杀首选源：eltdx 抛异常 ⇒ tencent 顶上。"""
+    dead = Fake("eltdx", 10, {"orderbook": True}, raises=RuntimeError("tdx down"))
     live = Fake("tencent", 20, {"orderbook": True},
                 results=[{"object": {"price": 9.9}}])
     _patch(monkeypatch, [dead, live])
@@ -57,16 +57,16 @@ def test_kill_top_source_tencent_takes_over(monkeypatch):
 
 
 def test_kill_both_sources_is_explicit(monkeypatch):
-    dead1 = Fake("mootdx", 10, {"orderbook": True}, raises=RuntimeError("x"))
+    dead1 = Fake("eltdx", 10, {"orderbook": True}, raises=RuntimeError("x"))
     dead2 = Fake("tencent", 20, {"orderbook": True}, raises=RuntimeError("y"))
     _patch(monkeypatch, [dead1, dead2])
     out = C.coordinate("orderbook", code="600519")
     assert out["ok"] is False
-    assert "mootdx" in out["error"] and "tencent" in out["error"]
+    assert "eltdx" in out["error"] and "tencent" in out["error"]
 
 
 def test_ticks_today_single_source_short_circuit(monkeypatch):
-    p = Fake("mootdx", 10, {"ticks_today": True}, results=[{"rows": [{"p": 1}]}])
+    p = Fake("eltdx", 10, {"ticks_today": True}, results=[{"rows": [{"p": 1}]}])
     _patch(monkeypatch, [p])
     out = C.coordinate("ticks_today", code="600519")
     assert out["ok"] and out["count"] == 1 and out["mode"] == "sequential"
@@ -74,7 +74,7 @@ def test_ticks_today_single_source_short_circuit(monkeypatch):
 
 def test_orderbook_empty_object_is_success(monkeypatch):
     """{"object": None} = 确实无盘口，是成功不是失败。"""
-    p = Fake("mootdx", 10, {"orderbook": True}, results=[{"object": None}])
+    p = Fake("eltdx", 10, {"orderbook": True}, results=[{"object": None}])
     _patch(monkeypatch, [p])
     out = C.coordinate("orderbook", code="600519")
     assert out["ok"] is True and out["count"] == 0
@@ -99,7 +99,7 @@ def test_caps_match_providers():
 def test_public_shape_matches_coord_pool(monkeypatch):
     """两族返回结构同构：调用方换接口零学习成本。"""
     keys = {"kind", "ok", "source", "mode", "count", "data", "error"}
-    _patch(monkeypatch, [Fake("mootdx", 10, {"orderbook": True},
+    _patch(monkeypatch, [Fake("eltdx", 10, {"orderbook": True},
                              results=[{"object": {"price": 1.0}}])])
     a = C.coordinate("orderbook", code="600519")
     b = coord_pool.coordinate("not_a_kind")
@@ -107,7 +107,7 @@ def test_public_shape_matches_coord_pool(monkeypatch):
 
 
 def test_public_api_signatures_frozen(monkeypatch):
-    """只验签名；不打 patch 会真实连 TDX（mootdx_client 是全局单例）。"""
+    """只验签名；不打 patch 会真实连 TDX（eltdx 短连接，单请求亦有网络开销）。"""
     monkeypatch.setattr(C, "get_providers", lambda kind: [])
     sig = inspect.signature(C.coordinate)
     params = list(sig.parameters)

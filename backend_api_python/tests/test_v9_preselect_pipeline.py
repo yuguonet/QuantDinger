@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """预选管线的防降智测试（2026-10-13 P9）。
 
-背景：`app/agent/tools/tool_preselect.py` 是全仓**补丁痕迹密度最高**的模块
+背景：`app/agent/plan/tool_plan.py` 是全仓**补丁痕迹密度最高**的模块
 （21 处/830 行），是多版改版的典型沉积。整理它最大的风险不是写错，而是
 **悄悄改了输出却不自知**——lint 多裁一个、补位少补一个，线上表现为"某类
 问题工具面变窄"，极难归因。
@@ -10,7 +10,7 @@
 改造前采集），判据是精确相等而非容差：返回值里有中文告警文案进 trace 供人肉
 归因，容差守不住"文案被改掉"。
 
-第二道防线是**结构判据**：预选管线必须住在 `app/agent/preselect/`（不是
+第二道防线是**结构判据**：预选管线必须住在 `app/agent/plan/`（不是
 `tools/` 自发现目录），且公开函数一个都不许进注册表。
 """
 from __future__ import annotations
@@ -24,13 +24,12 @@ import pytest
 from tests._p9_preselect_baseline import collect, diff, load_baseline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PRESELECT_DIR = ROOT / "app" / "agent" / "preselect"
+PRESELECT_DIR = ROOT / "app" / "agent" / "plan"
 TOOLS_DIR = ROOT / "app" / "agent" / "tools"
-TP = PRESELECT_DIR / "tool_preselect.py"
 
 # 本次**有意**的行为变化（其余一律必须与基线逐键相等）
 # ① 迁移：三个模块移出 tools/ 扫描目录 ⇒ `_NOT_TOOLS` 名单整体作废
-# ② 补齐 parse_selection 容错链最后一环：结构化 JSON 无工具字段时回退逐字扫描
+# ② 补齐 parse_tool_names 容错链最后一环：结构化 JSON 无工具字段时回退逐字扫描
 # ③ 【2026-10-14 G2】lint R4 **中间分支**（remain<MIN_FACE 但未达 R4b 门槛）补留痕：
 #    原先不裁、不记、不告警 ⇒ trace 里 `pruned: []` 被读成"没发现零相关"，
 #    实际是"发现了但决策被丢弃"。现补一条 warning（**行为仍是不裁**）。
@@ -39,7 +38,7 @@ TP = PRESELECT_DIR / "tool_preselect.py"
 EXPECTED_CHANGES = {
     "module",                                   # 新增探针：模块全名（迁移本身）
     "not_tools",                                # 名单作废 → 空
-    "parse_selection.dict_names_in_goal",       # 容错链补齐 → 召回工具名
+    "parse_tool_names.dict_names_in_goal",       # 容错链补齐 → 召回工具名
     "parse_plan.dict_names_in_goal.tools",      # 同上
     "lint.normal.trace.warnings",               # G2 留痕：多一条 R4 中间分支告警
     "lint.protected.trace.warnings",            # 同上（保护名单场景原先为空）
@@ -76,6 +75,27 @@ EXPECTED_CHANGES = {
     #    因此多出 `schedule: create_cron_job` 一条，其余键不变（工具总量 58
     #    不变、只换域）。必注入 schema 7,349→3,535 由设计机检 B8 对账。
     "preferred.schedule",
+    # ⑧ 【2026-11-28 P5】plan 增 `domains` 声明域（解耦方案 §3.2：语义召回归
+    #   那一次预选 LLM 调用）。parse_plan 返回字典因此**每条**采集都多一个
+    #   `domains` 键（9 条 _RAW 场景逐键登记）；幻觉域名在 parse_plan 里按
+    #   域注册表过滤，未解析场景为空数组。提示词（messages.*）已被 ⑥ 前缀
+    #   豁免覆盖。lint/fallback/detect_domains 的融合入口均为默认参数，
+    #   旧调用形态（不传 plan）输出逐字不变。
+    "parse_plan.json_plan.domains",
+    "parse_plan.fenced.domains",
+    "parse_plan.bare_array.domains",
+    "parse_plan.dict_no_tools.domains",
+    "parse_plan.dict_alt_key.domains",
+    "parse_plan.garbage.domains",
+    "parse_plan.hallucinated.domains",
+    "parse_plan.dict_names_in_goal.domains",
+    "parse_plan.explicit_empty_tools.domains",
+    # ⑨ 【2026-12-05 闸门退役】域特征闸门（has_domain_hint/_DEFAULT_HINTS 词表）
+    #   整体退役（用户裁定：简洁性优先，宁可每问多付一次预选 LLM）。基线采集面
+    #   里 `has_hint` 键（问句→词面命中 bool）随之消失——它是闸门专属观测，无
+    #   存活消费方。管线其余采集面零变化（闸门在纯函数层之外，见 domain_state
+    #   四的退役登记）。
+    "has_hint",
 }
 
 # 前缀豁免（见 ⑥）：preselect system 变更波及的所有消息场景键。
@@ -100,11 +120,11 @@ def test_parse_falls_back_to_name_scan_when_no_tools_field():
     旧实现只在这一分支（parsed 既非 list 也非 dict）才扫描；模型把工具名写进
     goal/deliverables 却省略 tools 字段时直接返回空 ⇒ 白丢一次召回。
     """
-    from app.agent.preselect import parse_selection
+    from app.agent.plan import parse_tool_names
 
     names = ["get_realtime_quote", "technical_analysis", "get_fund_flow"]
     raw = '{"goal":"用 get_realtime_quote 查现价和走势","deliverables":["现价"]}'
-    assert parse_selection(raw, names, 5) == ["get_realtime_quote"]
+    assert parse_tool_names(raw, names, 5) == ["get_realtime_quote"]
 
 
 def test_parse_respects_explicit_empty_tools():
@@ -113,15 +133,15 @@ def test_parse_respects_explicit_empty_tools():
     这条是上一条的边界：宁可不补，不自作主张（预选设计红线 6"误杀比漏杀烦人"
     的另一面 —— 也不能反过来硬塞）。
     """
-    from app.agent.preselect import parse_selection
+    from app.agent.plan import parse_tool_names
 
     names = ["get_realtime_quote", "technical_analysis"]
     raw = '{"goal":"纯聊天，提到 get_realtime_quote 但不需要","tools":[]}'
-    assert parse_selection(raw, names, 5) == []
+    assert parse_tool_names(raw, names, 5) == []
 
 
 def test_pipeline_modules_outside_scan_dir():
-    """预选管线必须在 `app/agent/preselect/`，**不在** `tools/` 自发现目录下。
+    """预选管线必须在 `app/agent/plan/`，**不在** `tools/` 自发现目录下。
 
     ★ 这是 P9 的根治点：此前它们住在 tools/ 下，靠 `_NOT_TOOLS` 名单"声明自己
     不该被注册"。名单要手工同步，忘了是**静默**的 —— `preselect_stats` 只登记了
@@ -131,11 +151,12 @@ def test_pipeline_modules_outside_scan_dir():
     from app.agent.tools._base import ToolProvider
 
     registered = set(ToolProvider.get_or_build().get_tool_names())
-    for mod_name in ("tool_preselect", "preselect_cooc", "preselect_stats"):
-        assert (PRESELECT_DIR / f"{mod_name}.py").is_file(), f"{mod_name} 不在 preselect 包"
+    for mod_name in ("tool_plan", "domain_state", "tool_index",
+                        "plan_io", "catalog", "plan_cooc", "plan_stats"):
+        assert (PRESELECT_DIR / f"{mod_name}.py").is_file(), f"{mod_name} 不在 plan 包"
         assert not (TOOLS_DIR / f"{mod_name}.py").exists(), f"{mod_name} 仍在 tools/ 下"
-        mod = __import__(f"app.agent.preselect.{mod_name}", fromlist=["x"])
-        assert mod.__name__ == f"app.agent.preselect.{mod_name}"
+        mod = __import__(f"app.agent.plan.{mod_name}", fromlist=["x"])
+        assert mod.__name__ == f"app.agent.plan.{mod_name}"
         pub = {n for n, o in vars(mod).items()
                if inspect.isfunction(o) and getattr(o, "__module__", "") == mod.__name__
                and not n.startswith("_")}
@@ -149,7 +170,7 @@ def test_no_dangling_relative_import_in_package():
 
     ★ 2026-10-13 真实断裂（P9 搬迁遗漏）
       `preselect_cooc.py` 里那句 `from .base import ToolProvider` 是从 `tools/`
-      搬出来时**没跟着改**的残留 —— preselect 包里根本没有 base.py。
+      搬出来时**没跟着改**的残留 —— plan 包里根本没有 base.py。
       ImportError 被外层 `except Exception` 吞掉 ⇒ common 域与元工具永远进不了
       core 集合 ⇒ 召回统计口径偏大（注释写着"拼不齐就当空集 = 不剔除"）。
       **不报错、不崩、测试全绿**，只有对拍/静态扫描能抓。
@@ -182,7 +203,8 @@ def test_no_not_tools_declaration_left():
     只看 AST 赋值而不是字符串：注释里解释"为什么不再需要名单"是必要的，
     那正是防止后人把手写名单加回来的说明。
     """
-    for mod_name in ("tool_preselect", "preselect_cooc", "preselect_stats"):
+    for mod_name in ("tool_plan", "domain_state", "tool_index",
+                        "plan_io", "catalog", "plan_cooc", "plan_stats"):
         tree = ast.parse((PRESELECT_DIR / f"{mod_name}.py").read_text(encoding="utf-8-sig"))
         declared = [n for n in ast.walk(tree)
                     if isinstance(n, (ast.Assign, ast.AnnAssign))
@@ -202,7 +224,7 @@ def test_index_cache_validates_identity_not_just_id():
     内存分配时机，时灵时不灵（变异检验里会出现"改了却没红"的假阴性）。
     预置一条「id 相同但对象不同」的缓存条目，把场景**确定地**构造出来。
     """
-    from app.agent.preselect import tool_preselect as T
+    from app.agent.plan import tool_plan as T
 
     def _defs(name: str) -> dict:
         return {name: {"function": {"name": name, "description": "唯一工具 " + name,
@@ -230,7 +252,8 @@ def test_capability_import_has_single_entry():
     2026-10-13 P9 前：`capability_domain` 与 `_near_dup` 各写了一份**完全相同的
     双层 try/except**（第二层永远不会给出不同结果，纯复制残留）。
     """
-    src = TP.read_text(encoding="utf-8-sig")
+    # 2026-11-29 P7 拆分：_capability_symbol/_near_dup 判据随迁 catalog.py
+    src = (PRESELECT_DIR / "catalog.py").read_text(encoding="utf-8-sig")
     hits = [n for n in ast.walk(ast.parse(src))
             if isinstance(n, ast.ImportFrom)
             and (n.module or "").split(".")[0] == "capabilities"]
@@ -239,21 +262,21 @@ def test_capability_import_has_single_entry():
 
 
 def test_preselect_package_reexports_call_sites():
-    """`app/agent/preselect/__init__` 必须覆盖 `qd_preselect` 用到的全部名字。
+    """`app/agent/plan/__init__` 必须覆盖 `qd_plan` 用到的全部名字。
 
-    迁移后调用方写成 `from .preselect import X`；若 __init__ 漏导出，ImportError
+    迁移后调用方写成 `from .plan import X`；若 __init__ 漏导出，ImportError
     会在运行到预选时才炸（fail-open 会把它吞成"预选没生效"，极难察觉）。
     """
-    import app.agent.preselect as pkg
+    import app.agent.plan as pkg
 
-    src = (ROOT / "app" / "agent" / "qd_preselect.py").read_text(encoding="utf-8-sig")
+    src = (ROOT / "app" / "agent" / "qd_plan.py").read_text(encoding="utf-8-sig")
     used: set = set()
     for node in ast.walk(ast.parse(src)):
-        if isinstance(node, ast.ImportFrom) and node.module == "preselect":
+        if isinstance(node, ast.ImportFrom) and node.module == "plan":
             used |= {a.name for a in node.names}
-    assert used, "没解析到 qd_preselect 的预选导入"
+    assert used, "没解析到 qd_plan 的预选导入"
     missing = sorted(used - set(pkg.__all__))
-    assert not missing, f"preselect 包未导出：{missing}"
+    assert not missing, f"plan 包未导出：{missing}"
 
 
 @pytest.mark.parametrize("query,expected", [
@@ -267,7 +290,7 @@ def test_lint_never_raises(query, expected):
     空工具面也不代表空返回：命中数据域时 R1 会**补位**（宁多不可断），
     这是设计而非缺陷 ⇒ 只验"不抛 + 返回名单"，不验"必须为空"。
     """
-    from app.agent.preselect import lint_selection, apply_lint
+    from app.agent.plan import lint_selection, apply_lint
 
     rep = lint_selection(query, [], available_names=["get_realtime_quote"],
                          index={}, plan_text="", parsed=False)

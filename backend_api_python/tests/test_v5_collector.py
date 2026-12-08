@@ -218,11 +218,9 @@ def test_collection_hook_calls_collector(monkeypatch):
 
 
 def test_worker_source_calls_the_hook():
-    """★ 源码级守卫：worker 里必须出现对钩子的调用（防日后接线被删而无人察觉）。"""
-    src = Path(evaluator.__file__).read_text(encoding="utf-8", errors="replace")
-    # 定位 worker 函数体（从 def _worker 到下一个顶层 def）
-    i = src.find("def _worker():")
-    assert i > 0, "找不到 worker 函数"
-    body = src[i: src.find("\ndef ", i + 1)] if "\ndef " in src[i + 1:] else src[i:]
-    assert "run_v5_collection" in body, \
-        "worker 函数体里没有 run_v5_collection ⇒ 每天不会自动跑"
+    """★ 源码级守卫：盘后维护链必须真的接上 v5 采集（防接线被删而无人察觉）。
+    v5 采集自 2026-12-06 起由 chain/maintenance.py 的 daily job 驱动。"""
+    from app.agent.chain import maintenance
+    src = Path(maintenance.__file__).read_text(encoding="utf-8", errors="replace")
+    assert "run_v5_collection" in src, \
+        "maintenance 里没有接 run_v5_collection ⇒ 每天不会自动跑"

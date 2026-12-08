@@ -57,7 +57,11 @@ def _safe_float(key: str, default: float) -> float:
 
 
 LLM_PROVIDER     = os.getenv("LLM_PROVIDER", "")
-LLM_MODEL        = os.getenv("OPENAI_MODEL", "qwen-plus")
+# 2026-12-08 审计修复（配置双真源）：展示模型对齐 llm.py 实际解析链
+# AGENT_LLM_MODEL → {PROVIDER}_MODEL → OPENAI_MODEL（legacy 回落）→ qwen-plus（legacy 默认）
+LLM_MODEL        = (os.getenv("AGENT_LLM_MODEL", "")
+                    or os.getenv(f'{LLM_PROVIDER.upper()}_MODEL', '')
+                    or os.getenv("OPENAI_MODEL", "qwen-plus"))
 LLM_API_KEY      = os.getenv("OPENAI_API_KEY", "")
 LLM_BASE_URL     = os.getenv("OPENAI_BASE_URL")
 LLM_TEMPERATURE  = _safe_float("AGENT_LLM_TEMPERATURE", 0.1)
@@ -304,32 +308,37 @@ logger.info(
     _mode, len(skills), LLM_PROVIDER, LLM_MODEL,
 )
 
-# ---------- 启动自检：工具可用性探测----------
-# 目的：把"KEY 缺失 ⇒ 工具调不通"这件事在**启动期**说清楚并写进工具地图，
-# 而不是让模型在会话中撞墙后再瞎答（web_search 全引擎无 KEY 时，模型曾因
-# "prompt 要求必须联网检索"而被逼出编造结论的行为）。
-from .tools._availability import probe_tools
+# ---------- 启动自检：工具可用性探测（惰性，import 不触发）----------
+# 2026-12-08 审计修复（import 副作用）：probe_tools / warmup_tool_face 改为
+# 惰性初始化——import agent 包不再触发工具探测与工具面预热，仅在首次
+# QDAgentService 实例化时执行。TOOL_AVAILABILITY 仅供启动日志，
+# 实际可用性文本由 qd_tool_face._tool_availability_text() 每轮独立探测。
+TOOL_AVAILABILITY: dict = {}
+_WARMUP: dict = {"done": False}
 
-TOOL_AVAILABILITY = probe_tools()
-for _name, _d in sorted(TOOL_AVAILABILITY.items()):
-    if _d.get("available"):
-        logger.info("[启动自检] 工具可用: %s —— %s", _name, _d.get("reason", ""))
-    else:
-        logger.warning("[启动自检] 工具不可用: %s —— %s（该能力本进程不可用，已写入工具地图）",
-                       _name, _d.get("reason", ""))
 
-# ---------- 启动期工具面预热（补回）----------
-# 旧「启动期预热（NodeContext.init_tools）」随 nodes.py 退役后，工具面扫描变成
-# 懒加载：实测冷路径 3.1s（import 76 个工具模块 + 能力层注册）压在**首条用户消息**
-# 上——用户等的是这一条，不是启动日志。此处在装配期跑一次 `warmup_tool_face()`，
-# 复刻旧系统「启动时筛一次、消息路径不扫」；预热失败不阻断（fail-open，退化回懒加载）。
-from .qd_agent import warmup_tool_face as _warmup_tool_face
-_WARMUP = _warmup_tool_face()
-if not _WARMUP.get("done"):
-    logging.getLogger(__name__).warning(
-        "[启动] 工具面未预热成功（%s），首条消息将懒加载", _WARMUP.get("error", "未知"))
+def _startup_init() -> None:
+    """首次实例化时跑一次：工具可用性探测 + 工具面预热。"""
+    global TOOL_AVAILABILITY, _WARMUP
+    if _WARMUP.get("done"):
+        return
+    from .tools._availability import probe_tools
+    TOOL_AVAILABILITY = probe_tools()
+    for _name, _d in sorted(TOOL_AVAILABILITY.items()):
+        if _d.get("available"):
+            logger.info("[启动自检] 工具可用: %s —— %s", _name, _d.get("reason", ""))
+        else:
+            logger.warning("[启动自检] 工具不可用: %s —— %s（该能力本进程不可用，已写入工具地图）",
+                           _name, _d.get("reason", ""))
+    from .qd_agent import warmup_tool_face
+    _WARMUP = warmup_tool_face()
+    if not _WARMUP.get("done"):
+        logging.getLogger(__name__).warning(
+            "[启动] 工具面未预热成功（%s），首条消息将懒加载", _WARMUP.get("error", "未知"))
+
 
 # ---------- Agent 实例（mimoagent 执行核， 一步到位） ----------
+_startup_init()  # 惰性初始化：import 时不触发，仅在模块加载完成后执行一次
 # 旧 TaskAgent/graph/nodes/llm 适配层已退役；对外契约不变（chat/run_agent）。
 # 技能读取/记忆/RAG 均已工具化（tools/skill_tools、memory_tools、knowledge）；
 # 记忆近史 + RAG 命中由 QDAgentService 自动预取（体验与旧注入管线等价）。

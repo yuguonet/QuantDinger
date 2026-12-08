@@ -14,34 +14,51 @@ r"""V17c：预选补充工具**带原因进工具地图**守卫（2026-10-17，�
   条目派生 {工具: 域中文标签}，qd_agent 每 run 刷新，`_tool_map_text` 在
   已激活段给这些工具加"（预选补充：任务涉及XX）"后缀。
 
-  【2026-10-19 迁入】域词汇表属预选管线知识，自 `qd_preselect` 迁入
-  `preselect` 包（qd_preselect ≤600 行单职责预算）；导入路径随迁，行为不变。
+  【2026-10-19 迁入】域词汇表属预选管线知识，自 `qd_plan` 迁入
+  `preselect` 包（qd_plan ≤600 行单职责预算）；导入路径随迁，行为不变。
 
 本文件钉死：① 派生函数只认 auto_added ② 地图渲染带原因 ③ 无补充时零附加。
 """
 from __future__ import annotations
 
-from app.agent.preselect import preselect_additions, PRESELECT_DOMAIN_CN  # noqa: E402
+from app.agent.plan import preselect_additions, PRESELECT_DOMAIN_CN  # noqa: E402
 from app.agent.qd_tool_face import ToolFaceMixin  # noqa: E402
 
 # 中文标签 → 域键（测试夹具用，避免把域键写死在用例里）
 _REVERSE_CN = {v: k for k, v in PRESELECT_DOMAIN_CN.items()}
+_FINANCE_CN = PRESELECT_DOMAIN_CN.get("finance", "finance")   # 派生自 tools/finance docstring
+
+
+def test_domain_labels_are_derived_not_hardcoded():
+    """★ 约束守卫（app/agent/约束.md 第 5 条）：标签表必须是**派生别名**。
+
+    历史病根：PRESELECT_DOMAIN_CN 曾是 14 条细粒度域硬编码表，2026-12-04 一级
+    域化后整表失配（finance 等新域全 miss、显示英文域名）——表与域集合漂移
+    无人报警。现在内容唯一事实源 = tools/<域>/__init__ docstring；本守卫锁：
+      ① 与 DOMAIN_LABELS 是同一对象（防复制后失去原地更新）；
+      ② 不再含任何旧细粒度域键（防回滚）。
+    """
+    from app.agent.plan.domain_state import DOMAIN_LABELS
+    assert PRESELECT_DOMAIN_CN is DOMAIN_LABELS
+    assert not ({"quote", "kline", "trend", "fundflow", "sector", "screen",
+                 "valuation", "chip", "volume", "market", "dragon"} &
+                set(PRESELECT_DOMAIN_CN)), "旧细粒度域标签不得回填"
 
 
 def test_additions_only_from_auto_added():
     report = {
         "lint": {
             "coverage": [
-                {"domain": "valuation", "tool": "batch_valuation_compare",
+                {"domain": "finance", "tool": "batch_valuation_compare",
                  "auto_added": True},
-                {"domain": "kline", "tool": "agent_get_kline",
+                {"domain": "finance", "tool": "agent_get_kline",
                  "auto_added": False},          # 模型自己点的：不算补充
             ],
             "additions": ["batch_valuation_compare"],
         }
     }
     got = preselect_additions(report)
-    assert got == {"batch_valuation_compare": "估值/基本面"}
+    assert got == {"batch_valuation_compare": _FINANCE_CN}
 
 
 def test_additions_empty_when_no_lint():
@@ -58,7 +75,7 @@ def test_additions_unknown_domain_falls_back():
 
 def _make_face(activated, additions):
     """造一个最小 ToolFaceMixin 实例：activated = 已激活工具，
-    additions 以 last_preselect_report 形式喂入（与生产同路径）。"""
+    additions 以 last_plan_report 形式喂入（与生产同路径）。"""
     face = ToolFaceMixin.__new__(ToolFaceMixin)
     face._on_demand_names = []
     face._core_names = ["bash"]
@@ -66,15 +83,15 @@ def _make_face(activated, additions):
     coverage = [{"domain": _REVERSE_CN.get(reason, reason), "tool": tool,
                  "auto_added": True}
                 for tool, reason in (additions or {}).items()]
-    face.last_preselect_report = {"lint": {"coverage": coverage}} if coverage else {}
+    face.last_plan_report = {"lint": {"coverage": coverage}} if coverage else {}
     return face
 
 
 def test_tool_map_annotates_additions():
     face = _make_face(["batch_valuation_compare", "get_realtime_quote"],
-                      {"batch_valuation_compare": "估值/基本面"})
+                      {"batch_valuation_compare": _FINANCE_CN})
     text = face._tool_map_text()
-    assert "batch_valuation_compare（预选补充：任务涉及估值/基本面）" in text
+    assert "batch_valuation_compare（预选补充：任务涉及%s）" % _FINANCE_CN in text
     # 模型自己点名的工具不带后缀（不制造噪声）
     assert "get_realtime_quote（" not in text
 

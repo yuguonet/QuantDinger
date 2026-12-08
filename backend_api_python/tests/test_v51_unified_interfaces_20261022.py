@@ -170,7 +170,7 @@ DELETED_BY_MODULE = {
     "app.agent.chain.kline_feed": ["_INDEX_CODE"],
     "app.agent.domain_registry": ["specs", "get_spec"],
     "app.agent.flask_app": ["register_agent_routes", "create_agent_blueprint"],
-    "app.agent.preselect.tool_preselect": ["clear_name_cache"],
+    "app.agent.plan.tool_plan": ["clear_name_cache"],
     "app.agent.qd_service": ["_SCOPE_STRAT"],
     "app.agent.utils.grounding": ["collect_grounding_corpus", "check_claims"],
     "app.agent.utils.md_format": ["_format_final_md", "_lookup_stock_name",

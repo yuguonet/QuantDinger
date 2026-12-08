@@ -1,20 +1,11 @@
 # -*- coding: utf-8 -*-
-"""回归守卫：个股分析不得放大近似资金流或错配龙虎榜明细日期。"""
+"""回归守卫：个股分析不得放大近似资金流或错配龙虎榜明细日期。
+
+★ 2026-12-04：stock-analyzer 技能已退役，原锁技能文件（run.py / SKILL.md /
+_ANALYZE_REPORT_GUIDE）的三个守卫随技能一并退役；本文件保留锁**工具层**契约
+的四个用例（资金流近似口径、龙虎榜日期一致性、signal_tools.detail_date 回归）。
+"""
 from app.agent.tools.finance import dragon_tools, fund_flow_tools, signal_tools
-
-
-def test_flow_vote_names_approximate_caliber():
-    from pathlib import Path
-
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "app"
-        / "agent"
-        / "skills"
-        / "stock-analyzer"
-        / "run.py"
-    ).read_text(encoding="utf-8")
-    assert "量价方向净额近似（非主力分类）" in source
 
 
 def test_stock_daily_flow_marks_legacy_main_net_as_approximate(monkeypatch):
@@ -38,19 +29,6 @@ def test_stock_daily_flow_marks_legacy_main_net_as_approximate(monkeypatch):
     assert stock["approx"] is True
     assert "非真实主力/机构" in stock["caliber"]
     assert stock["data"][0]["main_net"] == -10
-
-
-def test_analyze_report_guide_owns_stock_specific_reporting_contract():
-    from app.agent.modpath import import_module
-
-    run = import_module("skills.stock-analyzer.run")
-    guide = run._ANALYZE_REPORT_GUIDE
-
-    assert "不是主力/机构资金分类" in guide["EVIDENCE"]
-    assert "detail_date" in guide["EVIDENCE"]
-    assert "命令式买卖" in guide["OUTPUT_FORM"]
-    assert "最多检索 2 次" in guide["SEARCH"]
-    assert "零成交" in guide["TIME_CALIBER"]
 
 
 def _mock_dragon_tool(monkeypatch, records, detail):
@@ -115,26 +93,6 @@ def test_dragon_detail_skips_when_no_record_date(monkeypatch):
 
     assert not detail_calls
     assert result["data"]["000915"]["detail_error"] == "无可核验的上榜日期，已跳过席位明细"
-
-
-def test_stock_analyzer_skill_sets_reporting_evidence_boundaries():
-    from pathlib import Path
-
-    skill = (
-        Path(__file__).resolve().parents[1]
-        / "app"
-        / "agent"
-        / "skills"
-        / "stock-analyzer"
-        / "SKILL.md"
-    )
-    text = skill.read_text(encoding="utf-8")
-
-    assert "量价方向净额近似" in text
-    assert "最多 2 次检索" in text
-    assert "不推断「托底」" in text
-    assert "detail_date" in text
-    assert "零成交" in text
 
 
 def test_dragon_detail_reports_the_date_used_for_seat_aggregation(monkeypatch):

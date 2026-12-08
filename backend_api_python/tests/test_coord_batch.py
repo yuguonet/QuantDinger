@@ -124,7 +124,7 @@ def test_basic_codes_is_serial_only(monkeypatch):
 
 
 def test_tape_orderbook_object_empty_is_legit_success(monkeypatch):
-    serial = SpyProvider("mootdx", 10,
+    serial = SpyProvider("eltdx", 10,
                          {"orderbook": lambda code, **kw: {"object": None}}, recorder=[])
     monkeypatch.setattr(T, "get_providers", lambda kind, *a, **k: [serial])
     out = T.coordinate("orderbook", codes=["000001"])

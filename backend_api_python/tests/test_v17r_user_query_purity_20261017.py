@@ -12,7 +12,7 @@
 
 【影响面】`collector.user_query` 是两条下游的唯一来源：
   ① `qd_agent_traces.user_query`（人工复盘"用户到底问了什么"）；
-  ② `preselect_stats.record_task_calls` → pairs JSONL（共现权重训练数据 + held-out 召回）。
+  ② `plan_stats.record_task_calls` → pairs JSONL（共现权重训练数据 + held-out 召回）。
 ⇒ 污染会静默劣化预选权重与召回归因。
 
 【根因修法】让 `_make_collector` 在 `_dynamic_context_text` **之前** 拿到原始 task

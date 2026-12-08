@@ -49,7 +49,7 @@ def _search_analysis_memory(query: str, count: int):
     if not dsn:
         return [], "历史结论库未配置（DATABASE_URL 缺失）"
     try:
-        from rag.postgres_fts import PostgresFTSRetriever
+        from ...rag.postgres_fts import PostgresFTSRetriever
         retr = PostgresFTSRetriever(dsn=dsn, top_k=max(1, count))
         docs = _run_sync(retr.retrieve(query, top_k=count))
         out = []
