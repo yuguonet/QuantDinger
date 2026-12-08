@@ -203,13 +203,21 @@ class TraceCollector:
         return {"raw": str(data)[:1000]}
 
     def on_tool_call(self, tool_name: str, arguments: dict, result: Any,
-                     elapsed_ms: float, error: str = None):
-        """工具调用回调。自动归属到当前 skill 或作为 orphan。"""
+                     elapsed_ms: float, error: str = None, metadata: dict = None):
+        """工具调用回调。自动归属到当前 skill 或作为 orphan。
+
+        修⑥：把 observe() 产出的 out_file/sha256 锚点并入 trace 节点（数字溯源门可对账）。
+        """
+        output = self._summarize_for_storage(result)
+        if metadata:
+            for k in ("out_file", "sha256", "capped", "records", "window", "bytes"):
+                if metadata.get(k) is not None:
+                    output[k] = metadata[k]
         node = EvalNode(
             layer=Layer.TOOL.value,
             name=tool_name,
             input_params=arguments,
-            output_data=self._summarize_for_storage(result),
+            output_data=output,
             elapsed_ms=elapsed_ms,
             status=Status.FAILED.value if error else Status.OK.value,
             error=error or "",

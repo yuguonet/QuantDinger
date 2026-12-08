@@ -594,8 +594,9 @@ class AftercareMixin:
             out = result.get("output") if isinstance(result, dict) else result
             err = error or (None if not isinstance(result, dict) or result.get("success", True)
                             else str(out)[:200])
+            meta = result.get("metadata") if isinstance(result, dict) else None
             collector.on_tool_call(action.get("tool", ""), action.get("params") or {},
-                                   out, elapsed_ms, error=err)
+                                   out, elapsed_ms, error=err, metadata=meta)
         except Exception:
             pass
         finally:

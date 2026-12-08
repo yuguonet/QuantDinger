@@ -83,11 +83,19 @@
 
 ---
 
-## 7. 评估隔离（边②，由 R1 定性）
+## 7. 评估隔离（边②）— R1 spike 已执行：**证伪 → 零改**
 
-- R1 spike 证真：锻造轮 trace 标 `forged`、`record_selection` 按 plan_mode 分支跳过/不计 correct/partial/incorrect；第2轮正常计分。
-- R1 spike 证伪：零改（现有 evaluator 本不把锻造轮计到技能）。
-- 新技能冷启动中性权重是真信号（隔离后首样本=第2轮真交付）。
+**结论（2026-12-08 实测代码）：不需要 `forged` 标记，边② 保持现状。**
+
+证据链：
+- `record_selection`（qd_service.py:1519）确实每轮写入事件，但只是**影子观测**，不直接计分。
+- 计分 SQL（evaluator.py:618-632）双闸：`t.correct IS NOT NULL AND r.pnl_pct IS NOT NULL`。
+- `correct` 只由盘后 `store.update_skill_verify`（store.py:463）按技能声明的**方向 claim** 解析写入（neutral→NULL）；`ingest_trace_labels` 在 `correct is None` 时落 `pending` 不计。
+- 禁答锻造轮无方向/claims → `correct`/`pnl` 恒 NULL → 计分与归因两条路皆跳过。
+
+前提（成立即零改）：F 第 1 轮确不产出选股 claim（禁答 + 只锻造，本就如此）。
+风险登记（不阻塞）：若未来 F 第 1 轮误产 claim 被解析，则有被计风险——维持「锻造轮禁答、只产技能」即以规避，暂不加 forged。
+- 新技能冷启动中性权重是真信号（首样本=第 2 轮真交付）。
 
 ---
 

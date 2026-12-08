@@ -7,8 +7,9 @@
 
 【每个 env 旋钮为什么存在】都在对应字段的注释里（多数记着一次实测事故）。
 改动前请先读注释，尤其是这几条踩过坑的：
-  · `max_observation_length` —— 上游 mimo 显式设 0（关闭），但本项目 102 个
-    金融工具走 FnToolAdapter 且**没有自我限流** ⇒ 继承 0 = 放弃唯一字符闸门。
+  · `max_observation_length` —— **固定 0（关闭）**。观测层 observe() 落地后是全系统
+    唯一裁切点（工具如实返回全量 → observe() 落盘 + 开窗 ≤ QD_OBS_MAX_BYTES），
+    框架层再叠字符截断 = 双重截断 + 说谎 footer，故必须让路（规格 §4.4）。
   · `compaction_context_window` —— mimo 默认 1_000_000，而我们的窗口是十万级
     ⇒ 压缩提示永远不会出现。且**不能**拿 OPENAI_MAX_TOKENS 当窗口（量纲不同）。
   · `run_step_cap` —— 光有 step_limit 不够。原同段还有 run_token_budget，但
@@ -397,17 +398,17 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 闭环②：数字溯源门
     grounding_gate: bool = True
     grounding_max_retries: int = 1
-    # observation 字符闸门
-    # 上游 MimocodeAgentConfig 把 max_observation_length 显式设为 **0（关闭）**，
-    # 理由是 MiMo 自带工具目录自我限流（bash 2000 行/50KB、read 2000 行/50KB、
-    # grep/glob 100 条），再叠一层字符截断会把"工具自称未截断"的中段悄悄砍掉。
-    # 但本项目 **102 个金融工具走 FnToolAdapter，输出没有任何自我限流**
-    # （tools/_base.py 全程无 truncate）⇒ 继承这个 0 = 放弃了唯一的字符闸门。
-    # 生效路径已核实：DefaultAgent._format_observation → truncate_middle(out, 本值)，
-    # MimocodeAgent 是 super() 调用后再拼 <context_usage> 页脚，故本值有效。
-    # 设 QD_MAX_OBSERVATION_CHARS=0 可退回上游行为。
+    # observation 字符闸门 —— 观测层落地后**固定 0（关闭）**（规格《观测层落盘与分页开窗》§4.4）。
+    # 上游 MimocodeAgentConfig 把 max_observation_length 显式设为 0（关闭），理由是
+    # MiMo 自带工具目录自我限流（bash 2000 行/50KB、read 2000 行/50KB），再叠一层字符
+    # 截断会把"工具自称未截断"的中段悄悄砍掉（footer 变谎言）。
+    # 本项目曾因「金融工具无自我限流」把它设回 45000，但那会在观测层 observe() 开窗
+    # **之后**再掐一次中段 ⇒ 双重截断 + 说谎 footer。现 observe() 是全系统唯一裁切点
+    # （工具如实返回全量 → observe() 落盘+开窗 ≤ QD_OBS_MAX_BYTES），框架层必须让路。
+    # 生效路径已核实：DefaultAgent._format_observation → truncate_middle(out, 本值)。
+    # 设 QD_MAX_OBSERVATION_CHARS>0 仅用于实验对照（默认 0）。
     max_observation_length: int = field(
-        default_factory=lambda: _safe_env_int("QD_MAX_OBSERVATION_CHARS", 45000))
+        default_factory=lambda: _safe_env_int("QD_MAX_OBSERVATION_CHARS", 0))
     # 成本硬预算（引入； 删 token 线）
     # 原为两条：run_token_budget（单 run token，默认 200k）+ run_tool_call_budget。
     # token 线按单轮问答量级标定，多阶段大任务（5 项计划、每步 input 复利）实测

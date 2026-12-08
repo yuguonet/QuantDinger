@@ -119,8 +119,8 @@ def run_backtest(
             summary = {"note": "该策略未输出标准绩效指标（script 类策略的 output 键由脚本自定义）"}
 
         # 交易明细摘要：trades 可能有上千笔，只回最近 10 笔的要点字段。
-        # equityCurve 是完整资金曲线（点数≈K线根数），**刻意不回传**——回传必撑爆上下文，
-        # 模型要看资金曲线形态应该用 summary 里的 maxDrawdown/totalReturn。
+        # equityCurve 是完整资金曲线——**如实返回全量**，落盘与开窗交给观测层
+        # observe()（规格 §7：退役「刻意不回传」屏蔽，工具不预判调用方预算）。
         trades = result.get("trades") or []
         recent_trades = [
             {k: t[k] for k in _TRADE_KEYS if t.get(k) is not None}
@@ -131,6 +131,8 @@ def run_backtest(
             "summary": summary,
             "trade_count": len(trades),
             "recent_trades": recent_trades,
+            # 资金曲线如实返回全量（退役「刻意不回传」屏蔽，规格 §7）；开窗裁切归 observe()
+            "equityCurve": result.get("equityCurve") or [],
         }
     except Exception as e:
         logger.error("run_backtest failed: %s", e, exc_info=True)

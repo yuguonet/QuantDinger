@@ -6,6 +6,7 @@
 - **调试技术栈**: Python 后端 (Flask + mimo agents + quantdinger) + Vue 前端 + PostgreSQL
 - **用户环境**: Windows10 + 64G, D:\QuantDinger, powershell, vscode, 虚拟环境 Python 3.12
 - **虚拟环境位置**: D:\QuantDinger\.venv 也就是当前系统根目录下.venv目录
+- **前后端目录**: 前端: QuantDinger-Vue 后端:backend_api_python
 ## 关键设计文档
 - docs目录中及根目录/当前系统目录下
 

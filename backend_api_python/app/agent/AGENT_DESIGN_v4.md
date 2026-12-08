@@ -194,7 +194,7 @@ backend_api_python/app/agent/
 │       **零行为变更**:注册数当时为 39,它从来没注册上。)
 │       (2026-10-18 基线同步:注册 39→40,为 admission 增长后当前实测,探针 B3。)
 │
-├── chain/        [27 py] ★ 追责 + 评估 + 权重闭环 + 条件化预测引擎(下编)
+├── chain/        [38 py] ★ 追责 + 评估 + 权重闭环 + 条件化预测引擎(下编)
 │   ├── claims.py             # 域判定 / 入库闸门 / Claim 提取(纯函数,零 LLM)
 │   ├── intake.py             # record_decision 唯一入口
 │   ├── account_store.py      # decisions/claims/resolutions 持久化
@@ -216,6 +216,10 @@ backend_api_python/app/agent/
 │   ├── backtest_bridge.py    # ★ §5.3 回测桥(2026-10-18 随 auto-backtest 落地,含预算/钳制/落盘)
 │   └── reset.py / schema.py / store.py / judge_stats.py / skill_brewer.py
 │   └── skill_registry.py / skill_events.py  # ★ skill 治理改造(2026-10-19)：稳定身份+生命周期注册 / 反馈事件链(附录 AM 前置,见 §14 skill 改造系列)
+│   ├── stat_mining.py        # ★ ②统计层切片挖掘(2026-12-06,只读)：三元组切片 hit/lift/CI,数据不足自报
+│   ├── maintenance.py        # ★ 盘后维护 runner(2026-12-06)：JOBS 登记+门控,EvalWorker 每轮调一次
+│   ├── skill_forge.py        # ★ 模式F锻造发布器(2026-12-08)：门禁→原子写盘→登记→收工前 refresh
+│   └── experiment_config.json # ★ ②统计层预注册配置(approved+wired 才生效)
 │
 ├── skills/       [7 目录]  market-screener / strategy-debug / auto-backtest(**含 run.py,可执行**)
 │                           + market-prediction / stock-analyzer
@@ -438,7 +442,7 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 
 > ⚠️ 因此 `qd_system.txt` 里**不能**写"未激活直接调用会失败" —— 那是旧文案，与 fail-open 相反，会让模型绕回三轮发现。
 
-### 3.3 工具预选：外置 plan + 确定性 lint
+### 3.3 外部 plan（规划层）：外置 plan + 确定性 lint
 
 > **v4 现行（2026-12-04 一级域化后）**：
 > ① **域 = `tools/<目录>` 名，一级**（finance/knowledge/schedule），注册表扫描即得——零词典、零工具级声明；新增领域 = 新建目录放工具文件，框架代码零改动。
@@ -498,6 +502,13 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 > 真正的收益来自 §3.4 的技能注入 bug 修复，与「跳预选」无关；实验分支代码已回退（净保留 `_canonical_skill_name` 修复与 `get_fund_flow_daily` 主备翻转）。
 
 **域兜底（不许落回裸工具面）**：`fallback_domain_tools(query, available, limit=4)`（纯词典、零 LLM）补核心子集 —— 「帮我看看大盘」→ market 补 4 个；「今天北京天气」「写个跑马灯」→ **0 个**（命中不了不硬塞）。
+
+> ★ **外部 plan（规划层）落地（2026-12-05 rename-first 归位；设计思路源《设计临时思路.md》）**：
+> **演变**：工具预选 → 外部规划器。那次 run 前的 LLM 调用主体是**规划**（goal/deliverables/phases），工具选择是副产品——名字从「预选」归位为「规划」（`plan_io.py` 头注；steps 结构命名 **phases = 分阶段执行合同**，编排器未建前合同名不冒「编排」之名）。`QD_TOOL_PRESELECT` 仍是总开关，预选机制未退役、演化为规划的一部分。
+> **责权边界**：plan 层 = 「有 skill 选 skill，没有 skill 做出 skill」——产出 skill 正文 + 主 agent 要引用的 tools + 领域 + **多轮循环控制**；**不写执行手册、不替主 agent 拆步骤**。主 agent = 执行器，只认产出的 skill——skill 给什么做什么；一轮不行就多轮（plan 层每轮产出一份新 skill）。
+> **三模式契约**（提示词 `prompts/task_plan.yaml`，先判模式再选）：**S**=技能目录里有正好匹配（只输出「技能+交付物」，不写工具清单/执行流程——技能本身就是方法）；**F**=近似参考+能力缺口（输出「参考技能+缺口+交付物」，本轮锻造新技能、下一轮按它交付，§3.4）；**G**=无匹配/只是沾边（生成动态 skill 正文，此时才写工具清单+执行流程）。**匹配判据**：「相关但不同任务」不算命中（选股任务选到持仓诊断技能 = 全盘失焦），宁可 G 现场生成也不硬凑。
+> **多轮循环控制**：`qd_agent.step()` 落 `delivery_check` trace（续跑前后各一次，第二次 = 续跑后最终状态）→ `utils/delivery_coverage` 交付覆盖核对 → **Idle 成功但交付未覆盖 ⇒ 回炉**（plan 层出新 skill 补交付）；**非 Idle（失败/截断）⇒ 带摘要回炉重新规划**。第 2 轮起只传回炉摘要（上一轮结论/未覆盖），防整 task 逐轮重追加。
+> **机器校验**：`plan_io.parse_plan` 容错解析 + `plan_mode` 缺省 S（存量口径）+ `reference_skills` 逐名对 registry 查真（全假降级 G，幻觉先例防线）。
 
 ### 3.4 技能系统
 
@@ -574,6 +585,13 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 - **真·技能优先**（备选，未落地）：`activated` **只先激活技能集**；预选多点的**不进 activated**，但仍在注册表——不够时点名/`search_tools`/`activate_tools` 补枪。比按序软更「纯」（Skill 编排、Tool 按需取），代价是可能多一步补枪。若按序软仍散调，再上此模式。
 
 > 两案共同前提：**core（bash/compact/update_plan 等）跨领域必选、始终在面**；领域层（finance/knowledge/capability）互不可见。`qd_system` 为静态模板，加载时不分领域——分领域只作用于工具面（预选按 query 激活），不作用于 system 文案。
+
+> ★ **模式 F（锻造轮）落地（2026-12-08；规格《F模式锻造轮_v1.1冻结规格_20261208.md》，块3 最小子块）**：
+> **plan 三态契约** `report.plan_mode ∈ {S,F,G}`（缺省 S，存量口径）——S=正好匹配（run_skill 一次收口）；**F=近似参考+缺口**：第 1 轮锻造（**禁答**——只产/登记技能，不答用户），第 2 轮按 S 交付用户级交付物；G=无参考（动态正文，稀角）。
+> F 轮执行链：`read_skill(参考)` → 写 `skills/<new>/SKILL.md`（frontmatter + 方法论 + **不适用段必填** + 通用化）→ 门禁 `chain/skill_forge.validate_gates`（拦写死的域内实体实例；实体模式表注册进 `tools/*/domain_meta.py`，共享层不写域分支）→ `publish_forged_skill`（原子写盘 + registry 登记 + **收工前 refresh**）→ 指纹去重；失败 fail-open 退 G。
+> **评估隔离实测证伪**（无需 forged 标记）：禁答锻造轮无方向 claim ⇒ `correct`/`pnl` 恒 NULL ⇒ 计分与归因双路跳过（`record_selection` 只是影子观测，不直接计分）。
+> **锻造发布器 `chain/skill_forge.py`** 只做「给定成品文本 → 发布」，内容生成是 agent 锻造轮 LLM 的事；全程 fail-soft，不留半发布（写盘 staging + atomic replace）。
+> **热刷新断点已修**（审计断点 1）：`refresh_skill_adapter` 现刷 `agent.skills` 模块单例 + `QDAgentService` 实例属性 + 失效 `_EXECUTABLE_SKILLS_CACHE`——长驻进程盘后酿造/锻造的新技能**当轮可见**，不再等重启。
 
 ### 3.5 追责闭环（`chain/`）
 
@@ -736,15 +754,17 @@ QDAgent._run_inner()
 
 ### 4.3 盘后 worker
 
-`chain/evaluator.start_eval_worker()` → 每日 15:30 等 `post_market_done` → `auto_evaluate()`：
+`chain/evaluator.start_eval_worker()` → 每日 15:30 等 `post_market_done` → **`maintenance.run_post_market_maintenance()`**（2026-12-06 盘后维护归位；修约束#1：`market_cn/scheduler.py` 已删 `_plan_cooc_weekly`，外部层不再 import agent 内部）：
 
-1. 旧 `evaluate_pending()`（写 `qd_agent_traces`）；
-2. `resolve_due_claims(limit=200)`（写 resolutions）；
-3. `weight_feed.feed()`（写权重）；
-4. `collector.run_daily_collection()`（写 context_frame + daily_universe）。
+| job | 频率 | 内容 |
+|---|---|---|
+| `auto_evaluate` | daily | 纯 T+N 评估：`evaluate_pending()`（写 `qd_agent_traces`）→ `resolve_due_claims(limit=200)` → `weight_feed.feed()` |
+| `stat_mining` | daily | ②统计层切片挖掘（只读，§5.4） |
+| `v5_collection` | daily | v5 盘后采集（情境帧 D1/D2，不可重建） |
+| `skill_brew` | daily | 技能酿造（`skill_brewer.brew_skills`） |
+| `plan_cooc` | weekly（ISO 周幂等 + DOW 门控） | 共现权重 `build_and_save_weights` |
 
-四者**独立 try，失败互不影响**；健康度看 `worker_health.last_weight_feed`。
-⚠️ 四段各自扫表、各自取数 ⇒ 下编 §22 的 O-1 建议合并为单条日终结算流水线。
+各 job **独立 try（fail-soft，失败互不影响）**；`auto_evaluate` 失败仍 raise 回外层 except（保持 worker 健康计失败语义）。周幂等键记 `traces/maintenance_state.json`（比「today==周五」抗停摆；整周漏跑下周从全量历史重算，无实质损失）。
 
 **停摆自愈 + 健康探针（2026-10-18 用户裁定 B+C，附录 AJ）**：
 
@@ -819,7 +839,7 @@ decisions/claims ──T+N到期──→ resolver.resolve_due_claims()
     → claims/pairs 落库                                  ← S-5「daily_universe 只写不读」缺环至此闭合
                     ↓
 【到期判定】盘后 worker(15:30) 或 exp_grind 跑完立即驱一次
-  evaluator.auto_evaluate() → 到期 pending claims(due_date ≤ 今日)
+  maintenance.run_post_market_maintenance() → auto_evaluate() → 到期 pending claims(due_date ≤ 今日)
     → resolver.resolve_due_claims()
         ├ 取真实 K 线(exec_date 为基准★;as_of 必须是 ISO 字符串)
         ├ 阶段A 算偏差 → verdict/score/attribution
@@ -827,6 +847,8 @@ decisions/claims ──T+N到期──→ resolver.resolve_due_claims()
               ↓                        ↘
    weight_feed.feed()(EMA 慢调)   calib_feed.build_samples()(pairs × resolutions JOIN)
      → qd_agent_weights(行为,§5.2)   → cells → fit_with_pooling → β₀ → p_final(§21.4)
+              ↓
+   stat_mining.run(horizon="T+1")（②统计层,只读）→ 切片证据 tmp/statmining/slice_evidence_*.jsonl
 ```
 
 判定口径表（每一行都是静默事故换来的）：
@@ -840,6 +862,9 @@ decisions/claims ──T+N到期──→ resolver.resolve_due_claims()
 | 校准只用 `p_base` | pairs 进 samples 只取 p_base | p_final 已含 β₀，二次代入 = 自我强化循环 |
 | `n_samples=0` / `Δp≡0` | **冷启动设计行为**，不是故障 | 簇 < `QD_CALIB_MIN_CLUSTERS`(30) 只出先验，`coefs_for()` 返回 None；**不要**为看非零 Δp 去编系数。观测入口 `calib_feed.build_report()` |
 | `due=0` | 正常 | T+1 claim 要下一个交易日才到期；exp_grind 快照行的 resolutions/n_samples 计数是观测面 |
+| **horizon 主口径** | **T+1 为主**（2026-12-07 用户拍板）；T+3 待真实 ck 样本成熟再评估 | T+3 需 3 个交易日，近期带真实 ck 的已判 outcome 全是 T+1 |
+| `stat_mining` 数据不足 | `status=insufficient` 自报（不崩不编造），EvalWorker 只记日志跳过 | 硬凑切片 = 新一代空转 |
+| `resolved_at` 回填 | 前向根因修复：`sync_outcome_from_resolution` 在 resolved_at 空时取 `actual_as_of`；存量 1813 行已一次性回填（data_as_of 推导，非编造 PIT） | 曾自 ~10-28 起恒 NULL；stat_mining 已弃用该条件、改以 verdict 判定 |
 
 ### 5.5 闭环与问责总图（三环合一；专题细节在各指针章）
 
