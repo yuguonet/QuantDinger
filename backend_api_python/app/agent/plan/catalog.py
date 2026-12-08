@@ -375,7 +375,8 @@ _SKILL_CATALOG_HEAD = (
     "【技能候选·选 skill（方法论优先于工具，防不相干技能带偏）】"
     "每行：技能名 | 适用场景 | 不适用 | 声明工具\n"
     "先判「适用场景」是否**正是本任务这一类**：命中且「不适用」不冲突 ⇒ 走模式 S 选它；"
-    "若技能标了「不适用」正对本任务、或只是沾边 ⇒ 判无匹配、走模式 G 自己规划。\n"
+    "若能力有缺口但存在近似可借鉴的参考技能（大方向对、方法可借用补缺口）⇒ 走模式 F（借参考之形、本轮锻造/扩写新技能）；"
+    "若技能标了「不适用」正对本任务、或只是沾边、或无任何相关 ⇒ 判无匹配、走模式 G 自己规划。\n"
     "选了某技能后，它「声明工具」里你没点到的会自动补进工具面（按声明顺序，受工具面容量约束），无需重复点名。\n"
     "输出「## 规划元信息」里的 `引用技能：`：命中填技能名，无匹配填「无」（逐字来自本段，禁止编造）。\n"
 )
@@ -472,11 +473,12 @@ def build_skill_catalog(skills) -> Tuple[str, Dict[str, List[str]]]:
     return _SKILL_CATALOG_HEAD + "\n".join(lines) + "\n\n", tmap
 
 
-def _render_skill_section(shown, total: int) -> Tuple[str, Dict[str, List[str]]]:
+def _render_skill_section(shown, total: int, hidden_cands=None) -> Tuple[str, Dict[str, List[str]]]:
     """展示集 → (段文本, 声明工具映射)。`shown` 为 Candidate 序列（含 name/desc/tools）。
 
     与 `build_skill_catalog` 同行格式（`_SKILL_LINE`）同口径；差异只在**展示集
-    来源**（Top-K 截断 + 探索位）与截断后的可见性兜底指针（§14.1）。
+    来源**（Top-K 截断 + 探索位）。**块2（模式F）**：截断后的 hidden 不再只报计数，
+    而是列全名单 `名｜不适用`（短），供 plan 判 S/F/G（尤其据近似参考走 F）。
     """
     lines: List[str] = []
     tmap: Dict[str, List[str]] = {}
@@ -489,8 +491,13 @@ def _render_skill_section(shown, total: int) -> Tuple[str, Dict[str, List[str]]]
             desc = desc + "｜不适用:" + _bd
         lines.append(_SKILL_LINE.format(
             name=c.name, desc=desc, tools=_fmt_declared_tools(tools)))
-    hidden = max(0, int(total) - len(lines))
-    if hidden > 0:
+    hidden = max(0, int(total) - len(shown))
+    if hidden > 0 and hidden_cands:
+        lines.append("（下列技能本段未展开，仅列「名｜不适用」供判 S/F/G（找近似参考走 F）；要正文用 read_skill(name=…)）")
+        for c in hidden_cands:
+            _bd = _one_line(getattr(c, "boundary", "") or "", 24)
+            lines.append("- %s%s" % (c.name, ("｜不适用:" + _bd) if _bd else ""))
+    elif hidden > 0:
         lines.append(_SKILL_POINTER.format(n=hidden))
     if not lines:
         return "", {}
@@ -600,7 +607,9 @@ def build_skill_catalog_topk(skills, query: str, *, topk: Optional[int] = None,
         if pick is not None:
             shown.append(pick)
 
-    section, tmap = _render_skill_section(shown, meta["total"])
+    _shown_names = {c.name for c in shown}
+    _hidden_cands = [c for c in skill_cands if c.name not in _shown_names]
+    section, tmap = _render_skill_section(shown, meta["total"], _hidden_cands)
     meta["shown"] = [c.name for c in shown]
     meta["size"] = len(tmap)
     meta["hidden"] = max(0, meta["total"] - len(shown))

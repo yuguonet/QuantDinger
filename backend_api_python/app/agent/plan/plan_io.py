@@ -306,6 +306,37 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     if _sc:
         goal = _sc.group(1).strip()[:600]
 
+    # 模式 F（锻造）：从「## 参考技能」段取参考技能名——R6 逐名对目录查真，全假→降级（不落 F）。
+    #   prompt 未开 F 前，正文无此段 ⇒ reference_skills 恒空、plan_mode 不受影响 ⇒ 完全惰性。
+    reference_skills: List[str] = []
+    _refsec = re.search(r'##\s*参考技能\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    if _refsec:
+        _valid_sk = {str(s).strip() for s in (valid_skills or ()) if str(s).strip()}
+        for line in _refsec.group(1).splitlines():
+            s = line.strip()
+            if s[:1] in ("-", "*", "•", "·"):
+                # 只取首个名字 token（遇空格/全角括注/括号即停），再逐名对目录查真（防幻觉名）
+                _m = re.match(r'([A-Za-z0-9_-]+)', s[1:].strip())
+                if _m:
+                    _nm = _m.group(1)
+                    if _nm in _valid_sk and _nm not in reference_skills:
+                        reference_skills.append(_nm)
+        if not reference_skills:
+            # 兜底：参考技能段非 bullet 格式（模型偶尔写成句子）时，按词边界逐名扫描合法技能名
+            for _nm in sorted(_valid_sk, key=len, reverse=True):
+                if re.search(r'(?<![A-Za-z0-9_-])' + re.escape(_nm) + r'(?![A-Za-z0-9_-])',
+                             _refsec.group(1)):
+                    reference_skills.append(_nm)
+    # 三态判定：真参考技能 → F；否则按单技能 → S / 无 → G。
+    #   F 不设「单一选中技能」：skill 置空（避免被当 S 直接注入/补位），参考集交 prefetch/回炉走。
+    if reference_skills:
+        plan_mode = "F"
+        skill = ""
+    elif skill:
+        plan_mode = "S"
+    else:
+        plan_mode = "G"
+
     out = {
         "goal": goal,
         "deliverables": deliverables,
@@ -313,6 +344,8 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         "tools": tools,
         "plan_text": body.strip(),
         "parsed": False,          # 不再是 JSON 解析
+        "plan_mode": plan_mode,
+        "reference_skills": reference_skills,
     }
     if valid_skills:
         out["skill"] = skill

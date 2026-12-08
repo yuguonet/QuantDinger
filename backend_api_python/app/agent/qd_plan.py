@@ -332,6 +332,15 @@ class PlanMixin:
             skill_section, skill_tools_map, skill_meta = build_skill_catalog_topk(
                 getattr(self, "skills", None), query)
         report["skill_catalog"] = skill_meta
+        # R6 查真口径：参考技能可能来自 block2 的「全名单(hidden)」而非 top-k 展示集；
+        #   parse 的 valid_skills 用【全注册技能名】而非仅 skill_tools_map(shown)，
+        #   否则模型从全名单借到的隐藏技能被误判「幻觉」丢弃 ⇒ F 被降级成 G。
+        try:
+            _all_sk = [str(i.get("name")) for i in (getattr(self, "skills", None).list_skills() or [])
+                       if str(i.get("name") or "").strip()]
+        except Exception:
+            _all_sk = []
+        _valid_skill_names = sorted(set(_all_sk) | set(skill_tools_map))
         # §14.4 单一预选目录字符预算：工具目录 + 技能段 + 固定模板骨架
         # （不含选中后才加载的技能正文）。与 QD_PRESELECT_TIER_CHARS 同一阈值
         # 体系，不新增平行技能字符阈值；数值进 report 供影子观测。
@@ -381,7 +390,7 @@ class PlanMixin:
             #   目录被预过滤后，模型从正文/历史/推理里逐字捞到的目录外工具名仍然
             #   合法（可激活、lint R1 可补位）。缩目录只缩"LLM 能看到什么"。
             plan = parse_plan(text, valid, max_tools,
-                              valid_skills=sorted(skill_tools_map))
+                              valid_skills=_valid_skill_names)
         except Exception as e:
             report["reason"] = f"预选调用失败(fail-open): {type(e).__name__}: {e}"
             logger.warning("[preselect] %s", report["reason"])
@@ -392,6 +401,10 @@ class PlanMixin:
         # plan 层产出 skill 级规划文本（去 JSON 骨架）。
         # plan_text 全文注入执行器。
         report["plan_text"] = plan.get("plan_text") or ""
+        # ★ 模式 F 透传（2026-12-08 补链路断点）：parse_plan 已产出 plan_mode/reference_skills，
+        #   必须转发进 report；否则 _run_inner 读不到 plan_mode==F ⇒ F 永远退化成 S/G（真链从不 F 的根因）。
+        report["plan_mode"] = plan.get("plan_mode") or ""
+        report["reference_skills"] = plan.get("reference_skills") or []
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账

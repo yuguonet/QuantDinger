@@ -1048,6 +1048,7 @@ class QDAgentService:
     def _prefetch(self, message: str, session_id: str,
                   resolve_info: Optional[dict] = None,
                   skill_hint: str = "",
+                  forge_refs=None,
                   planner_prebuilt: Optional[tuple] = None) -> tuple[str, dict]:
         """拼装上下文并返回 (注入后任务文本, 留痕报告)。
 
@@ -1224,6 +1225,12 @@ class QDAgentService:
                 _inject_list: list = []
                 if _primary_ok and best:
                     _inject_list.append(best)
+                # 边①（模式F）：注入参考技能卡——锻造轮要读参考正文借方法论；
+                #   不受 _qd_plan_g 门限制（F 无单一选中技能，但要参考集）。
+                for _rf in (forge_refs or []):
+                    _rn = str(_rf or "").strip()
+                    if _rn and _rn not in _inject_list:
+                        _inject_list.append(_rn)
                 for c in cands:
                     if not isinstance(c, dict):
                         continue
@@ -1530,8 +1537,14 @@ class QDAgentService:
             #   双技能并存、架空 plan 的"唯一技能选择器"地位。
             self._qd_plan_g = not str(
                 (getattr(agent, "last_plan_report", None) or {}).get("skill") or "").strip()
+            # 边①（模式F 三态）：G 不注 / F 注参考卡 / S 注选中（skill_hint 已覆盖 S）。
+            _lp_rep = getattr(agent, "last_plan_report", None) or {}
+            self._qd_plan_f = (str(_lp_rep.get("plan_mode") or "").strip() == "F")
+            _forge_refs = ([str(x) for x in (_lp_rep.get("reference_skills") or []) if str(x).strip()]
+                           if self._qd_plan_f else [])
             task, prefetch_report = self._prefetch(message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
+                                                   forge_refs=_forge_refs,
                                                    planner_prebuilt=_planner_prebuilt)
             # [PLANNER_ONLY] 从主 agent 任务里剥离
             # 只给规划器看，主 agent 照规划干即可。用构造阶段记录的正文明细
