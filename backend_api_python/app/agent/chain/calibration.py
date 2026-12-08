@@ -40,18 +40,11 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 from ..log import logger
+from ..utils.env_helpers import _env_int
 
 CALIB_VER = "cal1"
 
 _EPS = 1e-6
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(os.getenv(name, "").strip() or default)
-        return v if v > 0 else default
-    except (TypeError, ValueError):
-        return default
 
 
 def min_clusters() -> int:

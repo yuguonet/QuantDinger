@@ -29,16 +29,9 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..log import logger
+from ..utils.env_helpers import _env_int
 
 DEFAULT_BARS = 120          # 默认取数根数（远大于 predict.MIN_BARS=60，留余量）
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
 
 
 def bars_default() -> int:

@@ -21,12 +21,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..log import logger
+from ..utils.env_helpers import _warn_once as _uw
+
+def _warn_once(tag):
+    _uw(f'{date.today()}:{tag}', '[condition_atoms] %s ⇒ condition_key 置空（fail-soft）', tag)
 
 # 六个原子 + 内部字段（as_of 转 data_day 作 PIT 血缘）
 _ATOM_FIELDS = ("regime", "theme_heat", "vol_bucket", "index_ret",
                 "limit_up_cnt", "turnover")
-
-_warned: set = set()
 
 
 def _frames_dir() -> Path:
@@ -99,10 +101,3 @@ def collect_atoms(exec_date: Optional[date]) -> Optional[Dict[str, Any]]:
     return atoms
 
 
-def _warn_once(tag: str) -> None:
-    day = str(date.today())
-    key = (day, tag)
-    if key in _warned:
-        return
-    _warned.add(key)
-    logger.warning("[condition_atoms] %s ⇒ condition_key 置空（fail-soft）", tag)

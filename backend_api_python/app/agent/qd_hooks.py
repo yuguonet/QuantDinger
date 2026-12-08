@@ -41,6 +41,7 @@ class _ProbeInterrupt(TerminatingException):
 
 
 _HOOKS: dict = {}          # session_id -> {event_cb, step_checks, probes, active_agent}
+# _HOOKS 受 _HOOKS_LOCK 互斥保护
 _HOOKS_LOCK = threading.Lock()
 # 当前上下文的会话绑定（F7）：ContextVar 而非 threading.local。
 #   `asyncio.to_thread` 每次调用 `copy_context()` ⇒ 绑定随上下文进工作线程，

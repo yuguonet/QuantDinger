@@ -14,16 +14,13 @@ from typing import Any, Dict, List, Optional
 
 from ...log import logger
 from .fund_flow_tools import get_fund_flow
+from ...utils.env_helpers import _env_float as _env_float_impl
 
 _SLOPE_POINTS: deque = deque(maxlen=200)
 
 
-def _env_float(name: str, default: float) -> float:
-    """阈值统一走环境变量；非法值回落默认值，不静默改变判据量级。"""
-    try:
-        return float(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        return default
+def _env_float(name, default):
+    return _env_float_impl(name, default, min_value=None)
 
 
 def _num(v: Any) -> Optional[float]:

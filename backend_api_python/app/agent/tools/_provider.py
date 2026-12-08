@@ -92,6 +92,7 @@ class ToolProvider:
 
     # 模块级单例，由 init_tools() 设置
     _default: Optional["ToolProvider"] = None
+    # ToolProvider._default 单例由 set_default/get_default 读写，受 _default_lock 互斥保护
     _default_lock = threading.Lock()
 
     @classmethod

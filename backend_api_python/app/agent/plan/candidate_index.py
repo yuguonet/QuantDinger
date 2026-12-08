@@ -366,6 +366,7 @@ _EXPLORE_TTL_DEFAULT = 14   # 天：发布资格与曝光窗口共用（TTL 到�
 #进程内曝光状态 {skill_id: 最近曝光时间戳}。模块级 + 锁：预选可能被并发会话
 #触发；重启即忘（发布 TTL 仍从 DB 兜底总窗口，见 select_explore 文档）。
 _EXPOSURE: "OrderedDict[str, float]" = OrderedDict()
+# _EXPOSURE 受 _EXPOSURE_LOCK 互斥保护（TTL 到期即视为未曝光）
 _EXPOSURE_LOCK = threading.Lock()
 
 

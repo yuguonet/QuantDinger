@@ -27,6 +27,17 @@ logger = logging.getLogger(__name__)
 _WARNED: set = set()
 
 
+def _warn_once(key: str, msg: str, *args: Any) -> None:
+    """同类契约漂移只告警一次（key 去重；contract_warnings() 可审计）。"""
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    try:
+        logger.warning(msg, *args)
+    except Exception:
+        pass
+
+
 def reset_warnings() -> None:
     """清空告警去重表（测试用；生产无需调用）。"""
     _WARNED.clear()
@@ -35,16 +46,6 @@ def reset_warnings() -> None:
 def contract_warnings() -> Tuple[str, ...]:
     """已经上报过的上游契约漂移键（供快照 / 审计）。"""
     return tuple(sorted(_WARNED))
-
-
-def _warn_once(key: str, msg: str, *args: Any) -> None:
-    if key in _WARNED:
-        return
-    _WARNED.add(key)
-    try:
-        logger.warning(msg, *args)
-    except Exception:
-        pass
 
 
 # token 统计 `model.token_stats`

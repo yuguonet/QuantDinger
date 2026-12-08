@@ -95,6 +95,7 @@ _worker_count = 0
 # 已结束 / 尚未开始的 run 不受影响（既不误杀邻居，也不会因新任务启动把停止位误留）。
 _stop_runs: set = set()              # 已请求停止的 run_id
 _active: dict = {}                  # run_id -> session_id（当前正在执行的任务）
+# _stop_runs 与 _active 受 _stop_lock 互斥保护
 _stop_lock = threading.Lock()
 
 

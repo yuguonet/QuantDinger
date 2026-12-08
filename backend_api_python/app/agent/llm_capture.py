@@ -56,6 +56,7 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+# 调用序列号 _CALL_SEQ 递增互斥（逻辑调用栈序号分配）
 _LOCK = threading.Lock()
 _CALL_SEQ = 0
 # ★ 逻辑调用栈（thread-local）：Level2 读它把 HTTP 尝试挂到具体 seq 上。

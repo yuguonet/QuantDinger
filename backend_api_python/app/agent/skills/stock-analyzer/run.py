@@ -1265,6 +1265,7 @@ class AnalyzerResult(dict):
 
 _BARS_CACHE_TTL_S = 60.0
 _BARS_CACHE: Dict[str, Any] = {}
+# 日线缓存读写互斥（_BARS_CACHE TTL 命中/写入）
 _BARS_CACHE_LOCK = threading.Lock()
 
 

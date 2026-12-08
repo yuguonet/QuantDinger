@@ -32,19 +32,17 @@ from ..log import logger
 
 from . import context_frame, sampler
 from ._jsonl import read_jsonl
+from ..utils.env_helpers import _env_int as _env_int_impl
+
+
+def _env_int(name, default):
+    return _env_int_impl(name, default, min_value=None)
 
 SCHEMA_VER = "col1"
 
 # 每日采样数（分层配额的 n）。与  §19.2 的统计功效约束一致：
 # 150 只/日 ≈ 4.5 独立观察/日（DEFF_day=33.6），年 361 独立簇（T+3 口径）。
 DEFAULT_N = 150
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, "").strip() or default)
-    except (TypeError, ValueError):
-        return default
 
 
 def _collect_n() -> int:

@@ -27,6 +27,10 @@ from app.utils.trading_calendar import CalendarUnavailable, nth_trading_day
 from .schema import DIRECTION_THRESHOLD, Direction, classify_return, is_direction_correct
 from . import store
 from . import label_spec as _ls
+from ..utils.env_helpers import _env_int as _env_int_impl
+
+def _env_int(name, default, lo, hi):
+    return _env_int_impl(name, default, lo=lo, hi=hi, min_value=None, log=True)
 # timeframe → 验证窗口映射
 # ★ 本文件**不再自持**任何 horizon→days 映射，
 #   全部委派 `chain/label_spec.HOLDS`（唯一真源）。
@@ -1388,19 +1392,6 @@ def _eval_retry_config() -> tuple[int, int]:
     次数 = 首次之外的额外重试（0 = 不重试）；延时 = 每次重试前的等待秒数。
     上限防误配（次数 <=10、延时 <=3600s）；非法或越界回退默认并打 warning。
     """
-    def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-        raw = os.getenv(name)
-        if raw is None or not str(raw).strip():
-            return default
-        try:
-            val = int(str(raw).strip())
-        except (ValueError, TypeError):
-            logger.warning("[EvalWorker] %s=%r 非法, 回退 %d", name, raw, default)
-            return default
-        if not lo <= val <= hi:
-            logger.warning("[EvalWorker] %s=%d 越界[%d,%d], 回退 %d", name, val, lo, hi, default)
-            return default
-        return val
 
     return (_env_int("QD_PIPELINE_EVAL_RETRY", _EVAL_RETRY_DEFAULT, 0, 10),
             _env_int("QD_PIPELINE_EVAL_RETRY_DELAY_SEC", _EVAL_RETRY_DELAY_DEFAULT, 0, 3600))

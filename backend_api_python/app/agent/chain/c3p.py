@@ -85,25 +85,11 @@ _CODE_RE = re.compile(r"(\d{6})")
 # 证据提取 prompt（§13 EV-1；★ 不许让模型报概率 —— 见红线 R1）
 #  外置 prompts/evidence_extract.md（禁止概率字段的纪律在文件内）
 from ..prompts import load_prompt as _load_prompt
+from ..utils.env_helpers import _env_int, _env_float
 _EV_SYSTEM = _load_prompt("evidence_extract")
 
 
 #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        v = float(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
 
 
 def enabled() -> bool:

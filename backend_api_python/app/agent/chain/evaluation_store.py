@@ -226,6 +226,7 @@ CREATE TABLE IF NOT EXISTS qd_agent_experience_stats (
 """
 
 _schema_ok = False
+# _schema_ok 与 _schema_error 受 _schema_lock 互斥保护
 _schema_lock = threading.Lock()
 _schema_error = ""
 

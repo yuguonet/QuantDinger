@@ -30,6 +30,7 @@ from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+# _resolver 单例构建受 _lock 互斥保护
 _lock = threading.Lock()
 _resolver = None          # 进程内单例（CompositeResolver 构造极轻，但 children 固定）
 _resolver_built = False

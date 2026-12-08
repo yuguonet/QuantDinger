@@ -98,6 +98,7 @@ import yaml
 
 from ..exec.job_runner import kill_tree
 from ..log import logger
+from ..utils.env_helpers import _env_int
 
 #backend 根（backtest_cli 要求 cwd=backend_api_python；parents[3]=chain←agent←app←backend）
 _BACKEND_ROOT = Path(__file__).resolve().parents[3]
@@ -112,14 +113,6 @@ Popen = subprocess.Popen
 def _bridge_root() -> Path:
     """桥产物根（env 可改：测试/部署）；缺省 = backend_api_python/data/backtest_bridge。"""
     return Path(os.getenv("QD_BT_ROOT") or (_BACKEND_ROOT / "data" / "backtest_bridge"))
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(os.getenv(name, "") or default)
-        return v if v > 0 else default
-    except (TypeError, ValueError):
-        return default
 
 
 #预算钳制（§5.7 ②）：env 可调，缺省保证「工具路径分钟级、技能路径十分钟级」

@@ -252,6 +252,7 @@ def resolve_provider(
 # 键含 timeout：不同调用点给的超时不同（c3p 证据提取 vs skill 酿造），
 # 复用一个实例会让 timeout 形同虚设。
 _MODEL_CACHE: dict[tuple, Any] = {}
+# 模型实例缓存读写互斥（get_model 缓存命中/写入）
 _CACHE_LOCK = threading.Lock()
 
 

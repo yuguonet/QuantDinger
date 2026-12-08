@@ -34,6 +34,11 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
+from ..utils.env_helpers import _env_int as _env_int_impl
+
+
+def _env_int(name, default):
+    return _env_int_impl(name, default, min_value=None)
 
 #排序器版本（写入事件；复现实验按版本还原口径）
 RANKER_VERSION = "lexical-topk-v1"
@@ -58,16 +63,6 @@ FUNNEL_STAGES = ("eligible_but_not_exposed", "exposed_not_selected",
 _MIN_SAMPLES_DEFAULT = 15      # §15.4：低于门槛恒中性 1.0
 _CACHE_TTL_DEFAULT = 60        # 秒：weight_of TTL 缓存
 _WEIGHT_LO, _WEIGHT_HI = 0.9, 1.1   # §15.4：反馈限幅
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = (os.getenv(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
 
 
 def enabled() -> bool:
@@ -430,6 +425,7 @@ def aggregate_feedback(*, skill_id: Optional[str] = None) -> Dict[str, dict]:
 # 唯一读取口（§6.5；阶段 5 才接入排序）
 
 _CACHE: Dict[tuple, tuple] = {}
+# 技能反馈缓存读写互斥（feedback_detail 缓存命中/写入）
 _CACHE_LOCK = threading.Lock()
 
 

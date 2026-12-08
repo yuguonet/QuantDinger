@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import os
 from typing import Any, Dict, List, Optional
+from ...utils.env_helpers import _env_int as _env_int_impl
+
+def _env_int(name, default, lo, hi):
+    return _env_int_impl(name, default, lo=lo, hi=hi, clamp=True)
 
 _REPORT_GUIDE: Dict[str, str] = {
     "STEPS": (
@@ -124,15 +128,6 @@ _REPORT_GUIDE: Dict[str, str] = {
     ),
     "MISSING": "market.source_errors / missing 里的项如实写「来源不可用」；缺的字段写未知，不补 0。",
 }
-
-
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    raw = (os.getenv(name, "") or "").strip()
-    try:
-        v = int(raw) if raw else default
-    except (TypeError, ValueError):
-        v = default
-    return max(lo, min(hi, v))
 
 
 def _yi(v: Any) -> Optional[float]:

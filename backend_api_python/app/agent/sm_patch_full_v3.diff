@@ -1,0 +1,898 @@
+diff --git a/backend_api_python/app/agent/chain/backtest_bridge.py b/backend_api_python/app/agent/chain/backtest_bridge.py
+index d37a917..8b0f8dc 100644
+--- a/backend_api_python/app/agent/chain/backtest_bridge.py
++++ b/backend_api_python/app/agent/chain/backtest_bridge.py
+@@ -98,6 +98,7 @@ import yaml
+ 
+ from ..exec.job_runner import kill_tree
+ from ..log import logger
++from ..utils.env_helpers import _env_int
+ 
+ #backend 根（backtest_cli 要求 cwd=backend_api_python；parents[3]=chain←agent←app←backend）
+ _BACKEND_ROOT = Path(__file__).resolve().parents[3]
+@@ -114,14 +115,6 @@ def _bridge_root() -> Path:
+     return Path(os.getenv("QD_BT_ROOT") or (_BACKEND_ROOT / "data" / "backtest_bridge"))
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(os.getenv(name, "") or default)
+-        return v if v > 0 else default
+-    except (TypeError, ValueError):
+-        return default
+-
+-
+ #预算钳制（§5.7 ②）：env 可调，缺省保证「工具路径分钟级、技能路径十分钟级」
+ MAX_DAYS = _env_int("QD_BT_MAX_DAYS", 365)
+ MAX_CODES = _env_int("QD_BT_MAX_CODES", 50)
+diff --git a/backend_api_python/app/agent/chain/c3p.py b/backend_api_python/app/agent/chain/c3p.py
+index 946ee90..c38a3b1 100644
+--- a/backend_api_python/app/agent/chain/c3p.py
++++ b/backend_api_python/app/agent/chain/c3p.py
+@@ -85,26 +85,12 @@ _CODE_RE = re.compile(r"(\d{6})")
+ # 证据提取 prompt（§13 EV-1；★ 不许让模型报概率 —— 见红线 R1）
+ #  外置 prompts/evidence_extract.md（禁止概率字段的纪律在文件内）
+ from ..prompts import load_prompt as _load_prompt
++from ..utils.env_helpers import _env_int, _env_float
+ _EV_SYSTEM = _load_prompt("evidence_extract")
+ 
+ 
+ #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+-
+-
+-def _env_float(name: str, default: float) -> float:
+-    try:
+-        v = float(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+-
+ 
+ def enabled() -> bool:
+     """总开关 `QD_C3P_ENABLED`（默认开）。"""
+diff --git a/backend_api_python/app/agent/chain/calib_feed.py b/backend_api_python/app/agent/chain/calib_feed.py
+index 4ca6b7b..cc04be9 100644
+--- a/backend_api_python/app/agent/chain/calib_feed.py
++++ b/backend_api_python/app/agent/chain/calib_feed.py
+@@ -66,6 +66,8 @@ from ..log import logger
+ from . import calibration as _calib
+ from .schema import COUNTED_VERDICTS, VERDICT_SCORE
+ from app.utils.stat_power import RHO_BAR, estimate_independent_clusters
++from ..utils.env_helpers import _env_int
++from ..utils.env_helpers import _env_float
+ 
+ FEED_VER = "cfd1"
+ 
+@@ -77,20 +79,6 @@ _CACHE: Dict[str, Any] = {"ts": 0.0, "coefs": {}, "cells": {}, "n_samples": 0}
+ 
+ 
+ #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+-
+-
+-def _env_float(name: str, default: float) -> float:
+-    try:
+-        v = float(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+ 
+ 
+ def enabled() -> bool:
+diff --git a/backend_api_python/app/agent/chain/calibration.py b/backend_api_python/app/agent/chain/calibration.py
+index 8521b8b..e7a6246 100644
+--- a/backend_api_python/app/agent/chain/calibration.py
++++ b/backend_api_python/app/agent/chain/calibration.py
+@@ -40,20 +40,13 @@ from datetime import datetime, timedelta
+ from typing import Any, Dict, Optional
+ 
+ from ..log import logger
++from ..utils.env_helpers import _env_int
+ 
+ CALIB_VER = "cal1"
+ 
+ _EPS = 1e-6
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(os.getenv(name, "").strip() or default)
+-        return v if v > 0 else default
+-    except (TypeError, ValueError):
+-        return default
+-
+-
+ def min_clusters() -> int:
+     """每格至少需要的**独立簇**数（v5：361 簇 / 12 格 ≈ 30）。"""
+     return _env_int("QD_CALIB_MIN_CLUSTERS", 30)
+diff --git a/backend_api_python/app/agent/chain/collector.py b/backend_api_python/app/agent/chain/collector.py
+index 00b1916..0ad37f1 100644
+--- a/backend_api_python/app/agent/chain/collector.py
++++ b/backend_api_python/app/agent/chain/collector.py
+@@ -32,6 +32,11 @@ from ..log import logger
+ 
+ from . import context_frame, sampler
+ from ._jsonl import read_jsonl
++from ..utils.env_helpers import _env_int as _env_int_impl
++
++
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None)
+ 
+ SCHEMA_VER = "col1"
+ 
+@@ -40,13 +45,6 @@ SCHEMA_VER = "col1"
+ DEFAULT_N = 150
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        return int(os.getenv(name, "").strip() or default)
+-    except (TypeError, ValueError):
+-        return default
+-
+-
+ def _collect_n() -> int:
+     return _env_int("QD_COLLECT_N", DEFAULT_N)
+ 
+diff --git a/backend_api_python/app/agent/chain/condition_atoms.py b/backend_api_python/app/agent/chain/condition_atoms.py
+index eef5b5c..167a889 100644
+--- a/backend_api_python/app/agent/chain/condition_atoms.py
++++ b/backend_api_python/app/agent/chain/condition_atoms.py
+@@ -21,13 +21,15 @@ from pathlib import Path
+ from typing import Any, Dict, Optional
+ 
+ from ..log import logger
++from ..utils.env_helpers import _warn_once as _uw
++
++def _warn_once(tag):
++    _uw(f'{date.today()}:{tag}', '[condition_atoms] %s ⇒ condition_key 置空（fail-soft）', tag)
+ 
+ # 六个原子 + 内部字段（as_of 转 data_day 作 PIT 血缘）
+ _ATOM_FIELDS = ("regime", "theme_heat", "vol_bucket", "index_ret",
+                 "limit_up_cnt", "turnover")
+ 
+-_warned: set = set()
+-
+ 
+ def _frames_dir() -> Path:
+     from . import context_frame
+@@ -99,10 +101,3 @@ def collect_atoms(exec_date: Optional[date]) -> Optional[Dict[str, Any]]:
+     return atoms
+ 
+ 
+-def _warn_once(tag: str) -> None:
+-    day = str(date.today())
+-    key = (day, tag)
+-    if key in _warned:
+-        return
+-    _warned.add(key)
+-    logger.warning("[condition_atoms] %s ⇒ condition_key 置空（fail-soft）", tag)
+diff --git a/backend_api_python/app/agent/chain/evaluation_store.py b/backend_api_python/app/agent/chain/evaluation_store.py
+index 8122804..1082210 100644
+--- a/backend_api_python/app/agent/chain/evaluation_store.py
++++ b/backend_api_python/app/agent/chain/evaluation_store.py
+@@ -226,6 +226,7 @@ CREATE TABLE IF NOT EXISTS qd_agent_experience_stats (
+ """
+ 
+ _schema_ok = False
++# _schema_ok 与 _schema_error 的读写受 _schema_lock 互斥保护
+ _schema_lock = threading.Lock()
+ _schema_error = ""
+ 
+diff --git a/backend_api_python/app/agent/chain/evaluator.py b/backend_api_python/app/agent/chain/evaluator.py
+index 5170225..e5266a7 100644
+--- a/backend_api_python/app/agent/chain/evaluator.py
++++ b/backend_api_python/app/agent/chain/evaluator.py
+@@ -27,6 +27,10 @@ from app.utils.trading_calendar import CalendarUnavailable, nth_trading_day
+ from .schema import DIRECTION_THRESHOLD, Direction, classify_return, is_direction_correct
+ from . import store
+ from . import label_spec as _ls
++from ..utils.env_helpers import _env_int as _env_int_impl
++
++def _env_int(name, default, lo, hi):
++    return _env_int_impl(name, default, lo=lo, hi=hi, min_value=None, log=True)
+ # timeframe → 验证窗口映射
+ # ★ 本文件**不再自持**任何 horizon→days 映射，
+ #   全部委派 `chain/label_spec.HOLDS`（唯一真源）。
+@@ -1388,19 +1392,6 @@ def _eval_retry_config() -> tuple[int, int]:
+     次数 = 首次之外的额外重试（0 = 不重试）；延时 = 每次重试前的等待秒数。
+     上限防误配（次数 <=10、延时 <=3600s）；非法或越界回退默认并打 warning。
+     """
+-    def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+-        raw = os.getenv(name)
+-        if raw is None or not str(raw).strip():
+-            return default
+-        try:
+-            val = int(str(raw).strip())
+-        except (ValueError, TypeError):
+-            logger.warning("[EvalWorker] %s=%r 非法, 回退 %d", name, raw, default)
+-            return default
+-        if not lo <= val <= hi:
+-            logger.warning("[EvalWorker] %s=%d 越界[%d,%d], 回退 %d", name, val, lo, hi, default)
+-            return default
+-        return val
+ 
+     return (_env_int("QD_PIPELINE_EVAL_RETRY", _EVAL_RETRY_DEFAULT, 0, 10),
+             _env_int("QD_PIPELINE_EVAL_RETRY_DELAY_SEC", _EVAL_RETRY_DELAY_DEFAULT, 0, 3600))
+diff --git a/backend_api_python/app/agent/chain/kline_feed.py b/backend_api_python/app/agent/chain/kline_feed.py
+index 6a201a4..752c03d 100644
+--- a/backend_api_python/app/agent/chain/kline_feed.py
++++ b/backend_api_python/app/agent/chain/kline_feed.py
+@@ -29,18 +29,11 @@ from datetime import datetime
+ from typing import Any, Dict, List, Optional, Sequence
+ 
+ from ..log import logger
++from ..utils.env_helpers import _env_int
+ 
+ DEFAULT_BARS = 120          # 默认取数根数（远大于 predict.MIN_BARS=60，留余量）
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+-
+-
+ def bars_default() -> int:
+     """默认取数根数（env `QD_C3P_BARS`，脏值回落默认，不崩）。"""
+     return _env_int("QD_C3P_BARS", DEFAULT_BARS)
+diff --git a/backend_api_python/app/agent/chain/skill_events.py b/backend_api_python/app/agent/chain/skill_events.py
+index 3ba969a..6bb2208 100644
+--- a/backend_api_python/app/agent/chain/skill_events.py
++++ b/backend_api_python/app/agent/chain/skill_events.py
+@@ -34,6 +34,11 @@ import threading
+ import time
+ import uuid
+ from typing import Any, Dict, List, Optional, Sequence
++from ..utils.env_helpers import _env_int as _env_int_impl
++
++
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None)
+ 
+ #排序器版本（写入事件；复现实验按版本还原口径）
+ RANKER_VERSION = "lexical-topk-v1"
+@@ -60,16 +65,6 @@ _CACHE_TTL_DEFAULT = 60        # 秒：weight_of TTL 缓存
+ _WEIGHT_LO, _WEIGHT_HI = 0.9, 1.1   # §15.4：反馈限幅
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name) or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        return default
+-
+-
+ def enabled() -> bool:
+     """事件链总开关（QD_SKILL_EVENTS，默认开；"0"/"false" 关）。
+ 
+@@ -430,6 +425,7 @@ def aggregate_feedback(*, skill_id: Optional[str] = None) -> Dict[str, dict]:
+ # 唯一读取口（§6.5；阶段 5 才接入排序）
+ 
+ _CACHE: Dict[tuple, tuple] = {}
++# 技能反馈缓存读写互斥（feedback_detail 缓存命中/写入）
+ _CACHE_LOCK = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/chain/universe_stats.py b/backend_api_python/app/agent/chain/universe_stats.py
+index c12078d..87692a6 100644
+--- a/backend_api_python/app/agent/chain/universe_stats.py
++++ b/backend_api_python/app/agent/chain/universe_stats.py
+@@ -29,11 +29,14 @@ from datetime import date
+ from typing import Dict, Optional
+ 
+ from . import label_spec
++from ..utils.env_helpers import _warn_once as _uw
++
++def _warn_once(tag):
++    _uw(f'{date.today()}:{tag}', '[universe_stats] %s ⇒ 回退绝对方向判定（fail-soft）', tag)
+ 
+ logger = __import__("logging").getLogger(__name__)
+ 
+ _CACHE: Dict[tuple, Dict[str, float]] = {}
+-_WARNED: set = set()
+ 
+ 
+ def _pool():
+@@ -124,11 +127,3 @@ def rank_stats(exec_date: date, hold_days: int,
+     return stats
+ 
+ 
+-def _warn_once(tag: str) -> None:
+-    """同类失败一天只警告一次（防 EvalWorker 每 claim 刷屏）。"""
+-    day = str(date.today())
+-    k = (day, tag)
+-    if k in _WARNED:
+-        return
+-    _WARNED.add(k)
+-    logger.warning("[universe_stats] %s ⇒ 回退绝对方向判定（fail-soft）", tag)
+diff --git a/backend_api_python/app/agent/llm.py b/backend_api_python/app/agent/llm.py
+index 65774b3..27fe472 100644
+--- a/backend_api_python/app/agent/llm.py
++++ b/backend_api_python/app/agent/llm.py
+@@ -252,6 +252,7 @@ def resolve_provider(
+ # 键含 timeout：不同调用点给的超时不同（c3p 证据提取 vs skill 酿造），
+ # 复用一个实例会让 timeout 形同虚设。
+ _MODEL_CACHE: dict[tuple, Any] = {}
++# 模型实例缓存读写互斥（get_model 缓存命中/写入）
+ _CACHE_LOCK = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/llm_capture.py b/backend_api_python/app/agent/llm_capture.py
+index f05a1f7..3ed27f8 100644
+--- a/backend_api_python/app/agent/llm_capture.py
++++ b/backend_api_python/app/agent/llm_capture.py
+@@ -56,6 +56,7 @@ from datetime import datetime
+ 
+ logger = logging.getLogger(__name__)
+ 
++# 调用序列号 _CALL_SEQ 递增互斥（逻辑调用栈序号分配）
+ _LOCK = threading.Lock()
+ _CALL_SEQ = 0
+ # ★ 逻辑调用栈（thread-local）：Level2 读它把 HTTP 尝试挂到具体 seq 上。
+diff --git a/backend_api_python/app/agent/message_queue.py b/backend_api_python/app/agent/message_queue.py
+index 25be7b5..c5e57ce 100644
+--- a/backend_api_python/app/agent/message_queue.py
++++ b/backend_api_python/app/agent/message_queue.py
+@@ -95,6 +95,7 @@ _worker_count = 0
+ # 已结束 / 尚未开始的 run 不受影响（既不误杀邻居，也不会因新任务启动把停止位误留）。
+ _stop_runs: set = set()              # 已请求停止的 run_id
+ _active: dict = {}                  # run_id -> session_id（当前正在执行的任务）
++# _stop_runs/_active 的读写受 _stop_lock 互斥保护
+ _stop_lock = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/plan/candidate_index.py b/backend_api_python/app/agent/plan/candidate_index.py
+index 312ee23..87bee12 100644
+--- a/backend_api_python/app/agent/plan/candidate_index.py
++++ b/backend_api_python/app/agent/plan/candidate_index.py
+@@ -366,6 +366,7 @@ _EXPLORE_TTL_DEFAULT = 14   # 天：发布资格与曝光窗口共用（TTL 到
+ #进程内曝光状态 {skill_id: 最近曝光时间戳}。模块级 + 锁：预选可能被并发会话
+ #触发；重启即忘（发布 TTL 仍从 DB 兜底总窗口，见 select_explore 文档）。
+ _EXPOSURE: "OrderedDict[str, float]" = OrderedDict()
++# _EXPOSURE 的读写受 _EXPOSURE_LOCK 互斥保护（TTL 到期即视为未曝光）
+ _EXPOSURE_LOCK = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/qd_hooks.py b/backend_api_python/app/agent/qd_hooks.py
+index 243e6a6..25e42b4 100644
+--- a/backend_api_python/app/agent/qd_hooks.py
++++ b/backend_api_python/app/agent/qd_hooks.py
+@@ -41,6 +41,7 @@ class _ProbeInterrupt(TerminatingException):
+ 
+ 
+ _HOOKS: dict = {}          # session_id -> {event_cb, step_checks, probes, active_agent}
++# _HOOKS 的增删查改受 _HOOKS_LOCK 互斥保护
+ _HOOKS_LOCK = threading.Lock()
+ # 当前上下文的会话绑定（F7）：ContextVar 而非 threading.local。
+ #   `asyncio.to_thread` 每次调用 `copy_context()` ⇒ 绑定随上下文进工作线程，
+diff --git a/backend_api_python/app/agent/resolvers/bridge.py b/backend_api_python/app/agent/resolvers/bridge.py
+index a0eba9c..4e168dc 100644
+--- a/backend_api_python/app/agent/resolvers/bridge.py
++++ b/backend_api_python/app/agent/resolvers/bridge.py
+@@ -30,6 +30,7 @@ from typing import Dict, Optional
+ 
+ logger = logging.getLogger(__name__)
+ 
++# _resolver 单例构建受 _lock 互斥保护
+ _lock = threading.Lock()
+ _resolver = None          # 进程内单例（CompositeResolver 构造极轻，但 children 固定）
+ _resolver_built = False
+diff --git a/backend_api_python/app/agent/scripts/exp_grind.py b/backend_api_python/app/agent/scripts/exp_grind.py
+index 5dbad8c..87846f3 100644
+--- a/backend_api_python/app/agent/scripts/exp_grind.py
++++ b/backend_api_python/app/agent/scripts/exp_grind.py
+@@ -78,6 +78,7 @@ from dotenv import load_dotenv  # noqa: E402
+ load_dotenv(BACKEND_ROOT / ".env", override=False)
+ 
+ from app.agent.log import logger  # noqa: E402
++from app.agent.utils.env_helpers import _env_int
+ 
+ # 环境配置（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
+ _DEFAULT_BATCH = 3          # ★ 默认必须小："小量"是本脚本的存在理由
+@@ -85,14 +86,6 @@ _DEFAULT_MAX = 10           # 单次调用硬顶（手滑 --batch 100 的保险
+ _DEFAULT_TIMEOUT = 300      # 单票超时秒数（实测单票约 60s，留 5x 余量）
+ 
+ 
+-def _env_int(name: str, default: int) -> int:
+-    try:
+-        v = int(str(os.getenv(name, "")).strip())
+-    except (TypeError, ValueError):
+-        return default
+-    return v if v > 0 else default
+-
+-
+ def batch_size() -> int:
+     """默认批次大小（env `QD_EXP_GRIND_BATCH`）。"""
+     return _env_int("QD_EXP_GRIND_BATCH", _DEFAULT_BATCH)
+diff --git a/backend_api_python/app/agent/skills/market-screener/_boards.py b/backend_api_python/app/agent/skills/market-screener/_boards.py
+index 343818b..43eb60f 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_boards.py
++++ b/backend_api_python/app/agent/skills/market-screener/_boards.py
+@@ -23,30 +23,15 @@ from collections import defaultdict
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+ from app.utils.logger import get_logger
++from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+ 
+-logger = get_logger(__name__)
+-
+-
+-def _env_float(name: str, default: float) -> float:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return float(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
+-        return default
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None, log=True)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None, log=True)
+ 
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
+-        return default
++logger = get_logger(__name__)
+ 
+ 
+ def _env_str_list(name: str, default: str) -> List[str]:
+diff --git a/backend_api_python/app/agent/skills/market-screener/_deliver.py b/backend_api_python/app/agent/skills/market-screener/_deliver.py
+index bb0b440..44710d5 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_deliver.py
++++ b/backend_api_python/app/agent/skills/market-screener/_deliver.py
+@@ -20,6 +20,10 @@ from __future__ import annotations
+ 
+ import os
+ from typing import Any, Dict, List, Optional
++from ...utils.env_helpers import _env_int as _env_int_impl
++
++def _env_int(name, default, lo, hi):
++    return _env_int_impl(name, default, lo=lo, hi=hi, clamp=True)
+ 
+ _REPORT_GUIDE: Dict[str, str] = {
+     "STEPS": (
+@@ -126,15 +130,6 @@ _REPORT_GUIDE: Dict[str, str] = {
+ }
+ 
+ 
+-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    try:
+-        v = int(raw) if raw else default
+-    except (TypeError, ValueError):
+-        v = default
+-    return max(lo, min(hi, v))
+-
+-
+ def _yi(v: Any) -> Optional[float]:
+     try:
+         return round(float(v) / 1e8, 2)
+diff --git a/backend_api_python/app/agent/skills/market-screener/_filter.py b/backend_api_python/app/agent/skills/market-screener/_filter.py
+index 84f2e68..6551b02 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_filter.py
++++ b/backend_api_python/app/agent/skills/market-screener/_filter.py
+@@ -17,30 +17,15 @@ import os
+ from typing import Any, Dict, List, Optional, Set, Tuple
+ 
+ from app.utils.logger import get_logger
++from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+ 
+-logger = get_logger(__name__)
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None, log=True)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None, log=True)
+ 
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
+-        return default
+-
+-
+-def _env_float(name: str, default: float) -> float:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return float(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
+-        return default
++logger = get_logger(__name__)
+ 
+ 
+ def _ma(vals: List[float], period: int) -> Optional[float]:
+diff --git a/backend_api_python/app/agent/skills/market-screener/_leader.py b/backend_api_python/app/agent/skills/market-screener/_leader.py
+index 00b5268..a3b52a7 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_leader.py
++++ b/backend_api_python/app/agent/skills/market-screener/_leader.py
+@@ -29,30 +29,15 @@ from collections import defaultdict
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+ from app.utils.logger import get_logger
++from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+ 
+-logger = get_logger(__name__)
+-
+-
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
+-        return default
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None, log=True)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None, log=True)
+ 
+-def _env_float(name: str, default: float) -> float:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return float(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
+-        return default
++logger = get_logger(__name__)
+ 
+ 
+ def _env_bool(name: str, default: bool) -> bool:
+diff --git a/backend_api_python/app/agent/skills/market-screener/_market.py b/backend_api_python/app/agent/skills/market-screener/_market.py
+index c39b2b3..fe808e8 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_market.py
++++ b/backend_api_python/app/agent/skills/market-screener/_market.py
+@@ -22,32 +22,17 @@ import time
+ from typing import Any, Dict, List, Optional
+ 
+ from app.utils.logger import get_logger
++from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+ 
+-logger = get_logger(__name__)
+-
+-_MARKET_MEMO: Dict[str, Any] = {"at": 0.0, "day": "", "data": None}
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None, log=True)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None, log=True)
+ 
+-def _env_float(name: str, default: float) -> float:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return float(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
+-        return default
+-
++logger = get_logger(__name__)
+ 
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
+-        return default
++_MARKET_MEMO: Dict[str, Any] = {"at": 0.0, "day": "", "data": None}
+ 
+ 
+ def _env_str_list(name: str, default: str) -> List[str]:
+diff --git a/backend_api_python/app/agent/skills/market-screener/_pools.py b/backend_api_python/app/agent/skills/market-screener/_pools.py
+index e23769d..35090fb 100644
+--- a/backend_api_python/app/agent/skills/market-screener/_pools.py
++++ b/backend_api_python/app/agent/skills/market-screener/_pools.py
+@@ -21,30 +21,15 @@ from datetime import datetime, timedelta
+ from typing import Any, Dict, List, Optional, Set
+ 
+ from app.utils.logger import get_logger
++from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+ 
+-logger = get_logger(__name__)
+-
+-
+-def _env_int(name: str, default: int) -> int:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return int(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
+-        return default
++def _env_int(name, default):
++    return _env_int_impl(name, default, min_value=None, log=True)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None, log=True)
+ 
+-def _env_float(name: str, default: float) -> float:
+-    raw = (os.getenv(name, "") or "").strip()
+-    if not raw:
+-        return default
+-    try:
+-        return float(raw)
+-    except ValueError:
+-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
+-        return default
++logger = get_logger(__name__)
+ 
+ 
+ def norm_code(raw: Any) -> str:
+diff --git a/backend_api_python/app/agent/skills/stock-analyzer/_deep.py b/backend_api_python/app/agent/skills/stock-analyzer/_deep.py
+index 3349a63..5d1377c 100644
+--- a/backend_api_python/app/agent/skills/stock-analyzer/_deep.py
++++ b/backend_api_python/app/agent/skills/stock-analyzer/_deep.py
+@@ -58,6 +58,7 @@ from ._inner import bars_days
+ #: 日线暂存（code → {t, bars}）：deep 取到的 bars 留 60s 供 analyze 复用，消除重复拉取
+ _BARS_STASH_TTL_S = 60.0
+ _BARS_STASH: dict = {}
++# 日线暂存读写互斥（_BARS_STASH TTL 命中/写入）
+ _BARS_STASH_LOCK = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/skills/stock-analyzer/run.py b/backend_api_python/app/agent/skills/stock-analyzer/run.py
+index d3fc39d..2f56de0 100644
+--- a/backend_api_python/app/agent/skills/stock-analyzer/run.py
++++ b/backend_api_python/app/agent/skills/stock-analyzer/run.py
+@@ -1265,6 +1265,7 @@ class AnalyzerResult(dict):
+ 
+ _BARS_CACHE_TTL_S = 60.0
+ _BARS_CACHE: Dict[str, Any] = {}
++# 日线缓存读写互斥（_BARS_CACHE TTL 命中/写入）
+ _BARS_CACHE_LOCK = threading.Lock()
+ 
+ 
+diff --git a/backend_api_python/app/agent/tools/_provider.py b/backend_api_python/app/agent/tools/_provider.py
+index b8a923b..c4f59cb 100644
+--- a/backend_api_python/app/agent/tools/_provider.py
++++ b/backend_api_python/app/agent/tools/_provider.py
+@@ -92,6 +92,7 @@ class ToolProvider:
+ 
+     # 模块级单例，由 init_tools() 设置
+     _default: Optional["ToolProvider"] = None
++    # ToolProvider._default 单例的写入受 _default_lock 互斥保护
+     _default_lock = threading.Lock()
+ 
+     @classmethod
+diff --git a/backend_api_python/app/agent/tools/finance/market_flow_state.py b/backend_api_python/app/agent/tools/finance/market_flow_state.py
+index 7f9fba6..6fd2bb4 100644
+--- a/backend_api_python/app/agent/tools/finance/market_flow_state.py
++++ b/backend_api_python/app/agent/tools/finance/market_flow_state.py
+@@ -14,16 +14,13 @@ from typing import Any, Dict, List, Optional
+ 
+ from ...log import logger
+ from .fund_flow_tools import get_fund_flow
++from ...utils.env_helpers import _env_float as _env_float_impl
+ 
+-_SLOPE_POINTS: deque = deque(maxlen=200)
+ 
++def _env_float(name, default):
++    return _env_float_impl(name, default, min_value=None)
+ 
+-def _env_float(name: str, default: float) -> float:
+-    """阈值统一走环境变量；非法值回落默认值，不静默改变判据量级。"""
+-    try:
+-        return float(os.getenv(name, str(default)))
+-    except (TypeError, ValueError):
+-        return default
++_SLOPE_POINTS: deque = deque(maxlen=200)
+ 
+ 
+ def _num(v: Any) -> Optional[float]:
+diff --git a/backend_api_python/app/agent/upstream_compat.py b/backend_api_python/app/agent/upstream_compat.py
+index c9e6bf8..aa284f7 100644
+--- a/backend_api_python/app/agent/upstream_compat.py
++++ b/backend_api_python/app/agent/upstream_compat.py
+@@ -27,17 +27,8 @@ logger = logging.getLogger(__name__)
+ _WARNED: set = set()
+ 
+ 
+-def reset_warnings() -> None:
+-    """清空告警去重表（测试用；生产无需调用）。"""
+-    _WARNED.clear()
+-
+-
+-def contract_warnings() -> Tuple[str, ...]:
+-    """已经上报过的上游契约漂移键（供快照 / 审计）。"""
+-    return tuple(sorted(_WARNED))
+-
+-
+ def _warn_once(key: str, msg: str, *args: Any) -> None:
++    """同类契约漂移只告警一次（key 去重；contract_warnings() 可审计）。"""
+     if key in _WARNED:
+         return
+     _WARNED.add(key)
+@@ -47,6 +38,16 @@ def _warn_once(key: str, msg: str, *args: Any) -> None:
+         pass
+ 
+ 
++def reset_warnings() -> None:
++    """清空告警去重表（测试用；生产无需调用）。"""
++    _WARNED.clear()
++
++
++def contract_warnings() -> Tuple[str, ...]:
++    """已经上报过的上游契约漂移键（供快照 / 审计）。"""
++    return tuple(sorted(_WARNED))
++
++
+ # token 统计 `model.token_stats`
+ 
+ def read_token_stats(model: Any) -> Optional[Any]:
+diff --git a/backend_api_python/app/agent/utils/case_memory.py b/backend_api_python/app/agent/utils/case_memory.py
+index cae9b27..9860699 100644
+--- a/backend_api_python/app/agent/utils/case_memory.py
++++ b/backend_api_python/app/agent/utils/case_memory.py
+@@ -45,6 +45,11 @@ import uuid
+ from contextlib import contextmanager
+ from datetime import datetime
+ from typing import Any, Dict, List, Optional, Sequence, Tuple
++from .env_helpers import _warn_once as _uw
++
++
++def _warn_once(key: str, msg: str) -> None:
++    _uw(key, "[CaseMemory] %s" % msg)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -110,7 +115,6 @@ CASE_CLUSTER_MIN = 3
+ CASE_CLUSTER_MIN_LABELED = 2
+ CASE_CLUSTER_WIN_RATE = 0.7
+ 
+-_warned: set = set()
+ 
+ 
+ def case_memory_enabled() -> bool:
+@@ -119,13 +123,6 @@ def case_memory_enabled() -> bool:
+         not in ("0", "false", "no", "off")
+ 
+ 
+-def _warn_once(key: str, msg: str) -> None:
+-    if key in _warned:
+-        return
+-    _warned.add(key)
+-    logger.warning("[CaseMemory] %s", msg)
+-
+-
+ #  存储（qd_agent_cases；additive schema，自动建表）
+ 
+ _DDL = """
+diff --git a/backend_api_python/app/agent/utils/env_helpers.py b/backend_api_python/app/agent/utils/env_helpers.py
+new file mode 100644
+index 0000000..9da231d
+--- /dev/null
++++ b/backend_api_python/app/agent/utils/env_helpers.py
+@@ -0,0 +1,88 @@
++# -*- coding: utf-8 -*-
++"""env 解析与去重告警的统一实现（2026-12-08 审计修复④）。
++
++消除 15 份 _env_int / 8 份 _env_float / 4 份 _warn_once 复制粘贴漂移。
++统一函数支持所有历史变体（可选 min_value/lo/hi/clamp/log），
++调用方按需传参，行为与各自原实现一致。
++"""
++from __future__ import annotations
++
++import os
++import logging
++from typing import Any
++
++logger = logging.getLogger(__name__)
++
++_WARNED: set[str] = set()
++
++
++def _env_int(
++    name: str,
++    default: int,
++    *,
++    min_value: int | None = 1,
++    lo: int | None = None,
++    hi: int | None = None,
++    clamp: bool = False,
++    log: bool = False,
++) -> int:
++    """统一 env int 解析。
++
++    min_value=1（默认）→ v <= 0 回 default（chain/* 系列行为）。
++    min_value=None → 接受任意整数（market-screener/* 系列行为）。
++    lo/hi + clamp=True → 钳位到 [lo, hi]（_deliver 行为）。
++    lo/hi + clamp=False → 越界回 default（evaluator 行为）。
++    log=True → 解析失败/越界时打 warning。
++    """
++    raw = (os.getenv(name) or "").strip()
++    if not raw:
++        return default
++    try:
++        v = int(raw)
++    except ValueError:
++        if log:
++            logger.warning("[env] %s=%r 非法整数, 回退 %d", name, raw, default)
++        return default
++    if min_value is not None and v < min_value and not clamp:
++        return default
++    if lo is not None and hi is not None:
++        if clamp:
++            return max(lo, min(hi, v))
++        if not lo <= v <= hi:
++            if log:
++                logger.warning("[env] %s=%d 越界[%d,%d], 回退 %d", name, v, lo, hi, default)
++            return default
++    return v
++
++
++def _env_float(name: str, default: float, *, min_value: float | None = 0.0,
++               log: bool = False) -> float:
++    """统一 env float 解析。空/非法 → default。
++
++    min_value=0.0（默认）→ v <= 0 回 default（c3p/calib_feed _series行为）。
++    min_value=None → 接受任意浮点（market-screener 系列行为）。
++    log=True → 解析失败时打 warning。
++    """
++    raw = (os.getenv(name) or "").strip()
++    if not raw:
++        return default
++    try:
++        v = float(raw)
++    except ValueError:
++        if log:
++            logger.warning("[env] %s=%r 非法浮点, 回退 %f", name, raw, default)
++        return default
++    if min_value is not None and v <= min_value:
++        return default
++    return v
++
++
++def _warn_once(key: str, msg: str, *args: Any) -> None:
++    """同类消息只警告一次（key 去重）。调用方可用日期前缀实现按天去重。"""
++    if key in _WARNED:
++        return
++    _WARNED.add(key)
++    try:
++        logger.warning(msg, *args)
++    except Exception:
++        pass
+\ No newline at end of file

@@ -45,6 +45,11 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from .env_helpers import _warn_once as _uw
+
+
+def _warn_once(key: str, msg: str) -> None:
+    _uw(key, "[CaseMemory] %s" % msg)
 
 logger = logging.getLogger(__name__)
 
@@ -110,20 +115,12 @@ CASE_CLUSTER_MIN = 3
 CASE_CLUSTER_MIN_LABELED = 2
 CASE_CLUSTER_WIN_RATE = 0.7
 
-_warned: set = set()
 
 
 def case_memory_enabled() -> bool:
     """案例记忆开关（默认开；CASE_MEMORY_ENABLED=0 关闭存/取/回填全链路）。"""
     return (os.getenv("CASE_MEMORY_ENABLED", "1") or "1").strip().lower() \
         not in ("0", "false", "no", "off")
-
-
-def _warn_once(key: str, msg: str) -> None:
-    if key in _warned:
-        return
-    _warned.add(key)
-    logger.warning("[CaseMemory] %s", msg)
 
 
 #  存储（qd_agent_cases；additive schema，自动建表）

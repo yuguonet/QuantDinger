@@ -78,19 +78,12 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(BACKEND_ROOT / ".env", override=False)
 
 from app.agent.log import logger  # noqa: E402
+from app.agent.utils.env_helpers import _env_int
 
 # 环境配置（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
 _DEFAULT_BATCH = 3          # ★ 默认必须小："小量"是本脚本的存在理由
 _DEFAULT_MAX = 10           # 单次调用硬顶（手滑 --batch 100 的保险丝）
 _DEFAULT_TIMEOUT = 300      # 单票超时秒数（实测单票约 60s，留 5x 余量）
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
 
 
 def batch_size() -> int:

@@ -66,6 +66,8 @@ from ..log import logger
 from . import calibration as _calib
 from .schema import COUNTED_VERDICTS, VERDICT_SCORE
 from app.utils.stat_power import RHO_BAR, estimate_independent_clusters
+from ..utils.env_helpers import _env_int
+from ..utils.env_helpers import _env_float
 
 FEED_VER = "cfd1"
 
@@ -77,20 +79,6 @@ _CACHE: Dict[str, Any] = {"ts": 0.0, "coefs": {}, "cells": {}, "n_samples": 0}
 
 
 #  阈值（禁止硬编码，一律可从 env 改；脏值回落默认，不崩）
-def _env_int(name: str, default: int) -> int:
-    try:
-        v = int(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        v = float(str(os.getenv(name, "")).strip())
-    except (TypeError, ValueError):
-        return default
-    return v if v > 0 else default
 
 
 def enabled() -> bool:

@@ -21,30 +21,15 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set
 
 from app.utils.logger import get_logger
+from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
+
+def _env_int(name, default):
+    return _env_int_impl(name, default, min_value=None, log=True)
+
+def _env_float(name, default):
+    return _env_float_impl(name, default, min_value=None, log=True)
 
 logger = get_logger(__name__)
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = (os.getenv(name, "") or "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning("[SCR] %s 非整数 %r，用默认 %d", name, raw, default)
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = (os.getenv(name, "") or "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning("[SCR] %s 非数值 %r，用默认 %f", name, raw, default)
-        return default
 
 
 def norm_code(raw: Any) -> str:

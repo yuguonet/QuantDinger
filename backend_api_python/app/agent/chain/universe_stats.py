@@ -29,11 +29,14 @@ from datetime import date
 from typing import Dict, Optional
 
 from . import label_spec
+from ..utils.env_helpers import _warn_once as _uw
+
+def _warn_once(tag):
+    _uw(f'{date.today()}:{tag}', '[universe_stats] %s ⇒ 回退绝对方向判定（fail-soft）', tag)
 
 logger = __import__("logging").getLogger(__name__)
 
 _CACHE: Dict[tuple, Dict[str, float]] = {}
-_WARNED: set = set()
 
 
 def _pool():
@@ -124,11 +127,3 @@ def rank_stats(exec_date: date, hold_days: int,
     return stats
 
 
-def _warn_once(tag: str) -> None:
-    """同类失败一天只警告一次（防 EvalWorker 每 claim 刷屏）。"""
-    day = str(date.today())
-    k = (day, tag)
-    if k in _WARNED:
-        return
-    _WARNED.add(k)
-    logger.warning("[universe_stats] %s ⇒ 回退绝对方向判定（fail-soft）", tag)

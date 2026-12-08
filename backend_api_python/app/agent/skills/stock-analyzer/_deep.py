@@ -58,6 +58,7 @@ from ._inner import bars_days
 #: 日线暂存（code → {t, bars}）：deep 取到的 bars 留 60s 供 analyze 复用，消除重复拉取
 _BARS_STASH_TTL_S = 60.0
 _BARS_STASH: dict = {}
+# 日线暂存读写互斥（_BARS_STASH TTL 命中/写入）
 _BARS_STASH_LOCK = threading.Lock()
 
 
