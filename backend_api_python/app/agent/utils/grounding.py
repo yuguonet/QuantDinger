@@ -242,8 +242,13 @@ def _grounded_count(nums: list, corpus: str) -> int:
     return n
 
 
-def check_grounding(text: str, corpus: str) -> Tuple[bool, str]:
+def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
     """核对 text 中数值是否可在 corpus 溯源。返回 (ok, 拒收指导)。
+
+    R1b 分级接地（P0-1，2026-12-09）：可选 `out_files`＝本轮落盘原件路径列表。
+      给了就**先锚定、后比例**——每个数值能在落盘原件按 (行号, JSON pointer)
+      **唯一定位** ⇒ 强溯源，直接通过；否则（未溯源/多处定位/只到文件级）回落
+      下方比例判定（弱溯源沿用）。默认 None ⇒ 行为与旧比例式**完全一致**（零风险）。
 
     规则①（总量级，2026-09-16）：孤立数值 ≥4 个且可溯源率 <30% → 拒收。
     规则②（价格/金额类加严，2026-09-19）：含小数点且 ≥1 的数值 ≥4 个且
@@ -258,6 +263,27 @@ def check_grounding(text: str, corpus: str) -> Tuple[bool, str]:
     nums = [n for n in _NUM_RE.findall(text) if len(n.lstrip("0.")) >= 2]
     if len(nums) < 4:
         return True, ""
+
+    # R1b 分级接地（P0-1）：先锚定、后比例短路。强溯源=每个数值在落盘原件唯一定位。
+    if out_files:
+        try:
+            from .grounding_anchor import anchor as _anchor
+        except Exception:
+            _anchor = None
+        if _anchor is not None:
+            all_unique = True
+            for n in nums:
+                hits = []
+                for f in out_files:
+                    try:
+                        hits += _anchor(n, f) or []
+                    except Exception:
+                        pass
+                if len(hits) != 1:      # 未定/多处定位/只到文件级 → 非强溯源
+                    all_unique = False
+                    break
+            if all_unique:
+                return True, ""         # 强溯源直接通过（短路，不跑比例）
 
     grounded = _grounded_count(nums, corpus)
     if grounded / len(nums) < 0.3:

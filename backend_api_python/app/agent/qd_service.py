@@ -1422,6 +1422,12 @@ class QDAgentService:
     # 同步执行（worker 线程内跑）
     def _run_sync(self, message: str, session_id: str) -> str:
         bind_run_session(session_id)  # to_thread 换线程，重新绑定钩子表
+        # R3：run_id 分级到 <session>_<turn>（turn=一次 chat），observe/aftercare 同源
+        try:
+            from .qd_hooks import bind_run_id, next_run_turn
+            bind_run_id(f"{session_id}_{next_run_turn()}")
+        except Exception:
+            pass
         # A-01（更正）：同会话串行化在 **本线程（T2）** 内用 threading.Lock
         # 实现 —— 覆盖超时孤儿 run（asyncio.Lock 在 chat 层会在取消时提前释放）。
         # A-02 方向2：run 真正结束（含超时后的孤儿 run 自然结束）时

@@ -159,6 +159,7 @@ backend_api_python/app/agent/
 │   ├── _schema_gen.py        # OpenAI schema + 「什么是工具函数」判据
 │   ├── _serialize.py         # 结果序列化(TSV/紧凑 JSON/空值剥离)
 │   ├── _fn_adapter.py        # FnToolAdapter:裸函数工具零改动适配 mimo BaseTool(F16:from_raw+metadata 合并)
+│   ├── _observe.py           # 观测层:全系统唯一裁切点+唯一落盘点(落盘 tmp/tool_output、开窗、footer、台账 traces/tool_io)
 │   ├── _availability.py      # 启动期工具可用性探测(进系统提示工具地图)
 │   └── finance/(21) knowledge/(3)
 │     ※ **扫描规则(2026-10-13 P10)**:文件名以 `_` 开头 = 非工具模块,
@@ -704,6 +705,52 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 | `scripts/qd_dispatch_ab.py` | 成本对照（B） | 分发 vs 不分发单变量 A/B；`--rejudge` 不重跑复核 |
 
 `qd_bench` 五维：coverage 30 / grounding 25（复用 `utils/grounding`）/ claims 20（复用 `chain/claims`）/ structure 15 / human 10。
+
+### 3.14 观测层（`tools/_observe.py`：全系统唯一裁切点 + 唯一落盘点）
+
+工具结果**如实返回全量**后，由观测层统一「落盘 + 开窗 + footer」，裁切权全系统只有这一个点。
+
+**三层模型（各司其职）**
+
+```
+1 工具层   tools/**        如实返回全量，一个字段都不删（不预判调用方预算）
+             │ ToolOutput.output（全量）
+             ▼
+2 观测层   _observe.observe()   ★唯一裁切点★ ★唯一落盘点★
+             全量落盘 tmp/tool_output/run_<id>/…；输出 = 指针行 + 窗口 + footer
+             │ 窗口（≤ QD_OBS_MAX_BYTES）
+             ▼
+3 框架层   qd_config.max_observation_length = 0（关闭，不与观测层叠加）
+             续读走已挂载的 read(file_path, offset, limit)
+```
+
+**不变式（可验证）**
+- I1 观测层是唯一裁切点，其它任何地方不得再做长度/条数裁切；
+- I2 原始数据永远完整落盘，窗口 ⊆ 落盘内容，sha256 可验证；
+- I3 footer 与实际裁切一致（边界精确、续读地址可用、落盘失败逐字披露）；
+- I4 `max_observation_length == 0`。
+
+**落盘（一次工具调用 = 一个文件）**
+- 目录 `tmp/tool_output/run_<run_id>/`，文件名 `<tool>_<args8>_<ts>_<rand6>.<ext>`（可读+可复现+防撞）；
+- 按形态落盘：**list → JSONL**（一行一条，行号 = 记录号，续读 offset 即记录索引）；**dict → JSON indent=2 多行**（否则 read 按行分页失效）；**str → 原样 txt**；**标量 → `{"value":…}`**；非 JSON 可序列化 → 拒绝并转 `save_artifact`（不让 `default=str` 毁掉）；
+- 原子写：`.tmp` + `os.replace`（Windows 原子替换）；台账 `traces/tool_io/<run_id>.jsonl` 每 run 一份 append-only，只由 observe() 写。
+
+**开窗与 footer（说真话）**
+- 预算 `QD_OBS_MAX_BYTES=51200` + `QD_OBS_MAX_LINES=2000`（与 read.py 同源常量）；
+- footer 三种：字节截断报 `records 1-N of M · offset=N+1`；dict 根报 partial + 不可恢复声明；txt 报字节边界无 offset；全量给 `(End of data - total N records)`；
+- 落盘失败/超单次上限：不落盘 + footer 逐字 `full output could not be saved: …`（绝不假称已存）。
+
+**三条通道（execute 出口分流）**
+- 数据（默认）→ observe() 落盘 + 开窗；
+- 错误（`ToolResult.success=False` / `{"error":…}` / `ok=False` / `status=="error"` 且无数据键）→ 错误文本透传，**不落盘、不计 records、无数据 footer**；
+- 引用（`output_kind="reference"`，盘上已有原件：skill/artifact/runner 摘要）→ 透传，**不落盘**。
+
+**接线**
+- `_fn_adapter.execute()` 是函数工具唯一出口：数据走 observe()，错误/引用不落盘；
+- `_runner`（`python -m app.agent.tools._runner`）统一到 observe()：stdout 直出观测文本，无第二套摘要机制；
+- 幂等：工具已自行裁过并标 `metadata["truncated"]` 时 observe() 早退（防双重截断）。
+
+**配置项（`QD_OBS_*`）**：`MAX_BYTES`/`MAX_LINES`/`FIELD_MAX_BYTES`/`MAX_SPILL_BYTES`/`NAME_RAND`/`SPILL_ALWAYS`/`RETENTION_DAYS`/`DIR`/`LEDGER_DIR`。
 
 ---
 

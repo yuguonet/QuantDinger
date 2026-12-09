@@ -76,21 +76,66 @@ class GroundingMixin:
         """带分时的判定（QD_GROUND_TIMING=1 时打点）。判定本体仍走静态方法。"""
         import time as _t
         t0 = _t.perf_counter()
-        out = self._grounding_violation(text, corpus)
+        out = self._grounding_violation(text, corpus,
+                                        out_files=self._observation_out_files())
         self._g_mark("check", t0, "verdict=%s corpus=%d字 answer=%d字" % (
             "违规" if out else "通过", len(corpus or ""), len(text or "")))
         return out
 
     def _observation_corpus(self) -> str:
-        """闭环②语料：本轮全部工具观察值（取代旧 executor.state 语料源）。"""
+        """闭环②语料：本轮全部工具观察值（取代旧 executor.state 语料源）。
+
+        K7：剥掉观测包装的 <path>/<type>/footer，只留 <content> 内正文，
+        避免 footer 里的数字（50/1/20/48/21 等）混入语料 → 比例式判定被放水。
+        """
         parts = []
         for msg in self.messages:
             if msg.get("role") != "tool":
                 continue
             content = msg.get("content")
-            if isinstance(content, str):
-                parts.append(content)
+            if not isinstance(content, str):
+                continue
+            if "<content>" in content and "</content>" in content:
+                content = content.split("<content>", 1)[1].split("</content>", 1)[0]
+            kept = []
+            for ln in content.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                if s.startswith("<path>") or s.startswith("<type>"):
+                    continue
+                if s.startswith("(") and ("Output capped" in s or "End of data" in s
+                                          or "capped at" in s or "Output truncated" in s):
+                    continue
+                if s.startswith("full output could not be saved"):
+                    continue
+                if "truncated to fit window" in s:
+                    continue
+                kept.append(ln)
+            parts.append("\n".join(kept))
         return "\n".join(parts)
+
+    def _observation_out_files(self) -> list:
+        """本轮落盘原件路径（R1b 分级接地锚）：从 tool 消息的 <path> 行取。
+
+        只收**存在**的绝对路径（observe 落盘后的原件）；取不到 ⇒ [] ⇒ 门回落
+        比例式（fail-open，行为与旧一致）。anchor 短路只在全部数值唯一定位时作
+        用，只能减少误杀，不会新增误杀。
+        """
+        out = []
+        for msg in self.messages:
+            if msg.get("role") != "tool":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str):
+                continue
+            for ln in content.splitlines():
+                s = ln.strip()
+                if s.startswith("<path>") and s.endswith("</path>"):
+                    p = s[len("<path>"):-len("</path>")].strip()
+                    if p and p not in out and os.path.isfile(p):
+                        out.append(p)
+        return out
 
     @staticmethod
     def _banned_violation(text: str) -> Optional[str]:
@@ -211,7 +256,7 @@ class GroundingMixin:
             pass
 
     @staticmethod
-    def _grounding_violation(text: str, corpus: str) -> Optional[str]:
+    def _grounding_violation(text: str, corpus: str, out_files=None) -> Optional[str]:
         """返回 None = 通过；返回 str = 违规，内容是给模型的整改指引。
 
         P0-a（2026-12-03）：先查**非法来源标签**（历史会话/记忆数字不得作为
@@ -236,7 +281,7 @@ class GroundingMixin:
                     "需要该数据请本轮用工具复核；取不到就写\"未获取\"并说明缺失口径。"
                     "请重写结论，删除所有以记忆/历史会话为来源的数字。"
                 )
-            ok, guide = check_grounding(text, corpus)
+            ok, guide = check_grounding(text, corpus, out_files=out_files)
             return None if ok else guide
         except Exception:
             return None

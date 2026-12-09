@@ -7,6 +7,8 @@ Fund Flow Tools — 资金流向（个股/板块/大盘）。
 板块/大盘：远端多源（market_cn.index 已内置多源容灾）。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 import json
 
 from ...log import logger
@@ -29,7 +31,7 @@ def _mark_stock_flow_caliber(result: dict) -> dict:
     return result
 
 
-def _fund_flow_stock_realtime(codes: str) -> dict:
+def _fund_flow_stock_realtime(codes: str) -> Union[dict, ToolResult]:
     """个股当日「价格方向净额」摘要 + 5日/20日累计（本地派生，非主力资金口径）。
 
     仅交付摘要字段（code / points / total_main_net / total_amount / main_pct /
@@ -40,7 +42,7 @@ def _fund_flow_stock_realtime(codes: str) -> dict:
     私有函数不注册（_ 前缀），仅供 get_fund_flow(scope="stock") 分发。
     """
     if not codes or not codes.strip():
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     codes = [c.strip() for c in codes.split(",") if c.strip()][:20]
     from app.market_cn.tape import get_fund_flow_realtime, get_fund_flow_daily
@@ -108,7 +110,7 @@ def _fund_flow_boards_view(src: dict) -> dict:
 
 
 def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
-                  indicator: str = "今日") -> dict:
+                  indicator: str = "今日") -> Union[dict, ToolResult]:
     """资金流向入口：scope=stock|stock_daily|market|sector|concept；days仅stock_daily；indicator=今日|5日|10日仅板块/概念
 
     个股返回「价格方向净额」，板块/大盘返回远端板块汇总净额。字段名沿用上游
@@ -160,9 +162,9 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
         return _fund_flow_boards_view(get_sector_fund_flow(indicator))
     if s == "concept":
         return _fund_flow_boards_view(_get_concept_fund_flow(indicator))
-    return {"error": f"scope 无效: {scope!r}，可选 stock|stock_daily|market|sector|concept",
-            "retriable": False}
-def get_sector_fund_flow(indicator: str = "今日") -> dict:
+    return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 stock|stock_daily|market|sector|concept",
+                      metadata={"retriable": False})
+def get_sector_fund_flow(indicator: str = "今日") -> Union[dict, ToolResult]:
     """行业资金流向：返回各行业板块资金净流入排名。
 
     与 `get_fund_flow(scope="sector")` 同源（后者只是把 sectors 键改名为 boards
@@ -177,16 +179,17 @@ def get_sector_fund_flow(indicator: str = "今日") -> dict:
     """
     indicator = (indicator or "今日").strip()
     if indicator not in _SECTOR_FLOW_INDICATORS:
-        return {"error": f"indicator 非法: {indicator!r}，可选 {'|'.join(_SECTOR_FLOW_INDICATORS)}",
-                "retriable": True}
+        return ToolResult(success=False,
+                         error=f"indicator 非法: {indicator!r}，可选 {'|'.join(_SECTOR_FLOW_INDICATORS)}",
+                         metadata={"retriable": True})
     from app.market_cn.index import get_sector_fund_flow as _get
     try:
         data = _get(indicator=indicator)
         return {"indicator": indicator, "count": len(data), "sectors": data}
     except Exception as e:
         logger.warning("get_sector_fund_flow failed: %s", e)
-        return {"error": str(e)}
-def _get_concept_fund_flow(indicator: str = "今日") -> dict:
+        return ToolResult(success=False, error=str(e))
+def _get_concept_fund_flow(indicator: str = "今日") -> Union[dict, ToolResult]:
     """概念资金流向：返回各概念板块主力资金净流入排名。
 
     Returns:
@@ -201,8 +204,8 @@ def _get_concept_fund_flow(indicator: str = "今日") -> dict:
         return {"indicator": indicator, "count": len(data), "concepts": data}
     except Exception as e:
         logger.warning("_get_concept_fund_flow failed: %s", e)
-        return {"error": str(e)}
-def get_fund_flow_daily(codes: str, days: int = 30) -> dict:
+        return ToolResult(success=False, error=str(e))
+def get_fund_flow_daily(codes: str, days: int = 30) -> Union[dict, ToolResult]:
     """个股近 N 日「价格方向净额」序列与摘要。
 
         Args:
@@ -229,18 +232,18 @@ def get_fund_flow_daily(codes: str, days: int = 30) -> dict:
     #   且实测模型不传参时直接走这里。
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> dict:
+    def _one(stock_code: str) -> Union[dict, ToolResult]:
         from app.market_cn.tape import get_fund_flow_daily as _get
         try:
             return _mark_stock_flow_caliber(_get(stock_code, days=days))
         except Exception as e:
             logger.warning("get_fund_flow_daily(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     return _batch_execute(_one, code_list)
-def _get_market_fund_flow() -> dict:
+def _get_market_fund_flow() -> Union[dict, ToolResult]:
     """大盘资金流向：远端板块汇总的当日累计净额，不含主力/散户单型拆分。
 
     Returns:
@@ -256,7 +259,7 @@ def _get_market_fund_flow() -> dict:
         return _get()
     except Exception as e:
         logger.warning("_get_market_fund_flow failed: %s", e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 #  移除 `get_northbound_flow`：上游（同花顺 hexin 实时接口）已不可用，
 # 调用恒返回 {"error": ...}。留在工具面只会诱导模型反复试探、白烧步数与 token。
 # 底层 `app.market_cn.index.get_northbound_realtime` 仍被 fear_greed_index 与

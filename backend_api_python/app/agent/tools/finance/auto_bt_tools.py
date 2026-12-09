@@ -25,6 +25,8 @@ agent_backtest_svc=svc 泳道（指标/脚本策略直构 snapshot，Task 8）�
     钉住。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 import json
 from datetime import datetime
@@ -45,7 +47,7 @@ def agent_backtest_strategy(
     strategy_yaml: str = "",
     codes: str = "",
     days: int = 120,
-) -> dict:
+) -> Union[dict, ToolResult]:
     """对 auto 折叠策略跑一次回测（独立桥：生产树只读、零写共享表、删作业目录即回滚）。
 
     载体三选一：
@@ -73,7 +75,7 @@ def agent_backtest_strategy(
         失败：裸 {"error": str}（含 stderr 尾部；畸形入参经 parse_carrier 归一）。
     """
     if not codes.strip():
-        return {"error": "codes 不能为空；全盘回测请走 auto-backtest 技能"}
+        return ToolResult(success=False, error="codes 不能为空；全盘回测请走 auto-backtest 技能")
     try:
         carrier, code_list, days_int = parse_carrier(
             proposal_json=proposal_json, strategy_py=strategy_py,
@@ -82,9 +84,9 @@ def agent_backtest_strategy(
         return run_backtest_job(carrier=carrier, scope="codes", codes=code_list,
                                 days=days_int, strategy_key=strategy_key)
     except BridgeBusy as e:
-        return {"error": f"回测桥忙: {e}"}
+        return ToolResult(success=False, error=f"回测桥忙: {e}")
     except BridgeError as e:
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 
 def agent_backtest_svc(
@@ -103,7 +105,7 @@ def agent_backtest_svc(
     strategy_config_json: str = "",
     initial_capital: float = 0.0,
     user_id: int = 1,
-) -> dict:
+) -> Union[dict, ToolResult]:
     """指标/脚本策略回测（svc 泳道独立桥：子进程纯计算、零写共享表、删作业目录即回滚）。
 
     载体二选一（互斥）：
@@ -138,26 +140,26 @@ def agent_backtest_svc(
         report_path/summary_path）；失败：裸 {"error": str}（含 stderr 尾部或校验原因）。
     """
     if bool(code) == bool(strategy_id):
-        return {"error": "code 与 strategy_id 必须二选一（互斥载体）"}
+        return ToolResult(success=False, error="code 与 strategy_id 必须二选一（互斥载体）")
     if not symbol.strip():
-        return {"error": "symbol 必填（如 600519 或 BTC/USDT）"}
+        return ToolResult(success=False, error="symbol 必填（如 600519 或 BTC/USDT）")
     if run_type not in ("strategy_indicator", "strategy_script"):
-        return {"error": f"run_type 必须是 strategy_indicator|strategy_script: {run_type!r}"}
+        return ToolResult(success=False, error=f"run_type 必须是 strategy_indicator|strategy_script: {run_type!r}")
     strategy_config = None
     if strategy_config_json:
         try:
             strategy_config = json.loads(strategy_config_json)
         except (TypeError, ValueError):
-            return {"error": f"strategy_config_json 不是合法 JSON: "
-                             f"{str(strategy_config_json)[:200]!r}"}
+            return ToolResult(success=False, error=f"strategy_config_json 不是合法 JSON: "
+                                                 f"{str(strategy_config_json)[:200]!r}")
         if not isinstance(strategy_config, dict):
-            return {"error": f"strategy_config_json 必须是 JSON object: "
-                             f"{str(strategy_config_json)[:200]!r}"}
+            return ToolResult(success=False, error=f"strategy_config_json 必须是 JSON object: "
+                                                 f"{str(strategy_config_json)[:200]!r}")
     for d in (start_date, end_date):
         try:
             datetime.strptime(str(d), "%Y-%m-%d")
         except (TypeError, ValueError):
-            return {"error": f"日期格式错误，请使用 YYYY-MM-DD: {d!r}"}
+            return ToolResult(success=False, error=f"日期格式错误，请使用 YYYY-MM-DD: {d!r}")
     try:
         # ⑩：carrier 构造（含 int(strategy_id)）必须在 try 内——此前在 try 外，
         # strategy_id='abc' 会以裸 ValueError 逃逸出工具（LLM 侧可见 traceback）。
@@ -165,7 +167,7 @@ def agent_backtest_svc(
         # ⇒ 引擎默认 10000），负数裸 error（不许静默钳制成 0/默认）。
         cap = float(initial_capital)
         if cap < 0:
-            return {"error": "initial_capital 必须是正数（0 = 不指定，用引擎默认 10000）"}
+            return ToolResult(success=False, error="initial_capital 必须是正数（0 = 不指定，用引擎默认 10000）")
         carrier = ({"kind": "svc_code", "run_type": run_type, "code": code} if code
                    else {"kind": "svc_strategy", "strategy_id": int(strategy_id)})
         return run_svc_backtest_job(
@@ -176,12 +178,12 @@ def agent_backtest_svc(
             strategy_config=strategy_config,
             initial_capital=cap if cap > 0 else None, user_id=int(user_id))
     except BridgeBusy as e:
-        return {"error": f"回测桥忙: {e}"}
+        return ToolResult(success=False, error=f"回测桥忙: {e}")
     except BridgeError as e:
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
     except (TypeError, ValueError) as e:
         # 局部数值强转归一（批次E质量审查 I1 + -⑩ 补缺）：int(strategy_id) 与
         # float(commission)/int(leverage)/int(user_id) 全部在 try 内。必须接在
         # BridgeBusy/BridgeError 之后——二者是 ValueError 子类，放前面会把桥的
         # 校验报文吞成通用文案。
-        return {"error": f"strategy_id/commission/slippage/leverage/user_id 必须是数字: {e}"}
+        return ToolResult(success=False, error=f"strategy_id/commission/slippage/leverage/user_id 必须是数字: {e}")

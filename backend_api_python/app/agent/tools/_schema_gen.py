@@ -10,9 +10,11 @@
   它和 schema 生成同属「工具面元信息」层，放一起便于一眼看全判据。
 
 ★ 易错点（都踩过）
-  1. `func_to_openai_schema` 必须**保留 Returns 段**、**排除 Args 段**：
+  1. `func_to_openai_schema` 必须**保留 Returns 段并机械压缩**、**排除 Args 段**：
      2026-09-15 前旧解析器把空行后仍当 args、把 'Returns:' 当参数行跳过 ⇒
      工具返回结构永远进不了 schema，模型只能猜返回形态（实测对 dict 切片烧步数）。
+     2026-12-09 §11.3：Returns 段**不删**（模型调用前需知形态），但机械压缩到
+     ≤ QD_SCHEMA_RETURNS_MAX_CHARS（首句 + 顶层键名），免人工维护长度。
   2. 本模块的 `func_to_openai_schema` 是"公开 + 有 docstring" ⇒ **完全符合工具函数
      判据**。故本文件名为 `_schema_gen.py`（下划线前缀）：扫描器天然跳过，
      不依赖任何名单。
@@ -24,8 +26,13 @@
 from __future__ import annotations
 
 import inspect
+import os
+import re
 import typing
 from typing import Any, Callable, Dict, get_type_hints
+
+# Returns 段机械压缩上限（§11.3）：首句 + 顶层键名，≤此值，超长截断标 ...
+_RETURNS_MAX_CHARS = int(os.getenv("QD_SCHEMA_RETURNS_MAX_CHARS", "200"))
 
 
 _TYPE_MAP = {
@@ -84,24 +91,113 @@ def _parse_docstring_params(doc: str) -> Dict[str, str]:
     return param_descs
 
 
+def _compress_returns(text: str, max_chars: int = _RETURNS_MAX_CHARS) -> str:
+    """Returns 段机械压缩（§11.3）：首句 + 顶层键名 + ⚠ 指路段，≤max_chars，尾部截断。
+
+    为什么压缩不删除：模型在**调用前**需要知道返回形态（§11.3 二次修正），删掉会
+    让它调用后才发现形状；全量保留又白烧 token（实测 25 行级）。
+    ⚠ 指路段（"要这口径去哪个工具"）是契约关键——v17k 契约测试锁它不得丢，
+    故与首句/键名同保留，超长从尾部截断。
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+    warn = ""
+    wm = re.search(r"⚠.*", text, re.S)
+    if wm:
+        warn = wm.group(0).strip()
+    m = re.search(r"^(.+?[。.])", text)
+    first = (m.group(1) if m else text.splitlines()[0]).strip()
+    keys = ""
+    bm = re.search(r"\{(.+?)\}", text, re.S)
+    if bm:
+        inner = bm.group(1)
+        top, depth, cur = [], 0, ""
+        for ch in inner:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            if ch == "," and depth == 0:
+                top.append(cur.strip())
+                cur = ""
+                continue
+            cur += ch
+        if cur.strip():
+            top.append(cur.strip())
+        keys = "→ {" + ", ".join(t for t in top if t) + "}"
+    out = first + (" " + keys if keys else "")
+    if warn:
+        # 指路段压成紧凑「指路」行：提取 backtick 工具名，保留"缺口径去哪"的契约，
+        # 不整段保留（v17k 契约测试锁 get_stock_info/technical_analysis 不得丢）。
+        names = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", warn)
+        names = list(dict.fromkeys(names))
+        if names:
+            out += "\n⚠ 指路: " + ", ".join(names)
+        else:
+            out += "\n" + warn
+    if len(out) > max_chars:
+        out = out[: max_chars - 3].rstrip() + "..."
+    return out
+
+
+# ── A 轨（返回形态分轨，2026-12-09 拍板）──────────────────────────────
+# 结构化返回（默认）**退役** Returns: 契约：结构由结果 JSON 自描述；非结构返回
+# （docstring 声明 Output-Format: tsv/text）才从 docstring 抽结构压缩并入描述。
+# 备选（暂不实现，仅记于此）：LLM + docstring + 数据 做一步独立识别 —— 调用前一次
+#   LLM 把 docstring 非结构说明 + 样例数据喂模型识别列/字段结构；费一步 LLM，不写进 schema。
+def _strip_brace_blocks(text: str) -> str:
+    """去掉 Returns 文本里的 {…} 结构块（含嵌套），保留块外 prose/⚠指路/口径说明（A 轨结构型用）。"""
+    out, depth = [], 0
+    for ch in text:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _payload_track(doc: str) -> str:
+    """判定返回形态轨：docstring 声明 'Output-Format: tsv|text' → 'nonstruct'；否则 'struct'。"""
+    for line in (doc or "").split("\n"):
+        s = line.strip().lower()
+        if s.startswith("output-format:") or s.startswith("输出格式:"):
+            if any(k in s for k in ("tsv", "text", "txt", "非结构")):
+                return "nonstruct"
+    return "struct"
+
+
 def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
-    """函数 → OpenAI Function Calling JSON Schema。"""
+    """函数 → OpenAI Function Calling JSON Schema（A 轨：结构型免 Returns、非结构才抽）。"""
     sig = inspect.signature(func)
     doc = inspect.getdoc(func) or ""
+    track = _payload_track(doc)
 
-    # 解析描述（排除 Args 段落；Returns 段是模型需要的返回结构契约，保留在描述里）
-    #  修复：旧解析器把空行后仍当 args、把 'Returns:' 行当参数行跳过 →
-    # 工具返回结构永远进不了 schema，模型只能猜返回形态（实测对 dict 切片烧步数）。
+    # 解析描述（排除 Args 段落；Returns 段机械压缩后并入描述——§11.3）
     desc_lines = []
+    returns_lines: list[str] = []
     in_args = False
+    in_returns = False
     for line in doc.strip().split("\n") if doc else []:
         stripped = line.strip()
         header = stripped.lower().rstrip(":")
+        _low = stripped.lower()
+        if _low.startswith(("output-format:", "output-kind:", "output-capture:")) \
+                or stripped.startswith(("输出格式:", "输出种类:", "输出捕获:")):
+            continue  # 内部元数据标记（A轨/输出种类/捕获）不进 LLM description
         if header in ("args", "parameters", "参数"):
             in_args = True
+            in_returns = False
             continue
         if header in ("returns", "return", "返回"):
-            in_args = False          # Returns 段退出 args；内容并入描述（返回结构契约）
+            in_args = False          # Returns 段退出 args；内容压缩后并入描述
+            in_returns = True
+            continue
+        if in_returns:
+            returns_lines.append(line)
             continue
         if in_args:
             if stripped and not line[0].isspace() and ":" not in stripped:
@@ -113,6 +209,13 @@ def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
         if not in_args:
             desc_lines.append(line)
     description = "\n".join(desc_lines).strip()
+    if returns_lines:
+        _ret = "\n".join(returns_lines)
+        if track != "nonstruct":
+            _ret = _strip_brace_blocks(_ret)   # 结构型：去 {结构} 块、留 prose/⚠指路/口径（A 轨）
+        _comp = _compress_returns(_ret)
+        if _comp:
+            description += "\n" + _comp
     if not description:
         description = doc.split("\n")[0][:500] if doc else func.__name__
 

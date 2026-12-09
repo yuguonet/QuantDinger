@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
-from .._base import as_code_envelope
+from .._base import as_code_envelope, ToolResult
 
 
 def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
@@ -40,7 +40,7 @@ def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
 
 
 def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
-                    days: int = 60) -> Dict[str, Any]:
+                    days: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """指数/ETF 行情统一入口：五大指数快照、指定指数实时、ETF 行情与指数日线。
     指数日 K 另有 get_index_kline（与 scope=kline 同源同实现，同名让位项保留注册）。
 
@@ -81,8 +81,8 @@ def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
             data[c] = bars if bars else {"error": (r or {}).get("error", "无指数K线数据")}
         return {"count": len(data), "data": data}
     if s != "single":
-        return {"error": f"scope 无效: {scope!r}，可选 indices|single|etf|kline",
-                "retriable": False}
+        return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 indices|single|etf|kline",
+                          metadata={"retriable": False})
     # scope=single：指定指数实时（原主体，零改动）
     code_list = _norm_codes(codes)
     if not code_list:
@@ -97,7 +97,7 @@ def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
         from app.market_cn.index import get_index_realtime
         rows: List[Dict[str, Any]] = get_index_realtime(codes=code_list, force=True) or []
     except Exception as e:
-        return {"error": f"指数行情获取失败: {e}", "retriable": True}
+        return ToolResult(success=False, error=f"指数行情获取失败: {e}", metadata={"retriable": True})
 
     by_code: Dict[str, Any] = {}
     want_names = {INDEX_CODES.get(c, ""): c for c in code_list if INDEX_CODES.get(c)}
@@ -144,7 +144,7 @@ def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
     return {"count": len(by_code), "data": by_code}
 
 
-def get_index_kline(code: str = "000001", days: int = 60) -> Dict[str, Any]:
+def get_index_kline(code: str = "000001", days: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """指数日K线（qfq 等价口径，可直接下标 bar['c']）。
 
     Returns: {count, data:{code:[{t,o,h,l,c,v}...]}}；失败 → {error}。
@@ -154,7 +154,7 @@ def get_index_kline(code: str = "000001", days: int = 60) -> Dict[str, Any]:
         from app.market_cn.index import get_index_daily_kline
         raw = get_index_daily_kline(code, int(days) or 60, force=True) or []
     except Exception as e:
-        return {"error": f"指数K线获取失败: {e}", "retriable": True}
+        return ToolResult(success=False, error=f"指数K线获取失败: {e}", metadata={"retriable": True})
     bars = []
     for b in raw:
         if not isinstance(b, dict):
@@ -172,7 +172,7 @@ def get_index_kline(code: str = "000001", days: int = 60) -> Dict[str, Any]:
             "low": float(l or cl), "close": float(cl), "volume": float(v or 0),
         })
     if not bars:
-        return {"error": "无指数K线数据"}
+        return ToolResult(success=False, error="无指数K线数据")
     out = as_code_envelope(code, {"bars": bars, "count": len(bars)})
     out.setdefault("bars", bars)
     return out

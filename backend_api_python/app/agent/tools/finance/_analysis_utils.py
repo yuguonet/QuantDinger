@@ -18,6 +18,8 @@
   - 多股 markdown 必须用 TSV 表格（一行一股，避免重复 header 浪费 token）。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 import math
 import re
@@ -324,10 +326,10 @@ def classify_vol_price(price_change: float, volume_ratio: float,
 
 # 指标计算
 
-def _calc_obv(closes: List[float], volumes: List[float]) -> Dict[str, Any]:
+def _calc_obv(closes: List[float], volumes: List[float]) -> Union[Dict[str, Any], ToolResult]:
     """OBV（能量潮）指标计算。"""
     if len(closes) < 3 or len(closes) != len(volumes):
-        return {"error": "数据不足"}
+        return ToolResult(success=False, error="数据不足")
 
     obv = [0.0]
     for i in range(1, len(closes)):

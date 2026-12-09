@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict
+from typing import Any, Dict, Union
+
+from ._base import ToolResult
 
 _MEMORY_NS = "long_term_memory"
 
@@ -19,7 +21,7 @@ def _get_memory():
     return _m
 
 
-def remember(text: str) -> Dict[str, Any]:
+def remember(text: str) -> Union[Dict[str, Any], ToolResult]:
     """把重要事实/结论存入长期记忆（用户偏好、决策背景、研究结论等）。
 
     Args:
@@ -29,15 +31,15 @@ def remember(text: str) -> Dict[str, Any]:
         {"status": "ok"|"error", ...}
     """
     if not text or not text.strip():
-        return {"error": "text 为空"}
+        return ToolResult(success=False, error="text 为空")
     try:
         ok = asyncio.run(_get_memory().add(_MEMORY_NS, "user", text.strip()))
         return {"status": "ok" if ok else "error", "stored": text.strip()[:200]}
     except Exception as e:
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 
-def recall(query: str = "", count: int = 10) -> Dict[str, Any]:
+def recall(query: str = "", count: int = 10) -> Union[Dict[str, Any], ToolResult]:
     """召回长期记忆。query 非空时按关键词过滤，空则返回最近 count 条。
 
     Args:
@@ -50,7 +52,7 @@ def recall(query: str = "", count: int = 10) -> Dict[str, Any]:
     try:
         hist = asyncio.run(_get_memory().get_history(_MEMORY_NS, limit=max(count * 3, count)))
     except Exception as e:
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
     items = [{"role": getattr(m, "role", "user"), "content": str(getattr(m, "content", ""))}
              for m in (hist or [])]
     if query:

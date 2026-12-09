@@ -39,6 +39,40 @@ from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
+_DUMPED_FINAL = set()
+_FINAL_ANSWERS = os.getenv("QD_FINAL_ANSWERS", "")
+
+
+def _dump_final_answer(answer: str, run_id: str) -> None:
+    """D：最终答案文本落盘（一行 {ts, run_id, final_answer}），供 R1 离线对拍取答案。fail-open。
+
+    R3：run_id 与观测层**同源**——优先取当前上下文的完整 `current_run_id()`（<session>_<turn>），
+    取不到再回落传入的 session（旧口径）。否则对拍 run_id 与 tool_io 台账对不上、答案配不到 corpus。
+    """
+    if not answer:
+        return
+    try:
+        from .qd_hooks import current_run_id as _crid
+        run_id = _crid() or run_id or "default"
+    except Exception:
+        run_id = run_id or "default"
+    key = (str(run_id), hash(answer))
+    if key in _DUMPED_FINAL:
+        return
+    _DUMPED_FINAL.add(key)
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        p = _Path(_FINAL_ANSWERS) if _FINAL_ANSWERS else (
+            _Path(__file__).resolve().parent / "traces" / "final_answers.jsonl")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps({"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                  "run_id": run_id, "final_answer": answer},
+                                 ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
 # 技能归属信号（/）
 # `TraceCollector.begin_skill` 原设计由 planner_node 输出 current_skill 驱动，但本项目
 # 无 planner_node：执行型技能经 `run_skill` 工具走**子进程**，其内部工具调用不回流父
@@ -311,6 +345,7 @@ class AftercareMixin:
                 root_id = collector.flush()
             except Exception:
                 pass
+            _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
             self._intake_accountability(collector, message or "", root_id, stats)
             # ★ 落库阶段到此为止（traces=flush / decisions+claims=intake）。
             #   先放行退出点，再跑增益层（C3P 实测 80~155s、案例依赖其 evidence）。
@@ -401,6 +436,7 @@ class AftercareMixin:
             root_id = collector.flush()
         except Exception:
             pass
+        _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
         self._intake_accountability(collector, message or "", root_id, stats)
         self._c3p_pipeline(collector, message or "")
         self._record_case(collector, message or "", status, root_id, stats)

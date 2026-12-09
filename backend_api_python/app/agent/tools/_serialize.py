@@ -187,15 +187,15 @@ def _serialize_list(lst: list) -> str:
     return _scalar_list(lst)
 
 
-# 单列表最多保留条数，超出截断（防病态万行 dump 撑爆上下文）；正常数据（≤此值）不受影响。
-_MAX_OBSERVATION_ROWS = 300
+# 单列表封顶 _MAX_OBSERVATION_ROWS=300 已于 2026-12-09 退役（规格 §7）：
+# 观测层 observe() 落地后是唯一裁切点，工具序列化不再做条数封顶；
+# 且默认 JSON 模式下 to_str() 提前 return，本就未生效。
 
 
 def _strip_nulls(obj: Any, _depth: int = 0) -> Any:
-    """递归去除 null/空值（None、""、[]、{}），并截断超长列表。
+    """递归去除 null/空值（None、""、[]、{}），**不做条数封顶**（§7 已退役）。
 
-    目标：削掉 fund_flow 等工具结果里占 60%+ 的 null 字段与无用空容器，
-    同时把列表控制在 _MAX_OBSERVATION_ROWS 内，省 token 且不丢失有效信息。
+    目标：削掉 fund_flow 等工具结果里占 60%+ 的 null 字段与无用空容器。
     LLM 读取 JSON 不受缩进/空白影响，识别度不变。
     """
     if isinstance(obj, dict):
@@ -208,8 +208,5 @@ def _strip_nulls(obj: Any, _depth: int = 0) -> Any:
         return out
     if isinstance(obj, list):
         items = [_strip_nulls(x, _depth + 1) for x in obj]
-        items = [x for x in items if not (x is None or x == "" or x == [] or x == {})]
-        if len(items) > _MAX_OBSERVATION_ROWS:
-            items = items[:_MAX_OBSERVATION_ROWS]
-        return items
+        return [x for x in items if not (x is None or x == "" or x == [] or x == {})]
     return obj

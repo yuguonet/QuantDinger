@@ -8,6 +8,8 @@
 `app/watchlist/entries.py` 模块 docstring 的「同类写点」小节。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from typing import Any, Dict, List
 
@@ -49,7 +51,7 @@ def _split_symbols(raw: str) -> List[str]:
 
 
 def get_watchlist(group_name: str = "", with_labels: bool = False,
-                  user_id: int = 1) -> Dict[str, Any]:
+                  user_id: int = 1) -> Union[Dict[str, Any], ToolResult]:
     """读取用户自选股列表（可按分组过滤，可附带系统标签）。
 
     Args:
@@ -73,7 +75,7 @@ def get_watchlist(group_name: str = "", with_labels: bool = False,
         return {"count": len(items), "groups": groups, "items": items}
     except Exception as e:
         logger.warning("get_watchlist failed: %s", e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 
 def add_watchlist(symbol: str, name: str = "", group_name: str = "AGENT",

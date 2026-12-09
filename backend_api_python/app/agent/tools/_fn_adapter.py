@@ -32,6 +32,57 @@ except ImportError:  # app/agent 直接在 sys.path 时（cli/测试路径）
 
 from mimoagent.tools.base import BaseTool, ToolOutput
 
+# K6 过渡垫（取优 mimo/opencode 契约后）：结果级失败判据——
+# 真值 `error` 键即使与数据键同存也算失败（工具违反「成功/失败二元」契约，整条丢弃、不落盘）；
+# `error=None/""/空容器/False` 仅占位，不判失败（避免误丢带 error 占位的正常数据）。
+# ⚠ 本判据只作过渡垫，不作核心判据——工具层应改用 ToolResult(success=False)/raise（B1/B2/B3）。
+_ERROR_EXTRA_KEYS = {"error", "retriable", "errno", "code", "msg", "message",
+                     "hint", "reason", "detail", "status", "ok", "success"}
+_ERROR_FALSY = (None, "", [], {}, False)
+
+
+def _is_error_payload(result: Any) -> bool:
+    """错误 payload 判定（结果级 success/fail 二元，取优 mimo/opencode 契约）：
+
+    · ok/success 显式 False → 失败；
+    · status=='error' → 失败；
+    · error 键为**真值**（非 None/""/空容器/False）→ 失败（含与数据键同存——工具违反二元
+      契约，整条丢弃、不落盘，K6 真漏根因）；
+    · 兼容旧口径：含 error 且纯元数据键（无数据键）→ 失败。
+    error=None/"" 占位不判失败，避免误丢带 error 占位的正常数据。
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("ok") is False or result.get("success") is False:
+        return True
+    if str(result.get("status", "")).strip().lower() == "error":
+        return True
+    if result.get("error") not in _ERROR_FALSY:
+        return True
+    if "error" in result and not (set(result) - _ERROR_EXTRA_KEYS):
+        return True
+    return False
+
+
+def _parse_output_kind(func) -> str:
+    """从 docstring 的 `Output-Kind:` 标签读输出种类（默认 data；reference=盘上已有原件透传不落盘，P1-2）。"""
+    doc = inspect.getdoc(func) or ""
+    for line in doc.split("\n"):
+        s = line.strip().lower()
+        if s.startswith("output-kind:") or s.startswith("输出种类:"):
+            return "reference" if "reference" in s else "data"
+    return "data"
+
+
+def _parse_capture_raw(func) -> bool:
+    """从 docstring 的 `Output-Capture: raw` 标签读结构化快照开关（默认 False，P1-2）。"""
+    doc = inspect.getdoc(func) or ""
+    for line in doc.split("\n"):
+        s = line.strip().lower()
+        if s.startswith("output-capture:") or s.startswith("输出捕获:"):
+            return "raw" in s
+    return False
+
 
 class FnToolAdapter(BaseTool):
     """裸函数 → mimoagent BaseTool 薄壳。"""
@@ -60,7 +111,8 @@ class FnToolAdapter(BaseTool):
         self.requires_confirm = "confirm" in sig.parameters
         # 输出种类：data（默认，落盘+开窗）/ reference（盘上已有原件，透传不落盘）。
         # 二进制由 observe() 自动识别转 save_artifact，不在此声明。
-        self.output_kind = "data"
+        self.output_kind = _parse_output_kind(func)
+        self.capture_raw = _parse_capture_raw(func)
 
     @property
     def name(self) -> str:
@@ -116,11 +168,10 @@ class FnToolAdapter(BaseTool):
         if isinstance(result, ToolResult) and not result.success:
             text = f"[工具执行失败] {result.error}" if result.error else ""
             return ToolOutput(output=text, success=False, metadata=metadata)
-        if isinstance(result, dict) and "error" in result and \
-                all(k in ("error", "retriable") for k in result):
-            # 根因修复（规格 §4.3 H/§7）：{"error":...} 当 success payload 返回的
-            # 35 个工具，在此统一转失败通道——错误文本透传、不落盘、不计 records。
-            return ToolOutput(output=f"Error: {result['error']}",
+        if _is_error_payload(result):
+            # 根因修复（规格 §4.3 H/§7）：error/ok=False/status=error 且无数据键，统一转失败通道。
+            _msg = result.get("error") or result.get("message") or result.get("msg") or "unknown error"
+            return ToolOutput(output=f"Error: {_msg}",
                               success=False, metadata=metadata)
 
         # ── 数据 / 引用通道 ────────────────────────────────────────────────────
@@ -170,8 +221,8 @@ class FnToolAdapter(BaseTool):
                 text = f"[工具执行失败] {result.error}"
             if getattr(result, "metadata", None):
                 extra = dict(result.metadata)
-        elif isinstance(result, dict) and set(result.keys()) == {"error"}:
-            text = f"Error: {result['error']}"
+        elif _is_error_payload(result):
+            text = f"Error: {result.get('error') or result.get('message') or result.get('msg') or 'unknown error'}"
             success = False
         else:
             text = ToolResult.from_raw(result).to_str()

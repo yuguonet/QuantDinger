@@ -54,8 +54,8 @@ _RUN_SESSION: contextvars.ContextVar = contextvars.ContextVar(
 
 
 def bind_run_session(session_id: str) -> None:
-    """把当前上下文绑定到 session_id（换线程/换任务后必须重新绑）。"""
-    _RUN_SESSION.set(str(session_id))
+    """把当前上下文绑定到 session_id（换线程/换任务后必须重新绑）。None ⇒ 解绑。"""
+    _RUN_SESSION.set(str(session_id) if session_id else None)
 
 
 def register_run_hooks(session_id: str, *, event_cb=None, step_checks=None, probes=None) -> None:
@@ -89,3 +89,30 @@ def current_session_id() -> Optional[str]:
     用 "default"）。
     """
     return _RUN_SESSION.get()
+
+
+# ── R3：per-turn run 标识（turn = 一次 chat()）─────────────────────────────────
+# 旧：run_id = session（同会话多轮共用一个台账，对拍把不同轮混在一起）。R3：`<session>_<turn>`。
+# turn 用**进程内全局单调计数**（一次 chat() 递增一次，thread-safe；不按 session 重置，
+# 避免同会话相邻两轮撞同名）。完整 run_id 绑到 ContextVar，observe() 与 aftercare 同源读取
+# ⇒ 对拍 run_id 与 tool_io 台账必一致。
+_RUN_ID: contextvars.ContextVar = contextvars.ContextVar("qd_hooks_run_id", default=None)
+_TURN_LOCK = threading.Lock()
+_TURN_SEQ = [0]
+
+
+def next_run_turn() -> int:
+    """分配下一个 turn 序号（一次 chat() 调用一次，全局单调）。"""
+    with _TURN_LOCK:
+        _TURN_SEQ[0] += 1
+        return _TURN_SEQ[0]
+
+
+def bind_run_id(run_id: Optional[str]) -> None:
+    """把当前上下文绑定到完整 run_id（`<session>_<turn>`）；空 ⇒ 解绑。"""
+    _RUN_ID.set(str(run_id) if run_id else None)
+
+
+def current_run_id() -> Optional[str]:
+    """当前上下文绑定的完整 run_id（未绑定 → None，调用方回落 session 旧口径）。"""
+    return _RUN_ID.get()

@@ -25,20 +25,26 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 # ── 配置项（§8，唯一权威维度是字节；行数仅与 read.py 同源常量）────────────────────
-MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "51200"))
-MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))
-FIELD_MAX_BYTES = int(os.getenv("QD_OBS_FIELD_MAX_BYTES", "2000"))
+MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "51200"))  # same-source read.py ReadToolConfig.max_output_bytes
+MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))  # 同源 read.py ReadToolConfig.max_view_lines（默认 2000，env 可覆盖）；FIELD_MAX_BYTES 已随 A 轨字段截断退役删除
 SPILL_BYTES = int(os.getenv("QD_OBS_MAX_SPILL_BYTES", str(64 * 1024 * 1024)))
 NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))
 SPILL_ALWAYS = os.getenv("QD_OBS_SPILL_ALWAYS", "1").strip().lower() not in ("0", "false", "off")
 RETENTION_DAYS = int(os.getenv("QD_OBS_RETENTION_DAYS", "7"))
-OBS_DIR = os.getenv("QD_OBS_DIR", "tmp/tool_output")
-LEDGER_DIR = os.getenv("QD_OBS_LEDGER_DIR", "traces/tool_io")
+# 落盘与台账基座锚定到模块位置 app/agent（与 final_answers.jsonl 同源），
+# 不随 cwd 漂移：否则从 backend_api_python/ 跑 CLI 会把台账写进 backend_api_python/traces，
+# 与对拍脚本默认读取的 app/agent/traces 错位、新样本装配不到 corpus（根因修复，非补丁）。
+_ARTIFACT_BASE = Path(__file__).resolve().parents[1]   # app/agent
+OBS_DIR = os.getenv("QD_OBS_DIR", str(_ARTIFACT_BASE / "tmp" / "tool_output"))
+LEDGER_DIR = os.getenv("QD_OBS_LEDGER_DIR", str(_ARTIFACT_BASE / "traces" / "tool_io"))
 
 # footer 文案（§5：标签照抄 read.py，文案按记录语义）
 _F_CAP = "(Output capped at {kb} KB. Showing records {a}-{b} of {total}. Use offset={nxt} to continue.)"
 _F_FULL = "(End of data - total {total} records)"
-_F_DICT_CAP = "(Output capped at {kb} KB. Showing partial of 1 record. Use read(file_path) to page the full JSON.)"
+_F_DICT_CAP = ("(Output capped at {kb} KB. Showing partial of 1 record. "
+                "dict 型无记录游标；read 翻页对长行不可靠——请用 bash/jq 读落盘原文。"
+                "Omitted part is not recoverable as records from this file; rerun with narrower params.)")
+_F_TXT = "(Output capped at {kb} KB. Showing first part only — read full text from file via bash/jq.)"
 _F_FAIL = "full output could not be saved: {err}"
 # 单次落盘超上限（§4.3 J）：不落盘 + 逐字披露，绝不假称已存。
 _F_SPILL = ("full output could not be saved: exceeds QD_OBS_MAX_SPILL_BYTES "
@@ -56,9 +62,17 @@ def _safe_seg(s: str, fallback: str = "run") -> str:
 
 
 def _resolve_run_id(run_id: Optional[str]) -> str:
-    """run_id 解析：显式入参 > qd_hooks 会话绑定 > env QD_RUN_ID > adhoc 时间戳。"""
+    """run_id 解析（R3 分级）：显式入参 > qd_hooks 完整 run_id(<session>_<turn>) >
+    会话绑定(session，旧口径回落) > env QD_RUN_ID > adhoc 时间戳。"""
     if run_id:
         return str(run_id)
+    try:
+        from ..qd_hooks import current_run_id
+        rid = current_run_id()
+        if rid:
+            return str(rid)
+    except Exception:
+        pass
     try:
         from ..qd_hooks import current_session_id
         sid = current_session_id()
@@ -72,44 +86,46 @@ def _resolve_run_id(run_id: Optional[str]) -> str:
     return "adhoc-" + time.strftime("%Y%m%d-%H%M%S")
 
 
+def _safe_default(o: Any):
+    """JSON 序列化兜底：date/Decimal → 白名单字符串；其余抛 TypeError（不静默 str，K10）。"""
+    import datetime as _dt
+    import decimal as _dec
+    if isinstance(o, (_dt.date, _dt.datetime)):
+        return o.isoformat()
+    if isinstance(o, _dec.Decimal):
+        return str(o)
+    raise TypeError(f"not JSON serializable: {type(o).__name__}")
+
+
 def _payload_form(payload: Any) -> str:
-    """形态判定：list → jsonl；dict → json；str → txt；其它 → reject。"""
-    if isinstance(payload, list):
+    """形态判定：list/tuple/set → jsonl；dict → json；str → txt；标量 → scalar；其它 → reject（K9）。"""
+    if isinstance(payload, (list, tuple, set)):
         return "jsonl"
     if isinstance(payload, dict):
         return "json"
     if isinstance(payload, str):
         return "txt"
+    if payload is None or isinstance(payload, (int, float, bool)):
+        return "scalar"
     return "reject"
 
 
 def _dump_text(payload: Any, form: str) -> str:
-    """全量序列化为落盘文本（list 紧凑 JSONL / dict indent=2 / str 原样）。"""
+    """全量序列化为落盘文本（list/tuple/set 紧凑 JSONL / dict indent=2 / 标量 / str 原样）。
+
+    default=_safe_default + allow_nan=False：非 JSON 可序列化显式拒绝（不静默 str，K10）。
+    """
     if form == "jsonl":
         return "\n".join(
-            json.dumps(r, ensure_ascii=False, default=str) for r in payload) + "\n"
+            json.dumps(r, ensure_ascii=False, default=_safe_default, allow_nan=False)
+            for r in list(payload)) + "\n"
     if form == "json":
-        return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        return json.dumps(payload, ensure_ascii=False, indent=2,
+                          default=_safe_default, allow_nan=False)
+    if form == "scalar":
+        return json.dumps({"value": payload}, ensure_ascii=False,
+                          default=_safe_default, allow_nan=False)
     return payload  # txt
-
-
-def _truncate_str(s: str, limit: int) -> str:
-    """单字段截断：按 UTF-8 字节边界不裂半个汉字；超限则标 (field truncated to N bytes)。"""
-    if len(s.encode("utf-8")) <= limit:
-        return s
-    raw = s.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
-    return raw + f"…(field truncated to {limit} bytes)"
-
-
-def _truncate_fields(obj: Any) -> Any:
-    """递归截断超长字符串字段（仅用于观测窗口；原始数据仍完整落盘）。"""
-    if isinstance(obj, str):
-        return _truncate_str(obj, FIELD_MAX_BYTES)
-    if isinstance(obj, dict):
-        return {k: _truncate_fields(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_truncate_fields(v) for v in obj]
-    return obj
 
 
 def _window_text(full: str, form: str, budget: int, max_lines: int) -> Tuple[str, int, bool]:
@@ -125,6 +141,11 @@ def _window_text(full: str, form: str, budget: int, max_lines: int) -> Tuple[str
         for ln in full.splitlines():
             b = len(ln.encode("utf-8")) + 1
             if used + b > budget or len(lines) >= max_lines:
+                if not lines:
+                    # 首条即超预算：UTF-8 边界截断并标，降级不为空（K3/D8）
+                    cut = ln.encode("utf-8")[:max(budget, 1)].decode("utf-8", "ignore")
+                    lines.append(cut + "…(record 1 truncated to fit window; "
+                                       "full line in file)")
                 break
             lines.append(ln)
             used += b
@@ -153,12 +174,34 @@ def _atomic_write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _disk_low_error() -> "Optional[str]":
+    """磁盘水位守卫：OBS_DIR 所在盘可用空间 < QD_OBS_MIN_FREE_MB 时返回说明（应降级不落盘），
+    否则 None。纯读 stat、fail-open——探测失败/路径不存在一律放行（绝不因此阻断工具链）。"""
+    try:
+        import shutil
+        min_mb = int(os.getenv("QD_OBS_MIN_FREE_MB", "100"))
+        if min_mb <= 0:
+            return None
+        probe = Path(OBS_DIR)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free_mb = shutil.disk_usage(str(probe)).free / (1024.0 * 1024.0)
+        if free_mb < min_mb:
+            return f"磁盘可用空间低于水位 {min_mb}MB（剩余 {free_mb:.0f}MB）"
+        return None
+    except Exception:
+        return None
+
+
 def _try_spill(out_file: Path, text: str) -> "Optional[str]":
     """尝试落盘；成功返回 None，失败返回错误首行（不抛，交调用方逐字披露）。
 
     含 mkdir（目标目录名非法/权限）与原子写两处潜在 OSError——统一在此收口，
     避免 NotADirectoryError 等向上冒泡打断工具链（P0）。
     """
+    low = _disk_low_error()
+    if low:
+        return low
     try:
         out_file.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(out_file, text)
@@ -181,6 +224,33 @@ def _rmtree(path: Path) -> None:
         pass
 
 
+def _protected_run_segs() -> set:
+    """N9 保留策略：被对拍/eval 引用（出现在 final_answers.jsonl）的 run 免删。
+
+    fail-open——文件缺失/解析失败 ⇒ 空集（退回按保留期全清，旧行为），绝不阻断清扫。
+    """
+    try:
+        fa = Path(os.getenv("QD_FINAL_ANSWERS")
+                  or (Path(__file__).resolve().parents[1] / "traces" / "final_answers.jsonl"))
+        if not fa.is_file():
+            return set()
+        segs = set()
+        with fa.open(encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rid = json.loads(line).get("run_id")
+                except Exception:
+                    continue
+                if rid:
+                    segs.add(_safe_seg(str(rid)))
+        return segs
+    except Exception:
+        return set()
+
+
 def _sweep_once() -> None:
     """保留期清理：lazy 每天一次，删过期 run 目录 + *.tmp；fail-open，绝不阻断主链。
 
@@ -200,16 +270,37 @@ def _sweep_once() -> None:
             pass
         now = time.time()
         budget = RETENTION_DAYS * 86400
+        led = Path(LEDGER_DIR)
+        protected = _protected_run_segs()   # N9：被对拍/eval 引用(final_answers)的 run 免删
         for child in root.iterdir():
             try:
                 if child.is_dir():
+                    if child.name.startswith("run_") and child.name[4:] in protected:
+                        continue                  # N9：采纳/引用 run 豁免
                     if now - child.stat().st_mtime > budget:
                         _rmtree(child)
+                        # R3：被清理 run 的原件已删 → 留 <rid>.pruned 标记，供对拍/消费方识别
+                        if child.name.startswith("run_"):
+                            try:
+                                led.mkdir(parents=True, exist_ok=True)
+                                (led / (child.name[4:] + ".pruned")).write_text(
+                                    str(int(now)), encoding="utf-8")
+                            except Exception:
+                                pass
                 elif child.suffix == ".tmp":
                     if now - child.stat().st_mtime > 86400:
                         child.unlink()
             except Exception:
                 continue
+        # K5：清理 traces/tool_io 里 adhoc-* 台账（>7 天），不动真实 session 账
+        if led.exists():
+            for child in led.iterdir():
+                try:
+                    if child.is_file() and child.name.startswith("adhoc-"):
+                        if now - child.stat().st_mtime > budget:
+                            child.unlink()
+                except Exception:
+                    continue
         marker.write_text(today, encoding="utf-8")
     except Exception:
         pass
@@ -240,8 +331,37 @@ def _wrap(obs: str, out_file: str, ftype: str) -> str:
 
 
 def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = None, *,
-            out_dir: Optional[str] = None, ledger_dir: Optional[str] = None,
-            meta_in: Optional[dict] = None) -> Tuple[str, dict]:
+            out_dir: Optional[str] = None, ledger_dir: Optional[str] = None) -> Tuple[str, dict]:
+    """全量落盘 + 开窗（对外唯一入口，整函数 fail-open，规格 §17 P0-3）。
+
+    impl 内任何 serialize/sha256/落盘异常一律在此降级为「纯窗口 + 诚实 footer」，
+    绝不让观测层拖垮工具链。仅非 JSON 可序列化 payload 仍抛 TypeError（引导 save_artifact）。
+    """
+    form = _payload_form(payload)
+    if form == "reject":
+        raise TypeError(
+            f"observe: payload 非 JSON 可序列化（{type(payload).__name__}），走 save_artifact")
+    try:
+        return _observe_impl(tool_name, args, payload, run_id,
+                             out_dir=out_dir, ledger_dir=ledger_dir)
+    except Exception as e:
+        try:
+            base = _dump_text(payload, form)
+        except Exception:
+            base = str(payload)
+        # 降级也按 MAX_BYTES 硬切，绝不把全量原文塞进上下文（K1）
+        w, sh, _ = _window_text(base, form, MAX_BYTES, MAX_LINES)
+        footer = _F_FAIL.format(err=f"observe-degraded: {type(e).__name__}: {e}")
+        obs = (f"<path></path>\n<type>{form}</type>\n<content>\n"
+               f"{w}\n{footer}\n</content>")
+        return obs, {
+            "out_file": None, "bytes": len(base.encode("utf-8")), "records": sh,
+            "window": (0, sh), "capped": True, "sha256": None,
+            "error": footer, "success": False}
+
+
+def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = None, *,
+            out_dir: Optional[str] = None, ledger_dir: Optional[str] = None) -> Tuple[str, dict]:
     """全量落盘 + 开窗。返回 (观测文本, 落盘元信息)。
 
     Args:
@@ -251,7 +371,7 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
         run_id: 所属 run；None 时自动解析（qd_hooks → env → adhoc）。
         out_dir: 落盘根目录（默认 QD_OBS_DIR；runner 传 tmp/tool_output）。
         ledger_dir: 台账目录（默认 traces/tool_io）。
-        meta_in: 已带 truncated 标记时早退（幂等，对齐 opencode metadata.truncated）。
+        # （meta_in 已删：§17 P1-1，工具不自裁、无幂等早退）
 
     Returns:
         (obs, meta)：obs 喂 LLM（指针行 + 窗口 + footer）；meta 只进日志/台账不渲染。
@@ -264,14 +384,6 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
     Raises:
         TypeError: payload 非 JSON 可序列化（转 save_artifact 通道）。
     """
-    if meta_in and meta_in.get("truncated") is not None:
-        # 幂等：工具已自行裁过并标 truncated，不再二次裁切（防双重截断 + 说谎 footer）。
-        text = _dump_text(payload, _payload_form(payload)) if not isinstance(payload, str) else payload
-        return text, {"out_file": None, "bytes": len(text.encode("utf-8")),
-                      "records": _count_records(_payload_form(payload), text),
-                      "window": (0, 0), "capped": True, "sha256": None,
-                      "idempotent": True}
-
     _sweep_once()
 
     form = _payload_form(payload)
@@ -283,7 +395,7 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
     run_id = _resolve_run_id(run_id)
     out_root = Path(out_dir) if out_dir else Path(OBS_DIR)
     led_dir = Path(ledger_dir) if ledger_dir else Path(LEDGER_DIR)
-    ext = {"jsonl": "jsonl", "json": "json", "txt": "txt"}[form]
+    ext = {"jsonl": "jsonl", "json": "json", "txt": "txt", "scalar": "json"}[form]
     ts = time.strftime("%Y%m%d-%H%M%S")
     name = _build_name(tool_name, args or {}, ext, ts)
     # 目录名遵规格 §4.3 E「run_<id>」，且 run_id 先收敛为合法路径段
@@ -294,31 +406,30 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
     total_bytes = len(full.encode("utf-8"))
     records = _count_records(form, full)
 
-    # 观测窗口：字段截断 + 字节/行数双预算裁切（I1 唯一裁切点；原始数据另存）
-    # 字段级截断仅对结构化数据（json/jsonl）的字符串字段；txt 顶层原文按整体预算裁，不按字段切。
-    if form == "txt":
-        win_text = full
-    else:
-        win_text = _dump_text(_truncate_fields(payload), form)
-    window, shown, capped = _window_text(win_text, form, MAX_BYTES, MAX_LINES)
+    # 观测窗口 = 落盘文本的切片（单一序列化；不变式 I2：窗口 ⊆ 落盘内容，sha256 可验）
+    # 字段级截断只在窗口展示层做且必须在切片之后；此处采用「放弃」——read 翻页本来就会截断，两边一致。
+    window, shown, capped = _window_text(full, form, MAX_BYTES, MAX_LINES)
 
     # 是否落盘：默认每次都落（盘上无原件）；SPILL_ALWAYS=0 时仅在截断时落（对照实验），
     # 但窗口无论如何都按预算裁——绝不让全量原文裸进上下文。
     should_spill = SPILL_ALWAYS or capped
     if should_spill:
+        rng = f"records 1-{shown} of {records}"
         if total_bytes > SPILL_BYTES:
             # 单次落盘超上限：不落盘 + 逐字披露（§4.3 J / D7，绝不假称已存）
-            footer = _F_SPILL.format(size=total_bytes, limit=SPILL_BYTES)
+            footer = _F_SPILL.format(size=total_bytes, limit=SPILL_BYTES) + " · " + rng
             return _wrap(window + "\n" + footer, "", form), {
                 "out_file": None, "bytes": total_bytes, "records": records,
-                "window": (0, shown), "capped": True, "sha256": None, "error": footer}
+                "window": (0, shown), "capped": True, "sha256": None, "error": footer,
+                "success": False}
         err = _try_spill(out_file, full)
         if err is not None:
             # 落盘失败（含 mkdir 非法/权限/写盘）：降级纯窗口 + 逐字披露（D7），不抛
-            footer = _F_FAIL.format(err=err)
+            footer = _F_FAIL.format(err=err) + " · " + rng
             return _wrap(window + "\n" + footer, "", form), {
                 "out_file": None, "bytes": total_bytes, "records": records,
-                "window": (0, shown), "capped": True, "sha256": None, "error": footer}
+                "window": (0, shown), "capped": True, "sha256": None, "error": footer,
+                "success": False}
         abs_path = str(out_file)
         sha = hashlib.sha256(full.encode("utf-8")).hexdigest()
     else:
@@ -326,8 +437,10 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
         abs_path, sha = "", None
 
     if capped:
-        if form == "json":
+        if form in ("json", "scalar"):
             footer = _F_DICT_CAP.format(kb=MAX_BYTES // 1024)
+        elif form == "txt":
+            footer = _F_TXT.format(kb=MAX_BYTES // 1024)
         else:
             footer = _F_CAP.format(kb=MAX_BYTES // 1024, a=1, b=shown,
                                    total=records, nxt=shown + 1)

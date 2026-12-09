@@ -5,6 +5,8 @@
 （auction_series_YYYY / auction_0925_YYYY，后者含 close_* 收盘列）；本模块不连主站、不写库。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 import os
 from datetime import datetime
@@ -52,7 +54,7 @@ def _pct(a: Any, b: Any) -> Optional[float]:
     return round((x / y - 1) * 100, 3)
 
 
-def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Dict[str, Any]:
+def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Union[Dict[str, Any], ToolResult]:
     """查询指定日期的集合竞价撮合快照和过程点（从本地库读，不连主站）。
 
     数据由 eltdx_auction 作业落库；未落库的日期返回空 data。
@@ -124,10 +126,10 @@ def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Dict[str, 
         return {"date": day, "count": len(out), "data": out, "error": None}
     except Exception as e:
         logger.warning("get_eltdx_auction failed: %s", e)
-        return {"error": str(e), "retriable": False}
+        return ToolResult(success=False, error=str(e), metadata={"retriable": False})
 
 
-def analyze_eltdx_auction(codes: str, date: str = "") -> Dict[str, Any]:
+def analyze_eltdx_auction(codes: str, date: str = "") -> Union[Dict[str, Any], ToolResult]:
     """分析集合竞价强弱：高开幅度、撮放量、未匹配方向、抢筹/撤单特征。
 
     全部基于本地库竞价数据计算，不接主站、不臆造信号。字段语义：
@@ -279,7 +281,7 @@ def analyze_eltdx_auction(codes: str, date: str = "") -> Dict[str, Any]:
         return {"date": day, "count": len(out), "data": out, "error": None}
     except Exception as e:
         logger.warning("analyze_eltdx_auction failed: %s", e)
-        return {"error": str(e), "retriable": False}
+        return ToolResult(success=False, error=str(e), metadata={"retriable": False})
 
 
 _SCAN_GUIDE = {
@@ -305,7 +307,7 @@ _SCAN_GUIDE = {
 
 
 def scan_eltdx_auction(date: str = "", top_n: int = 25,
-                       min_amount_yi: float = 0.1) -> Dict[str, Any]:
+                       min_amount_yi: float = 0.1) -> Union[Dict[str, Any], ToolResult]:
     """全市场集合竞价异动快速扫描（本地 auction_0925 落库口径，盘前/盘中可调）。
 
     扫描当日全市场开盘竞价（09:25 撮合快照），结合**昨日收盘竞价撮合**
@@ -401,4 +403,4 @@ def scan_eltdx_auction(date: str = "", top_n: int = 25,
         }
     except Exception as e:
         logger.warning("scan_eltdx_auction failed: %s", e)
-        return {"error": str(e), "retriable": False}
+        return ToolResult(success=False, error=str(e), metadata={"retriable": False})

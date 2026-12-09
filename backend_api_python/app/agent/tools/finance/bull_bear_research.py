@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """多空研究员 — 同时构建多头和空头论据，综合判断方向。"""
 from typing import Any, Dict, List
+from typing import Union
+from .._base import ToolResult
 
 #  修复：本模块的 4 个内部分析函数（_analyze_trend/_get_volume_analysis/
 # _analyze_pattern/_get_indicator_snapshot）由 analysis_tools.py 内联而来，但内联时
@@ -264,7 +266,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
     return _r
 # 内联自 analysis_tools.py
 
-def _analyze_trend(codes: str) -> Dict[str, Any]:
+def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """技术趋势（内部复用）：五维加权模型（ma/macd/rsi/boll/kdj × _BB_DEFAULT_WEIGHTS），
     仅供 bull_bear_research 内部调用，外部技术面分析请用 technical_analysis。
 
@@ -283,14 +285,14 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(codes: str) -> Dict[str, Any]:
+    def _one(codes: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(codes, 120)
             closes = data["close"]
             if len(closes) < 5:
-                return {"error": "K线数据不足（至少需要5根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要5根）", metadata={"retriable": True})
 
             latest = closes[-1]
             prev = closes[-2] if len(closes) >= 2 else latest
@@ -481,7 +483,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_analyze_trend(%s) failed: %s", codes, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -494,7 +496,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             results[code] = {"error": str(e)}
     return {"count": len(results), "data": results}
 
-def _get_volume_analysis(codes: str) -> Dict[str, Any]:
+def _get_volume_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """量能分析：量比、换手率、成交量趋势。
 
     Args:
@@ -502,15 +504,15 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(codes: str) -> Dict[str, Any]:
+    def _one(codes: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(codes, 30)
             volumes = data["volume"]
             closes = data["close"]
             if len(volumes) < 5:
-                return {"error": "K线数据不足"}
+                return ToolResult(success=False, error="K线数据不足")
 
             latest_vol = volumes[-1]
             avg_vol_5 = sum(volumes[-5:]) / 5
@@ -570,7 +572,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_get_volume_analysis(%s) failed: %s", codes, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -583,7 +585,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
             results[code] = {"error": str(e)}
     return {"count": len(results), "data": results}
 
-def _analyze_pattern(codes: str) -> Dict[str, Any]:
+def _analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """识别K线形态（增强版）：锤子线、十字星、吞没、早晨/晚星、三连阳/阴、长上影/下影、缺口等。
 
     Args:
@@ -591,13 +593,13 @@ def _analyze_pattern(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(codes: str) -> Dict[str, Any]:
+    def _one(codes: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(codes, 10)
             if len(data["close"]) < 3:
-                return {"error": "K线数据不足"}
+                return ToolResult(success=False, error="K线数据不足")
 
             patterns = []
             o, h, l, c = data["open"], data["high"], data["low"], data["close"]
@@ -713,7 +715,7 @@ def _analyze_pattern(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_analyze_pattern(%s) failed: %s", codes, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -731,7 +733,7 @@ def _get_chip_distribution(codes: str, lookback_days: int = 120) -> Dict[str, An
     from .chip_distribution import get_chip_distribution
     return get_chip_distribution(codes, lookback_days=lookback_days)
 
-def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
+def _get_indicator_snapshot(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """单次获取多个技术指标快照（MACD、RSI、BOLL、KDJ等）。
 
     Args:
@@ -739,14 +741,14 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(codes: str) -> Dict[str, Any]:
+    def _one(codes: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(codes, 120)
             closes = data["close"]
             if len(closes) < 10:
-                return {"error": "K线数据不足（至少需要10根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要10根）", metadata={"retriable": True})
 
             result = {"codes": codes, "latest_close": _safe_round(closes[-1])}
 
@@ -782,7 +784,7 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
             return result
         except Exception as e:
             logger.error("_get_indicator_snapshot(%s) failed: %s", codes, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])

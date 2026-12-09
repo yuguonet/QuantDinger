@@ -264,6 +264,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # write 参数容错（2026-12-07）：模型偶尔把 content 传成 list（实测
         # "content must be of type string, got list"）——强制拍平为 string。
         self.add_action_interceptor(self._write_param_fix)
+        # run_skill 参数容错（2026-12-09）：模型把 arguments 传成 dict（实测 "must be
+        # of type string, got dict" → 连续参数熔断烧步），强制 json 序列化为 string。
+        self.add_action_interceptor(self._skill_args_param_fix)
 
     _BASH_FILEOP_CMDS = frozenset({"cat", "grep", "find", "head", "tail",
                                     "sed", "awk", "less", "more"})
@@ -359,6 +362,20 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         content = params.get("content")
         if isinstance(content, (list, tuple)):
             params["content"] = "\n".join(str(x) for x in content)
+            action["params"] = params
+        return None
+
+    # ── run_skill 参数容错（2026-12-09）──────────────────────────────────
+    # run_skill 签名是 arguments: str（子进程实参）；模型常直接传 dict（实测
+    # "parameter 'arguments' must be of type string, got dict" → 参数熔断连发、
+    # 烧 3 步）。dict/list ⇒ json.dumps 成 string，省掉空转。
+    def _skill_args_param_fix(self, action: dict) -> Optional[dict]:
+        if action.get("tool") != "run_skill":
+            return None
+        params = action.get("params") or {}
+        a = params.get("arguments")
+        if isinstance(a, (dict, list)):
+            params["arguments"] = json.dumps(a, ensure_ascii=False)
             action["params"] = params
         return None
 

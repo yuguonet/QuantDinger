@@ -4,6 +4,7 @@ Data tools — real-time quotes, K-lines, stock info, market indices.
 Wraps DataSourceFactory into OpenAI-function-callable tools.
 """
 from __future__ import annotations
+from typing import Union
 
 import json
 import os
@@ -12,11 +13,12 @@ from typing import Any, Dict, List, Optional
 
 from ._analysis_utils import _get_ds
 from ...utils.md_format import _batch_execute, _to_md
+from .._base import ToolResult
 
 # 指数行情 / 市场概览
 
 
-def _get_market_indices() -> dict:
+def _get_market_indices() -> Union[dict, ToolResult]:
     """指数行情：返回上证/深证/创业板/科创/北证五大指数的价格、涨跌幅、成交量。
 
     Returns:
@@ -29,7 +31,7 @@ def _get_market_indices() -> dict:
         return {"count": len(data), "indices": data}
     except Exception as e:
         logger.warning("_get_market_indices failed: %s", e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 def get_market_overview() -> dict:
     """市场概览：市场情绪指数、主力资金流向、指数涨跌概况。不含北向资金字段（北向实时
@@ -80,7 +82,7 @@ def get_market_overview() -> dict:
 
 # Tool functions
 
-def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Dict[str, Any]:
+def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Union[Dict[str, Any], ToolResult]:
     """股票名称/代码双向解析。输入名称返回代码，输入代码返回名称，支持模糊搜索。
 
     Args:
@@ -95,7 +97,7 @@ def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Dic
     """
     keyword = (keyword or "").strip()
     if not keyword:
-        return {"error": "搜索关键词不能为空", "retriable": False}
+        return ToolResult(success=False, error="搜索关键词不能为空", metadata={"retriable": False})
 
     limit = min(max(limit, 1), 50)
     try:
@@ -110,12 +112,12 @@ def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Dic
         return {"count": len(items), "data": items}
     except Exception as e:
         logger.error("resolve_stock(%s) failed: %s", keyword, e)
-        return {"error": str(e), "retriable": False}
+        return ToolResult(success=False, error=str(e), metadata={"retriable": False})
 
 
 # volume 归一化细节（自 docstring 移出，注入瘦身）：腾讯/搜狐/tdx
 # 原始为手已 ×100，新浪/同花顺/百度原生为股——六个 provider 出口已各自归一化为股。
-def get_realtime_quote(codes: str) -> Dict[str, Any]:
+def get_realtime_quote(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """实时行情：最新价、涨跌幅、成交量、开高低收、名称、行情时间 + 涨跌停价。
 
     Args:
@@ -140,7 +142,7 @@ def get_realtime_quote(codes: str) -> Dict[str, Any]:
     # 若不归一化，.SZ 后缀输入会查不到 → 误报"未获取到行情"。
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
     code_list = [_strip_prefix(c) for c in code_list]
 
     ds = _get_ds("CNStock")
@@ -184,7 +186,7 @@ def get_realtime_quote(codes: str) -> Dict[str, Any]:
         logger.debug("get_realtime_quote 涨跌停增补跳过: %s", e)
     return {"count": len(results), "data": results, "error": None}
 
-def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq") -> Dict[str, Any]:
+def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq") -> Union[Dict[str, Any], ToolResult]:
     """K线数据：返回统一结构的 OHLCV 序列，支持 A 股，1D/1W 走本地库直连。
     ⚠ 仅在需要原始数据或自定义计算时调用（趋势/指标/形态/量价/筹码分析已内置取数）。
     ⚠ 盘中结构/多周期方向不要从本工具原始序列自己算，用现成结论：
@@ -229,11 +231,11 @@ def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qf
     # data['600519.SH'] 取值落空，指标全缺（07:19 轮红字根因）。
     code_list = [_strip_prefix(c) for c in raw_codes]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     valid_timeframes = {"1m", "5m", "15m", "30m", "1H", "4H", "1D", "1W"}
     if timeframe not in valid_timeframes:
-        return {"error": f"无效周期: {timeframe}，可选: {','.join(sorted(valid_timeframes))}", "retriable": False}
+        return ToolResult(success=False, error=f"无效周期: {timeframe}，可选: {','.join(sorted(valid_timeframes))}", metadata={"retriable": False})
     _days = min(max(int(days), 1), 250)
 
     # 直连 CNStockDataSource（cn_stock.py）：1D/1W 本地 DB + TTL 快路径，
@@ -333,7 +335,7 @@ def _filter_stock_info(info: Dict[str, Any], detail: bool = False) -> Dict[str, 
         return {k: v for k, v in info.items() if v is not None}
     return {k: v for k, v in info.items() if v is not None and k in _STOCK_INFO_CORE_FIELDS}
 
-def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
+def get_stock_info(codes: str, detail: bool = False) -> Union[Dict[str, Any], ToolResult]:
     """股票基本信息（精简模式，节省 token）：默认返回核心字段——名称、行业、价格、PE/PB、
     市值、ROE、EPS、股本等。数据量小，Agent 直接评估更靠谱，不出评分。如需完整财务数据
     （利润表/资产负债表/现金流/股东/杜邦），设置 detail=true。
@@ -348,11 +350,11 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     # 缓存检查已移除：basicinfo_db 本地快读 + HTTP 5s 竞赛替代
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
         from app.data_sources.normalizer import strip_market_prefix
 
@@ -430,7 +432,7 @@ def get_stock_info(codes: str, detail: bool = False) -> Dict[str, Any]:
         result = {**db_result, **{k: v for k, v in http_result.items() if v is not None}}
 
         if not result:
-            return {"error": f"无法获取 {stock_code} 的基本面信息", "retriable": False}
+            return ToolResult(success=False, error=f"无法获取 {stock_code} 的基本面信息", metadata={"retriable": False})
 
         if http_result:
             result["source"] = "http"
@@ -634,7 +636,7 @@ def _tencent_quote_raw(codes: list) -> dict:
 
 # 五档盘口
 
-def get_order_book(codes: str) -> dict:
+def get_order_book(codes: str) -> Union[dict, ToolResult]:
     """五档盘口：买卖各 5 档价格与挂单量，含最新价、涨跌幅。
 
     ⚠ **不含**换手率/PE/市值（描述是唯一进 LLM 的契约，写了就等于教模型去承诺
@@ -650,7 +652,7 @@ def get_order_book(codes: str) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         code = _strip_prefix(stock_code)
@@ -668,7 +670,7 @@ def get_order_book(codes: str) -> dict:
 
 # 指数/ETF行情
 
-def _get_index_etf_quote(codes: str) -> dict:
+def _get_index_etf_quote(codes: str) -> Union[dict, ToolResult]:
     """指数/ETF行情：返回价格、涨跌幅、成交量，支持上证/深证/创业板/沪深300及对应ETF。
 
     Returns:
@@ -682,7 +684,7 @@ def _get_index_etf_quote(codes: str) -> dict:
     """
     code_list = [_strip_prefix(c.strip()) for c in codes.split(",") if c.strip()]
     if not code_list:
-        return {"error": "请提供至少一个代码"}
+        return ToolResult(success=False, error="请提供至少一个代码")
 
     try:
         data = _tencent_quote_raw(code_list)
@@ -708,11 +710,11 @@ def _get_index_etf_quote(codes: str) -> dict:
         return _r
     except Exception as e:
         logger.warning("_get_index_etf_quote(%s) failed: %s", codes, e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 # 批量估值对比
 
-def batch_valuation_compare(codes: str) -> dict:
+def batch_valuation_compare(codes: str) -> Union[dict, ToolResult]:
     """估值对比：返回多只股票的PE/PB/市值/营收并排对比表。
 
     Returns:
@@ -724,9 +726,9 @@ def batch_valuation_compare(codes: str) -> dict:
     """
     code_list = [_strip_prefix(c.strip()) for c in codes.split(",") if c.strip()]
     if not code_list:
-        return {"error": "请提供至少一个股票代码"}
+        return ToolResult(success=False, error="请提供至少一个股票代码")
     if len(code_list) > 20:
-        return {"error": "单次最多对比20只股票"}
+        return ToolResult(success=False, error="单次最多对比20只股票")
 
     try:
         data = _tencent_quote_raw(code_list)
@@ -759,7 +761,7 @@ def batch_valuation_compare(codes: str) -> dict:
         return _r
     except Exception as e:
         logger.warning("batch_valuation_compare(%s) failed: %s", codes, e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 
 # 基本面摘要（从 capital_tools.py 合并）
 
@@ -986,7 +988,7 @@ def _get_financial_statements(code: str) -> Dict[str, Any]:
 # 写成「万万元」——引用时取 _yi 键直接照抄，不要自己换算。
 # 换算教训（自 docstring 移出，注入瘦身）：run8 换算对了却把单位名
 # 写成「万万元」——引用时取 _yi 键直接照抄，不要自己换算。
-def get_capital_summary(codes: str) -> dict:
+def get_capital_summary(codes: str) -> Union[dict, ToolResult]:
     """基本面摘要：返回营收/利润增速、ROE、PE/PB估值、机构持仓变化等中长线指标。
     一次调用聚合融资融券、大宗交易、股东户数、分红送转、财报三表五大维度数据，
     并生成结构化摘要供中长线持仓决策参考。
@@ -1011,7 +1013,7 @@ def get_capital_summary(codes: str) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         code = _strip_prefix(stock_code)

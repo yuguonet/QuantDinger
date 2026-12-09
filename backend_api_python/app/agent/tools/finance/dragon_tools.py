@@ -5,6 +5,8 @@ Dragon Tools — 龙虎榜/涨跌停/热榜。
 数据源：market_cn.dragon_limit（HTTP优先 + AkShare兜底，已有多源容灾）
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 import json
 
 from ...log import logger
@@ -14,7 +16,7 @@ from ...utils.md_format import _batch_execute, _to_md
 
 
 def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
-                     detail: bool = False) -> dict:
+                     detail: bool = False) -> Union[dict, ToolResult]:
     """龙虎榜：返回上榜股票的买卖金额、上榜原因（涨幅/跌幅/换手异常等）、日期。
     codes 为空时返回全市场龙虎榜；非空时返回该股票的历史龙虎榜记录；
     detail=True 时展开席位明细。
@@ -61,7 +63,7 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
 
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     base = _batch_execute(_one, code_list)
     if not detail:

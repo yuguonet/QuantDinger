@@ -5,6 +5,8 @@
 数据来源：同花顺 / 东财 push2 / 东财 datacenter / market_cn.index / market_cn.dragon_limit
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from ._em_utils import em_datacenter
 def _strip_prefix(s):
@@ -65,7 +67,7 @@ def _resolve_data_date(requested: str) -> tuple[str, str]:
     return prev_trading_day(today), 'pre_open'
 
 
-def get_hot_stocks_with_reason(date: str = "") -> dict:
+def get_hot_stocks_with_reason(date: str = "") -> Union[dict, ToolResult]:
     """当日强势股：同花顺数据源，返回涨幅居前个股及其涨停/强势的题材归因。
 
     Args:
@@ -91,7 +93,7 @@ def get_hot_stocks_with_reason(date: str = "") -> dict:
         r = requests.get(url, headers=headers, timeout=10)
         data = r.json()
         if data.get("errocode", 0) != 0:
-            return {"error": f"同花顺热点错误: {data.get('errormsg', '')}"}
+            return ToolResult(success=False, error=f"同花顺热点错误: {data.get('errormsg', '')}")
 
         rows = data.get("data") or []
         stocks = []
@@ -137,10 +139,10 @@ def get_hot_stocks_with_reason(date: str = "") -> dict:
         return _r
     except Exception as e:
         logger.warning("get_hot_stocks_with_reason(%s) failed: %s", date, e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 # 概念板块归属
 
-def _get_stock_concept_blocks(codes: str) -> dict:
+def _get_stock_concept_blocks(codes: str) -> Union[dict, ToolResult]:
     """个股概念归属：返回股票所属的行业板块和概念板块列表。
 
     Returns:
@@ -153,7 +155,7 @@ def _get_stock_concept_blocks(codes: str) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         from app.market_cn.eastmoney_search import _em_get
@@ -194,7 +196,7 @@ def _get_stock_concept_blocks(codes: str) -> dict:
     return _batch_execute(_one, code_list)
 # 限售解禁
 
-def get_lockup_expiry(codes: str, forward_days: int = 90) -> dict:
+def get_lockup_expiry(codes: str, forward_days: int = 90) -> Union[dict, ToolResult]:
     """限售解禁日历：返回指定股票未来解禁日期、解禁数量、占总股本比例。
 
     Returns:
@@ -207,7 +209,7 @@ def get_lockup_expiry(codes: str, forward_days: int = 90) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         code = _strip_prefix(stock_code)
@@ -255,7 +257,7 @@ def get_lockup_expiry(codes: str, forward_days: int = 90) -> dict:
     return _batch_execute(_one, code_list)
 # 行业排名
 
-def _get_industry_ranking(top_n: int = 20) -> dict:
+def _get_industry_ranking(top_n: int = 20) -> Union[dict, ToolResult]:
     """行业涨跌幅排名：返回当日各行业板块涨跌幅、领涨股、成交额排名。
 
     数据源：market_cn.hot_sectors（东财 + 新浪双源）
@@ -272,10 +274,10 @@ def _get_industry_ranking(top_n: int = 20) -> dict:
         return {"top": data[:top_n], "total": len(data)}
     except Exception as e:
         logger.warning("_get_industry_ranking failed: %s", e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 # 龙虎榜详情
 
-def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> dict:
+def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> Union[dict, ToolResult]:
     """龙虎榜详情：返回个股上榜日期、买卖席位明细、机构/游资动向。
 
     Returns:
@@ -288,7 +290,7 @@ def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         code = _strip_prefix(stock_code)

@@ -6,6 +6,8 @@ Sector Analysis Tools — 桥接 market_cn.china_market 到 agent 工具系统�
 不直接 import hot_sectors/sector_history 底层模块。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from ...log import logger
 import re
@@ -104,7 +106,7 @@ def _merge_em_rows(rows: List[Dict[str, Any]], em_rows: List[Dict[str, Any]]) ->
     return out
 
 
-def get_hot_sectors(industry_limit: int = 15, concept_limit: int = 15) -> dict:
+def get_hot_sectors(industry_limit: int = 15, concept_limit: int = 15) -> Union[dict, ToolResult]:
     """实时热门板块：返回行业+概念板块的涨跌幅排名、涨停家数、领涨股。
     主源新浪（东财兜底/富化：补 BK 板块代码与涨停家数），东财不可用不影响主结果。
 
@@ -159,8 +161,8 @@ def get_hot_sectors(industry_limit: int = 15, concept_limit: int = 15) -> dict:
         }
     except Exception as e:
         logger.warning("get_hot_sectors failed: %s", e)
-        return {"error": str(e)}
-def _get_sector_trend_analysis(board_type: str = "industry") -> dict:
+        return ToolResult(success=False, error=str(e))
+def _get_sector_trend_analysis(board_type: str = "industry") -> Union[dict, ToolResult]:
     """板块趋势：返回近1月涨跌趋势、6个月周期位置、今日预测信号。
 
     Returns:
@@ -174,8 +176,8 @@ def _get_sector_trend_analysis(board_type: str = "industry") -> dict:
         return _get(board_type=board_type)
     except Exception as e:
         logger.warning("_get_sector_trend_analysis failed: %s", e)
-        return {"error": str(e)}
-def _get_sector_history_data(board_type: str = "industry", days: int = 30) -> dict:
+        return ToolResult(success=False, error=str(e))
+def _get_sector_history_data(board_type: str = "industry", days: int = 30) -> Union[dict, ToolResult]:
     """板块历史排名：返回板块近N天的每日涨跌幅排名变化。
 
     Returns:
@@ -190,10 +192,10 @@ def _get_sector_history_data(board_type: str = "industry", days: int = 30) -> di
         return _get(board_type=board_type, days=days)
     except Exception as e:
         logger.warning("_get_sector_history_data failed: %s", e)
-        return {"error": str(e)}
+        return ToolResult(success=False, error=str(e))
 def get_sector_board(view: Literal["ranking", "history", "trend"] = "ranking",
                      board_type: str = "industry", days: int = 30,
-                     top_n: int = 20) -> dict:
+                     top_n: int = 20) -> Union[dict, ToolResult]:
     """板块行情统一入口：板块涨跌排名、历史排名变化、趋势分析。
     ⚠️ 不含热门板块：热门板块一律用独立工具 get_hot_sectors（同名让位，
     双入口会让 planner 纠结选哪个）。
@@ -218,13 +220,14 @@ def get_sector_board(view: Literal["ranking", "history", "trend"] = "ranking",
         return _get_sector_history_data(board_type=board_type, days=days)
     if v == "trend":
         return _get_sector_trend_analysis(board_type=board_type)
-    return {"error": f"view 无效: {view!r}，可选 ranking|history|trend（热门板块用 get_hot_sectors）",
-            "retriable": False}
+    return ToolResult(success=False,
+                      error=f"view 无效: {view!r}，可选 ranking|history|trend（热门板块用 get_hot_sectors）",
+                      metadata={"retriable": False})
 
 
 # 概念归属取数约定（自 docstring 移出，注入瘦身）：概念归属只发【一次】
 # 批量请求后按代码分发（逐票拉取会把本工具的纯本地快查询拖成 N 次外部 HTTP）。
-def get_stock_sector_info(codes: str) -> dict:
+def get_stock_sector_info(codes: str) -> Union[dict, ToolResult]:
     """从本地数据库查询股票所属行业和概念（单股/多股同一入口，逗号分隔即可）。
     与 agent_get_kline 同构：多股一次调用拿全。
 
@@ -241,7 +244,7 @@ def get_stock_sector_info(codes: str) -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     # 概念归属富化：一次批量拉取后分发（委托 _get_stock_concept_blocks，不自算第三份）
     concept_map: Dict[str, dict] = {}
@@ -249,7 +252,9 @@ def get_stock_sector_info(codes: str) -> dict:
     try:
         from .signal_tools import _get_stock_concept_blocks as _concept
         cb_all = _concept(",".join(code_list))
-        if isinstance(cb_all, dict):
+        if isinstance(cb_all, ToolResult):
+            concept_error_all = str(cb_all.error or "概念归属获取失败")
+        elif isinstance(cb_all, dict):
             if "error" in cb_all and not cb_all.get("data"):
                 concept_error_all = str(cb_all.get("error") or "概念归属获取失败")
             else:

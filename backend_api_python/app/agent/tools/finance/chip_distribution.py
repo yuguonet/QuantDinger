@@ -16,6 +16,8 @@
 依赖方向: services(基座) ← agent(上级)。本文件可 import services，反向禁止。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from typing import Any, Dict, List
 
@@ -32,7 +34,7 @@ def _calc_chip_distribution(
     stock_code: str = "",
     lookback_days: int = 120,
     num_buckets: int = 80,
-) -> Dict[str, Any]:
+) -> Union[Dict[str, Any], ToolResult]:
     """计算筹码分布（agent 口径）。
 
     Args:
@@ -62,7 +64,7 @@ def _calc_chip_distribution(
     """
     core = compute_chip_core(klines, lookback_days=lookback_days, num_buckets=num_buckets)
     if "error" in core:
-        return {"error": core["error"]}
+        return ToolResult(success=False, error=core["error"])
 
     buckets = core["buckets"]
     prices = core["prices"]
@@ -196,7 +198,7 @@ def _format_chip_markdown(r: Dict[str, Any]) -> str:
 
 # 算法（自 docstring 移出，注入瘦身）：按日K线的 high/low 区间
 # 分配成交量到价格档位，用指数衰减加权（近期筹码权重更高）汇总各维度。
-def get_chip_distribution(codes: str, lookback_days: int = 60) -> Dict[str, Any]:
+def get_chip_distribution(codes: str, lookback_days: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """筹码分布：返回获利比例、平均成本、90%筹码集中度、套牢/获利盘比例。
     从日K线计算，不依赖数据源原生接口（算法见代码旁注释）。
 
@@ -226,23 +228,23 @@ def get_chip_distribution(codes: str, lookback_days: int = 60) -> Dict[str, Any]
         if results:
             codes = results[0].get("code", "")
         else:
-            return {"error": "codes dict 中无 results", "retriable": False}
+            return ToolResult(success=False, error="codes dict 中无 results", metadata={"retriable": False})
 
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         stock_code = str(stock_code).strip()
         if not stock_code:
-            return {"error": "stock_code 为空", "retriable": False}
+            return ToolResult(success=False, error="stock_code 为空", metadata={"retriable": False})
 
         try:
             klines = _fetch_klines(stock_code, lookback_days)
             return _calc_chip_distribution(klines, stock_code=stock_code, lookback_days=lookback_days)
         except Exception as e:
             logger.error("get_chip_distribution(%s) failed: %s", stock_code, e, exc_info=True)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])

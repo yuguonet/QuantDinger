@@ -36,9 +36,9 @@
     # ① 父:一次写好参数文件(全部代码逗号分隔,别逐只写)
     python -c "import json;open('tmp/tech.json','w').write(json.dumps({'codes':'600519,000858,002304'}))"
     # ② 父:一次进程批取数(结果落盘,stdout 只回摘要;别逐只调,那是 N 轮 LLM + N 条重复管道)
-    python -m app.agent.tools._runner technical_analysis @tmp/tech.json | tail -8
+    python -m app.agent.tools._runner technical_analysis @tmp/tech.json
     # ③ 父:只读摘要字段(别 cat 全文)
-    python -c "import json,glob;f=sorted(glob.glob('tmp/tool_output/technical_analysis_*.json'))[-1];d=json.load(open(f));print([(c,r.get('score')) for c,r in d.get('results',{}).items()])"
+    python -c "import json,glob;f=sorted(glob.glob('tmp/tool_output/**/technical_analysis_*.json', recursive=True))[-1];d=json.load(open(f));print([(c,r.get('score')) for c,r in d.get('results',{}).items()])"
     # ④ 需隔离上下文的重活维度 → 派子代理(子代理看不到你的对话;prompt 必须自包含:目标+代码段+输出形状)
     actor(
       description="批量资金与筹码取证",        # 3~5 词摘要

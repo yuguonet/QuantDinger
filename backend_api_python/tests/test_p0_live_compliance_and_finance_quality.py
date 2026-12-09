@@ -21,6 +21,7 @@ def _agent_with_responses(monkeypatch, responses):
     agent._make_collector = lambda task: None
     agent._dynamic_context_text = lambda task: task
     agent._spawn_tail = lambda message, status, trace: None
+    agent.last_plan_report = None   # __new__ 绕过 __init__，补 _run_inner 所需属性
     answers = iter(responses)
     prompts = []
 

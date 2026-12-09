@@ -6,6 +6,8 @@ Screener Tools — Agent 选股工具。
 数据源：eastmoney_search.search_stocks (东财智能选股) + 本地 DB fallback。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from ...log import logger
 from typing import Any, Dict, List, Optional
@@ -92,7 +94,7 @@ def search_stocks(
     filters: Optional[Dict[str, Any]] = None,
     market: str = "全部",
     top_n: int = 50,
-) -> dict:
+) -> Union[dict, ToolResult]:
     """选股：根据自然语言条件（如"PE<20 半导体"）或结构化 filters 从全市场筛选股票，
     返回代码/名称/行业/价格/PE/PB等。
 
@@ -116,7 +118,7 @@ def search_stocks(
             market = filters["_market"]
 
     if not query or not query.strip():
-        return {"error": "选股条件不能为空（传入 query 或 filters）", "retriable": False}
+        return ToolResult(success=False, error="选股条件不能为空（传入 query 或 filters）", metadata={"retriable": False})
 
     search_keyword = query.strip()
     if market and market != "全部" and market in MARKET_FILTER_MAP:
@@ -139,13 +141,13 @@ def search_stocks(
             import json
             return _r
         elif source == "eastmoney":
-            return {"error": raw.get("msg", "东财选股搜索失败"), "retriable": True}
+            return ToolResult(success=False, error=raw.get("msg", "东财选股搜索失败"), metadata={"retriable": True})
         # auto 模式下东财失败：本工具当前仅有 eastmoney 一个后端，无第二个数据源可 fallback；
         # 返回 retriable=True 让 breaker 不立即熔断、模型可换其他工具继续，而非把合法的
         # 'auto' 默认值误报成"未知数据源"（旧实现会掉进下方 return 把 auto 当非法值）。
-        return {"error": raw.get("msg", "东财选股搜索失败（auto 模式）"), "retriable": True}
+        return ToolResult(success=False, error=raw.get("msg", "东财选股搜索失败（auto 模式）"), metadata={"retriable": True})
 
-    return {"error": f"未知数据源: {source}", "retriable": False}
+    return ToolResult(success=False, error=f"未知数据源: {source}", metadata={"retriable": False})
 
 #  筛选条件转换（原 screener_filters.py）
 

@@ -6,12 +6,14 @@ news_search_tools — Agent 新闻情报工具 (薄壳)
 返回: 总分 + 方向 + 摘要(一票否决置顶, 合计≤20条)
 """
 from __future__ import annotations
+from typing import Union
 
 import json
 
 from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
+from .._base import ToolResult
 # 工具层短时缓存: 同一 symbol 60s 内直接返回
 _search_cache: Dict[str, tuple] = {}  # key → (timestamp, result)
 _CACHE_TTL = 60
@@ -101,7 +103,7 @@ def _build_result(items: List[Dict[str, Any]], label: str) -> Dict[str, Any]:
         "count": len(merged),
         "news": merged,
     }
-def _search_stock_intel(codes: str, name: str = "") -> dict:
+def _search_stock_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
     """个股情报搜索：返回指定股票的新闻、公告、研报列表及摘要。
 
     Returns:
@@ -113,7 +115,7 @@ def _search_stock_intel(codes: str, name: str = "") -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> Dict[str, Any]:
         items = _get_news(stock_code, "CNStock", name)
@@ -154,7 +156,7 @@ def _search_policy_intel(market: str = "CNStock") -> dict:
     """
     items = _get_policy_from_cache()
     return _build_result(items, f"政策:{market}")
-def _search_comprehensive_intel(codes: str, name: str = "") -> dict:
+def _search_comprehensive_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
     """综合情报：同时搜索个股新闻+板块动态+政策面，返回合并结果。
 
     Returns:
@@ -168,7 +170,7 @@ def _search_comprehensive_intel(codes: str, name: str = "") -> dict:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     def _one(stock_code: str) -> dict:
         stock_items = _get_news(stock_code, "CNStock", name)
@@ -187,7 +189,7 @@ def _search_comprehensive_intel(codes: str, name: str = "") -> dict:
     return _batch_execute(_one, code_list)
 
 def search_intel(scope: str = "stock", codes: str = "", name: str = "",
-                 market: str = "CNStock") -> dict:
+                 market: str = "CNStock") -> Union[dict, ToolResult]:
     """情报检索统一入口：按 scope 返回个股/板块/政策的新闻情报。
 
     Args:
@@ -212,4 +214,4 @@ def search_intel(scope: str = "stock", codes: str = "", name: str = "",
         return _search_policy_intel(market)
     if s == "all":
         return _search_comprehensive_intel(codes, name)
-    return {"error": f"scope 无效: {scope!r}，可选 stock|sector|policy|all", "retriable": False}
+    return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 stock|sector|policy|all", metadata={"retriable": False})

@@ -87,6 +87,8 @@ def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, An
 
     **读方法论用本工具；要真跑流水线用 run_skill。**
 
+    Output-Kind: reference
+
     Args:
         name: 技能名（list_resources 返回的 name）
         heading: 小节标题关键词（如 "分析框架"），优先级高于 resource
@@ -243,6 +245,8 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
 
     ★ 同轮同名同参去重（2026-12-03）：同一轮内对同一技能用完全相同参数重复派发
     会被短路，直接回上次结果（附 dedup_notice），**不再起子进程**——别把重派当验证。
+
+    Output-Kind: reference
 
     Args:
         name: 技能名（如市场筛选/策略诊断类执行型技能）

@@ -32,6 +32,8 @@
 · 三周期任一 `insufficient` 时 consensus 会降级 —— 不得把「缺周期」写成「中性」。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -419,7 +421,7 @@ def _day_change_pct(bars: List[Dict[str, Any]]) -> Optional[float]:
 #  工具入口
 
 def get_multiframe_direction(codes: str, date: str = "",
-                             daily_bars: int = 60) -> Dict[str, Any]:
+                             daily_bars: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """多周期方向：日线定势 + 15m/5m 定节奏；**日线权重 > 分时**（T+1 语义）。
 
     不是评分、不是涨跌概率、不是买卖建议。direction 只有 up/down/range。
@@ -457,13 +459,13 @@ def get_multiframe_direction(codes: str, date: str = "",
     """
     raw_codes, bare_codes = _normalize_codes(codes)
     if not bare_codes:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     date_str = (date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
-        return {"error": f"date 无效: {date}，应为 YYYY-MM-DD", "retriable": False}
+        return ToolResult(success=False, error=f"date 无效: {date}，应为 YYYY-MM-DD", metadata={"retriable": False})
 
     try:
         daily_bars = int(daily_bars)

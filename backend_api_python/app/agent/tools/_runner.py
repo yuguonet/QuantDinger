@@ -118,6 +118,23 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
     return res
 
 
+def _batch_view(obs: str) -> str:
+    """批模式压缩观测：只保留 <path> 指针行 + footer（不含 content 窗口，K8）。
+
+    批模式一次调用多个工具，stdout 经 bash `bound_output` 会二次裁切；整段观测
+    会被拦腰截断。此处只回「指针行 + footer」，让模型凭指针去 read 落盘原件。
+    """
+    lines = (obs or "").splitlines()
+    path = next((l for l in lines if l.startswith("<path>")), "")
+    ftr = ""
+    for l in reversed(lines):
+        s = l.strip()
+        if s and s != "</content>":
+            ftr = l
+            break
+    return (path + "\n" + ftr) if path else (obs or "")[:500]
+
+
 def _run_batch(calls: list, provider=None) -> Dict[str, Any]:
     """批模式：一次 runner 进程执行多个 (tool, params) 调用。
 
@@ -249,7 +266,7 @@ def main(argv=None) -> int:
         if len(objs) >= 1 and all(isinstance(o, (dict, list, tuple)) for o in objs):
             batch = _run_batch(objs, provider=provider)
             for r in batch.get("results", []):
-                print(r.get("observation", ""))
+                print(_batch_view(r.get("observation", "")))
             return 0 if batch.get("ok") else 1
         print(f"[runner] 参数 JSON 解析失败: {e}", file=sys.stderr)
         return 2
@@ -269,7 +286,7 @@ def main(argv=None) -> int:
     if batch_calls is not None:
         batch = _run_batch(batch_calls, provider=provider)
         for r in batch.get("results", []):
-            print(r.get("observation", ""))
+            print(_batch_view(r.get("observation", "")))
         return 0 if batch.get("ok") else 1
 
     if not isinstance(params, dict):

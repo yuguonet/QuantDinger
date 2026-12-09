@@ -6,11 +6,13 @@ v2: MACD / RSI / BOLL / KDJ / 多周期均线 / 改进K线形态识别
 Pure-Python calculations on K-line data, no external API calls.
 """
 from __future__ import annotations
+from typing import Union
 
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ...log import logger
+from .._base import ToolResult
 from ._analysis_utils import (
     _get_ds, _fetch_klines, _fetch_closes, _fetch_ohlcv, _safe_round, _calc_obv, _fetch_realtime_volume_ratio,
     classify_vol_price, _VPR_LABELS_INTRADAY, _VPR_LABELS_BRIEF,
@@ -70,10 +72,10 @@ def _sma(data: List[float], period: int) -> List[float]:
         result.append(sum(window) / len(window))
     return result
 
-def _calc_macd(closes: List[float], fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, Any]:
+def _calc_macd(closes: List[float], fast: int = 12, slow: int = 26, signal: int = 9) -> Union[Dict[str, Any], ToolResult]:
     """MACD 指标计算，返回最新值 + 趋势判断。"""
     if len(closes) < slow + signal:
-        return {"error": f"数据不足，MACD需要至少{slow + signal}根K线"}
+        return ToolResult(success=False, error=f"数据不足，MACD需要至少{slow + signal}根K线")
 
     ema_fast = _ema(closes, fast)
     ema_slow = _ema(closes, slow)
@@ -117,14 +119,14 @@ def _calc_macd(closes: List[float], fast: int = 12, slow: int = 26, signal: int 
         "signals": signals,
     }
 
-def _calc_rsi(closes: List[float], periods: List[int] = None) -> Dict[str, Any]:
+def _calc_rsi(closes: List[float], periods: List[int] = None) -> Union[Dict[str, Any], ToolResult]:
     """RSI 指标计算（Wilder 平滑法）。"""
     if periods is None:
         periods = [6, 12, 24]
 
     max_p = max(periods)
     if len(closes) < max_p + 1:
-        return {"error": f"数据不足，RSI需要至少{max_p + 1}根K线"}
+        return ToolResult(success=False, error=f"数据不足，RSI需要至少{max_p + 1}根K线")
 
     result = {}
     for p in periods:
@@ -181,10 +183,10 @@ def _calc_rsi(closes: List[float], periods: List[int] = None) -> Dict[str, Any]:
     result["signals"] = signals
     return result
 
-def _calc_boll(closes: List[float], period: int = 20, std_dev: float = 2.0) -> Dict[str, Any]:
+def _calc_boll(closes: List[float], period: int = 20, std_dev: float = 2.0) -> Union[Dict[str, Any], ToolResult]:
     """布林带计算。"""
     if len(closes) < period:
-        return {"error": f"数据不足，BOLL需要至少{period}根K线"}
+        return ToolResult(success=False, error=f"数据不足，BOLL需要至少{period}根K线")
 
     # 中轨
     mid = sum(closes[-period:]) / period
@@ -231,11 +233,11 @@ def _calc_boll(closes: List[float], period: int = 20, std_dev: float = 2.0) -> D
     }
 
 def _calc_kdj(highs: List[float], lows: List[float], closes: List[float],
-              n: int = 9, m1: int = 3, m2: int = 3) -> Dict[str, Any]:
+              n: int = 9, m1: int = 3, m2: int = 3) -> Union[Dict[str, Any], ToolResult]:
     """KDJ 随机指标计算。"""
     length = len(closes)
     if length < n:
-        return {"error": f"数据不足，KDJ需要至少{n}根K线"}
+        return ToolResult(success=False, error=f"数据不足，KDJ需要至少{n}根K线")
 
     k_values = [50.0]
     d_values = [50.0]
@@ -286,11 +288,11 @@ def _calc_kdj(highs: List[float], lows: List[float], closes: List[float],
         "signals": signals,
     }
 def _calc_atr(highs: List[float], lows: List[float], closes: List[float],
-              period: int = 14) -> Dict[str, Any]:
+              period: int = 14) -> Union[Dict[str, Any], ToolResult]:
     """ATR（真实波幅均值）— 波动率指标。"""
     n = len(closes)
     if n < period + 1:
-        return {"error": f"数据不足，ATR需要至少{period + 1}根K线"}
+        return ToolResult(success=False, error=f"数据不足，ATR需要至少{period + 1}根K线")
 
     tr_list = []
     for i in range(1, n):
@@ -341,11 +343,11 @@ def _calc_atr(highs: List[float], lows: List[float], closes: List[float],
         "volatility_level": vol_level,
     }
 def _calc_mfi(highs: List[float], lows: List[float], closes: List[float],
-              volumes: List[float], period: int = 14) -> Dict[str, Any]:
+              volumes: List[float], period: int = 14) -> Union[Dict[str, Any], ToolResult]:
     """MFI（资金流量指标）— 量价结合的 RSI。"""
     n = len(closes)
     if n < period + 1:
-        return {"error": f"数据不足，MFI需要至少{period + 1}根K线"}
+        return ToolResult(success=False, error=f"数据不足，MFI需要至少{period + 1}根K线")
 
     # 典型价格
     tp = [(highs[i] + lows[i] + closes[i]) / 3 for i in range(n)]
@@ -389,11 +391,11 @@ def _calc_mfi(highs: List[float], lows: List[float], closes: List[float],
         "signals": signals,
     }
 def _calc_cmf(highs: List[float], lows: List[float], closes: List[float],
-              volumes: List[float], period: int = 20) -> Dict[str, Any]:
+              volumes: List[float], period: int = 20) -> Union[Dict[str, Any], ToolResult]:
     """CMF（蔡金资金流量）— 衡量一段时间内资金流入/流出强度。"""
     n = len(closes)
     if n < period:
-        return {"error": f"数据不足，CMF需要至少{period}根K线"}
+        return ToolResult(success=False, error=f"数据不足，CMF需要至少{period}根K线")
 
     # CLV = ((close - low) - (high - close)) / (high - low)
     clv = []
@@ -432,11 +434,11 @@ def _calc_cmf(highs: List[float], lows: List[float], closes: List[float],
         "cmf": cmf_val,
         "signals": signals,
     }
-def _calc_hist_volatility(closes: List[float], period: int = 20) -> Dict[str, Any]:
+def _calc_hist_volatility(closes: List[float], period: int = 20) -> Union[Dict[str, Any], ToolResult]:
     """历史波动率（基于对数收益率标准差，年化）。"""
     n = len(closes)
     if n < period + 1:
-        return {"error": f"数据不足，波动率需要至少{period + 1}根K线"}
+        return ToolResult(success=False, error=f"数据不足，波动率需要至少{period + 1}根K线")
 
     log_returns = []
     for i in range(1, n):
@@ -447,7 +449,7 @@ def _calc_hist_volatility(closes: List[float], period: int = 20) -> Dict[str, An
 
     # 滚动计算
     if len(log_returns) < period:
-        return {"error": "收益率数据不足"}
+        return ToolResult(success=False, error="收益率数据不足")
 
     recent = log_returns[-period:]
     mean_r = sum(recent) / period
@@ -729,7 +731,7 @@ def _detect_resonance(
     }
 # Tool 函数（注册给 Agent 调用）
 
-def _analyze_trend(codes: str) -> Dict[str, Any]:
+def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """技术趋势综合分析：趋势类(MA/MACD/BOLL) + 动量类(RSI/KDJ) + 量能类(OBV/MFI/CMF) + 波动率(ATR/HV)。
 
     包含多指标共振检测、背离检测、均线收敛度、乖离率极值等高级信号。
@@ -749,9 +751,9 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 120)
             closes = data["close"]
@@ -759,7 +761,7 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             lows = data["low"]
             volumes = data["volume"]
             if len(closes) < 20:
-                return {"error": "K线数据不足（至少需要20根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要20根）", metadata={"retriable": True})
 
             latest = closes[-1]
             prev = closes[-2] if len(closes) >= 2 else latest
@@ -1124,13 +1126,13 @@ def _analyze_trend(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_analyze_trend(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
 
     return _batch_run(code_list, _one)
-def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Dict[str, Any]:
+def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Union[Dict[str, Any], ToolResult]:
     """均线指标：返回多个周期均线的 MA 值、斜率和趋势方向。
 
     Returns:
@@ -1148,9 +1150,9 @@ def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Dict[str, Any]
     else:
         code_list = [c.strip() for c in str(codes).split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             # periods 描述写着"均线周期列表"，LLM 可能直接传 [5,10,20] 列表，故兼容 str/list
             if isinstance(periods, (list, tuple, set)):
@@ -1159,12 +1161,12 @@ def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Dict[str, Any]
                 _pitems = str(periods).split(",")
             period_list = sorted(set(int(p.strip()) for p in _pitems if str(p).strip().isdigit()))
             if not period_list:
-                return {"error": "无效的周期参数"}
+                return ToolResult(success=False, error="无效的周期参数")
 
             max_period = max(period_list)
             closes = _fetch_closes(stock_code, max_period + 10)
             if len(closes) < max_period:
-                return {"error": f"数据不足，需要至少{max_period}根K线"}
+                return ToolResult(success=False, error=f"数据不足，需要至少{max_period}根K线")
 
             result = {"stock_code": stock_code, "latest_close": _safe_round(closes[-1])}
             for p in period_list:
@@ -1180,14 +1182,14 @@ def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Dict[str, Any]
             return result
         except Exception as e:
             logger.error("_calculate_ma(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         from .._base import as_code_envelope
         return as_code_envelope(code_list[0], _one(code_list[0]))
 
     return _batch_run(code_list, _one)
-def _get_volume_analysis(codes: str) -> Dict[str, Any]:
+def _get_volume_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """量能分析：返回量比、近5/20日均量与量能趋势（放量/缩量/平量）、量价关系。
 
     Returns:
@@ -1200,15 +1202,15 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 30)
             volumes = data["volume"]
             closes = data["close"]
             if len(volumes) < 5:
-                return {"error": "K线数据不足"}
+                return ToolResult(success=False, error="K线数据不足")
 
             latest_vol = volumes[-1]
             avg_vol_5 = sum(volumes[-5:]) / 5
@@ -1278,7 +1280,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_get_volume_analysis(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -1291,7 +1293,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
 
     def _one_with_vr(stock_code: str) -> Dict[str, Any]:
         r = _one(stock_code)
-        if "error" in r:
+        if isinstance(r, ToolResult) or "error" in r:
             return r
         # 盘中补充实时量比 + 重算量价关系
         if r.get("is_intraday") and r.get("volume_ratio", 0) == 0:
@@ -1318,7 +1320,7 @@ def _get_volume_analysis(codes: str) -> Dict[str, Any]:
         return r
 
     return _batch_run(code_list, _one_with_vr)
-def analyze_pattern(codes: str) -> Dict[str, Any]:
+def analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """K线形态识别：返回当日出现的形态信号（锤子线/十字星/吞没/三连阳等）及含义。
 
     Args:
@@ -1331,13 +1333,13 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 10)
             if len(data["close"]) < 3:
-                return {"error": "K线数据不足"}
+                return ToolResult(success=False, error="K线数据不足")
 
             patterns = []
             o, h, l, c = data["open"], data["high"], data["low"], data["close"]
@@ -1528,7 +1530,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("analyze_pattern(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -1536,7 +1538,7 @@ def analyze_pattern(codes: str) -> Dict[str, Any]:
     return _batch_run(code_list, _one)
 # get_chip_distribution 已迁移至 chip_distribution.py
 from .chip_distribution import get_chip_distribution  # noqa: F401
-def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
+def _get_indicator_snapshot(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """指标快照：一次返回MACD/RSI/BOLL/KDJ/KD的最新数值和金叉/死叉/超买超卖状态。
 
     Returns:
@@ -1547,14 +1549,14 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 120)
             closes = data["close"]
             if len(closes) < 10:
-                return {"error": "K线数据不足（至少需要10根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要10根）", metadata={"retriable": True})
 
             result = {"stock_code": stock_code, "latest_close": _safe_round(closes[-1])}
 
@@ -1593,7 +1595,7 @@ def _get_indicator_snapshot(codes: str) -> Dict[str, Any]:
             return result
         except Exception as e:
             logger.error("_get_indicator_snapshot(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -1775,7 +1777,7 @@ def _detect_chan_fractals(highs: List[float], lows: List[float],
         "recent_strokes": strokes[-3:] if len(strokes) >= 3 else strokes,
     }
 
-def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
+def analyze_chart_patterns(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """图表形态识别：头肩顶/底、双顶/双底、三角形、旗形、楔形、矩形、杯柄等经典形态。
     基于枢轴点（局部极值）检测多K线结构性形态，一次调用完成取数与判定。
 
@@ -1789,14 +1791,14 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 120)
             closes, highs, lows = data["close"], data["high"], data["low"]
             if len(closes) < 30:
-                return {"error": "K线数据不足（至少需要30根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要30根）", metadata={"retriable": True})
 
             latest = closes[-1]
             patterns = []
@@ -2008,14 +2010,14 @@ def analyze_chart_patterns(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("analyze_chart_patterns(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
 
     return _batch_run(code_list, _one)
 
-def _get_obv_analysis(codes: str) -> Dict[str, Any]:
+def _get_obv_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """OBV（能量潮）量价分析：返回 OBV 值、趋势、与价格的背离检测。
 
     OBV 是累计成交量指标，价格上涨日加上成交量，价格下跌日减去成交量。
@@ -2031,18 +2033,18 @@ def _get_obv_analysis(codes: str) -> Dict[str, Any]:
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    def _one(stock_code: str) -> Dict[str, Any]:
+    def _one(stock_code: str) -> Union[Dict[str, Any], ToolResult]:
         try:
             data = _fetch_ohlcv(stock_code, 120)
             closes = data["close"]
             volumes = data["volume"]
             if len(closes) < 10:
-                return {"error": "K线数据不足（至少需要10根）", "retriable": True}
+                return ToolResult(success=False, error="K线数据不足（至少需要10根）", metadata={"retriable": True})
 
             obv_result = _calc_obv(closes, volumes)
-            if "error" in obv_result:
+            if isinstance(obv_result, ToolResult) or "error" in obv_result:
                 return obv_result
 
             # 量比统一走 volume_ratio_summary：盘中末根是未走完的
@@ -2075,7 +2077,7 @@ def _get_obv_analysis(codes: str) -> Dict[str, Any]:
             }
         except Exception as e:
             logger.error("_get_obv_analysis(%s) failed: %s", stock_code, e)
-            return {"error": str(e)}
+            return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
@@ -2086,7 +2088,7 @@ def _get_obv_analysis(codes: str) -> Dict[str, Any]:
 # 存在理由（自 docstring 移出，注入瘦身）：实测「分析X股」任务里
 # 模型无工具可算波动带/持有胜率时会挤到 bash 自行算（155s+128s 墙钟）。
 # 本工具一次给出，避免 shell 代算。
-def get_price_stats(codes: str, days: int = 120) -> dict:
+def get_price_stats(codes: str, days: int = 120) -> Union[dict, ToolResult]:
     """价格统计：±σ 价格带 + T+N 历史胜率（经验分布，非预测）。一次给出波动带/持有胜率，避免模型自行用 shell 代算。
 
     Args:
@@ -2102,14 +2104,14 @@ def get_price_stats(codes: str, days: int = 120) -> dict:
     # T+N 交易日近似：T+1=1, T+3=3, 1W≈5, 1M≈21
     _HORIZONS = (("T+1", 1), ("T+3", 3), ("1W", 5), ("1M", 21))
 
-    def _one(code: str) -> dict:
+    def _one(code: str) -> Union[dict, ToolResult]:
         try:
             closes = _fetch_closes(code, int(days) if days else 120)
         except Exception as e:
-            return {"error": f"取数失败: {e}"}
+            return ToolResult(success=False, error=f"取数失败: {e}")
         n = len(closes)
         if n < 30:
-            return {"error": f"数据不足: n={n}（需 ≥30）"}
+            return ToolResult(success=False, error=f"数据不足: n={n}（需 ≥30）")
         last = closes[-1]
         mean = sum(closes) / n
         var = sum((c - mean) ** 2 for c in closes) / (n - 1)
@@ -2150,7 +2152,7 @@ def get_price_stats(codes: str, days: int = 120) -> dict:
 
     code_list = [c.strip() for c in str(codes or "").split(",") if c.strip()]
     if not code_list:
-        return {"error": "codes 为空"}
+        return ToolResult(success=False, error="codes 为空")
     if len(code_list) == 1:
         return _one(code_list[0])
     return _batch_run(code_list, _one)

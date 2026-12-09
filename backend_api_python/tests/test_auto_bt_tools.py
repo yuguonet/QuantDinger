@@ -23,6 +23,22 @@ import pytest
 
 from app.agent.capabilities.scanner import is_write_name
 from app.agent.tools.finance import auto_bt_tools as T
+from app.agent.tools._base import ToolResult
+
+
+def _rej_err(out):
+    """一致读取「拒绝」结果：新契约 ToolResult(success=False, error=...)（finance 域）；
+    旧裸 dict {"error": ...} 兜底。返回错误文本；非拒绝返回 None。"""
+    if isinstance(out, ToolResult):
+        return None if out.success else (out.error or "")
+    if isinstance(out, dict) and "error" in out:
+        return out["error"]
+    return None
+
+
+def _has_err(out, sub):
+    e = _rej_err(out)
+    return e is not None and sub in e
 
 _SKILL_RUN = Path(__file__).resolve().parents[1] / "app/agent/skills/auto-backtest/scripts/run.py"
 
@@ -57,19 +73,19 @@ def test_empty_codes_rejected(monkeypatch):
 
     monkeypatch.setattr(T, "run_backtest_job", fake_run)
     out = T.agent_backtest_strategy(strategy_key="break", codes="")
-    assert set(out) == {"error"} and "技能" in out["error"]   # M1：裸 {"error"} 形态
+    assert _has_err(out, "技能")   # M1：裸 {"error"} 形态
     assert not captured
 
 
 def test_bad_codes_rejected():
     out = T.agent_backtest_strategy(strategy_key="break", codes="000001,ABCD")
-    assert set(out) == {"error"} and "数字" in out["error"]
+    assert _has_err(out, "数字")
 
 
 def test_fullwidth_codes_rejected():
     """⑪（P2）：全角数字 isdigit=True 会穿透到 CLI 取数层才炸——工具面就必须拒。"""
     out = T.agent_backtest_strategy(strategy_key="break", codes="０００００１")
-    assert set(out) == {"error"} and "数字" in out["error"]
+    assert _has_err(out, "数字")
 
 
 def test_proposal_carrier_dispatch(monkeypatch):
@@ -93,7 +109,7 @@ def test_proposal_carrier_dispatch(monkeypatch):
 def test_new_carrier_requires_key():
     out = T.agent_backtest_strategy(strategy_py="x", strategy_yaml='{"a": 1}',
                                     codes="000001")
-    assert set(out) == {"error"} and "strategy_key" in out["error"]
+    assert _has_err(out, "strategy_key")
 
 
 def test_existing_carrier_via_key_only(monkeypatch):
@@ -112,7 +128,7 @@ def test_existing_carrier_via_key_only(monkeypatch):
 
 def test_missing_carrier_rejected():
     out = T.agent_backtest_strategy(codes="000001")
-    assert set(out) == {"error"} and "载体缺失" in out["error"]
+    assert _has_err(out, "载体缺失")
 
 
 # ---- 批次C质量审查：此前逃逸路径钉死（I1/I2/I3/C1 + 归一序）----
@@ -120,19 +136,19 @@ def test_missing_carrier_rejected():
 def test_malformed_proposal_json_normalized():
     """I1：畸形 proposal_json 必须归一为 {"error"}，不许 JSONDecodeError 裸逃逸。"""
     out = T.agent_backtest_strategy(proposal_json="{not-json", codes="000001")
-    assert set(out) == {"error"} and "proposal_json" in out["error"]
+    assert _has_err(out, "proposal_json")
 
 
 def test_non_object_proposal_json_normalized():
     """I3：合法 JSON 但非 object（如字符串字面量）必须归一为 error。"""
     out = T.agent_backtest_strategy(proposal_json='"just-a-string"', codes="000001")
-    assert set(out) == {"error"} and "JSON object" in out["error"]
+    assert _has_err(out, "JSON object")
 
 
 def test_bad_days_normalized():
     """I2：days='abc' 走桥 _to_positive_int → BridgeError，不许裸 ValueError 逃逸。"""
     out = T.agent_backtest_strategy(strategy_key="break", codes="000001", days="abc")
-    assert set(out) == {"error"} and "days" in out["error"]
+    assert _has_err(out, "days")
 
 
 def test_half_new_carrier_rejected_not_existing(monkeypatch):
@@ -145,7 +161,7 @@ def test_half_new_carrier_rejected_not_existing(monkeypatch):
 
     monkeypatch.setattr(T, "run_backtest_job", fake_run)
     out = T.agent_backtest_strategy(strategy_py="x", codes="000001")
-    assert set(out) == {"error"} and "strategy_yaml" in out["error"]
+    assert _has_err(out, "strategy_yaml")
     assert not captured
 
 
@@ -156,7 +172,7 @@ def test_bridge_busy_normalized_before_bridge_error(monkeypatch):
 
     monkeypatch.setattr(T, "run_backtest_job", fake_run)
     out = T.agent_backtest_strategy(strategy_key="break", codes="000001")
-    assert set(out) == {"error"} and "回测桥忙" in out["error"]
+    assert _has_err(out, "回测桥忙")
 
 
 # ================================================================
@@ -202,7 +218,7 @@ def test_skill_non_object_proposal_normalized():
     """技能面同享 parse_carrier 单源：非 object proposal 归一为 error，不抛异常。"""
     mod = _load_skill_run()
     out = mod.run(scope="all", proposal_json='"just-a-string"')
-    assert set(out) == {"error"} and "JSON object" in out["error"]
+    assert _has_err(out, "JSON object")
 
 
 def test_skill_half_new_carrier_rejected(monkeypatch):
@@ -216,7 +232,7 @@ def test_skill_half_new_carrier_rejected(monkeypatch):
     monkeypatch.setattr("app.agent.chain.backtest_bridge.run_backtest_job", fake_run)
     mod = _load_skill_run()
     out = mod.run(scope="all", strategy_py="print(1)")
-    assert set(out) == {"error"} and "strategy_yaml" in out["error"]
+    assert _has_err(out, "strategy_yaml")
     assert not calls
 
 
@@ -263,13 +279,13 @@ def test_svc_tool_strategy_carrier(monkeypatch):
 def test_svc_tool_both_carriers_rejected():
     out = T.agent_backtest_svc(code="x", strategy_id=7, symbol="600519",
                                start_date="2025-01-01", end_date="2025-03-31")
-    assert set(out) == {"error"} and "互斥" in out["error"]
+    assert _has_err(out, "互斥")
 
 
 def test_svc_tool_date_format_rejected():
     out = T.agent_backtest_svc(code="x", symbol="600519",
                                start_date="20250101", end_date="2025-03-31")
-    assert set(out) == {"error"} and "YYYY-MM-DD" in out["error"]
+    assert _has_err(out, "YYYY-MM-DD")
 
 
 def test_svc_tool_non_numeric_normalized():
@@ -277,7 +293,7 @@ def test_svc_tool_non_numeric_normalized():
     out = T.agent_backtest_svc(code="x", symbol="600519",
                                start_date="2025-01-01", end_date="2025-03-31",
                                commission="abc")
-    assert set(out) == {"error"} and "必须是数字" in out["error"]
+    assert _has_err(out, "必须是数字")
 
 
 def test_svc_tool_non_int_strategy_id_normalized():
@@ -285,7 +301,7 @@ def test_svc_tool_non_int_strategy_id_normalized():
     逃逸出工具（LLM 侧可见 traceback）。carrier 构造挪进 try 后必须归一为裸 error。"""
     out = T.agent_backtest_svc(strategy_id="abc", symbol="600519",
                                start_date="2025-01-01", end_date="2025-03-31")
-    assert set(out) == {"error"} and "必须是数字" in out["error"]
+    assert _has_err(out, "必须是数字")
 
 
 def test_svc_tool_params_passthrough(monkeypatch):
@@ -338,4 +354,4 @@ def test_svc_tool_initial_capital_negative_rejected():
     out = T.agent_backtest_svc(code="x", symbol="600519",
                                start_date="2025-01-01", end_date="2025-03-31",
                                initial_capital=-5)
-    assert set(out) == {"error"} and "initial_capital" in out["error"]
+    assert _has_err(out, "initial_capital")

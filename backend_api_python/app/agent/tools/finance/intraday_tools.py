@@ -34,6 +34,8 @@
   本模块起止窗都带时分秒，且不走 start==end 等值路径。
 """
 from __future__ import annotations
+from typing import Union
+from .._base import ToolResult
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -161,13 +163,13 @@ def fetch_day_1m(code: str, date_str: str) -> Dict[str, Any]:
 
 #  纯计算（无 IO，可单测）
 
-def compute_vwap(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+def compute_vwap(bars: List[Dict[str, Any]]) -> Union[Dict[str, Any], ToolResult]:
     """量加权均价（典型价近似）+ 现价相对位置。
 
     method="hlc3"：Σ((H+L+C)/3 × V) / Σ(V)。无成交额字段，故非精确 amount/volume。
     """
     if not bars:
-        return {"error": "无 1m 数据"}
+        return ToolResult(success=False, error="无 1m 数据")
     cum_pv = 0.0
     cum_v = 0.0
     for b in bars:
@@ -179,7 +181,7 @@ def compute_vwap(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
         cum_pv += typ * v
         cum_v += v
     if cum_v <= 0:
-        return {"error": "成交量全 0，无法计算 VWAP"}
+        return ToolResult(success=False, error="成交量全 0，无法计算 VWAP")
     vwap = cum_pv / cum_v
     last = _to_float(bars[-1].get("close"))
     pct = round((last - vwap) / vwap * 100, 3) if vwap else None
@@ -223,13 +225,13 @@ def _bar_time_hm(bar: Dict[str, Any]) -> str:
 
 
 def compute_opening_range(bars: List[Dict[str, Any]],
-                          or_minutes: int = _DEFAULT_OR_MINUTES) -> Dict[str, Any]:
+                          or_minutes: int = _DEFAULT_OR_MINUTES) -> Union[Dict[str, Any], ToolResult]:
     """开盘区间：09:30 起 or_minutes 内的高低 + 现价相对位置/突破状态。
 
     只取上午（标签 ≤ 09:30+or_minutes），不把午后混进来。
     """
     if not bars:
-        return {"error": "无 1m 数据"}
+        return ToolResult(success=False, error="无 1m 数据")
     try:
         or_minutes = int(or_minutes)
     except (TypeError, ValueError):
@@ -244,7 +246,7 @@ def compute_opening_range(bars: List[Dict[str, Any]],
         morning = [b for b in bars if _bar_time_hm(b) <= "11:30"]
         seg = morning[:or_minutes]
     if not seg:
-        return {"error": "开盘区间时段无 bar", "minutes": or_minutes}
+        return ToolResult(success=False, error="开盘区间时段无 bar", metadata={"minutes": or_minutes})
 
     hi = max(_to_float(b.get("high")) for b in seg)
     lo = min(_to_float(b.get("low")) for b in seg)
@@ -277,13 +279,13 @@ def compute_opening_range(bars: List[Dict[str, Any]],
 
 
 def compute_intraday_ma(bars: List[Dict[str, Any]],
-                        windows: Tuple[int, ...] = _DEFAULT_MA_WINDOWS) -> Dict[str, Any]:
+                        windows: Tuple[int, ...] = _DEFAULT_MA_WINDOWS) -> Union[Dict[str, Any], ToolResult]:
     """分时均线：1m 收盘 MA + 价相对位置 + 排列。
 
     这里的「分时均线」= 分钟图上的 MA（不是均价线；均价线即 vwap 字段）。
     """
     if not bars:
-        return {"error": "无 1m 数据"}
+        return ToolResult(success=False, error="无 1m 数据")
     closes = [_to_float(b.get("close")) for b in bars]
     n = len(closes)
     last = closes[-1]
@@ -376,7 +378,7 @@ def _parse_ma_windows(s: str) -> Tuple[int, ...]:
 
 def get_intraday_structure(codes: str, date: str = "",
                            or_minutes: int = 15,
-                           ma_windows: str = "5,20,60") -> Dict[str, Any]:
+                           ma_windows: str = "5,20,60") -> Union[Dict[str, Any], ToolResult]:
     """盘中结构三件套：VWAP + 开盘区间 + 分时均线（**单日 1m**，日内分析用）。
 
     一次调用只分析**一个交易日**——跨日请自行多次调用；多日历史请走日线工具。
@@ -403,13 +405,13 @@ def get_intraday_structure(codes: str, date: str = "",
     """
     raw_codes, bare_codes = _normalize_codes(codes)
     if not bare_codes:
-        return {"error": "codes 不能为空", "retriable": False}
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     date_str = (date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
-        return {"error": f"date 无效: {date}，应为 YYYY-MM-DD", "retriable": False}
+        return ToolResult(success=False, error=f"date 无效: {date}，应为 YYYY-MM-DD", metadata={"retriable": False})
 
     try:
         or_minutes = int(or_minutes)

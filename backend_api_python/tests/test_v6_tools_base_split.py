@@ -201,14 +201,13 @@ def test_tsv_serialization_unchanged() -> None:
     assert "x y" in out2 and "p q" in out2, "单元格内制表符/换行必须被清洗成空格"
 
 
-def test_strip_nulls_and_row_cap() -> None:
-    """null/空容器剥离；超长列表按 _MAX_OBSERVATION_ROWS 截断（防万行 dump 撑爆上下文）。"""
+def test_strip_nulls_and_no_row_cap() -> None:
+    """null/空容器剥离；条数封顶已退役（§7：观测层是唯一裁切点，序列化不再封顶）。"""
     obj = {"a": 1, "b": None, "c": "", "d": [], "e": {}}
     assert tools_serialize._strip_nulls(obj) == {"a": 1}
 
-    cap = tools_serialize._MAX_OBSERVATION_ROWS
-    big = {"rows": [{"i": i} for i in range(cap + 50)]}
-    assert len(tools_serialize._strip_nulls(big)["rows"]) == cap
+    big = {"rows": [{"i": i} for i in range(500)]}
+    assert len(tools_serialize._strip_nulls(big)["rows"]) == 500  # 不再封顶
 
 
 def test_tool_result_uses_tsv_for_tables() -> None:
@@ -238,7 +237,7 @@ def test_envelope_keeps_error_shape() -> None:
 # ── 6. 行为不变：schema 生成 ─────────────────────────────────────
 
 def test_func_to_openai_schema_respects_returns_section() -> None:
-    """Returns 段必须进描述、Args 段必须不进——2026-09-15 修过一轮，不许回退。"""
+    """A 轨：结构型（无 Output-Format 声明）Returns 段退役、Args 段不进描述。"""
     def probe(city: str, days: int = 3) -> dict:
         """查询城市天气。
 
@@ -254,8 +253,8 @@ def test_func_to_openai_schema_respects_returns_section() -> None:
     schema = tools_schema_gen.func_to_openai_schema(probe)
     fn = schema["function"]
     assert fn["name"] == "probe"
-    assert "Returns" in fn["description"] or "temp" in fn["description"], \
-        "返回结构契约必须留在描述里（否则模型只能猜返回形态）"
+    # 结构型：Returns 段退役（结构由结果自描述），不入描述
+    assert "temp" not in fn["description"] and "Returns" not in fn["description"]
     assert "city: 城市名" not in fn["description"], "Args 段不得进描述"
     assert fn["parameters"]["properties"]["city"]["description"] == "城市名"
     assert fn["parameters"]["required"] == ["city"], "无默认值的才是必填"

@@ -47,7 +47,6 @@ from typing import Any, Dict, Optional
 
 # 序列化（拆分后搬到 tools/_serialize.py，此处原样引用保持导出面）
 from ._serialize import (  # noqa: F401
-    _MAX_OBSERVATION_ROWS,
     _flatten_mixed,
     _has_record,
     _is_direct_record,
