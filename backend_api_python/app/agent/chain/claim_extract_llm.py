@@ -50,7 +50,7 @@ from typing import Any, Dict, List, Optional
 
 from ..log import logger
 
-EXTRACTOR_VER = "llm.v2"
+EXTRACTOR_VER = "llm.v3"
 
 _MAX_CLAIMS = 40
 _MAX_TOKENS = 3000
@@ -311,6 +311,13 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             retry = None
         if retry:
             items = retry
+
+    # 抽空且原文有方向语义 ⇒ 降级规则抽取（§15.2 #2：部分填/抽空 → 规则兜底，
+    # 绝不静默入账 claims=0）。返回 None 让 intake 走 _claims.extract_claims 规则通道；
+    # 规则仍空才由 intake 记 claims=0（两通道都试过，非单通道静默）。
+    if not items and _looks_directional(answer):
+        logger.warning("[ClaimLLM] LLM 抽空(原文有方向语义)，降级规则抽取")
+        return None
 
     na = _norm(answer)
     nb = _norm(re.sub(r"[*_`#>|]", "", answer or ""))

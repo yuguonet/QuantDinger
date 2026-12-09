@@ -166,18 +166,35 @@ def build_catalog_grouped(
     # 与全列路径同口径：只收 defs 里真实存在的能力层名（上游可能给过期名单）
     caps = [n for n in (capability_names or ()) if n in defs_by_name]
     if not caps:
-        return dom_txt, dom_kept
+        return _with_incomplete_note(dom_txt, dom_kept, defs_by_name)
     fold = (os.getenv("QD_PRESELECT_CAP_FOLD") or "1").strip() not in ("0", "false", "False")
     if fold:
         # 组面折叠：只缩**呈现**，合法点名集（cap_kept）保持全量 ⇒ lint R0/R1、
         # parse_plan、catalog_size 口径全不变（守卫测试钉这两条）。
-        return (dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n"
-                + _capability_folded_text(caps), dom_kept + list(caps))
+        return _with_incomplete_note(
+            dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n" + _capability_folded_text(caps),
+            dom_kept + list(caps), defs_by_name)
     cap_txt, cap_kept = build_catalog(defs_by_name, only_names=caps, max_desc=max_desc)
     if not cap_kept:
-        return dom_txt, dom_kept
-    return (dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n" + cap_txt,
-            dom_kept + cap_kept)
+        return _with_incomplete_note(dom_txt, dom_kept, defs_by_name)
+    return _with_incomplete_note(
+        dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n" + cap_txt,
+        dom_kept + cap_kept, defs_by_name)
+
+
+def _with_incomplete_note(text: str, shown_names, defs_by_name) -> tuple:
+    """目录尾注「共 N 个工具，展示 M 个（不完整）」——模型可见的诚实计数（§15.2 #1b）。
+
+    目录是**按需层**呈现，模型看不到 core 常驻工具全量；尾注防模型误以为目录即全部、
+    从而编造未列出的工具名（§15.3 易错点）。shown < total 才加，避免全列时噪音。
+    """
+    total = len(defs_by_name or {})
+    shown = len(set(shown_names or ()))
+    if total and shown < total:
+        text = (text + "\n\n"
+                + f"（工具目录不完整：注册表共 {total} 个工具，本目录展示 {shown} 个；"
+                f"未列出的用 search_tools 检索）")
+    return text, list(shown_names or ())
 
 def shrink_catalog(query: str, names: Sequence[str],
                    defs_by_name: Dict[str, dict],
@@ -477,8 +494,8 @@ def _render_skill_section(shown, total: int, hidden_cands=None) -> Tuple[str, Di
     """展示集 → (段文本, 声明工具映射)。`shown` 为 Candidate 序列（含 name/desc/tools）。
 
     与 `build_skill_catalog` 同行格式（`_SKILL_LINE`）同口径；差异只在**展示集
-    来源**（Top-K 截断 + 探索位）。**块2（模式F）**：截断后的 hidden 不再只报计数，
-    而是列全名单 `名｜不适用`（短），供 plan 判 S/F/G（尤其据近似参考走 F）。
+    来源**（Top-K 截断 + 探索位）。截断后 hidden 只报**计数 + 发现路径**（`_SKILL_POINTER`），
+    不列隐藏技能名（§14.1：防照抄/防低相关混入/防目录膨胀；块2全名单归 plan 提示词侧）。
     """
     lines: List[str] = []
     tmap: Dict[str, List[str]] = {}
@@ -492,12 +509,12 @@ def _render_skill_section(shown, total: int, hidden_cands=None) -> Tuple[str, Di
         lines.append(_SKILL_LINE.format(
             name=c.name, desc=desc, tools=_fmt_declared_tools(tools)))
     hidden = max(0, int(total) - len(shown))
-    if hidden > 0 and hidden_cands:
-        lines.append("（下列技能本段未展开，仅列「名｜不适用」供判 S/F/G（找近似参考走 F）；要正文用 read_skill(name=…)）")
-        for c in hidden_cands:
-            _bd = _one_line(getattr(c, "boundary", "") or "", 24)
-            lines.append("- %s%s" % (c.name, ("｜不适用:" + _bd) if _bd else ""))
-    elif hidden > 0:
+    # §14.1：截断后只报**计数 + 发现路径**（_SKILL_POINTER 含「另有 N…不得编造」），
+    #   **不在工具面技能目录里列隐藏技能名**：列全会 ①被模型照抄/幻觉 ②把低相关(未过门槛)技能混入
+    #   ③目录随隐藏数线性膨胀、抵消 Top-K 省 token 目的（违 §15 cap）。
+    #   「块2 全名单供判 S/F/G」属 **plan 提示词侧** 独立段（且 parse 的 valid_skills 用全注册名单），
+    #   不依赖此处列名，故此处恢复计数指针。
+    if hidden > 0:
         lines.append(_SKILL_POINTER.format(n=hidden))
     if not lines:
         return "", {}

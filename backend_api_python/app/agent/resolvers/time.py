@@ -14,10 +14,8 @@
   (a) 语义异常（仅 finance 域，且消息含行情/交易语境词）：相对日词落在非交易日。
       "今天/当日" + 今天非交易日；"明天/后天/下周X" + 所指日期非交易日。
       （"昨天/前天"在非交易日说，上一交易日口径无歧义，不问）
-  (b) 时间窗不明（域无关）：只说"最近/近期"而不给具体窗口。
-      原先静默按"近 5 个交易日"处理并标注"可按需调整"——它自己都知道在猜。
-      现改为反问（交易日常见 5/10/20/60 个交易日；自然日口径 7/30/90 天）。
-      带窗口的说法（最近一周 / 近 5 个交易日）不触发。
+  (b) 时间窗不明（域无关）：**已于 2026-12-09 取消反问（用户拍板）**——整个窗口周期不做校验，
+      只说"最近/近期"也默认窗口 + 标注"可按需调整"，不再打断追问。
 """
 from __future__ import annotations
 
@@ -182,22 +180,8 @@ class TimeResolver(EntityResolver):
             clarify_question=question,
         )
 
-    def _vague_window_question(self, user_input: str, finance: bool) -> Optional[str]:
-        """时间窗不明检测（域无关）：只说“最近/近期”而没给窗口 → 反问。
-
-        带窗口的说法不算歧义：“最近一周”、“近 5 个交易日”、“最近 3 天”、“最近1个月”。
-        """
-        if not re.search(r"(最近|近期)", user_input):
-            return None
-        # 已给出量化窗口 → 可准确计算，不打扰用户
-        if re.search(r"(最近|近期)\s*(?:[0-9一二三四五六七八九十]+|[这本个]?\s*(?:周|星期|月))",
-                     user_input):
-            return None
-        if finance:
-            return ("「最近」没有明确时间窗，请确认要看的区间：近 5 个交易日（约 1 周）/ "
-                    "近 10 个交易日（约 2 周）/ 近 20 个交易日（约 1 个月）/ "
-                    "近 60 个交易日（约 1 季度）？")
-        return "「最近」没有明确时间窗，请确认要看多久：近 7 天 / 近 30 天 / 近 90 天？"
+    # _vague_window_question 已于 2026-12-09 取消（用户拍板：整个窗口周期不做校验，
+    # 默认窗口 + 标注"可按需调整"，不再反问）。原实现（含放行正则/5-10-20-60 反问）一并移除。
 
     def _infer_domain(self, user_input: str) -> str:
         """领域倒推（chat 先于 plan、拿不到 selected_domain）。
@@ -226,11 +210,7 @@ class TimeResolver(EntityResolver):
             if _q:
                 logger.info("[TimeResolver] 语义异常反问: %s", _q[:80])
                 return self._clarify(user_input, _q)
-        # (b) 时间窗不明：默认窗口会实质改变结论，必须问清
-        _q = self._vague_window_question(user_input, finance)
-        if _q:
-            logger.info("[TimeResolver] 时间窗不明反问: %s", _q[:80])
-            return self._clarify(user_input, _q)
+        # (b) 时间窗不明：已于 2026-12-09 取消反问——窗口周期不做校验，默认窗口 + 标注，不再问。
 
         edits: list = []      # (start, end, inline_text) —— 就地内联标注
         seen = set()
