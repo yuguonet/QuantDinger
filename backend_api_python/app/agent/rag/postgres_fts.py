@@ -52,6 +52,11 @@ class PostgresFTSRetriever:
     ):
         self.dsn = dsn
         self.top_k = top_k
+        # L6：table 目前仅来自常量来源，但在此做标识符白名单校验，
+        # 杜绝任何外部值直接进下方 f-string SQL（与 postgres_memory 的 sql.Identifier 同旨）。
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table)):
+            raise ValueError(
+                f"PostgresFTS 表名非法（只允许标识符 [A-Za-z0-9_]）: {table!r}")
         self.table = table
         self._initialized = False
 

@@ -28,7 +28,7 @@ from .tools._fn_adapter import FnToolAdapter
 _DENY_PATH_RE = re.compile(
     r"(~/?\.ssh|/etc/(passwd|shadow|sudoers)|\.git-credentials|\.aws/credentials"
     r"|\.kube/config|\.docker/config\.json|authorized_keys|id_(rsa|ed25519)"
-    r"|openclaw\.json|(^|/)\.env($|/)|credentials|private[_-]?key)",
+    r"|openclaw\.json|(^|/|\s)\.env($|/|\s)|credentials|private[_-]?key)",
     re.IGNORECASE,
 )
 
@@ -38,7 +38,13 @@ _DENY_CMD_RE = re.compile(
     # 被误拒），只拦写设备（/dev/sda 等）；/dev/sd 分支不受影响。
     r"|\bwipefs\b|/dev/sd|>\s*/dev/(?!null\b)|\bvisudo\b|\bcrontab\b|\b(useradd|usermod|passwd)\b"
     r"|chmod\s+.*authorized_keys|chown\s+.*authorized_keys"
-    r"|\bsystemctl\s+(enable|disable)\b|curl[^|]*\|\s*(ba)?sh|wget[^|]*\|\s*(ba)?sh)",
+    r"|\bsystemctl\s+(enable|disable)\b|curl[^|]*\|\s*(ba)?sh|wget[^|]*\|\s*(ba)?sh"
+    # M11（审计）：补审计点名的破坏性缺口 —— find -delete / chmod 777 / rm 分离式
+    # -r+-f（任意先后）。`rm -rf`/`rm -fr` 已由上方覆盖；这里补分离式写法与递归删除。
+    r"|find\b[^\n|;&]*\s-delete\b"
+    r"|\bchmod\s+[^\n|;&]*\b777\b"
+    r"|\brm\b[^\n|;&]*-[a-z]*r[a-z]*[^\n|;&]*-[a-z]*f"
+    r"|\brm\b[^\n|;&]*-[a-z]*f[a-z]*[^\n|;&]*-[a-z]*r)",
     re.IGNORECASE,
 )
 

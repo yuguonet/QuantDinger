@@ -301,6 +301,19 @@ def _sweep_once() -> None:
                             child.unlink()
                 except Exception:
                     continue
+        # M1：qd_agent_runs.jsonl 只追加、无界 → 超阈值按天归档轮转（离线审计文件；
+        # append_jsonl 下次会重建当前文件）。★ final_answers 不在此轮转——它被 N9
+        # 引用保护（_protected_run_segs）读取，须与读取端协同，留待单独处理。
+        try:
+            _trc = Path(_ARTIFACT_BASE) / "traces" / "qd_agent_runs.jsonl"
+            _cap = int(os.getenv("QD_TRACE_MAX_BYTES", "20000000"))
+            if _trc.is_file() and _trc.stat().st_size > _cap:
+                _arc = _trc.with_name(f"qd_agent_runs.{today}.jsonl")
+                if _arc.exists():
+                    _arc = _trc.with_name(f"qd_agent_runs.{today}.{int(now)}.jsonl")
+                _trc.replace(_arc)
+        except Exception:
+            pass
         marker.write_text(today, encoding="utf-8")
     except Exception:
         pass

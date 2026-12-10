@@ -393,6 +393,45 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
+        # P1（2026-12-10 审计）：技能调用语句逐字执行偏离检测。qd_system 行为红线
+        # 「调用语句逐字照抄、即兴改值是实测事故源」此前只有 prompt 纪律、代码零
+        # 强制（scope=stock 改成别的全放行）。此处对账：技能声明的非数字字面量
+        # 参数被改值 ⇒ 首偏给纠正指令（可修正），二偏熔断（镜像 format-error 哲学）。
+        # 数字开头值按示例代码对待不判（用户任务里的真实代码必然变化）。
+        _devs: list = []
+        _declared = getattr(self, "_qd_declared_calls", None) or {}
+        _decl = _declared.get(name) if isinstance(_declared, dict) else None
+        _params = action.get("params") if isinstance(action, dict) else None
+        if isinstance(_decl, dict) and isinstance(_params, dict):
+            for _k, _v in _decl.items():
+                if not isinstance(_v, str) or not _v or _v[:1].isdigit():
+                    continue
+                _got = _params.get(_k)
+                if _got is not None and str(_got) != _v:
+                    _devs.append(f"{_k}={_v} 却被传成 {str(_got)[:40]}")
+        if _devs:
+            _cnt = getattr(self, "_qd_deviation_count", None) or {}
+            _n = int(_cnt.get(name, 0)) + 1
+            _cnt[name] = _n
+            self._qd_deviation_count = _cnt
+            if self.trace is not None:
+                try:
+                    self.trace.emit("skill_call_deviation", tool=name,
+                                    step=self._steps_taken, deviations=_devs[:6],
+                                    occurrence=_n)
+                except Exception:
+                    pass
+            if _n >= 2:
+                return {"output": (f"[技能调用语句熔断] 工具 {name} 的调用语句"
+                                   f"被偏离 {_n} 次：{'；'.join(_devs[:4])}。"
+                                   "请按技能声明的字面量原样调用；如确需替换参数值，"
+                                   "先说明理由再改。"),
+                        "success": False,
+                        "metadata": {"tool": name, "skill_deviation": True,
+                                    "occurrence": _n}}
+            self.add_message("user",
+                f"（技能调用语句核对）工具 {name} 有偏离：{'；'.join(_devs[:4])}。"
+                f"若不是有意替换，请按技能声明的字面量原样重调。")
         # 无进展断路器（67 步病灶）
         # mimo 循环只有步数/成本两个终止面；模型确定性重复（同工具同参连发，
         # 无论成败）不在任何断路器内（实测 search_stocks 同查询 18 次全成功、
@@ -473,18 +512,44 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                         f"（工具连败提示）工具 {name} 已连续失败 3 次。"
                         "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
                         "同一失败反复重试不会得到不同结果。")
-        # bash 螺旋断路器：父循环自己也能进 grep/cat
-        # 螺旋——实测「明天买什么股」#13-#21 连续 9 次 bash（读源码/翻目录/cat
-        # 全文），#21 单步输入 22k→54k，21 步 truncated。父循环此前只有步数
-        # 上限（无过程保护）。连续 bash ≥4 ⇒ 注入
-        # "停止探索"指令：阈值 4 给足 write batch.json + runner 批调用 + 读
-        # 输出摘要的合法前奏；非 bash 工具调用即清零。每轮至多一次。
+        # bash 螺旋断路器（2026-12-10 升级·真短路）：劝告式断路对弱模型无效——
+        # 实测转录 LLM #15-#22 劝告注入后 bash 连发 8+ 次、上下文逐轮膨胀
+        # （13,314→13,832 字符/轮）。升级为递进强制阶梯（阈值 4 给足合法前奏：
+        #   write batch.json + runner 批调用 + 读摘要；非 bash 工具调用即清零）：
+        #   ≥4 劝告一次；≥7 **不执行 bash**（镜像无进展断路，返回固定观测，
+        #   不调 super、不花成本）；≥10 把 bash 摘出本轮工具面（append 进
+        #   `_disabled_names`，`_active_tool_definitions` 实时过滤 ⇒ 下轮 schema
+        #   消失；fail-open 直调仍可救，§8.3 回退语义不变）。
         if name == "bash":
             streak = (getattr(self, "_qd_bash_streak", 0) + 1)
             self._qd_bash_streak = streak
+            if streak >= 10:
+                _dn = getattr(self, "_disabled_names", None)
+                if isinstance(_dn, list) and "bash" not in _dn:
+                    _dn.append("bash")
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("bash_spiral_disable",
+                                        step=self._steps_taken, streak=streak)
+                    except Exception:
+                        pass
+                return {"output": ("[bash 已熔断] 连续 10+ 次 bash 调用且无收敛"
+                                   "——bash 已从本轮工具面摘除。用**已取到的数据**"
+                                   "直接给出结论交付；缺的维度如实标注"
+                                   "「该维度未获取」。"),
+                        "success": False,
+                        "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
+            if streak >= 7:
+                return {"output": ("[bash 已熔断] 连续 7 次 bash 调用且无收敛——"
+                                   "本轮停止执行 bash。用**已取到的数据**直接给出"
+                                   "结论交付；数据不够就在结论里如实标注"
+                                   "「该维度未获取」，不要再开新的探索。"),
+                        "success": False,
+                        "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
             if (streak >= 4 and not getattr(self, "_qd_bash_spiral_notified", False)):
                 self._qd_bash_spiral_notified = True
-                self._qd_bash_streak = 0
+                # 不清零：streak 连续计数直达 7/10 硬短路/摘除（方案精确口径：
+                # 清零会把硬短路推迟到第 11 次）
                 self.add_message("user",
                     "（bash 螺旋断路）已连续 4 次 bash 调用——停止读源码、"
                     "翻目录、cat 全文（那会把上下文滚到上限）。用**已取到的"
@@ -740,7 +805,23 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 #   第2轮起只传回炉摘要（上一轮结论/未覆盖）——避免整 task 逐轮重追加造成
                 #   token 复利 + 旧技能卡残留（history 里首轮 task 仍在，模型据它接着做）。
                 _cur_task = task if _round == 1 else (f"（续跑第{_round}轮）{self._replan_hint}")
-                status, message = self._run_inner(_cur_task, **kwargs)
+                # H2：中断/异常若穿透 _run_inner，run() 不能直接抛——否则下方
+                # `_spawn_tail` 整段跳过 ⇒ flush/intake/C3P/案例全不执行、该 run 无
+                # trace 根/decisions，T+N 追责断档。此处转成 status 走正常收尾；
+                # 一旦命中即 break（中断/异常不参与回炉重试），保证收尾必达。
+                try:
+                    status, message = self._run_inner(_cur_task, **kwargs)
+                except Exception as _e:
+                    _nm = type(_e).__name__
+                    status = "interrupted" if _nm in (
+                        "_UserInterruptError", "_ProbeInterrupt", "TerminatingException") else "error"
+                    message = f"[run_error] {_nm}: {_e}"
+                    if self.trace is not None:
+                        try:
+                            self.trace.emit("run_exception", status=status, exc=_nm)
+                        except Exception:
+                            pass
+                    break
                 _forged = getattr(self, "_qd_forged_name", None)
                 if _forged:
                     self._qd_force_s_name = _forged   # R4：下一轮机器强制 S（用新锻造技能交付）

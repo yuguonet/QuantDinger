@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.env_helpers import _warn_once
+from ..utils.jsonl_io import append_jsonl
 
 
 def _failsoft(name: str):
@@ -62,20 +63,8 @@ def _sha(obj: Any) -> str:
 #   而 record 序列化后可达数 KB，一次 `f.write` 会被拆成多次系统调用 ⇒ 交错成半行。
 # 【修法】按**文件路径**加锁（不是按实例：每个 run 一个实例，但写同一个文件）。
 #   本块只加互斥，不改任何事件语义与字段。
-_TRACE_FILE_LOCKS: dict = {}
-_TRACE_FILE_LOCKS_GUARD = threading.Lock()
-
-
-def _lock_for(path) -> Any:
-    key = str(path)
-    lk = _TRACE_FILE_LOCKS.get(key)
-    if lk is None:
-        with _TRACE_FILE_LOCKS_GUARD:
-            lk = _TRACE_FILE_LOCKS.get(key)
-            if lk is None:
-                lk = threading.Lock()
-                _TRACE_FILE_LOCKS[key] = lk
-    return lk
+# emit 已改走 utils.jsonl_io.append_jsonl（跨进程锁 + fsync + 原子追加，M2 修复），
+# 原先按文件的进程内锁 _lock_for / _TRACE_FILE_LOCKS 已退役删除（无其它调用方）。
 
 
 class TraceAdapter:
@@ -114,11 +103,10 @@ class TraceAdapter:
     def emit(self, event: str, **fields: Any) -> None:
         record = {"ts": round(time.time(), 3), "run_id": self.run_id, "event": event}
         record.update(fields)
-        # 按文件加锁：并发 emit（收尾后台线程 / 并行子代理 / 多实例同文件）时保证
-        # 这一行完整落盘，不被另一次 write 切成两半（详见本模块顶部注释）。
-        with _lock_for(self.path):
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        # 走 jsonl_io.append_jsonl：跨进程锁 + fsync + 原子追加（M2）。
+        # 原为 threading.Lock + open("a") 直写无 fsync —— gunicorn 多 worker 并发写同
+        # 文件可交错半行，且与 utils/jsonl_io 的 flock/msvcrt 契约不一致。
+        append_jsonl(self.path, [record])
 
     @_failsoft("run_start")
     def run_start(self, agent: Any, task: str) -> None:

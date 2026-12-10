@@ -780,7 +780,7 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 
 **多域**：领域同级无主副，命中多域卡片都加载、段可选；多域穿插执行（sysctl→finance→sysctl 交替，非串行链）；claim 级域归属（每条 claim 用其命中域词表，不跨域合并词表）；按路由分排执行优先序（优先序≠归属，超预算域降级为不跑抽取但 trace 记录）。
 
-**与《架构审查_层次倒置DDL双源巨类_评估_20261210.md》的分工**：本方案管抽取契约层（claim_extract_llm/claims/intake profile 化）；架构审查管评估闭环层（evaluator/store/sampler）+ DDL 双源 + 执行核巨类——两层不重叠。耦合点 = `qd_agent_claims.domain` 列：claim 级域归属判出后要入库，但表无该列（架构审查 §7 实测）——须 additive 补列（agent 内 additive DDL 惯例，复用 cached_tokens 先例，不碰 migrations/），闭环层按域统计/调权重依赖此列。
+**与评估闭环层的分工**：本方案管抽取契约层（`claim_extract_llm`/`claims`/`intake` profile 化）；评估闭环层（`evaluator`/`store`/`sampler`）+ DDL 双源 + 执行核巨类属另一层，不重叠。耦合点 = `qd_agent_claims.domain` 列：claim 级域归属判出后要入库，但 `migrations/agent_v4_trace.sql:52` 建表 + `account_store.py:119` INSERT 均无该列——须 additive 补列（agent 内 additive DDL 惯例，复用 `cached_tokens` 先例，不碰 `migrations/`），闭环层按域统计/调权重依赖此列。
 
 ---
 
@@ -1176,6 +1176,27 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 - **env 类改动优先用真旋钮做负向验证**：如 `QD_ON_DEMAND_TOOLS=actor` 复跑。
 - **护栏判据要可证伪**：新增判据后跑一次「注入缺陷 → 必须 FAIL → 还原 → 必须 PASS」。口径收口批的变异检验实测 **8/8 全被抓到**。
 - ~~⚠️ `llm_inputs.log` 的 `TYPE=` 标签是启发式，不等于实际用途~~（2026-10-15 **已根除**）：该调试转储（`mimoagent/models/openai_chat.py::_debug_dump_messages`，受 QD_LLM_DEBUG 控制）是历史调试产物，随 mimoagent 重装为纯净上游版（只打 `patches/mimoagent_windows.patch`）已从包内移除，`llm_inputs.log` 不再产生。保留两条教训：① **第三方包内的行为升级即被覆盖，别去改它**；② 启发式二分标签曾把所有不带 tools 的轻量调用错标成 `PRESELECT预选`（含 C3P 证据抽取 / resolver），排查看 system prompt 别信标签。
+
+---
+
+## 7.5 整体审核发现与待优化项（2026-12-10 代码审计结论）
+
+> 本节基于 app/agent 全量源码审计（链路/数据流/健壮性/闭环/bug），只记结论与待办，细节见代码：
+
+**待优化项（按投入产出比）**：
+
+| # | 项 | 级别 | 落点 |
+|---|---|---|---|
+| 1 | JSONL 原子写（tmp+replace+文件锁，aggregator/context_frame/evaluator 收口） | 修 | `chain/` |
+| 2 | 可观测性 fail-open 分级（trace.emit except 至少 warning 一次；fail-open 链结构化 error 事件进 trace） | 修 | `qd_agent`/`utils/` |
+| 3 | **闭环断层决策**：calibration→p_final 止于 JSONL，未接回模型选择/技能排序——明确补通路或承认离线研究降级文档承诺 | 决策 | `chain/calibration`/`weight_feed` |
+| 4 | RAG pg_vector_store：异常路径 close、向量落维度、zip 对齐 assert、DashScope api_key 函数注入 | 修 | `rag/` |
+| 5 | 权重反馈口径统一（weight_feed vs calib_feed T+N 窗口、去重单一函数；evaluator 外层 except 拆 per-layer） | 修 | `chain/` |
+| 6 | skill 装载脆弱（裸名模块导入改包内相对导入/注册表名映射） | 加固 | `skills_adapter` |
+| 7 | OpenAI FC 单格式（以嵌套为准，Tool ABC 扁平格式加 shim 或删） | 清理 | `tools/_base` |
+| 8 | 回测并发（manifest 计数升级文件锁） | 加固 | `chain/backtest_bridge` |
+
+**与本方案的关系**：#1~#5 属评估闭环层/健壮性（`evaluator`/`store`/`sampler` + DDL + 执行核，同域分开立项）；#6~#8 属工具/skill 装载面。域拔插化（§3.15）管抽取契约层，与上述不重叠。**共享前置 = `qd_agent_claims.domain` 列**（claim 级域归属落库 + 闭环层按域统计均依赖，additive 补列见 §3.15）。
 
 ---
 

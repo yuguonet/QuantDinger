@@ -258,6 +258,10 @@ class ToolProvider:
             obj = getattr(module, attr_name)
             if not _is_tool_function(obj, module):
                 continue
+            if attr_name in self._tools and self._tools[attr_name] is not obj:
+                # H6：同名工具静默覆盖——两模块定义了同一公开函数名，后加载者生效、
+                # 先者被无声吃掉（schema 仍可见、执行走后加载者）。显式告警而非静默。
+                logger.warning("[ToolProvider] 工具同名覆盖 %s（后加载者生效）", attr_name)
             self._tools[attr_name] = obj
             self._domains[attr_name] = domain
         self._schema_cache = None

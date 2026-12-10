@@ -586,6 +586,7 @@ def tool_face_snapshot(agent: Any) -> dict:
         "active_schema_tokens": sum(per_tool.values()),
         "per_tool_tokens": per_tool,
         "core_count": len(core),
+        "core_tool_names": core,
         "core_schema_tokens": core_tokens,
         "face_total_tokens": core_tokens + sum(per_tool.values()),
         "cap": getattr(getattr(agent, "config", None), "max_active_domain_tools", None),

@@ -35,6 +35,7 @@ from .session_names import normalize_session_id
 from .utils.env_helpers import _warn_once
 
 logger = logging.getLogger(__name__)
+_MEM_FAILS = {"n": 0}  # M6：记忆写入失败计数（配合周期性重告警，防 DB 长故障期静默丢历史）
 
 
 _STOCK_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")  # A股代码（前后非数字防前缀碰瓷）
@@ -785,6 +786,35 @@ def _dispatch_card(name: str, spec) -> str:
         name=name, fn_note=fn_note, default_fn=str(default_fn or "run"))
 
 
+def _extract_declared_calls(body: str) -> dict:
+    """从技能正文提取「声明的调用语句」→ {工具名: {参数名: 字面量}}（P1，2026-12-10）。
+
+    【为什么】qd_system 行为红线要求技能调用语句逐字照抄（即兴改值是实测事故
+    源：scope=stock 被改成别的），但此前只有 prompt 纪律、代码零强制。本函数
+    把声明字面量解析成可对账的结构，供 execute_action 偏离检测消费。
+
+    【口径】只收首次出现、参数值非空的 `工具名(参数="值", ...)` 形态（技能正文
+    的用法示例）；数字开头的值按示例代码对待（随用户任务合法变化，不判），
+    只判非数字字面量的枚举/关键字偏离（事故源正是这类）。
+    """
+    out: dict = {}
+    if not body:
+        return out
+    for m in re.finditer(r'([a-z][a-z0-9_]*)\(\s*([a-z_]+)="([^"]*)"'
+                         r'(?:\s*,\s*[a-z_]+=(?:"[^"]*"|\S+))*\)', body):
+        tool = m.group(1)
+        pairs: dict = {}
+        inner = m.group(0)[len(tool) + 1:-1]  # 去掉「工具名(」前缀与「)」后缀
+        for pm in re.finditer(r'([a-z_]+)="([^"]*)"', inner):
+            k, v = pm.group(1), pm.group(2)
+            if v[:1].isdigit():
+                continue
+            pairs[k] = v
+        if tool not in out:
+            out[tool] = pairs
+    return out
+
+
 def _skill_block(name: str, body: str, skills) -> str:
     """技能注入块：小技能全文；超大技能 = 使用场景（首个 ## 段）+ 小节清单 + 按需读路标。
 
@@ -1329,6 +1359,17 @@ class QDAgentService:
                     if not body:
                         continue  # 空正文不算注入（不占 seen 也不标 hit）
                     blk = _skill_block(_skill_name, body, self.skills)
+                    # P1（2026-12-10）：声明的调用语句挂到 agent，供 execute_action
+                    # 偏离检测对账（解析失败 fail-open，不影响注入主链）。
+                    try:
+                        _dc = _extract_declared_calls(body)
+                        if _dc:
+                            _ag = self._get_agent(session_id)
+                            if _ag is not None:
+                                _existing = getattr(_ag, "_qd_declared_calls", None) or {}
+                                _ag._qd_declared_calls = {**_existing, **_dc}
+                    except Exception:
+                        pass
                     parts.append(
                         f"[相关技能：{_skill_name}]\n{blk}\n"
                         f"（按序执行：技能已给出⇒**先走技能流程**；"
@@ -1463,7 +1504,21 @@ class QDAgentService:
         # 已跳过 unregister（保留钩子让 step 探针读到本 run 停止位协作自停），此处是
         # 最终清理点，避免钩子泄漏被后续线程误读（误停止）。try/finally 覆盖所有路径。
         lk = self._session_lock(session_id)
-        lk.acquire()
+        # H1：加超时，防"孤儿 run"永久持锁把同会话后续 run 挂死（白占一个 worker）。
+        # 孤儿 run 自身由 step 探针读本 run 停止位协作自停；此处兜住"锁永不释放"的极端。
+        try:
+            _lock_to = float(os.getenv("QD_SESSION_LOCK_TIMEOUT", "600"))
+        except Exception:
+            _lock_to = 600.0
+        if _lock_to > 0:
+            _got_lock = lk.acquire(timeout=_lock_to)
+        else:
+            lk.acquire()
+            _got_lock = True
+        if not _got_lock:
+            logger.warning("[session] 会话锁等待超时 %ss，拒绝本轮：%s", _lock_to, session_id)
+            return ("[会话繁忙] 该会话上一个任务仍在执行（可能已卡死）；本次未执行。"
+                    "请稍后重试，或先发送停止指令。")
         agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
         try:
             # 实体解析（接线）：chat 阶段等价物，取数之前
@@ -1707,6 +1762,10 @@ class QDAgentService:
                         asyncio.run(self.memory.add(session_id, "assistant", text))
                 except Exception as e:
                     _warn_once("memory_write", "[memory] 历史写入失败（fail-open）: %s", e)
+                    _MEM_FAILS["n"] += 1
+                    if _MEM_FAILS["n"] % 100 == 0:   # M6：周期性重告警（防长故障期静默）
+                        logger.warning("[memory] 历史写入已连续失败 %d 次（最近: %s）",
+                                       _MEM_FAILS["n"], e)
             return text or ""
         finally:
             # 最终清理：先释放同会话锁（让同会话后续 run 可进），再删全局 _HOOKS[session_id]。

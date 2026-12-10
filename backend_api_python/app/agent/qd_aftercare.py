@@ -66,8 +66,10 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
         from pathlib import Path as _Path
         p = _Path(_FINAL_ANSWERS) if _FINAL_ANSWERS else (
             _Path(__file__).resolve().parent / "traces" / "final_answers.jsonl")
+        from .utils.mask import mask_user_text as _mask_user_text
         append_jsonl(p, [{"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"),
-                          "run_id": run_id, "final_answer": answer}])
+                          "run_id": run_id,
+                          "final_answer": _mask_user_text(answer)}])
     except Exception:
         pass
 

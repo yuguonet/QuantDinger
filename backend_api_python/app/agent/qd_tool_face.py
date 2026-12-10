@@ -134,6 +134,23 @@ def warmup_tool_face() -> dict:
     return dict(_WARM_STATE)
 
 
+def _probe_unavailable(name: str) -> bool:
+    """启动期实测不可用 ⇒ True（2026-12-10 审计 M8 修复）。
+
+    仅对 `tools/_availability.py` `_PROBES` 登记的工具生效（当前 web_search）；
+    探测带 10 分钟进程内缓存，每 run 一次调用零成本。探测异常 ⇒ False（fail-open：
+    探测器自身故障不得摘掉工具面）。
+    """
+    try:
+        from .tools._availability import probe_tools
+        info = (probe_tools() or {}).get(name)
+        if info is None:
+            return False  # 未登记探测的工具（如 bash/read）不参与摘除
+        return bool(info.get("available")) is False
+    except Exception:
+        return False
+
+
 class ToolFaceMixin:
     """工具面：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。
 
@@ -141,7 +158,6 @@ class ToolFaceMixin:
     若排到 MimocodeAgent 之后就再也碰不到 mimo 原版实现 ⇒ 工具面空掉且**不报错**。
     `tests/test_v6_qd_agent_split.py::test_mro_places_mixins_before_mimo_core` 守这条。
     """
-
     # 工具分层
     def _partition_tools(self) -> tuple:
         """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states)。
@@ -172,14 +188,30 @@ class ToolFaceMixin:
         for name in self.tool_registry.list_tools():
             try:
                 tool = self.tool_registry.get(name)
-            except Exception:
-                tool = None
+            except Exception as _ge:
+                # M7：get() 异常此前 tool=None ⇒ domain="" ⇒ 落 core「必注入」层；
+                # 坏工具被静默核心化（schema 常驻、执行撞墙）。改 warn-once + 标 disabled
+                # 剔除出注入面（disabled 仍登记，便于排查，但不注入）。
+                from .utils.env_helpers import _warn_once
+                _warn_once("tool_registry_get:" + name,
+                           "[tool_face] 注册表读取失败，剔除工具 %s: %s: %s",
+                           name, type(_ge).__name__, _ge)
+                states[name] = "disabled"
+                disabled.append(name)
+                continue
             domain = getattr(tool, "domain", "") or ""
             state = overrides.get(name.lower()) or (
                 "deferred" if name in forced_on_demand else "resident")
             if state == "resident" and cap_off and domain == cap_dom:
                 state = "disabled"      # 能力层总闸：QD_CAPABILITIES=0 整域下线
             states[name] = state
+            # M8（2026-12-10 审计）：启动期实测不可用的探测工具（web_search 引擎
+            # 全缺）**从面里摘除**——core schema 与工具地图同步消失，杜绝
+            # 「探测说不可用、schema 仍下发、模型照调撞墙」。注册表与 defs 仍在
+            # ⇒ 被历史/网关点名时 execute_action 的 fail-open 仍可直调（最后手段）。
+            if _probe_unavailable(name):
+                states[name] = "unavailable"
+                continue
             if state == "disabled":
                 disabled.append(name)   # 注册表与 defs 仍在 ⇒ 回退可救（§8.3）
                 continue
