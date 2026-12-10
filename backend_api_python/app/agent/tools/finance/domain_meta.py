@@ -50,7 +50,6 @@ _MARKET_WORDS = re.compile(
 #    qd_smoke.py` 里的 `check_domain_dict`。以后引断言请引这两个。
 SPEC = DomainSpec(
     name="finance",
-    entity_types=("stock",),
     trading_calendar=True,
     verb_nouns=_VERB_NOUNS,
     word_pattern=_MARKET_WORDS,

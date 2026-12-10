@@ -280,15 +280,15 @@ def test_preselect_package_reexports_call_sites():
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("帮我看看 600519 的行情", ["get_realtime_quote"]),   # 域命中 ⇒ R1 补位
+    ("帮我看看 600519 的行情", []),   # R1 域补位随 detect_domains 退役（一级域化）⇒ 不补位
     ("今天北京天气怎么样", []),                            # 无域命中 ⇒ 宁可不补
     ("", []),
 ])
 def test_lint_never_raises(query, expected):
     """lint 的纯 fail-open 底线：任何输入都不许抛（抛了就丢工具面）。
 
-    空工具面也不代表空返回：命中数据域时 R1 会**补位**（宁多不可断），
-    这是设计而非缺陷 ⇒ 只验"不抛 + 返回名单"，不验"必须为空"。
+    R1 的**域补位**已随 `detect_domains` 恒 `[]`（一级域化终态，工具选择归预选 LLM）
+    退役 ⇒ `apply_lint` 不再按域补位（本用例预期 `[]`，只守 fail-open 与不误补）。
     """
     from app.agent.plan import lint_selection, apply_lint
 

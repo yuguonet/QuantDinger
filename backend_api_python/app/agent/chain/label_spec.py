@@ -49,7 +49,7 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 SCHEMA_VER = "ls2"
 
@@ -94,6 +94,11 @@ DEFAULT_HOLD_DAYS = 3
 # `bar_freq` 预留（拍板 2：只留字段，不做的不要写逻辑）
 DEFAULT_BAR_FREQ = "1d"
 BAR_FREQS = ("1d", "1m", "5m", "15m", "60m")
+
+# 合法视界标签集（域拔插化步骤 1，2026-12-09）：**从 HOLDS 键派生**，
+# 不是第二份口径——域卡片 `TimeProfile.horizon_ok` 引用本常量（I1）。
+# 历史上的 `claim_extract_llm._HZ_OK` 是手写 5 元组，已随卡片化删除。
+HORIZON_OK: Tuple[str, ...] = tuple(HOLDS.keys())
 
 
 def hold_days(label: Optional[str]) -> Optional[int]:

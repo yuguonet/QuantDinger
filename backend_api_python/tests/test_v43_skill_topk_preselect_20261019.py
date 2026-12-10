@@ -310,9 +310,13 @@ def test_explore_does_not_force_selection(monkeypatch):
 
 
 def _plan_skill_json(skill):
-    p = {"goal": "贵州茅台综合诊断", "deliverables": ["现价"],
-         "tools": ["get_realtime_quote"], "skill": skill}
-    return json.dumps(p, ensure_ascii=False)
+    # plan 层已由 JSON 迁移为 skill 级 Markdown 文本（parse_plan「不再是 JSON 解析」，plan_io:346）。
+    return (
+        "## 使用场景\n贵州茅台综合诊断\n\n"
+        "## 交付物\n- 现价\n\n"
+        "## 工具清单\n`get_realtime_quote`\n\n"
+        "## 规划元信息\n领域：finance\n引用技能：%s\n" % (skill or "无")
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -28,9 +28,13 @@ _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
 def _load_script():
-    """按文件路径加载批跑脚本（不依赖 scripts 是否为包）。"""
+    """按文件路径加载批跑脚本（不依赖 scripts 是否为包）。
+
+    2026-12-10 P7 同批改名：`preselect_eval.py` → `plan_eval.py`，与本文件其余
+    `QD_PLAN_*` 口径一致（实现侧 plan_stats/plan_cooc 已改 `QD_PLAN_*`）。
+    """
     spec = importlib.util.spec_from_file_location(
-        "preselect_eval", _SCRIPTS / "preselect_eval.py")
+        "plan_eval", _SCRIPTS / "plan_eval.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -40,21 +44,21 @@ def _load_script():
 def test_stats_path_default_under_agent_traces():
     PS.reset()
     p = PS.stats_path()
-    assert p.name == "preselect_stats.jsonl"
+    assert p.name == "plan_stats.jsonl"
     assert p.parent.name == "traces"
     assert "app" in p.parts and "agent" in p.parts
 
 
 def test_stats_path_env_override(tmp_path, monkeypatch):
     target = tmp_path / "custom_stats.jsonl"
-    monkeypatch.setenv("QD_PRESELECT_STATS_FILE", str(target))
+    monkeypatch.setenv("QD_PLAN_STATS_FILE", str(target))
     assert PS.stats_path() == target
 
 
 # ── ② snapshot 写行 ─────────────────────────────────────────────────────
 def test_snapshot_appends_jsonl_line(tmp_path, monkeypatch):
     target = tmp_path / "stats.jsonl"
-    monkeypatch.setenv("QD_PRESELECT_STATS_FILE", str(target))
+    monkeypatch.setenv("QD_PLAN_STATS_FILE", str(target))
     PS.reset()
     PS.record_selected("ok")
     PS.record_empty_face("q", "empty", 2)
@@ -77,14 +81,14 @@ def test_snapshot_appends_jsonl_line(tmp_path, monkeypatch):
 def test_snapshot_fail_open_on_bad_path(monkeypatch):
     PS.reset()
     # 把落盘路径指向一个无法创建的父路径（Windows：非法字符）
-    monkeypatch.setenv("QD_PRESELECT_STATS_FILE", "Z:\\no_such_drive\\x\\s.jsonl")
+    monkeypatch.setenv("QD_PLAN_STATS_FILE", "Z:\\no_such_drive\\x\\s.jsonl")
     assert PS.snapshot() is None                   # 不抛，返回 None
 
 
 # ── ④ 读回跳坏行 ────────────────────────────────────────────────────────
 def test_load_snapshots_skips_bad_lines(tmp_path, monkeypatch):
     target = tmp_path / "stats.jsonl"
-    monkeypatch.setenv("QD_PRESELECT_STATS_FILE", str(target))
+    monkeypatch.setenv("QD_PLAN_STATS_FILE", str(target))
     target.write_text(
         json.dumps({"boot_ts": 1.0, "total": 3}) + "\n"
         + "{ this is not json }\n"
@@ -96,7 +100,7 @@ def test_load_snapshots_skips_bad_lines(tmp_path, monkeypatch):
 
 
 def test_load_snapshots_missing_file_returns_empty(tmp_path, monkeypatch):
-    monkeypatch.setenv("QD_PRESELECT_STATS_FILE", str(tmp_path / "none.jsonl"))
+    monkeypatch.setenv("QD_PLAN_STATS_FILE", str(tmp_path / "none.jsonl"))
     assert PS.load_snapshots() == []
 
 

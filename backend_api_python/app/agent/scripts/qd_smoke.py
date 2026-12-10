@@ -2622,78 +2622,6 @@ def test_40_c3p_wiring_and_r2_guard():
           _r.get("ran") is False and _r.get("reason") == "not_tracked", str(_r)[:160])
 
 
-def test_41_r1_tail_scores_wiring_and_r4_market_rules():
-    """v7 R1+R4 守卫(2026-12-03;P1-A2 迁移后语义 2026-12-03):领域纪律外挂化。
-
-    R1(排序势):get_tail_scores 注册于 finance 域（预选目录按 tools 子目录派生，
-       一级域化后自动可见）；排序势指令已从 qd_system.txt **迁入**
-       _finance_discipline_block 注入块(finance 门控)。
-    R4(A股硬约束):qd_system.txt 的 A股硬约束节与 _MARKET_RULES_TEXT 注入块
-       **逐条重复**——P1-A2 删系统提示词侧(去冗余),_market_rules_block 仍通过
-       _prefetch 注入(制度宪法层,唯一住源)。
-    裁定依据:用户 2026-12-03「agent 框架保持通用性,专用内容以外挂/插件方式出现,
-       qd_system.txt 不应有专用领域术语」。
-    """
-    print("\n[test_41] R1+R4 守卫(2026-12-03, P1-A2 迁移后)")
-    from pathlib import Path as _P
-
-    _agent = _P(__file__).resolve().parents[1]
-
-    # R1-① tail_scores 注册于 finance 域且进入派生候选表（一级域化：域=目录）
-    try:
-        from app.agent.tools._provider import ToolProvider
-        from app.agent.plan import DATA_DOMAIN_TOOLS
-        _p = ToolProvider.get_or_build()
-        _hit = (_p.get_domain("get_tail_scores") == "finance"
-                and "get_tail_scores" in DATA_DOMAIN_TOOLS.get("finance", ()))
-        check("R1-① get_tail_scores 在 finance 域派生候选表(预选目录可见)", _hit,
-              f"domain={_p.get_domain('get_tail_scores')!r}")
-    except Exception as e:
-        check("R1-① get_tail_scores 域派生可读", False, f"{type(e).__name__}: {e}")
-
-    # R1-② 金融域纪律迁移守卫( ):qd_system.txt **不再**含排序势
-    # 指令(框架通用性裁定:领域内容走注入块外挂);_finance_discipline_block 承接,
-    # 按拔插架构用 search_resources 关键词动态发现工具(不硬编码工具名,见
-    # prompts/finance_discipline.md 末【真源】),故守卫**关键词契约**而非字面工具名。
-    try:
-        _sys_txt = (_agent / "prompts" / "qd_system.txt").read_text(encoding="utf-8")
-        check("R1-② qd_system.txt 已迁出排序势指令(P1-A2 通用化)",
-              "get_tail_scores" not in _sys_txt and "候选池全市场分位" not in _sys_txt,
-              _sys_txt[:120])
-        from app.agent.qd_service import _finance_discipline_block
-        _fd = _finance_discipline_block(domain="finance")
-        _fd_off = _finance_discipline_block(domain="other")
-        check("R1-②b _finance_discipline_block 承接三段金融纪律(动态发现关键词契约)",
-              "排序势指令(R1)" in _fd and "候选池全市场分位" in _fd
-              and "粗筛" in _fd and "rotation" in _fd and "guide" in _fd
-              and "top decile" in _fd and "横截面相对分位" in _fd,
-              _fd[:200])
-        check("R1-②c finance 门控正确(other 域空)",
-              bool(_fd) and not _fd_off, f"finance={len(_fd)} other={len(_fd_off)}")
-    except Exception as e:
-        check("R1-② 金融域纪律迁移守卫可读", False, f"{type(e).__name__}: {e}")
-
-    # R4-① A股硬约束迁移守卫( ):qd_system.txt **不再**含 A股硬约束
-    # 节(与 _MARKET_RULES_TEXT 注入块逐条重复的冗余物已删);注入块覆盖同判据。
-    try:
-        _sys_txt = (_agent / "prompts" / "qd_system.txt").read_text(encoding="utf-8")
-        check("R4-① qd_system.txt 已迁出 A股硬约束节(去冗余)",
-              "A股市场硬约束" not in _sys_txt and "涨停价" not in _sys_txt,
-              _sys_txt[:120])
-    except Exception as e:
-        check("R4-① qd_system.txt A股硬约束迁移守卫可读", False, f"{type(e).__name__}: {e}")
-
-    # R4-② _market_rules_block 函数存在且 finance 域触发
-    try:
-        from app.agent.qd_service import _market_rules_block
-        _a = _market_rules_block(domain="finance")
-        _b = _market_rules_block(domain="other")
-        check("R4-② _market_rules_block finance 域非空(other 域空)",
-              bool(_a) and not _b, f"finance={len(_a)} other={len(_b)}")
-    except Exception as e:
-        check("R4-② _market_rules_block 可导入且触发正确", False, f"{type(e).__name__}: {e}")
-
-
 def test_42_env_keys_conservative_audit():
     """v8 env key 保守版对账(2026-12-03)。
 
@@ -2809,7 +2737,7 @@ def test_43_prefetch_blocks_externalized():
 
     # ③ 主流程调用点全部出现
     for _call in ("_market_rules_block(_dom)", "_prob_contract_block()",
-                  "_pup_inject_block(_ec)", "_tail_hint_block(_ec)",
+                  "_pup_inject_block(_ec)",
                   "_memory_block(self.memory, message, session_id)",
                   "_rag_block(self.retriever, message, session_id)", "_case_block(message)"):
         check(f"③ 主流程调用:{_call}",
@@ -3407,7 +3335,6 @@ if __name__ == "__main__":
               test_38_exec_skill_dispatch_card,
               test_39_skill_weight_multiplier,
               test_40_c3p_wiring_and_r2_guard,
-              test_41_r1_tail_scores_wiring_and_r4_market_rules,
               test_42_env_keys_conservative_audit,
               test_43_prefetch_blocks_externalized,
                test_44_p1_7_prompt_cache_wiring,

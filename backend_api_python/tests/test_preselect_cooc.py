@@ -48,12 +48,12 @@ def test_cold_start_degrades_to_heuristic(tmp_path, monkeypatch):
     assert rank_candidates(names, "今天天气怎么样", w) == names
 
     # ④ 权重文件不存在 / 损坏 → get_weights/load_weights 返回 None（= 退化）
-    monkeypatch.setenv("QD_PRESELECT_COOC_FILE", str(tmp_path / "none.json"))
+    monkeypatch.setenv("QD_PLAN_COOC_FILE", str(tmp_path / "none.json"))
     assert load_weights() is None
     assert get_weights() is None
     bad = tmp_path / "bad.json"
     bad.write_text("{broken json", encoding="utf-8")
-    monkeypatch.setenv("QD_PRESELECT_COOC_FILE", str(bad))
+    monkeypatch.setenv("QD_PLAN_COOC_FILE", str(bad))
     assert load_weights() is None
 
     # ⑤ 版本不符 / 样本不足的权重文件同样拒绝
@@ -62,7 +62,7 @@ def test_cold_start_degrades_to_heuristic(tmp_path, monkeypatch):
     old.write_text(_json.dumps({"version": 99, "total_pairs": 999,
                                 "min_pairs": 1, "token_tool": {"打板": {"x": 1}}}),
                    encoding="utf-8")
-    monkeypatch.setenv("QD_PRESELECT_COOC_FILE", str(old))
+    monkeypatch.setenv("QD_PLAN_COOC_FILE", str(old))
     assert load_weights() is None
 
 
@@ -128,7 +128,7 @@ def test_heldout_recall_with_weighted_face():
 
 def test_record_task_calls_roundtrip(tmp_path, monkeypatch):
     """配对通道：record_task_calls 落 JSONL ↔ load_pairs 读回（同一通道）。"""
-    monkeypatch.setenv("QD_PRESELECT_PAIRS_FILE", str(tmp_path / "pairs.jsonl"))
+    monkeypatch.setenv("QD_PLAN_PAIRS_FILE", str(tmp_path / "pairs.jsonl"))
     PS.reset()
     out = PS.record_task_calls("帮我看看茅台的资金流",
                                ["get_fund_flow", "get_fund_flow", ""])
@@ -146,7 +146,7 @@ def test_record_task_calls_roundtrip(tmp_path, monkeypatch):
 
 def test_weights_save_load_roundtrip(tmp_path, monkeypatch):
     """权重落盘/读回 + get_weights 按 mtime 失效。"""
-    monkeypatch.setenv("QD_PRESELECT_COOC_FILE", str(tmp_path / "w.json"))
+    monkeypatch.setenv("QD_PLAN_COOC_FILE", str(tmp_path / "w.json"))
     pairs = _pairs_repeat("打板战法", ["get_limit_pool"], 60)
     w = build_weights(pairs, min_pairs=10)
     assert save_weights(w) is True

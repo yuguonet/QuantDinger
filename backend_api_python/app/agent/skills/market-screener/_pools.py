@@ -32,6 +32,14 @@ def _env_float(name, default):
 logger = get_logger(__name__)
 
 
+def _limit_frac(code: str) -> float:
+    """板块名义涨停幅度（0~1，如 0.10/0.20/0.30），来自市场 canon
+    `app.market_cn.auto.core.market`（取代原 wheels.gbdt_tail.score.limit_up_threshold）。"""
+    from app.market_cn.auto.core.market import default_market, get_board_type
+    m = default_market()
+    return m.nominal_up_pct(get_board_type(code, m))
+
+
 def norm_code(raw: Any) -> str:
     """代码归一化为 6 位裸码：去后缀、去空格、补前导零。非 6 位数字返回空串。"""
     s = str(raw or "").strip().split(".")[0].strip()
@@ -167,7 +175,6 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
     10天7板）。涨停判定复用 load_lianban 既有口径，不引入第二套阈值。
     """
     from app.data_sources.screen_query import kline_batch
-    from app.agent.wheels.gbdt_tail.score import limit_up_threshold
     tol = _env_float("QD_SCR_LB_TOL", 0.2)
     min_density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
     lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
@@ -191,7 +198,7 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
                 flags.append(0)
                 continue
             pct = (close - prev_close) / prev_close * 100
-            flags.append(1 if pct >= limit_up_threshold(code) * 100.0 - tol else 0)
+            flags.append(1 if pct >= _limit_frac(code) * 100.0 - tol else 0)
         zt_idx = [i for i, f in enumerate(flags) if f == 1]
         if not zt_idx:
             continue
@@ -233,7 +240,6 @@ def load_lianban(day: str, window: Optional[int] = None,
     涨停判定用日线 close/prev_close 涨幅达到该板涨跌停阈值（容差 env）。
     """
     from app.data_sources.screen_query import kline_batch
-    from app.agent.wheels.gbdt_tail.score import board_of, limit_up_threshold
 
     w = window if window is not None else _env_int("QD_SCR_LB_WINDOW", 10)
     m = minimum if minimum is not None else _env_int("QD_SCR_LB_MIN", 8)
@@ -267,7 +273,7 @@ def load_lianban(day: str, window: Optional[int] = None,
             if prev_close <= 0 or close <= 0:
                 continue
             pct = (close - prev_close) / prev_close * 100
-            if pct >= limit_up_threshold(code) * 100.0 - tol:
+            if pct >= _limit_frac(code) * 100.0 - tol:
                 cnt += 1
         if cnt >= m:
             out[code] = cnt

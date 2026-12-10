@@ -85,7 +85,7 @@ def test_trace_user_input_attr_is_masked():
 
 def test_preselect_pairs_query_is_masked(monkeypatch, tmp_path):
     target = tmp_path / "pairs.jsonl"
-    monkeypatch.setenv("QD_PRESELECT_PAIRS_FILE", str(target))
+    monkeypatch.setenv("QD_PLAN_PAIRS_FILE", str(target))
     res = ps_mod.record_task_calls(f"电话 {PHONE} {NORMAL_Q}", ["get_realtime_quote"])
     assert res is not None
     line = target.read_text(encoding="utf-8").strip().splitlines()[-1]

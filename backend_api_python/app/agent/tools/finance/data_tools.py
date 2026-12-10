@@ -117,6 +117,49 @@ def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 10) -> Uni
 
 # volume 归一化细节（自 docstring 移出，注入瘦身）：腾讯/搜狐/tdx
 # 原始为手已 ×100，新浪/同花顺/百度原生为股——六个 provider 出口已各自归一化为股。
+def _split_quote_kinds(raw_list):
+    """把行情入参按「个股 / 指数」分流，返回 (stock_bases, index_bases)。
+
+    【为什么需要】000xxx 多为**深市个股**，却与**上证指数**同码：
+      000001 平安银行 / 上证指数；000688 国城矿业 / 科创50；000016 深康佳A / 上证50；
+      000905 厦门港务 / 中证500；000852 石化机械 / 中证1000 ……
+    所以「裸码自动判指数」会误伤个股查询 ⇒ **前缀才是唯一干净判据**。
+
+    规则：
+      · 显式 sh / .SH / .SS 前缀 → base 属上证指数集(_SH_INDEX_CODES)则**指数**，否则个股
+      · 显式 sz / .SZ 前缀 → base 为 399xxx(深证指数)/159xxx(ETF) 则**指数**，否则个股
+      · 显式 bj 前缀 → 个股
+      · 裸码 → 仅 399xxx/159xxx/000300（无同名个股的纯指数码）判**指数**，其余个股
+    """
+    from app.data_sources.normalizer import strip_market_prefix, _SH_INDEX_CODES
+    stock, index = [], []
+    for raw in raw_list:
+        low = raw.strip().lower()
+        base = strip_market_prefix(low)
+        mkt = None
+        if low[:2] in ("sh", "sz", "bj") and low[2:].isdigit():
+            mkt = low[:2]
+        elif low.endswith((".sh", ".ss")):
+            mkt = "sh"
+        elif low.endswith(".sz"):
+            mkt = "sz"
+        elif low.endswith(".bj"):
+            mkt = "bj"
+        if not (base.isdigit() and len(base) == 6):
+            stock.append(raw)                      # 异常码 → 个股路径如实报错
+            continue
+        if mkt == "sh":
+            (index if base in _SH_INDEX_CODES else stock).append(base)
+        elif mkt == "sz":
+            (index if (base.startswith("399") or base.startswith("159")) else stock).append(base)
+        elif mkt == "bj":
+            stock.append(base)
+        else:  # 裸码：默认个股，只有纯指数码分流
+            is_idx = base.startswith("399") or base.startswith("159") or base == "000300"
+            (index if is_idx else stock).append(base)
+    return stock, index
+
+
 def get_realtime_quote(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """实时行情：最新价、涨跌幅、成交量、开高低收、名称、行情时间 + 涨跌停价。
 
@@ -127,8 +170,8 @@ def get_realtime_quote(codes: str) -> Union[Dict[str, Any], ToolResult]:
         统一结构（单/多代码一致）：{"count": N, "data": {代码: 行情dict},
         "error": None}；行情dict 字段：{stock_code, last, changePercent, volume, name,
         high, low, open, previousClose, time, limit_up, limit_down, amount?}
-        （limit_* 来自腾讯源增补，供涨跌停判定）；volume 单位见 volume_unit（恒 "股"，
-        六个 provider 出口已各自归一化为股）；amount 若数据源提供则以元为单位，
+        （limit_* 来自腾讯源增补，供涨跌停判定）；volume 单位见 volume_unit（个股为"股"、
+        指数为"手"，详见下方 ⚠）；amount 若数据源提供则以元为单位，
         缺失来源不估算；失败 → {"error": "...", "retriable": False}
 
     ⚠ **不含**换手率/量比/PE/PB/总市值（描述是唯一进 LLM 的契约，写了就等于教模型去
@@ -136,54 +179,98 @@ def get_realtime_quote(codes: str) -> Union[Dict[str, Any], ToolResult]:
       · 换手率/PE/PB/总市值 → `get_stock_info`（turnover_pct/pe_ttm/pb/mcap_yi）
       · 量比/量能 → `technical_analysis`（量价维聚合）
       · 盘中 VWAP/开盘区间/分时均线 → `get_intraday_structure`（本工具只有报价快照）
+
+    ⚠ 指数/ETF：与个股同码的 000001/000688 等**裸码按个股解析**；查指数请带 `sh` 前缀
+    （`sh000001` 上证 / `sh000300` 沪深300 / `sh000905` 中证500 …）或直接用
+    `get_index_quote(scope="indices")` 一次取五大指数。指数项结果带 `kind="index"`、
+    `market="INDEX"`，volume 单位为「手」。
     """
-    # 归一化：剥离市场后缀（.SZ/.SH）与市场前缀（sh/sz），与 get_tickers 的
-    # symbol 键对齐（get_tickers 返回的 symbol 是纯代码，如 "300497"）。
-    # 若不归一化，.SZ 后缀输入会查不到 → 误报"未获取到行情"。
-    code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
-    if not code_list:
+    raw_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
+    if not raw_list:
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
-    code_list = [_strip_prefix(c) for c in code_list]
 
-    ds = _get_ds("CNStock")
-
-    # 批量接口：一次 coordinate_tickers 拉全部
-    try:
-        tickers = ds.get_tickers(code_list)
-    except Exception as e:
-        logger.error("get_realtime_quote batch failed: %s", e)
-        tickers = []
-
-    # 按 symbol 索引
-    ticker_map: Dict[str, Dict] = {}
-    for t in tickers:
-        sym = t.get("symbol", "")
-        if sym:
-            ticker_map[sym] = t
+    # 消歧分流（前缀优先、裸码默认个股）：详情见 _split_quote_kinds。
+    stock_codes, index_codes = _split_quote_kinds(raw_list)
 
     results: Dict[str, Any] = {}
-    for code in code_list:
-        t = ticker_map.get(code)
-        if t:
-            # volume_unit 放 **t 之后：provider 若自带单位键不得覆盖工具层口径
-            results[code] = {"stock_code": code, "market": "CNStock", **t,
-                             "volume_unit": "股"}
-        else:
-            results[code] = {"error": "未获取到行情", "stock_code": code}
 
-    # 并入统一三键契约（与 _batch_execute 系一致，消除单/多二义性）；
-    # 并增补涨跌停价（get_tickers 无此字段，模型做创业板 20% 判定需要）——
-    # 一次批量腾讯调用补全，失败不阻塞主结果（limit_up 缺省 None）。
-    try:
-        raw_q = _tencent_quote_raw(code_list)
-        for code in code_list:
-            tq = raw_q.get(code) or {}
-            item = results.get(code)
-            if isinstance(item, dict) and "error" not in item:
-                item.setdefault("limit_up", tq.get("limit_up"))
-                item.setdefault("limit_down", tq.get("limit_down"))
-    except Exception as e:
-        logger.debug("get_realtime_quote 涨跌停增补跳过: %s", e)
+    # ── 个股分支（原逻辑：一次 get_tickers 批量拉，行为不变）──
+    if stock_codes:
+        ds = _get_ds("CNStock")
+        # 批量接口：一次拉全部个股
+        try:
+            tickers = ds.get_tickers(stock_codes)
+        except Exception as e:
+            logger.error("get_realtime_quote batch failed: %s", e)
+            tickers = []
+
+        # 按 symbol 索引
+        ticker_map: Dict[str, Dict] = {}
+        for t in tickers:
+            sym = t.get("symbol", "")
+            if sym:
+                ticker_map[sym] = t
+
+        for code in stock_codes:
+            t = ticker_map.get(code)
+            if t:
+                # volume_unit 放 **t 之后：provider 若自带单位键不得覆盖工具层口径
+                results[code] = {"stock_code": code, "market": "CNStock", **t,
+                                 "volume_unit": "股"}
+            else:
+                results[code] = {"error": "未获取到行情", "stock_code": code}
+
+        # 并增补涨跌停价（get_tickers 无此字段，模型做创业板 20% 判定需要）——
+        # 一次批量腾讯调用补全，失败不阻塞主结果（limit_up 缺省 None）。
+        try:
+            raw_q = _tencent_quote_raw(stock_codes)
+            for code in stock_codes:
+                tq = raw_q.get(code) or {}
+                item = results.get(code)
+                if isinstance(item, dict) and "error" not in item:
+                    item.setdefault("limit_up", tq.get("limit_up"))
+                    item.setdefault("limit_down", tq.get("limit_down"))
+        except Exception as e:
+            logger.debug("get_realtime_quote 涨跌停增补跳过: %s", e)
+
+    # ── 指数分支（复用 get_index_realtime，单一指数数据源，不另造）──
+    if index_codes:
+        import re as _re
+        try:
+            from app.market_cn.index import get_index_realtime as _giq
+            rows = _giq(codes=index_codes, force=True) or []
+        except Exception as e:
+            logger.warning("get_realtime_quote 指数分支失败: %s", e)
+            rows = []
+        by: Dict[str, Dict] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            rc = _re.sub(r"\D", "", str(r.get("code") or ""))
+            if len(rc) == 6:
+                by[rc] = r
+        for code in index_codes:
+            r = by.get(code)
+            try:
+                _price = float((r or {}).get("price") or 0)
+            except Exception:
+                _price = 0.0
+            if not r or _price <= 0:
+                results[code] = {"error": "未获取到指数行情", "stock_code": code,
+                                 "kind": "index"}
+                continue
+            results[code] = {
+                "stock_code": code, "market": "INDEX", "kind": "index",
+                "name": r.get("name"),
+                "last": r.get("price"),
+                "open": r.get("open"), "high": r.get("high"), "low": r.get("low"),
+                "previousClose": r.get("last_close"),
+                "change": r.get("change"), "changePercent": r.get("change_percent"),
+                "volume": r.get("volume"), "volume_unit": "手",
+                "amount": r.get("amount"),
+            }
+
+    # 并入统一三键契约（与 _batch_execute 系一致，消除单/多二义性）
     return {"count": len(results), "data": results, "error": None}
 
 def agent_get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq") -> Union[Dict[str, Any], ToolResult]:

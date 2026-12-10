@@ -40,10 +40,21 @@ LLM 调用，因此不能并入；规则抽取器保留为解析失败时的兜�
 `[]`   —— 闸门判定本就不该抽（不是故障，调用方无需回退）
 `None` —— 调用或解析失败（调用方回退规则抽取器）
 `list` —— 抽取成功，可能为空
+
+【域拔插化步骤 1（2026-12-09）】领域词表/提示词外置到 `domain_profiles/` 卡片：
+  · `_GENERIC_PROMPT`（通用骨架，grep 不到领域词，守卫测试扫描）+ 卡片
+    `prompts["extract"]` 段 **append** 拼接（只此一种 merge 语义，不做整体替换）；
+  · 多域粒度（设计 §4.1 拍板）：**一次 LLM 调用**，prompt = 骨架 + 所有命中且
+    enabled 域的非空 extract 段按执行优先序 append；claim 归属在后置校验阶段
+    按词表逐 claim 判（`claims.attribute_domains`，成本恒 1 次调用）；
+  · 可观测性：trace 记录本次拼接用了哪个域的哪个 prompt 段（决策依据可回看）；
+  · 超预算域降级为不跑抽取但 trace 记录（阈值 env `QD_MULTIDOMAIN_EXEC_BUDGET`，
+    默认 3；不裁掉归属，只降级执行）。
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
@@ -56,75 +67,60 @@ _MAX_CLAIMS = 40
 _MAX_TOKENS = 3000
 _TIMEOUT_S = 90.0
 
-_HZ_OK = ("T+1", "T+3", "T+5", "T+10", "T+20")
-_DIR_OK = ("bullish", "bearish")
-_LEVEL_KINDS = ("目标价", "目标位", "支撑", "支撑位", "压力", "压力位",
-                "止损", "止损位", "跌破", "跌穿", "站稳", "突破", "站上")
-
-# 自然周期词 → 最近一档（inferred 方向用；顺序即优先级）
-_TERM_HZ = (
-    (("短期", "短线", "今日", "今天", "明日", "明天", "次日", "日内", "盘口"), "T+1"),
-    (("中期", "中线", "本周", "一周", "3日", "三个交易日", "数日"), "T+5"),
-    (("长期", "中长线", "长线", "一个月", "月度", "月内"), "T+10"),
-)
-_AXIS_BULL = ("走强", "转强", "偏多", "看多", "看涨", "上攻", "修复", "强势",
-              "向上", "回升", "没坏", "没有坏", "未走坏", "没走坏", "完好",
-              "良性", "健康", "有支撑", "守住")
-_AXIS_BEAR = ("走弱", "转弱", "偏空", "看空", "看跌", "下探", "破位", "空头",
-              "弱势", "向下", "回踩", "承压", "失守")
-# 精确相对日期词 → 自然日偏移（长词在前，否则「大后天」会被「后天」抢匹配）
-_REL_DAYS = (("大后天", 3), ("后天", 2), ("明天", 1), ("明日", 1), ("次日", 1),
-             ("今天", 0), ("今日", 0), ("当天", 0), ("日内", 0))
-_ABS_DATE = re.compile(r"(?:(20\d{2})[-/年])?(\d{1,2})[-/月](\d{1,2})日?")
-_COND_RE = re.compile(r"若|如果|一旦|假如|倘若|除非")
-_ADVICE_RE = re.compile(r"加仓|减仓|仓位|持有|买入|卖出|止损|分批|观望|不建议|不要买|不宜")
 _HZ_IN_QUOTE = re.compile(r"T\s*\+\s*(\d+)", re.I)
 
+# ── 概率标注契约（claims 契约区同源：把握括注 / P(T+N涨)= 标定格式）────────
 _PNOTE_ANY = re.compile(r"把握\s*[:：]?\s*\d{1,3}|P\s*\(\s*T\s*\+?\s*\d+\s*涨\s*\)", re.I)
 _PNOTE_HEUR = re.compile(r"把握\s*[:：]?\s*\d{1,3}")
 _PNOTE_CALIB = re.compile(r"P\s*\(\s*T\s*\+?\s*(\d+)\s*涨\s*\)\s*[=＝]\s*(0?\.\d+|[01](?:\.0+)?)")
-_CODE_ANY = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 
-_PROMPT = """你是结构化抽取器。从下面这段投研回答中抽出可验证的判断。
+# ── 领域词表（已迁卡片）───────────────────────────────────────────────
+# 以下均为域卡片消费项（域拔插化步骤 1），框架层不再持有：
+#   _HZ_OK        → TimeProfile.horizon_ok（= label_spec.HORIZON_OK 派生）
+#   _TERM_HZ      → TimeProfile.term_map；_bucket → TimeProfile.bucket（_time_hooks）
+#   _AXIS_BULL/_AXIS_BEAR → direction 段；_LEVEL_KINDS → level 段（key=subject.kind）
+#   _COND_RE/_ADVICE_RE → exclude 段；_CODE_ANY → SubjectProfile.code_pattern
+#   _PROMPT 域专属段 → prompts["extract"]（通用骨架留在下方 _GENERIC_PROMPT）
+# 语言层通用留框架：_REL_DAYS/_ABS_DATE（相对日期词/日期格式，非领域词）。
+
+# 方向极性契约值（claim.predicted.dir 的合法域；契约区，非领域词）
+_DIR_OK = ("bullish", "bearish")
+
+# 精确相对日期词 → 自然日偏移（长词在前，否则「大后天」会被「后天」抢匹配）。
+# 语言层通用（换域复用），有意留框架，不进卡片。
+_REL_DAYS = (("大后天", 3), ("后天", 2), ("明天", 1), ("明日", 1), ("次日", 1),
+             ("今天", 0), ("今日", 0), ("当天", 0), ("日内", 0))
+_ABS_DATE = re.compile(r"(?:(20\d{2})[-/年])?(\d{1,2})[-/月](\d{1,2})日?")
+
+# ═══════════════════════════════════════════════════════════════
+#  prompt 拼接层（守卫扫描范围）：通用骨架 + 卡片 prompts["extract"] append。
+#  ★ 骨架内**禁止出现领域语义词**（tests/test_domain_profile_plug.py 扫描钉住）
+# ═══════════════════════════════════════════════════════════════
+_GENERIC_PROMPT = """你是结构化抽取器。从下面这段回答中抽出可验证的判断。
+（领域术语与判据见文末的【领域补充段】；没有补充段时按通用语义理解。）
 
 硬规则：
-1. 每只股票（6 位代码）单独成组，不要合并成一只。
-   只输出**被正面判断**的票；作为对比、旁证、举例出现的其他代码（原文说「与某票不同」
-   「不像某某」「参考里那只」），不要输出它们的判断。
+1. 每个主体代码（6 位数字）单独成组，不要合并成一个。
+   只输出**被正面判断**的主体；作为对比、旁证、举例出现的其他代码（原文说
+   「与某主体不同」「不像某某」「参考里那个」），不要输出它们的判断。
 2. direction 的周期按两种方式取：
    a) 原文标了 T+1/T+3/T+5/T+10/T+20 → horizon 照抄该标注。
-   b) 原文用自然周期词 → 按此映射填 horizon：
-      短期/短线/今日/明日/次日/日内 → T+1
-      中期/中线/本周/一周内/数日 → T+5
-      长期/中长线/月内 → T+10
-   同一只票不同周期可给不同方向（如「中期没坏、短期走弱」= T+5 bullish + T+1 bearish）。
-3. dir 只能取 bullish（看多/看涨/偏多/走强/修复/强势）或 bearish（看空/看跌/偏空/走弱/破位）。
-4. 下列三类**不是**方向预测，不要输出 direction：
-   - 条件句：「若/如果/一旦…就/则…」（条件未成立不算预测）
-   - 纯仓位动作：只说买卖/持仓动作而不含趋势描述（如「仓位不动」「分批减仓」）
-   - 中性表述：「震荡/横盘/无共振/反弹≠反转/方向中性/多空不明」
-   注意：**含趋势或结构描述的句子，即使写在建议语境里也要输出方向**。
-   如「中期结构没有坏，短期在走弱」→ 必须输出 T+5 bullish 与 T+1 bearish 两条。
-5. level：原文明确给出止损位、支撑、压力、目标价时输出一条，price 为数字。
-   kind 只能取：目标价/目标位/支撑/支撑位/压力/压力位/止损/止损位/跌破/跌穿/站稳/突破/站上。
-6. 不要输出涨跌幅、资金净占比、筹码比例、区间位置等任何幅度类数字。
-7. p 是「把握度」：仅当原文明确写了「(把握XX%)」或「P(T+N涨)=0.xx」时才填
-   （把握度给 0~100 的整数），否则一律 null。严禁自己估计或编造。
+   b) 原文用自然周期词表达 → 按【领域补充段】的周期词映射填 horizon。
+   同一主体不同周期可给不同方向。
+3. dir 只能取 bullish 或 bearish（词义判据见【领域补充段】）。
+4. 下列情况**不是**方向预测，不要输出 direction：条件未成立的条件句、
+   纯动作建议而无趋势描述、以及中性表述（判据与例子见【领域补充段】）。
+5. level：原文明确给出数值型价位判断时输出一条，price 为数字；
+   kind 的合法取值见【领域补充段】。
+6. 不要输出任何幅度类数字（判据见【领域补充段】）。
+7. p 是「把握度」：填写规则见【领域补充段】，严禁自己估计或编造。
 8. quote 必须从原文逐字连续复制一小段（能定位到该判断），不得改写、不得拼接。
    方向类 quote 要带上周期词或方向词本身，让人能看出依据。
 9. 原文没写的判断不要补。宁可少抽，不可编造。
 
-示例一（持仓建议文里夹着方向描述 → 要抽，code 填该票代码）：
-原文：「结论：可以留，但不宜长期等待。中期结构没有坏，今天是缩量回踩，短期在走弱。」
-输出：{"claims":[{"type":"direction","code":"300236","horizon":"T+5","dir":"bullish","p":null,"quote":"中期结构没有坏"},{"type":"direction","code":"300236","horizon":"T+1","dir":"bearish","p":null,"quote":"短期在走弱"}]}
-
-示例二（条件句 + 仓位动作 → 一条都不抽）：
-原文：「若跌破 14.44，则空头延续，明确不要加仓。已持仓者：仓位不动，以 14.44 作为止损参考位。」
-输出：{"claims":[]}
-
 只输出 JSON，不要任何解释文字：
-{"claims":[{"type":"direction","code":"601975","horizon":"T+1","dir":"bearish","p":null,"quote":"短期在走弱"},
- {"type":"level","code":"601975","kind":"跌破","price":3.41,"quote":"跌破 3.41"}]}"""
+{"claims":[{"type":"direction","code":"<6位代码>","horizon":"T+1","dir":"bullish","p":null,"quote":"<原文片段>"},
+ {"type":"level","code":"<6位代码>","kind":"<取值见领域补充段>","price":0.0,"quote":"<原文片段>"}]}"""
 
 
 def _norm(text: str) -> str:
@@ -166,27 +162,16 @@ def _prob_of(item: Dict[str, Any], quote: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _bucket(k: int) -> str:
-    """交易日差 → 最近档位（k=0 即当日判断，按最小档 T+1 结算）。"""
-    if k <= 1:
-        return "T+1"
-    if k <= 3:
-        return "T+3"
-    if k <= 7:
-        return "T+5"
-    if k <= 15:
-        return "T+10"
-    return "T+20"
-
-
-def _dated_horizon(text: str, exec_date: Optional[date]) -> Optional[tuple]:
+def _dated_horizon(text: str, exec_date: Optional[date],
+                   prof: Any) -> Optional[tuple]:
     """按生成日 + 交易日历把「明天/后天/11月20日」换算成档位，`("dated", horizon)`。
 
     比词表映射准：自然日偏移经日历转成**交易日差**，周末与休市自动跳过
     （周五说的「后天」落在周日，顺延为下周一＝T+2）。无 exec_date 或日历不可用时
     返回 None，由模糊词表或默认档兜底。
+    档位桶函数从卡片 `TimeProfile.bucket` 取（对象引用，_time_hooks 实现）。
     """
-    if not exec_date:
+    if not exec_date or prof.time is None or not callable(prof.time.bucket):
         return None
     t = text or ""
     target: Optional[date] = None
@@ -212,11 +197,11 @@ def _dated_horizon(text: str, exec_date: Optional[date]) -> Optional[tuple]:
             k += 1                      # 落在休市区间 ⇒ 顺延到下一个交易日
     except Exception:
         return None
-    return ("dated", _bucket(max(k, 0))) if k >= 0 else None
+    return ("dated", prof.time.bucket(max(k, 0))) if k >= 0 else None
 
 
 def _basis_of(quote: str, hz_llm: str, hz_default: str,
-              exec_date: Optional[date] = None) -> Optional[tuple]:
+              exec_date: Optional[date] = None, prof: Any = None) -> Optional[tuple]:
     """判定这条方向的周期依据：`(basis, horizon)`，无任何依据返回 None。
 
     `labeled`  —— quote 自带 `T+N`，或来自多档表格单元格（周期在列头）
@@ -224,34 +209,57 @@ def _basis_of(quote: str, hz_llm: str, hz_default: str,
     `inferred` —— quote 含自然周期词（短期/中期/中长线…），按词表映射
     `default`  —— 原文没给任何周期线索，落域默认档（不采信模型自行猜测的周期）；
                   其到期日以回答生成日为基准，故无 exec_date 时不可用
+
+    【域拔插化】合法档位/周期词/日期桶全从卡片 `TimeProfile` 取；
+    time 段缺席 ⇒ 直接落 default（能力降级）。
     """
+    if prof is not None and prof.time is None:
+        return ("default", hz_default)
+    hz_ok = tuple(prof.time.horizon_ok) if (prof is not None and prof.time) else ()
+    term_map = prof.time.term_map if (prof is not None and prof.time) else ()
     m = _HZ_IN_QUOTE.search(quote or "")
     if m:
         h = "T+%s" % m.group(1)
-        return ("labeled", h) if h in _HZ_OK else None
-    dt = _dated_horizon(quote, exec_date)
+        return ("labeled", h) if h in hz_ok else None
+    dt = _dated_horizon(quote, exec_date, prof)
     if dt:
         return dt
-    for words, h in _TERM_HZ:
+    for words, h in term_map:
         if any(w in quote for w in words):
             return ("inferred", h)
     # 表格多档单元格（「看多 / 看多 / 中性」）或整行带竖线：周期由表头决定，采信模型给的档位
-    if ("|" in (quote or "") or "/" in (quote or "")) and hz_llm in _HZ_OK:
+    if ("|" in (quote or "") or "/" in (quote or "")) and hz_llm in hz_ok:
         return ("labeled", hz_llm)
     return ("default", hz_default)
 
 
-def _looks_directional(text: str) -> bool:
+def _looks_directional(text: str, prof: Any = None) -> bool:
     """原文是否同时含周期词与方向词——用于「空结果但有明显方向语义」的定向重试。
 
     只做存在性判断，不判断极性（极性归 LLM）。周期词/方向词命中即视为「该抽」，
     避免模型偶发返回空数组把整篇方向丢掉。
+    【域拔插化】词表从卡片 `time.term_map` / `direction` 段取。
     """
     t = text or ""
+    term_map = prof.time.term_map if (prof is not None and prof.time) else ()
     has_term = bool(_HZ_IN_QUOTE.search(t)) or any(
-        w in t for words, _h in _TERM_HZ for w in words)
-    has_axis = any(w in t for w in _AXIS_BULL + _AXIS_BEAR)
+        w in t for words, _h in term_map for w in words)
+    axis: tuple = ()
+    if prof is not None:
+        for bull, bear in (prof.direction or {}).values():
+            axis += tuple(bull or ()) + tuple(bear or ())
+    has_axis = any(w in t for w in axis)
     return has_term and has_axis
+
+
+def _level_for(level_map: Dict[str, tuple], subject_kind: str) -> tuple:
+    """按 claim 主语类型选 level 词表（段 key 与 subject.kind 同名，如 "stock"）；
+    判不出回退 sorted 首个 key（确定性）；段空 ⇒ 空元组（点位类 claim 不产）。
+    """
+    keys = sorted(level_map or ())
+    if not keys:
+        return ()
+    return tuple((level_map or {}).get(subject_kind) or (level_map or {}).get(keys[0], ()))
 
 
 def extract_claims(query: str, answer: str, domain: Optional[str] = None,
@@ -264,17 +272,58 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     闸门不通过返回 `[]`；调用或解析失败返回 `None`（调用方回退 `claims.extract_claims`）。
     """
     from . import claims as _c
+    from ..domain_profiles import load_profile
 
     allow, _reason = _c.intake_gate(query, answer, domain, policy)
     if not allow:
         return []
-    if not _c.guess_subject(query, answer)[0]:
+    if not _c.guess_subject(query, answer, domain, policy)[0]:
         return []
+
+    # 卡片集：显式 domain 优先；否则词面命中 ∩ enabled（执行优先序 = 分数序）。
+    # enabled 但无卡片 ⇒ load_profile 抛 ProfileCoverageError 显性（坑 1）。
+    if domain:
+        doms = [domain]
+    else:
+        doms = [d for d in _c.hit_domains(f"{query or ''}\n{answer or ''}")
+                if _c.domain_enabled(d, policy)]
+    profiles: Dict[str, Any] = {}
+    degraded: List[str] = []
+    try:
+        budget = max(1, int(str(os.getenv("QD_MULTIDOMAIN_EXEC_BUDGET") or "3").strip()))
+    except ValueError:
+        budget = 3
+    for i, d in enumerate(doms):
+        profiles[d] = load_profile(d)
+        if i >= budget:
+            # 超预算：降级为不跑抽取但 trace 记录（不裁掉归属，只降级执行，§4.4）
+            degraded.append(d)
+    used = [d for d in doms if d not in degraded]
+    if not used:
+        logger.info("[ClaimLLM] 全部域超执行预算，本次不跑抽取（trace）: %s", doms)
+        return []
+    # 主卡片（校验词表/hz_default 基准）＝ 执行优先序首个
+    prof = profiles[used[0]]
+
+    # prompt 拼接（唯一 merge 语义：通用骨架 + 非空 extract 段 append）；
+    # trace 记录本次拼接用了哪个域的哪个 prompt 段（决策依据可回看）
+    segs = []
+    for d in used:
+        seg = (profiles[d].prompts or {}).get("extract", "")
+        if seg:
+            segs.append((d, "extract", seg))
+    prompt = _GENERIC_PROMPT
+    if segs:
+        prompt += "\n\n" + "\n\n".join(s for _d, _k, s in segs)
+    logger.info("[ClaimLLM] prompt 拼接: %s%s",
+                ", ".join(f"domain={d}, prompt_key={k}" for d, k, _ in segs)
+                or "(纯骨架)",
+                f"；降级域={degraded}" if degraded else "")
 
     def _once_items() -> Optional[List[Any]]:
         from ..llm import complete
         resp = complete(
-            [{"role": "system", "content": _PROMPT},
+            [{"role": "system", "content": prompt},
              {"role": "user", "content": answer or ""}],
             temperature=0.0, max_tokens=_MAX_TOKENS, timeout=timeout,
         )
@@ -302,7 +351,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
         logger.warning("[ClaimLLM] 两次均不可解析，回退规则抽取")
         return None
 
-    if not items and _looks_directional(answer):
+    if not items and _looks_directional(answer, prof):
         logger.info("[ClaimLLM] 空结果但原文含周期词+方向词，重试一次")
         try:
             retry = _once_items()
@@ -315,23 +364,43 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     # 抽空且原文有方向语义 ⇒ 降级规则抽取（§15.2 #2：部分填/抽空 → 规则兜底，
     # 绝不静默入账 claims=0）。返回 None 让 intake 走 _claims.extract_claims 规则通道；
     # 规则仍空才由 intake 记 claims=0（两通道都试过，非单通道静默）。
-    if not items and _looks_directional(answer):
+    if not items and _looks_directional(answer, prof):
         logger.warning("[ClaimLLM] LLM 抽空(原文有方向语义)，降级规则抽取")
         return None
 
+    # ── 校验参数（按域解析并缓存）：缺陷 3「先归属、后按域校验」──
+    # 旧实现一律用 used[0] 主卡片校验，多域时异域 claim 被主卡词表误丢。
+    # 现每条 claim 先定域 item_dom（单域直接用 used[0]，多域按归属词表给 quote 打域），
+    # 再用**该域自己**的 subject/level/direction/exclude/time 段校验，最后 stamp item_dom。
+    # 单域 finance 下 item_dom≡used[0]，校验与旧实现逐字等价（仅末尾由直接 stamp 取代
+    # attribute_domains 重算，与规则通道同哲学：域已知就不再猜）。
+    _val_cache: Dict[str, dict] = {}
+
+    def _val(d: str) -> dict:
+        v = _val_cache.get(d)
+        if v is not None:
+            return v
+        p = profiles.get(d) or load_profile(d)
+        s = p.subject
+        cp = s.code_pattern
+        excl = p.exclude or {}
+        v = {
+            "prof": p,
+            "sub_kind": s.kind,
+            "level_kinds": _level_for(p.level, s.kind),
+            "axis_default": tuple((p.direction or {}).get("default", ((), ()))),
+            "cond_re": re.compile(excl["conditional"]) if excl.get("conditional") else None,
+            "advice_re": re.compile(excl["advice"]) if excl.get("advice") else None,
+            "hz_ok": tuple(p.time.horizon_ok) if p.time else (),
+            "codes": set(re.compile(cp).findall(answer or "")),
+            "q_m": re.compile(cp).search(query or ""),
+        }
+        _val_cache[d] = v
+        return v
+
     na = _norm(answer)
     nb = _norm(re.sub(r"[*_`#>|]", "", answer or ""))
-    codes = set(_CODE_ANY.findall(answer or ""))
-    q_code = _CODE_ANY.search(query or "")
-    only = {q_code.group(1)} if q_code else None
-    # 主体票的代码常常只出现在问句里（回答正文写「现价 74.90」而不重现代码），
-    # 因此合法标的是 answer ∪ query，否则单票分析会被整体拦死。
-    known = set(codes) | (only or set())
-
-    dom = domain or _c.classify_domain(query, answer)
-    pol = (policy or _c.DOMAIN_POLICY).get(dom) or {}
-    hz_default = str(pol.get("horizon_default") or "T+3")
-    concl = _c._conclusion_text(answer)[:300]
+    single_dom = used[0] if len(used) == 1 else None
     out: List[Dict[str, Any]] = []
     dropped = 0
 
@@ -344,12 +413,18 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
         code = str(item.get("code") or "").strip()
         quote = str(item.get("quote") or "")
         kind = str(item.get("type") or "").strip().lower()
-        # 问句指定唯一标的 ⇒ 一律归到该标的：回答里的对比票不是判断对象；正文通常
-        # 只写简称/价格不重现代码，模型也常把主体代码错挂到对比票上或直接留空。
-        if only and code != q_code.group(1):
+
+        # 缺陷 3：先定该 claim 的域。单域无需归属；多域按归属词表给 quote 打域，判不出回退 used[0]。
+        item_dom = single_dom or (_c.attribute_one(f"{query or ''}\n{quote}", used) or used[0])
+        v = _val(item_dom)
+        sub_kind = v["sub_kind"]
+        q_m = v["q_m"]
+        # 问句指定唯一标的 ⇒ 一律归到该标的：回答里对比票不是判断对象；正文常不重现代码。
+        if q_m and code != q_m.group(1):
             logger.debug("[ClaimLLM] 标的归一 %s→%s (kind=%s)",
-                         code or "(空)", q_code.group(1), kind)
-            code = q_code.group(1)
+                         code or "(空)", q_m.group(1), kind)
+            code = q_m.group(1)
+        known = set(v["codes"]) | ({q_m.group(1)} if q_m else set())
         if not re.fullmatch(r"\d{6}", code) or code not in known:
             dropped += 1
             continue
@@ -358,20 +433,27 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             dropped += 1
             continue
 
+        dom = item_dom
+        pol = (policy or {}).get(dom) or {}
+        hz_default = str(pol.get("horizon_default")
+                         or (v["prof"].policy or {}).get("horizon_default") or "T+3")
+        concl = _c._conclusion_text(answer, _c._rules_for(dom))[:300]
+
         if kind == "direction":
             d = str(item.get("dir") or "").strip().lower()
             if d not in _DIR_OK:
                 dropped += 1
                 continue
-            if _COND_RE.search(quote) or _ADVICE_RE.search(quote):
+            if (v["cond_re"] is not None and v["cond_re"].search(quote)) or \
+                    (v["advice_re"] is not None and v["advice_re"].search(quote)):
                 dropped += 1
                 continue
-            axis = _AXIS_BULL if d == "bullish" else _AXIS_BEAR
+            axis = tuple(v["axis_default"][0]) if d == "bullish" else tuple(v["axis_default"][1])
             if not any(w in quote for w in axis):
                 dropped += 1
                 continue
             hz_llm = str(item.get("horizon") or "").strip().upper().replace(" ", "")
-            basis = _basis_of(quote, hz_llm, hz_default, exec_date)
+            basis = _basis_of(quote, hz_llm, hz_default, exec_date, v["prof"])
             if basis is None:
                 dropped += 1
                 continue
@@ -381,10 +463,11 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             if prob:
                 pred.update(prob)
             out.append({
-                "claim_type": "direction", "subject": code, "subject_kind": "stock",
+                "claim_type": "direction", "subject": code, "subject_kind": sub_kind,
                 "horizon": hz, "predicted": pred, "confidence": None,
-                "evidence": concl, "source_quote": quote[:400],
-                "due_date": _c.due_date_of(hz, exec_date), "seq": len(out),
+                "evidence": concl, "source_quote": quote[:400], "domain": dom,
+                "due_date": None if v["prof"].time is None else _c.due_date_of(hz, exec_date),
+                "seq": len(out),
             })
         elif kind == "level":
             lkind = str(item.get("kind") or "").strip()
@@ -393,19 +476,21 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             except (TypeError, ValueError):
                 dropped += 1
                 continue
-            if lkind not in _LEVEL_KINDS or price <= 0:
+            if lkind not in v["level_kinds"] or price <= 0:
                 dropped += 1
                 continue
             hz = str(item.get("horizon") or "").strip().upper().replace(" ", "")
-            hz = hz if hz in _HZ_OK else hz_default
+            hz = hz if hz in v["hz_ok"] else hz_default
             out.append({
-                "claim_type": "level", "subject": code, "subject_kind": "stock",
+                "claim_type": "level", "subject": code, "subject_kind": sub_kind,
                 "horizon": hz, "predicted": {"price": price, "kind": lkind},
-                "confidence": None, "evidence": concl, "source_quote": quote[:400],
-                "due_date": _c.due_date_of(hz, exec_date), "seq": len(out),
+                "confidence": None, "evidence": concl, "source_quote": quote[:400], "domain": dom,
+                "due_date": None if v["prof"].time is None else _c.due_date_of(hz, exec_date),
+                "seq": len(out),
             })
         else:
             dropped += 1
 
-    logger.info("[ClaimLLM] domain=%s 抽出=%d 丢弃=%d", dom, len(out), dropped)
+    logger.info("[ClaimLLM] domain=%s 抽出=%d 丢弃=%d", ",".join(used), len(out), dropped)
+    # 每条已 stamp 自身归属域（缺陷 3），不再事后 attribute_domains 重算。
     return out

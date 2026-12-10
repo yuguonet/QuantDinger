@@ -116,6 +116,17 @@ def test_build_catalog_grouped_still_skips_empty_caps():
 # ──────────────────────────────────────────────────────────────
 # ② 准入清单不得有幽灵条目
 # ──────────────────────────────────────────────────────────────
+def _require_admission():
+    """admission.json 未随仓库分发时 skip（loader 契约：缺失=空清单、不抛错）。
+
+    项目有意不把 admission.json 纳入仓库（见 loader.py:24「缺失/损坏 → 空清单、
+    不抛错」与 qd_tool_face.py：能力层本就长期空转）。以下两条守卫只在**有准入
+    清单**时才有对象可校验，故文件缺失时 skip（显式记录，不伪造绿）。
+    """
+    if not ADMISSION.exists():
+        pytest.skip("admission.json 未随仓库分发（loader 契约=空清单/不抛错；能力层空转是现状设计）")
+
+
 def _admitted_entries() -> list:
     data = json.loads(ADMISSION.read_text(encoding="utf-8-sig"))
     return [e for e in data["entries"] if e.get("admitted")]
@@ -128,6 +139,7 @@ def test_no_ghost_admission_entries():
     （函数从未存在），loader 每轮报"1 项未注册"、账面准入数虚高。
     登记名字比实现函数容易得多 ⇒ 这条守卫必须常驻。
     """
+    _require_admission()
     ghosts = []
     for e in _admitted_entries():
         mod_name, fn_name = e.get("module"), e.get("name")
@@ -152,6 +164,7 @@ def test_admission_entry_has_audit_fields():
     的"内部转换器，agent 不该直接调"），没有凭据就分不清"审过不准入"和
     "随手登记"。2026-10-13 那条幽灵条目正是"随手登记"的产物。
     """
+    _require_admission()
     data = json.loads(ADMISSION.read_text(encoding="utf-8-sig"))
     bad = [f"{e.get('module')}:{e.get('name')}"
            for e in data["entries"]

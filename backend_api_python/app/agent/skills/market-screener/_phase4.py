@@ -112,8 +112,10 @@ def _round(v: Optional[float], n: int = 4) -> Optional[float]:
 
 def _limit_pct(code: str) -> Optional[float]:
     try:
-        from app.agent.wheels.gbdt_tail.score import limit_up_threshold
-        return round(float(limit_up_threshold(code)) * 100.0, 2)
+        from app.market_cn.auto.core.market import default_market, get_board_type
+        m = default_market()
+        pct = m.nominal_up_pct(get_board_type(code, m))
+        return round(pct * 100.0, 2) if pct else None
     except Exception as exc:
         logger.warning("[SCR-P4] 涨跌停幅度判定失败 %s: %s", code, exc)
         return None

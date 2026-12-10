@@ -26,11 +26,11 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 __all__ = [
     "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "DOMAIN_LABELS", "MIN_FACE", "MISSELECT_RATIO",
     "init_domain_tables", "init_domain_labels", "check_domain_dict", "detect_domains",
-    "single_target_anchor", "_stock_codes_in",
+    "single_target_anchor", "data_domain_tools", "_stock_codes_in",
 ]
 
 
-#  一、数据域表（域 → 候选工具，一级域化后只有 finance/knowledge/schedule）
+#  一、数据域表（域 → 候选工具，一级域化后只有 finance/knowledge/sysctl）
 # ★  解耦方案 （详见同目录《工具面预选解耦方案_20261128.md》）：
 #   本表原是「域, 关键词, 工具名」静态大表——工具名集中登记 ⇒ 改名/拔插要
 #   人肉同步多处且**静默腐烂**（事故史见方案 §一）。 曾拆成「关键词表 +
@@ -145,6 +145,37 @@ def check_domain_dict(available_names: Iterable[str]) -> List[str]:
     avail = set(available_names or ())
     return sorted({t for tools in DATA_DOMAIN_TOOLS.values() for t in tools
                    if t not in avail})
+
+
+def data_domain_tools(domain: str) -> Tuple[str, ...]:
+    """按域取候选工具集：卡片段（显式钉死）优先、注册表派生表兜底。
+
+    【域拔插化步骤 3（2026-12-09，实施适配——见《域拔插化_实施记录_20261209.md》）】
+    设计 §4.3 的前提（`DATA_DOMAIN_TOOLS` 词典硬编码在本文件）已过期：该表自
+    2026-11-28 解耦 + 2026-12-04 一级域化后**纯由工具注册表派生**（工具名只住
+    `tools/<域>/` 自身文件，"补位补出不存在的名字"结构上不可能）。故本函数按
+    「卡片段优先、注册表派生兜底」接线：卡片 `domain_tools` 是可选的**显式钉死
+    子集**覆盖段（finance 卡有意留空——把工具名抄进卡片会复活已根治的硬连接，
+    违背约束第 5 条）；未注册/无卡片/段空域返回注册表派生集（与现网行为等价），
+    **禁直接 KeyError 炸 tool_plan 全链**。
+
+    Args:
+        domain: 一级域（tools 子目录名，如 finance/knowledge/sysctl）。
+
+    Returns:
+        工具名元组（域内按名字升序）；未知域返回 ()。
+    """
+    try:
+        from ..domain_profiles import load_profile
+        card = load_profile(domain).domain_tools or {}
+    except KeyError:
+        card = {}
+    if card:
+        out: List[str] = []
+        for names in card.values():
+            out.extend(names or ())
+        return tuple(dict.fromkeys(out))
+    return DATA_DOMAIN_TOOLS.get(domain, ())
 
 
 def detect_domains(text, plan=None, *, include_derived: bool = True) -> List[str]:

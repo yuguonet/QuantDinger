@@ -210,12 +210,20 @@ def test_strip_nulls_and_no_row_cap() -> None:
     assert len(tools_serialize._strip_nulls(big)["rows"]) == 500  # 不再封顶
 
 
-def test_tool_result_uses_tsv_for_tables() -> None:
-    """含「表」的结果压 TSV，纯嵌套保留紧凑 JSON——最省 token 的双口径不能漂移。"""
+def test_tool_result_uses_tsv_for_tables(monkeypatch) -> None:
+    """to_str 双轨：默认结构化 JSON（调试/核对友好），QD_TOOL_OUTPUT_TSV=1 才走
+    「表压 TSV / 纯嵌套紧凑 JSON」省 token（2026-11 序列化外置后的默认口径）。"""
+    # 默认：结构化 JSON（indent=2，任何键名/嵌套保留）
     r = tools_base.ToolResult(success=True,
                               output={"rows": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]})
     txt = r.to_str()
-    assert "a\tb" in txt, "表形数据必须走 TSV"
+    assert '"rows"' in txt and '"a": 1' in txt, "默认走结构化 JSON"
+
+    # 开关打开：表压 TSV、纯嵌套仍紧凑 JSON（原双口径契约）
+    monkeypatch.setenv("QD_TOOL_OUTPUT_TSV", "1")
+    r_tsv = tools_base.ToolResult(success=True,
+                                  output={"rows": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]})
+    assert "a\tb" in r_tsv.to_str(), "QD_TOOL_OUTPUT_TSV=1 ⇒ 表形数据走 TSV"
 
     r2 = tools_base.ToolResult(success=True, output={"k": {"nested": "v"}})
     assert r2.to_str() == '{"k":{"nested":"v"}}', "纯嵌套走紧凑 JSON"

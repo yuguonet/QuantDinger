@@ -32,5 +32,18 @@
   1. 新增模块不得再用裸名导入（红线 R2 自动拦）。
   2. 不得再往 sys.path 里塞本目录（红线 R3/R4 自动拦）。
   3. 入口脚本（`cli.py`、`scripts/*.py`）可以用绝对导入 + 挂 backend 根 ——
-     它们以 `python xxx.py` 直跑，没有包上下文，是唯一豁免区。
+      它们以 `python xxx.py` 直跑，没有包上下文，是唯一豁免区。
 """
+
+# ─────────────────────────────────────────────────────────────────────────
+# 域拔插化（设计 §5.1）：进程启动**急切装配**域卡片 + resolver 表。
+#
+# 放置于包 `__init__`：`create_app` 启动链首次 `import app.agent.*` 即触发（远早于
+# 任何请求）——因此 **import 卡片 / resolver 装配失败 = `ProfileCoverageError`
+# 直接抛出**（不在此 try/except 吞掉），进程拒绝带病上线（故障前置，与
+# coverage_gap/环境门同一哲学）。
+# 执行期 `resolvers.bridge.resolve()` 的偶发异常仍 fail-open + warning（I5），
+# 两套哲学靠「装配期 vs 执行期」时机边界收口（设计 §5.1 / 坑 3）。
+# ─────────────────────────────────────────────────────────────────────────
+from . import domain_profiles as _domain_profiles      # noqa: F401,E402  (急切装配域卡片)
+from .resolvers import bridge as _resolver_bridge      # noqa: F401,E402  (急切装配 resolver 表)

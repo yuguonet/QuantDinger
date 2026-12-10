@@ -3,8 +3,11 @@
 
 设计（2026-09-25 通用性改造）：
   - 工具面域仍由 ToolProvider.scan_subdirectories() 从 tools/<子目录>/ 推导
-  - 本模块只放「跨层共享的分类学」：verb 归类、实体→域、交易日口径、
-    默认/兜底域策略、数据域词典（plan_linter R1）
+  - 本模块只放「跨层共享的分类学」：verb 归类、交易日口径、词面域提示
+  - **实体→域倒推**（entity_to_domain）自 2026-12-09（域拔插化）改为从
+    `domain_profiles` 卡片注册表派生（各卡 `subject.kind` 聚合，两卡同 kind
+    装配期唯一性报错——校验与派生同一处完成）；DomainSpec 的 `entity_types`
+    字段随之删除（不留双事实源），实体类型声明住在卡片 SubjectProfile.kind
   - 各域专属分类学放在 tools/<domain>/domain_meta.py，由本模块自动装载
   - 核心图（nodes / task_agent / tracing / resolvers）禁止直接写 "finance"/"stock"
 
@@ -42,9 +45,11 @@ class DomainSpec:
       `list_consumers` 五个字段 —— 它们**只**被本模块那 6 个零消费方函数读
       （`fallback_domain` / `domain_intent_verbs` / `iter_data_domains` /
       `list_producers` / `list_consumers` / `default_entity_type`），随本次一并删除。
-      保留的四个字段都**有活消费方**：`entity_types`（entity_to_domain）、
-      `trading_calendar`（trading_calendar_domains → 交易日口径）、
-      `verb_nouns`（classify_verb → 链名归一）、`word_pattern`（word_domain_hints）。
+      ★ 2026-12-09（域拔插化）：`entity_types` 随 entity_to_domain 改卡片派生后
+      删除（唯一消费方换源，防双事实源）。
+      保留的三个字段都**有活消费方**：`trading_calendar`（trading_calendar_domains
+      → 交易日口径）、`verb_nouns`（classify_verb → 链名归一）、
+      `word_pattern`（word_domain_hints）。
 
       ⚠ **不要再把"数据域词典"加回这里**：活的唯一一份在
       `app/agent/plan/tool_plan.py::DATA_DOMAINS`（15 域，驱动 lint
@@ -54,8 +59,6 @@ class DomainSpec:
       事实源"。新增域请改活的那份。
     """
     name: str
-    # 实体类型 → 本域（chat 阶段先于 plan，只能靠 entity_type 倒推）
-    entity_types: Tuple[str, ...] = ()
     # 是否使用【交易日】口径（相对日词解析）
     trading_calendar: bool = False
     # verb → noun（追溯链名 domain+verb+noun 缺省段补齐）
@@ -106,7 +109,6 @@ def _load_from_tools() -> None:
                 #   精简前这里逐个拷贝全部 8 个字段，字段一删就会静默漏搬。
                 spec = DomainSpec(
                     name=sub.name,
-                    entity_types=spec.entity_types,
                     trading_calendar=spec.trading_calendar,
                     verb_nouns=dict(spec.verb_nouns),
                     word_pattern=spec.word_pattern,
@@ -166,14 +168,17 @@ def classify_verb(verb: str) -> Dict[str, str]:
 
 
 def entity_to_domain(entity_type: str) -> str:
-    """实体类型 → 领域名；未知返回空。"""
+    """实体类型 → 领域名；未知返回空。
+
+    ★ 2026-12-09（域拔插化 §4.2）：映射改从 `domain_profiles` 卡片注册表派生
+    （各卡 `subject.kind` 聚合；两卡同 kind 装配期唯一性报错），不再查
+    tools/*/domain_meta（实体类型声明随迁卡片 SubjectProfile.kind，防双事实源）。
+    """
     et = (entity_type or "").strip().lower()
     if not et:
         return ""
-    for spec in _ensure().values():
-        if et in spec.entity_types:
-            return spec.name
-    return ""
+    from .domain_profiles import kind_to_domain
+    return kind_to_domain(et)
 
 
 def trading_calendar_domains() -> frozenset:

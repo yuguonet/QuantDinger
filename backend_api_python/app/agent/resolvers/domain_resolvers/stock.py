@@ -1,43 +1,49 @@
 # -*- coding: utf-8 -*-
-"""股票实体解析器（金融领域特化）。"""
+"""股票实体解析器（金融领域特化，拔插单元——resolvers/domain_resolvers/）。
+
+【域拔插化步骤 2（2026-12-09）】词表单向注入：构造时收卡片
+`DomainProfile.resolver_profile`（separators/verbs/fillers 三张表），本文件
+不再自持领域词表、也不反向 `load_profile`（避免绕一圈）。词表真源在
+`domain_profiles/finance.py`；未注入时降级为无词表（不剥词，能力降级）。
+"""
 from __future__ import annotations
 
 import logging
 import re
 from typing import Optional
 
-from .base import EntityResolver, ResolveResult
+from ..base import EntityResolver, ResolveResult
 
 logger = logging.getLogger(__name__)
 
-# 中文分隔符
-_SEPARATORS = re.compile(r'[和、，,\s]+')
-# 股票相关动词（清理用）
-_STOCK_VERBS = re.compile(r'分析|看看|查一下|怎么样|什么股|股票|推荐|选|买|卖|对比|比较')
-
-# 口语填充词（根因修复）：_STOCK_VERBS 只剔动词，而最口语的问法
-# "帮我分析一下贵州茅台" 剔完"分析"剩 "帮我一下贵州茅台" —— 整段送 search_stocks
-# ⇒ 零命中 ⇒ **名称解析在最常见问法上静默失效**：既不解析出标的，也不触发反问，
-# 调用方拿到 None 当"没有标的"处理（旧系统这段从未上线，缺陷一直藏着）。
-# 只在**片段级**剔除首尾填充词（不整句替换）：股票名不含这些虚词，误伤可忽略。
-# ★ 交替项必须**长的在前**：正则交替是有序的，`请` 排在 `请问` 前面时只会吃掉
-#   "请" 而留下 "问茅台"（又是一次静默失效）。
-_FILLERS = re.compile(
-    r'^(?:请问|帮我|麻烦|给我|我想|我要|看一下|看下|一下|看看|瞧瞧|请|来|再)+'
-    r'|(?:多少钱|现价|现在|如今|今日|今天|最近|走势|行情|价格|报价|涨跌|涨了|跌了'
-    r'|技术面|基本面|资金面|消息面|筹码面|财报|业绩|怎么样|如何'
-    r'|的|了|呢|吗|吧|啊|呀|哦|哈)+$')
+# 词表（separators/verbs/fillers）已迁卡片 `resolver_profile`，构造时注入
+# （下方 `StockResolver.__init__`）；使用方式说明：
+#   separators  中文分隔符（拆多标的片段）
+#   verbs       股票相关动词（清洗用）
+#   fillers     口语填充词（根因修复）：verbs 只剔动词，而最口语的问法
+#               "帮我分析一下贵州茅台" 剔完"分析"剩 "帮我一下贵州茅台" —— 整段送
+#               search_stocks ⇒ 零命中 ⇒ **名称解析在最常见问法上静默失效**。
+#               只在**片段级**剔除首尾填充词（不整句替换）：名中不含这些虚词。
+# ★ 交替项必须**长的在前**：正则交替有序，`请` 排在 `请问` 前只会吃掉"请"。
+#   逐字约束，改卡片词表时勿重排交替项顺序。
 
 
-def _strip_fillers(fragment: str) -> str:
-    """剔除片段首尾的口语填充词（可能需多轮：'帮我一下X' → '帮我' → '一下'）。"""
+def _strip_fillers(fragment: str, fillers) -> str:
+    """剔除片段首尾的口语填充词（可能需多轮：'帮我一下X' → '帮我' → '一下'）。
+
+    Args:
+        fragment: 待清洗的名称片段。
+        fillers: 卡片注入的填充词正则（None = 不挂载，直接 strip 返回）。
+    """
+    if fillers is None:
+        return fragment.strip()
     prev = None
     cur = fragment
     for _ in range(3):          # 上限防病态输入；正常 1~2 轮收敛
         if cur == prev:
             break
         prev = cur
-        cur = _FILLERS.sub('', cur).strip()
+        cur = fillers.sub('', cur).strip()
     return cur
 
 # 消歧：名称模糊搜索取前 N 个候选以判定歧义。
@@ -164,7 +170,26 @@ class StockResolver(EntityResolver):
       - "分析平安" → 匹配多只（中国平安/平安银行…）→ clarify_question，要求用户确认
       - "分析万科A" → 精确同名收敛 → 正常解析
     6 位代码天然唯一，不触发反问。
+
+    【词表注入】构造参数 `resolver_profile`（卡片 resolver_profile 段）：
+    separators/verbs/fillers；缺项 = 该项不挂载（能力降级）。
     """
+
+    def __init__(self, resolver_profile=None):
+        """注入域词表（单向：卡片 → resolver，不反向读注册表）。
+
+        Args:
+            resolver_profile: {separators/verbs/fillers: 正则串}；None = 全不挂载。
+        """
+        prof = resolver_profile or {}
+
+        def _c(key):
+            s = prof.get(key) or ""
+            return re.compile(s) if s else None
+
+        self._separators = _c("separators")
+        self._verbs = _c("verbs")
+        self._fillers = _c("fillers")
 
     def resolve(self, user_input: str) -> Optional[ResolveResult]:
         try:
@@ -230,7 +255,8 @@ class StockResolver(EntityResolver):
             entities.append({"code": code, "name": name, "type": "stock"})
 
         # 2. 提取中文股票名称（去掉动词后按分隔符拆分）
-        clean_input = _STOCK_VERBS.sub('', user_input).strip()
+        clean_input = (self._verbs.sub('', user_input) if self._verbs is not None
+                   else user_input).strip()
         for code in codes:
             clean_input = clean_input.replace(code, '')
         clean_input = clean_input.strip()
@@ -244,13 +270,15 @@ class StockResolver(EntityResolver):
 
         ambiguous = []      # [(关键词, [候选, ...]), ...] 无法唯一确定 → 反问
         if clean_input:
-            raw_names = [n.strip() for n in _SEPARATORS.split(clean_input)
+            raw_names = [n.strip() for n in
+                         (self._separators.split(clean_input)
+                          if self._separators is not None else [clean_input])
                          if n.strip() and len(n.strip()) >= 2]
             # 片段先去口语填充词再去查：命中率的关键（见 _FILLERS 注释）。
             # 清洗后变短于 2 字（如"好"）即丢弃——那本来就不是标的名。
             names, _seen_n = [], set()
             for _rn in raw_names:
-                _sn = _strip_fillers(_rn)
+                _sn = _strip_fillers(_rn, self._fillers)
                 if len(_sn) >= 2 and _sn not in _seen_n:
                     _seen_n.add(_sn)
                     names.append(_sn)

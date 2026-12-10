@@ -17,7 +17,7 @@ re-export 的函数 `__module__` 仍是 `app.tasks.registry` ⇒ 判据直接拒
 （app.agent → app.tasks 是允许的消费方向；app.tasks 不反向依赖 app.agent）。
 实现内部延迟导入，避免工具扫描期触发执行机加载。
 
-★ 域归属：本文件在 `tools/schedule/` 子目录下 ⇒ domain = schedule
+★ 域归属：本文件在 `tools/sysctl/` 子目录下 ⇒ domain = sysctl（2026-12-10 由 schedule 改名）
 （子目录名即域，`_provider.scan_subdirectories` 登记），**不在必注入层**。
 ────────────────────────────────────────────────────────────
 

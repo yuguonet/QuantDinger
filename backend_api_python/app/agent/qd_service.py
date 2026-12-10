@@ -75,19 +75,6 @@ def _mask_excerpt(text: str) -> str:
     return mask_text(str(text or ""))[:limit]
 
 
-def _tail_hint_block(entity_code: str) -> str:
-    """GBDT 粗筛提示块（A1：只作条件证据，不进 p_base）。取不到/env 关返回空串。
-
-    与 skill/learning 零关系；wheel 独立模块实现，此处只做薄转发 + fail-open。
-    """
-    try:
-        from .wheels.gbdt_tail.hint import tail_hint_block
-        return tail_hint_block(entity_code)
-    except Exception as e:
-        logger.debug("[tail_hint] 注入失败(fail-open): %s", type(e).__name__)
-        return ""
-
-
 def _pup_inject_block(entity_code: str) -> str:
     """冻结基线当日 P(T+1涨) 注入块；env 关或取不到均返回空串。
 
@@ -127,7 +114,7 @@ def _pup_inject_block(entity_code: str) -> str:
 # （拔插化(用户 )）宪法层由系统提供,与 skills/tools 解耦:
 #   内容外置到 prompts/market_rules.md(系统级市场常量,不依赖任何具体技能目录);
 #   内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
-# 与 _pup_inject_block / _tail_hint_block 完全同构:Python 算指标→若触发注一段文本,
+#     与 _pup_inject_block 完全同构:Python 算指标→若触发注一段文本,
 # fail-open 任何异常返回空串。本函数目前纯静态(制度层);后续通过 QD_MARKET_RULES_INJECT
 # 扩为"今日事实"层(调用 trading_calendar + get_limit_pool 触发涨跌停事件)。
 
@@ -189,7 +176,7 @@ def _market_today_facts_block() -> str:
 def _market_rules_block(domain: str = "", date: str = "") -> str:
     """R4: A股硬约束板块注入块(制度必背宪法层)。
 
-    与 _pup_inject_block / _tail_hint_block 完全同构:Python 算指标→若触发注一段文本,
+    与 _pup_inject_block 完全同构:Python 算指标→若触发注一段文本,
     fail-open 任何异常返回空串。
 
     env 语义(P2-11 升级为"层选择"):
@@ -278,7 +265,7 @@ def _finance_discipline_block(domain: str = "") -> str:
 def _prob_contract_block() -> tuple[str, dict]:
     """概率契约块(纯文本,无依赖)。
 
-    与 _market_rules_block / _pup_inject_block / _tail_hint_block 完全同构:
+    与 _market_rules_block / _pup_inject_block 完全同构:
     单入单出 + block_dict + fail-open 空串返回。
     """
     try:
@@ -1124,11 +1111,6 @@ class QDAgentService:
                 parts.append(_pb)
                 blocks.append({"kind": "p_up_ref", "injected": True, "chars": len(_pb),
                                "reason": "冻结基线当日T+1标定概率(%s)" % _ec})
-            _tb = _tail_hint_block(_ec)
-            if _tb:
-                parts.append(_tb)
-                blocks.append({"kind": "tail_hint", "injected": True, "chars": len(_tb),
-                               "reason": "GBDT粗筛top-K提示(%s,非概率)" % _ec})
         # 时间/实体增强后的用户问题（F2 返工）：解析器（TimeResolver 等）把
         # 相对日词**就地标注**进 effective_input（如「后天()」）。必须把它作为
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。

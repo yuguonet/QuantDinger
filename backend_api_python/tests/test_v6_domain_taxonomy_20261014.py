@@ -44,9 +44,9 @@ _DEAD_APIS = (
 # 本次删除的 DomainSpec 字段（防回流）：都只被上面的死函数读
 _DEAD_FIELDS = ("primary", "intent_verbs", "data_domains",
                 "list_producers", "list_consumers")
-# 活下来的字段（有消费方）
-_LIVE_FIELDS = ("name", "entity_types", "trading_calendar",
-                "verb_nouns", "word_pattern")
+# 活下来的字段（有消费方）。entity_types 已随域拔插化删除（实体类型声明改住
+# domain_profiles 卡片 SubjectProfile.kind，不留双事实源），不再列在这里。
+_LIVE_FIELDS = ("name", "trading_calendar", "verb_nouns", "word_pattern")
 
 _SKIP_DIRS = {"__pycache__", "tmp", "del", "node_modules", ".venv", "venv"}
 

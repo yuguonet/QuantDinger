@@ -37,8 +37,10 @@ import pytest
 from app.agent import qd_service as qs
 from app.agent.chain import skill_brewer as sb
 
-DEFAULT_META = {"list_tools", "search_tools", "format_result",
-                "final_answer", "python_interpreter", "web_search"}
+# 2026-12-10：默认元工具集随 skill_registry._META_TOOLS_DEFAULT 扩充——加了
+# list_resources / search_resources（"查工具/资源的工具"本就算元工具），现共 8 个。
+DEFAULT_META = {"list_resources", "search_resources", "list_tools", "search_tools",
+                "format_result", "final_answer", "python_interpreter", "web_search"}
 
 
 @pytest.fixture(autouse=True)
@@ -48,8 +50,8 @@ def _clean_env(monkeypatch):
 
 
 # ── ① 元工具名单走 env ────────────────────────────────────────
-def test_meta_tools_default_keeps_original_six():
-    """默认必须等于原硬编码的那 6 个 —— 下沉不是改名，别悄悄换口径。"""
+def test_meta_tools_default_matches_canonical():
+    """默认元工具集必须等于规范默认（skill_registry._META_TOOLS_DEFAULT）—— 别悄悄换口径。"""
     assert sb._meta_tools() == DEFAULT_META, (
         f"默认元工具名单变了：{sorted(sb._meta_tools() ^ DEFAULT_META)}")
 

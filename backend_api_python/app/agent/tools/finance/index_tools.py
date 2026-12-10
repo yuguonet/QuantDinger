@@ -59,6 +59,15 @@ def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
             无数据的代码其值为 {"error"}）。失败 → {"error", "retriable"}。
     """
     s = (scope or "single").strip().lower()
+    # 别名容错：模型常把枚举写成近似值（index / 大盘 / 日线 / 实时…）。把常见
+    # 近义词归一到合法枚举，别让一个措辞差异把整次调用判死（未知值仍按下面报错）。
+    if s in ("index", "indexes", "indexs", "大盘", "指数"):
+        # 给了具体 codes ⇒ 按 single 逐码取；否则给五大指数快照
+        s = "single" if _norm_codes(codes) else "indices"
+    elif s in ("realtime", "rt", "quote", "实时", "snapshot", "快照"):
+        s = "single"
+    elif s in ("daily", "day", "日k", "日线", "k线"):
+        s = "kline"
     if s == "indices":
         # 惰性 import：data_tools 与本模块同域，避免模块级环形 import 风险
         from .data_tools import _get_market_indices

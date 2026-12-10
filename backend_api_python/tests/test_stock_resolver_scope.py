@@ -1,6 +1,6 @@
 """Stock entity expansion must not invent an observation horizon."""
 
-from app.agent.resolvers.stock import _expand_stock_query
+from app.agent.resolvers.domain_resolvers.stock import _expand_stock_query
 
 
 _MAOTAI = [{"code": "600519", "name": "贵州茅台", "type": "stock"}]

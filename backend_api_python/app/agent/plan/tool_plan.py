@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 # import X` 与 `T.X` 访问照旧（基线逐键对拍即以此为契约）。
 from .domain_state import (  # noqa: F401
     DATA_DOMAINS, DATA_DOMAIN_TOOLS, DOMAIN_LABELS, MIN_FACE, MISSELECT_RATIO,
-    _PREFERRED,
+    _PREFERRED, data_domain_tools,
     check_domain_dict, detect_domains,
     init_domain_labels, init_domain_tables,
     single_target_anchor, _stock_codes_in,
@@ -87,7 +87,7 @@ from .catalog import (  # noqa: F401
 )
 
 __all__ = [
-    "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE",
+    "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE", "data_domain_tools",
     "detect_domains", "names_in_text", "build_tool_index", "index_candidates",
     "build_catalog", "build_catalog_grouped",
     "build_plan_messages", "parse_tool_names", "parse_plan",
@@ -139,7 +139,7 @@ def fallback_domain_tools(text: str, available_names: Iterable[str],
         return [], []
     out: List[str] = []
     for dom in doms:
-        for t in DATA_DOMAIN_TOOLS.get(dom, ()):
+        for t in data_domain_tools(dom):   # 域拔插化：卡片段优先、注册表派生兑底
             if t in avail and t not in out:
                 out.append(t)
             if len(out) >= limit:
