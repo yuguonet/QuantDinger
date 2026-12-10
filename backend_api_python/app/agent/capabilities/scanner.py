@@ -45,8 +45,18 @@ def _bootstrap_path():
     只有 `python capabilities/scanner.py` 这种**直跑**场景才需要 backend 根
     （保证 `import app.*` 成立），因此挪进 `__main__` 块。
     """
-    from ..paths import backend_root
-    base = backend_root()   # backend 根（向上搜索，与 agent 嵌套深度无关）
+    # 直跑场景无包上下文，不能相对导入 ⇒ 内联向上搜索 backend 根（含 app/__init__.py）
+    p = Path(__file__).resolve().parent
+    base = None
+    for _ in range(16):
+        if (p / "app" / "__init__.py").is_file():
+            base = p
+            break
+        if p.parent == p:
+            break
+        p = p.parent
+    if base is None:
+        base = Path(__file__).resolve().parents[3]
     if str(base) not in sys.path:
         sys.path.insert(0, str(base))
 

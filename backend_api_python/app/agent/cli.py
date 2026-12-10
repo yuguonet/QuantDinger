@@ -60,14 +60,33 @@ if hasattr(sys.stderr, "reconfigure"):
 #   ⚠ 残留（解释器行为，改不掉）：直接跑 `python app/agent/cli.py` 时 Python 会
 #   自动把脚本所在目录放进 sys.path[0]，裸名仍然可达 —— 所以**统一用
 #   `python -m app.agent.cli`**（docstring 里的用法），别直接跑脚本文件。
-from .paths import backend_root as _backend_root
-_project_root = str(_backend_root())
+def _find_backend_root() -> str:
+    """向上搜索 backend 根（含 `app/__init__.py` 的目录）。
+
+    支持 `python cli.py` **直跑**（无包上下文，不能用相对导入）与
+    `python -m app.agent.cli`；不依赖 agent 的嵌套深度 ⇒ agent 目录搬到哪都能
+    定位 backend（迁移无关）。`QD_BACKEND_ROOT` env 可显式指定。
+    """
+    env = (os.getenv("QD_BACKEND_ROOT") or "").strip()
+    if env and os.path.isdir(env):
+        return os.path.abspath(env)
+    p = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(16):
+        if os.path.isfile(os.path.join(p, "app", "__init__.py")):
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))  # 兜底
+
+_project_root = _find_backend_root()
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 try:
     from dotenv import load_dotenv
-    load_dotenv(os.path.join(os.path.dirname(__file__), "..", "..", ".env"), override=False)
+    load_dotenv(os.path.join(_project_root, ".env"), override=False)
 except ImportError:
     pass
 
