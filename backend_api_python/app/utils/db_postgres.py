@@ -591,6 +591,12 @@ def get_pg_connection():
     Uses _acquire_conn_with_wait so a momentary pool exhaustion does not
     immediately fail the request; we wait up to DB_POOL_ACQUIRE_TIMEOUT
     seconds for a connection to be released.
+
+    Transaction semantics (易误解点，勿按调用点计数误判——2026-12-10 审计事故):
+    每个 with 块即一个事务边界 (psycopg2 autocommit=False):
+      - 异常 → rollback 并向调用方 re-raise (不吞);
+      - 未显式 commit 的改动在连接归还池前统一回滚 (finally);
+      - 显式 conn.commit() 在块内正常提交, 单块内多语句天然原子.
     """
     pg_pool = _get_connection_pool()
     conn = None

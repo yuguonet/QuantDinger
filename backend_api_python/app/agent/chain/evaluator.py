@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 import os
 from ..log import logger
+from ..utils.jsonl_io import append_jsonl
 import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
 
 from app.utils.trading_calendar import CalendarUnavailable, nth_trading_day
 from .schema import DIRECTION_THRESHOLD, Direction, classify_return, is_direction_correct
@@ -522,6 +524,38 @@ def _calc_skill_weight_from_trades(trades: List[Dict]) -> Dict[str, float]:
         "return_per_day": round(return_per_day, 4),
         "sample_count": total,
     }
+@contextmanager
+def _sp(cur, name: str):
+    """单层权重更新的 SAVEPOINT 护栏（S5 per-layer 隔离）。
+
+    update_weights 是**一个大事务**（共享读 + 四层 UPSERT）：Postgres 里任一条语句报错会
+    abort 整个事务 ⇒ 旧实现单层失败会静默冻结**全部四层**。本护栏让单层失败只回滚到该层
+    保存点、记 warning、**其余层继续**（不再连坐）。
+
+    用法：`with _sp(cur, "skillfactor"): <该层代码>` —— 该层抛错被吞+回滚，其余层照跑。
+    """
+    try:
+        cur.execute("SAVEPOINT " + name)
+    except Exception:
+        pass
+    failed = False
+    try:
+        yield
+    except Exception as e:
+        failed = True
+        logger.warning("[Evaluator] 权重层 %s 更新失败(跳过该层，其余层继续): %s: %s",
+                       name, type(e).__name__, e)
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT " + name)
+        except Exception:
+            pass
+    if not failed:
+        try:
+            cur.execute("RELEASE SAVEPOINT " + name)
+        except Exception:
+            pass
+
+
 def update_weights(days: int = 90) -> Dict[str, Any]:
     """更新 qd_agent_weights 表（统一 skill + factor + tool 三层，同表分层）。
 
@@ -547,309 +581,313 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
         with get_db_connection() as conn:
             cur = conn.cursor()
 
-            # ① 同步 semantics：新 Skill 自动 INSERT 工厂默认值
-            cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'skill'")
-            existing_skills = {row['name'] for row in cur.fetchall()}
-
-            from ..skills_adapter import QDSkillAdapter
-            adapter = QDSkillAdapter()
-            for skill_info in adapter.list_skills():
-                name = skill_info["name"]
-                if name not in existing_skills:
-                    info = adapter.get(name)
-                    # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
-                    default_w = 1.0
-                    cur.execute("""
-                        INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
-                        VALUES ('skill', %s, NULL, %s, 0)
-                        ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
-                    """, (name, default_w))
-                    stats["synced"] += 1
-                    logger.info("[Evaluator] 新 Skill 注册: %s (weight=%.2f)", name, default_w)
-
-            # ①b 同步 skills：已删除的 Skill → DELETE 权重行（不再人工介入）
-            live_skills = {s["name"] for s in adapter.list_skills()}
-            dead_skills = existing_skills - live_skills
-            for name in sorted(dead_skills):
-                cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'skill' AND name = %s", (name,))
-                stats["skill_cleaned"] += 1
-                logger.info("[Evaluator] 已删除 Skill，权重行清理: %s", name)
-
-            # ①c 同步 tools：新工具 → INSERT 默认；已删除工具 → DELETE（与 skill 同一张表，layer='tool'）
-            # ★  修：原实现自建 provider 并硬编码 package_prefix 为 "tools"
-            #   （sys.path 时代写法）。 起生产/CLI 都以 backend_api_python 为根、统一
-            #   app.agent.* 口径（cli.py 只挂项目根，app/agent 不进 sys.path），顶层没有
-            #   tools 模块 ⇒ 24 个工具模块 + 2 个元工具全部 ModuleNotFoundError、live_tools
-            #   恒空 ⇒ tool 层同步静默失效（每次盘后评估刷一片 ERROR/WARNING）。
-            #   改走 get_or_build()：前缀从 __module__ 推导（app.agent.tools），且与主
-            #   工具面（qd_tool_face 预热）共用同一份缓存，不再另扫一遍目录。
-            live_tools: set = set()
-            try:
-                from ..tools._base import ToolProvider as _TP
-                live_tools = set(_TP.get_or_build().get_tool_names())
-            except Exception as e:
-                logger.warning("[Evaluator] 工具目录扫描失败，跳过 tool 层同步: %s", e)
-            if live_tools:
-                cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'tool'")
-                existing_tools = {row["name"] for row in cur.fetchall()}
-                for name in sorted(live_tools - existing_tools):
-                    cur.execute("""
-                        INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
-                        VALUES ('tool', %s, NULL, 1.0, 0)
-                        ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
-                    """, (name,))
-                    stats["tool_synced"] += 1
-                for name in sorted(existing_tools - live_tools):
-                    # ★  用户裁定：工具归并的权重迁移表（TOOL_ALIAS /
-                    #   TOOL_WEIGHT_MIGRATION）已整体删除。数据库实测旧工具名行 = 0，
-                    #   映射表空转从未命中；对「工具面已消失的旧名行」直接 DELETE。
-                    #   未来工具归并时，旧名权重行由人工一次性 UPDATE 改名。
-                    cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'tool' AND name = %s", (name,))
-                    stats["tool_cleaned"] += 1
-                    logger.info("[Evaluator] 已删除工具，权重行清理: %s", name)
-
-            # ② 一次扫描 qd_agent_traces，同时聚合 skill 和 factor 数据
-            # ⚠️ pnl_pct / hold_days 必须取**根节点** r（修 E1）：
-            # store.update_verify_results 的 UPDATE 带 `AND parent_id IS NULL`，只写根行；
-            # skill 行的 pnl_pct 恒为 NULL。旧实现取 t.pnl_pct → _calc_weight 里
-            # sum(None) 抛 TypeError → 被外层 except 吞掉 → commit 永远到不了，
-            # skill/factor/tool/chain 四层权重全部冻结。correct 仍是 skill 行口径
-            # （update_skill_verify 写子节点），保持 t.correct。
-            cur.execute("""
-                SELECT t.name as skill_name, t.factors, r.pnl_pct,
-                       r.hold_days, t.correct, r.exec_date,
-                       r.id AS root_id,
-                       (SELECT COUNT(*) FROM qd_agent_traces s
-                         WHERE s.root_id = r.id AND s.layer = 'skill'
-                       ) AS skill_node_count
-                FROM qd_agent_traces t
-                JOIN qd_agent_traces r ON r.id = t.root_id
-                WHERE t.layer = 'skill'
-                  AND t.status = 'ok'
-                  AND t.correct IS NOT NULL
-                  AND r.pnl_pct IS NOT NULL
-                  AND r.exec_date >= %s
-            """, (since,))
-
-            # 护栏 2 真实现（提智 0.3）：修订过的技能只统计**新版本**产出的 run
-            # （exec_date ≥ 修订时刻）——设计 §3.17“新版本重新积累”此前只写了权重行 reset，
-            # 本轮 update_weights 又用 90 日窗全量重算，重置恒被覆盖（护栏 2 名存实亡的一半）。
-            from .store import get_skill_revisions as _gsrs
-            _revisions = _gsrs()
-
-            skill_trades: Dict[str, List[Dict]] = {}
-            factor_stats: Dict[tuple, Dict[str, float]] = {}
-
-            for row in cur.fetchall():
-                skill_name = row['skill_name']
-                correct = row['correct']
-                exec_date = row['exec_date']
-
-                # 旧版本产出的 run 不进新版本评价（skill 与 factor 同口径，防偏）
-                _rev = _revisions.get(skill_name)
-                if _rev and _rev.get("revised_at") and exec_date < _rev["revised_at"]:
-                    continue
-
-                # ★ 阶段4（影子）：成熟标签 → 技能选择事件链。
-                #   只喂数据不换排序（§6.5 排序消费在阶段 5 才接）。归因纪律
-                #   （唯一注入+执行+单技能节点）在 skill_events.ingest_trace_labels
-                #   内执行：多技能 root 标 unattributable 排除，不计失败。
+            with _sp(cur, "sync"):
+                # ① 同步 semantics：新 Skill 自动 INSERT 工厂默认值
+                cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'skill'")
+                existing_skills = {row['name'] for row in cur.fetchall()}
+    
+                from ..skills_adapter import QDSkillAdapter
+                adapter = QDSkillAdapter()
+                for skill_info in adapter.list_skills():
+                    name = skill_info["name"]
+                    if name not in existing_skills:
+                        info = adapter.get(name)
+                        # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
+                        default_w = 1.0
+                        cur.execute("""
+                            INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
+                            VALUES ('skill', %s, NULL, %s, 0)
+                            ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
+                        """, (name, default_w))
+                        stats["synced"] += 1
+                        logger.info("[Evaluator] 新 Skill 注册: %s (weight=%.2f)", name, default_w)
+    
+                # ①b 同步 skills：已删除的 Skill → DELETE 权重行（不再人工介入）
+                live_skills = {s["name"] for s in adapter.list_skills()}
+                dead_skills = existing_skills - live_skills
+                for name in sorted(dead_skills):
+                    cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'skill' AND name = %s", (name,))
+                    stats["skill_cleaned"] += 1
+                    logger.info("[Evaluator] 已删除 Skill，权重行清理: %s", name)
+    
+                # ①c 同步 tools：新工具 → INSERT 默认；已删除工具 → DELETE（与 skill 同一张表，layer='tool'）
+                # ★  修：原实现自建 provider 并硬编码 package_prefix 为 "tools"
+                #   （sys.path 时代写法）。 起生产/CLI 都以 backend_api_python 为根、统一
+                #   app.agent.* 口径（cli.py 只挂项目根，app/agent 不进 sys.path），顶层没有
+                #   tools 模块 ⇒ 24 个工具模块 + 2 个元工具全部 ModuleNotFoundError、live_tools
+                #   恒空 ⇒ tool 层同步静默失效（每次盘后评估刷一片 ERROR/WARNING）。
+                #   改走 get_or_build()：前缀从 __module__ 推导（app.agent.tools），且与主
+                #   工具面（qd_tool_face 预热）共用同一份缓存，不再另扫一遍目录。
+                live_tools: set = set()
                 try:
-                    from .skill_events import ingest_trace_labels
-                    ingest_trace_labels(row["root_id"], skill_name, correct,
-                                        skill_node_count=int(
-                                            row.get("skill_node_count") or 1))
-                except Exception as _ev_e:
-                    logger.debug("[Evaluator] 技能事件标签入库跳过(fail-soft): %s",
-                                 _ev_e)
+                    from ..tools._base import ToolProvider as _TP
+                    live_tools = set(_TP.get_or_build().get_tool_names())
+                except Exception as e:
+                    logger.warning("[Evaluator] 工具目录扫描失败，跳过 tool 层同步: %s", e)
+                if live_tools:
+                    cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'tool'")
+                    existing_tools = {row["name"] for row in cur.fetchall()}
+                    for name in sorted(live_tools - existing_tools):
+                        cur.execute("""
+                            INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
+                            VALUES ('tool', %s, NULL, 1.0, 0)
+                            ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
+                        """, (name,))
+                        stats["tool_synced"] += 1
+                    for name in sorted(existing_tools - live_tools):
+                        # ★  用户裁定：工具归并的权重迁移表（TOOL_ALIAS /
+                        #   TOOL_WEIGHT_MIGRATION）已整体删除。数据库实测旧工具名行 = 0，
+                        #   映射表空转从未命中；对「工具面已消失的旧名行」直接 DELETE。
+                        #   未来工具归并时，旧名权重行由人工一次性 UPDATE 改名。
+                        cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'tool' AND name = %s", (name,))
+                        stats["tool_cleaned"] += 1
+                        logger.info("[Evaluator] 已删除工具，权重行清理: %s", name)
 
-                # 聚合 skill 交易数据
-                if skill_name not in skill_trades:
-                    skill_trades[skill_name] = []
-                skill_trades[skill_name].append({
-                    "pnl_pct": row['pnl_pct'],
-                    "hold_days": row['hold_days'] or 3,
-                    "correct": correct,
-                    "exec_date": exec_date,
-                })
-
-                # 聚合 factor 数据（带时间衰减）
-                factors_json = row['factors']
-                try:
-                    factors_raw = json.loads(factors_json) if isinstance(factors_json, str) else (factors_json or [])
-                except (json.JSONDecodeError, TypeError):
-                    factors_raw = []
-
-                days_ago = (today - exec_date).days
-                for factor in factors_raw:
-                    if not isinstance(factor, dict):
+            with _sp(cur, "skillfactor"):
+                # ② 一次扫描 qd_agent_traces，同时聚合 skill 和 factor 数据
+                # ⚠️ pnl_pct / hold_days 必须取**根节点** r（修 E1）：
+                # store.update_verify_results 的 UPDATE 带 `AND parent_id IS NULL`，只写根行；
+                # skill 行的 pnl_pct 恒为 NULL。旧实现取 t.pnl_pct → _calc_weight 里
+                # sum(None) 抛 TypeError → 被外层 except 吞掉 → commit 永远到不了，
+                # skill/factor/tool/chain 四层权重全部冻结。correct 仍是 skill 行口径
+                # （update_skill_verify 写子节点），保持 t.correct。
+                cur.execute("""
+                    SELECT t.name as skill_name, t.factors, r.pnl_pct,
+                           r.hold_days, t.correct, r.exec_date,
+                           r.id AS root_id,
+                           (SELECT COUNT(*) FROM qd_agent_traces s
+                             WHERE s.root_id = r.id AND s.layer = 'skill'
+                           ) AS skill_node_count
+                    FROM qd_agent_traces t
+                    JOIN qd_agent_traces r ON r.id = t.root_id
+                    WHERE t.layer = 'skill'
+                      AND t.status = 'ok'
+                      AND t.correct IS NOT NULL
+                      AND r.pnl_pct IS NOT NULL
+                      AND r.exec_date >= %s
+                """, (since,))
+    
+                # 护栏 2 真实现（提智 0.3）：修订过的技能只统计**新版本**产出的 run
+                # （exec_date ≥ 修订时刻）——设计 §3.17“新版本重新积累”此前只写了权重行 reset，
+                # 本轮 update_weights 又用 90 日窗全量重算，重置恒被覆盖（护栏 2 名存实亡的一半）。
+                from .store import get_skill_revisions as _gsrs
+                _revisions = _gsrs()
+    
+                skill_trades: Dict[str, List[Dict]] = {}
+                factor_stats: Dict[tuple, Dict[str, float]] = {}
+    
+                for row in cur.fetchall():
+                    skill_name = row['skill_name']
+                    correct = row['correct']
+                    exec_date = row['exec_date']
+    
+                    # 旧版本产出的 run 不进新版本评价（skill 与 factor 同口径，防偏）
+                    _rev = _revisions.get(skill_name)
+                    if _rev and _rev.get("revised_at") and exec_date < _rev["revised_at"]:
                         continue
-                    fname = factor.get("name", "")
-                    if not fname:
+    
+                    # ★ 阶段4（影子）：成熟标签 → 技能选择事件链。
+                    #   只喂数据不换排序（§6.5 排序消费在阶段 5 才接）。归因纪律
+                    #   （唯一注入+执行+单技能节点）在 skill_events.ingest_trace_labels
+                    #   内执行：多技能 root 标 unattributable 排除，不计失败。
+                    try:
+                        from .skill_events import ingest_trace_labels
+                        ingest_trace_labels(row["root_id"], skill_name, correct,
+                                            skill_node_count=int(
+                                                row.get("skill_node_count") or 1))
+                    except Exception as _ev_e:
+                        logger.debug("[Evaluator] 技能事件标签入库跳过(fail-soft): %s",
+                                     _ev_e)
+    
+                    # 聚合 skill 交易数据
+                    if skill_name not in skill_trades:
+                        skill_trades[skill_name] = []
+                    skill_trades[skill_name].append({
+                        "pnl_pct": row['pnl_pct'],
+                        "hold_days": row['hold_days'] or 3,
+                        "correct": correct,
+                        "exec_date": exec_date,
+                    })
+    
+                    # 聚合 factor 数据（带时间衰减）
+                    factors_json = row['factors']
+                    try:
+                        factors_raw = json.loads(factors_json) if isinstance(factors_json, str) else (factors_json or [])
+                    except (json.JSONDecodeError, TypeError):
+                        factors_raw = []
+    
+                    days_ago = (today - exec_date).days
+                    for factor in factors_raw:
+                        if not isinstance(factor, dict):
+                            continue
+                        fname = factor.get("name", "")
+                        if not fname:
+                            continue
+    
+                        key = (skill_name, fname)
+                        hl = _get_factor_half_life(fname)
+                        decay_weight = math.pow(0.5, days_ago / max(hl, 1))
+    
+                        if key not in factor_stats:
+                            factor_stats[key] = {
+                                "weighted_correct": 0.0, "weighted_total": 0.0,
+                                "raw_total": 0, "half_life": hl,
+                            }
+                        factor_stats[key]["weighted_total"] += decay_weight
+                        factor_stats[key]["raw_total"] += 1
+                        if correct:
+                            factor_stats[key]["weighted_correct"] += decay_weight
+    
+                # ③ UPSERT skill 权重
+                for skill_name, trades in skill_trades.items():
+                    result = _calc_skill_weight_from_trades(trades)
+                    cur.execute("""
+                        INSERT INTO qd_agent_weights
+                            (layer, name, skill_name, weight, win_rate,
+                             avg_pnl_pct, avg_hold_days, return_per_day,
+                             sample_count, last_updated)
+                        VALUES ('skill', %s, NULL, %s, %s, %s, %s, %s, %s, NOW())
+                        ON CONFLICT (layer, name, COALESCE(skill_name, ''))
+                        DO UPDATE SET
+                            weight = EXCLUDED.weight,
+                            win_rate = EXCLUDED.win_rate,
+                            avg_pnl_pct = EXCLUDED.avg_pnl_pct,
+                            avg_hold_days = EXCLUDED.avg_hold_days,
+                            return_per_day = EXCLUDED.return_per_day,
+                            sample_count = EXCLUDED.sample_count,
+                            last_updated = NOW()
+                        -- qd_agent_weights 无 id 列：必须自带 RETURNING，否则游标兼容层
+                        -- （app.utils.db_postgres.PostgresCursor.execute 对"简单 INSERT…VALUES"
+                        --   自动追加 RETURNING id）会让本语句变 UndefinedColumn、整段回滚
+                        RETURNING name
+                    """, (
+                        skill_name, result["weight"], result["win_rate"],
+                        result["avg_pnl_pct"], result["avg_hold_days"],
+                        result["return_per_day"], result["sample_count"],
+                    ))
+                    stats["skill_updated"] += 1
+    
+                # ④ UPSERT factor 权重
+                active_factor_keys = set()
+                for (skill_name, fname), s in factor_stats.items():
+                    total = s["weighted_total"]
+                    if total < 0.5:
                         continue
+    
+                    active_factor_keys.add((skill_name, fname))
+                    accuracy = round(s["weighted_correct"] / total, 4)
+                    weight = max(0.5, min(2.0, accuracy * 2))
+    
+                    cur.execute("""
+                        INSERT INTO qd_agent_weights
+                            (layer, name, skill_name, weight, win_rate,
+                             sample_count, decay_half_life, last_updated)
+                        VALUES ('factor', %s, %s, %s, %s, %s, %s, NOW())
+                        ON CONFLICT (layer, name, COALESCE(skill_name, ''))
+                        DO UPDATE SET
+                            weight = EXCLUDED.weight,
+                            win_rate = EXCLUDED.win_rate,
+                            sample_count = EXCLUDED.sample_count,
+                            decay_half_life = EXCLUDED.decay_half_life,
+                            last_updated = NOW()
+                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
+                        RETURNING name
+                    """, (fname, skill_name, weight, accuracy,
+                          int(s["raw_total"]), s["half_life"]))
+                    stats["factor_updated"] += 1
+    
+                # ⑤ 清理过期因子
+                if active_factor_keys:
+                    placeholders = []
+                    params = []
+                    for sname, fname in active_factor_keys:
+                        placeholders.append("NOT (skill_name = %s AND name = %s)")
+                        params.extend([sname, fname])
+                    cur.execute(f"""
+                        DELETE FROM qd_agent_weights
+                        WHERE layer = 'factor'
+                          AND sample_count > 0
+                          AND ({' AND '.join(placeholders)})
+                    """, params)
+                    stats["factor_cleaned"] = cur.rowcount
 
-                    key = (skill_name, fname)
-                    hl = _get_factor_half_life(fname)
-                    decay_weight = math.pow(0.5, days_ago / max(hl, 1))
-
-                    if key not in factor_stats:
-                        factor_stats[key] = {
-                            "weighted_correct": 0.0, "weighted_total": 0.0,
-                            "raw_total": 0, "half_life": hl,
-                        }
-                    factor_stats[key]["weighted_total"] += decay_weight
-                    factor_stats[key]["raw_total"] += 1
-                    if correct:
-                        factor_stats[key]["weighted_correct"] += decay_weight
-
-            # ③ UPSERT skill 权重
-            for skill_name, trades in skill_trades.items():
-                result = _calc_skill_weight_from_trades(trades)
+            with _sp(cur, "tool"):
+                # ⑥ tool 层权重（同表 layer='tool'）：按工具参与链路的 correct 率统计。
+                # 样本含失败链路（工具坏了也是权重信号）；sample_count < 最小样本时不动（防误判）。
                 cur.execute("""
-                    INSERT INTO qd_agent_weights
-                        (layer, name, skill_name, weight, win_rate,
-                         avg_pnl_pct, avg_hold_days, return_per_day,
-                         sample_count, last_updated)
-                    VALUES ('skill', %s, NULL, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                    DO UPDATE SET
-                        weight = EXCLUDED.weight,
-                        win_rate = EXCLUDED.win_rate,
-                        avg_pnl_pct = EXCLUDED.avg_pnl_pct,
-                        avg_hold_days = EXCLUDED.avg_hold_days,
-                        return_per_day = EXCLUDED.return_per_day,
-                        sample_count = EXCLUDED.sample_count,
-                        last_updated = NOW()
-                    -- qd_agent_weights 无 id 列：必须自带 RETURNING，否则游标兼容层
-                    -- （app.utils.db_postgres.PostgresCursor.execute 对"简单 INSERT…VALUES"
-                    --   自动追加 RETURNING id）会让本语句变 UndefinedColumn、整段回滚
-                    RETURNING name
-                """, (
-                    skill_name, result["weight"], result["win_rate"],
-                    result["avg_pnl_pct"], result["avg_hold_days"],
-                    result["return_per_day"], result["sample_count"],
-                ))
-                stats["skill_updated"] += 1
+                    SELECT child.name AS tool_name,
+                           COUNT(*) AS n,
+                           AVG(CASE WHEN root.correct THEN 1.0 ELSE 0.0 END) AS win_rate
+                    FROM qd_agent_traces child
+                    JOIN qd_agent_traces root ON child.root_id = root.id
+                    WHERE child.layer = 'tool'
+                      AND root.layer = 'chain'
+                      AND root.correct IS NOT NULL
+                      AND root.exec_date >= %s
+                    GROUP BY child.name
+                """, (since,))
+                for row in cur.fetchall():
+                    tname, n, wr = row["tool_name"], int(row["n"]), float(row["win_rate"])
+                    # 权重：0.5~2.0 夹紧（与 factor 层同幅度）；低样本不改权重
+                    weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
+                    cur.execute("""
+                        INSERT INTO qd_agent_weights
+                            (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
+                        VALUES ('tool', %s, NULL, %s, %s, %s, NOW())
+                        ON CONFLICT (layer, name, COALESCE(skill_name, ''))
+                        DO UPDATE SET
+                            weight = EXCLUDED.weight,
+                            win_rate = EXCLUDED.win_rate,
+                            sample_count = EXCLUDED.sample_count,
+                            last_updated = NOW()
+                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
+                        RETURNING name
+                    """, (tname, weight, wr, n))
+                    stats["tool_updated"] += 1
 
-            # ④ UPSERT factor 权重
-            active_factor_keys = set()
-            for (skill_name, fname), s in factor_stats.items():
-                total = s["weighted_total"]
-                if total < 0.5:
-                    continue
-
-                active_factor_keys.add((skill_name, fname))
-                accuracy = round(s["weighted_correct"] / total, 4)
-                weight = max(0.5, min(2.0, accuracy * 2))
-
+            with _sp(cur, "chain"):
+                # ⑦ chain 层权重（同表 layer='chain'， 提智 /TODO-1）：
+                # 三层追责（Layer.CHAIN/SKILL/TOOL）此前只记账不加权（已知局限 G1）——
+                # 本段把链路（root 层 name=domain+verb+noun）的 correct 率折成权重，
+                # planner 侧消费点 = task_agent._plan 的【链路权重提示】（与工具权重同款）。
+                # 同步口径：只算有定论（correct IS NOT NULL）的链；含失败链路（链坏了
+                # 也是权重信号，与 tool 层同款）；低样本不改权重（防误判）。
+                # name 含 'unknown' 的不可归类链不产权重行（与酿造候选同口径排除）。
+                from .store import _sql_chain_norm
+                _nk = _sql_chain_norm("t.name")
                 cur.execute("""
-                    INSERT INTO qd_agent_weights
-                        (layer, name, skill_name, weight, win_rate,
-                         sample_count, decay_half_life, last_updated)
-                    VALUES ('factor', %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                    DO UPDATE SET
-                        weight = EXCLUDED.weight,
-                        win_rate = EXCLUDED.win_rate,
-                        sample_count = EXCLUDED.sample_count,
-                        decay_half_life = EXCLUDED.decay_half_life,
-                        last_updated = NOW()
-                    -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
-                    RETURNING name
-                """, (fname, skill_name, weight, accuracy,
-                      int(s["raw_total"]), s["half_life"]))
-                stats["factor_updated"] += 1
-
-            # ⑤ 清理过期因子
-            if active_factor_keys:
-                placeholders = []
-                params = []
-                for sname, fname in active_factor_keys:
-                    placeholders.append("NOT (skill_name = %s AND name = %s)")
-                    params.extend([sname, fname])
-                cur.execute(f"""
-                    DELETE FROM qd_agent_weights
-                    WHERE layer = 'factor'
-                      AND sample_count > 0
-                      AND ({' AND '.join(placeholders)})
-                """, params)
-                stats["factor_cleaned"] = cur.rowcount
-
-            # ⑥ tool 层权重（同表 layer='tool'）：按工具参与链路的 correct 率统计。
-            # 样本含失败链路（工具坏了也是权重信号）；sample_count < 最小样本时不动（防误判）。
-            cur.execute("""
-                SELECT child.name AS tool_name,
-                       COUNT(*) AS n,
-                       AVG(CASE WHEN root.correct THEN 1.0 ELSE 0.0 END) AS win_rate
-                FROM qd_agent_traces child
-                JOIN qd_agent_traces root ON child.root_id = root.id
-                WHERE child.layer = 'tool'
-                  AND root.layer = 'chain'
-                  AND root.correct IS NOT NULL
-                  AND root.exec_date >= %s
-                GROUP BY child.name
-            """, (since,))
-            for row in cur.fetchall():
-                tname, n, wr = row["tool_name"], int(row["n"]), float(row["win_rate"])
-                # 权重：0.5~2.0 夹紧（与 factor 层同幅度）；低样本不改权重
-                weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                cur.execute("""
-                    INSERT INTO qd_agent_weights
-                        (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
-                    VALUES ('tool', %s, NULL, %s, %s, %s, NOW())
-                    ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                    DO UPDATE SET
-                        weight = EXCLUDED.weight,
-                        win_rate = EXCLUDED.win_rate,
-                        sample_count = EXCLUDED.sample_count,
-                        last_updated = NOW()
-                    -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
-                    RETURNING name
-                """, (tname, weight, wr, n))
-                stats["tool_updated"] += 1
-
-            # ⑦ chain 层权重（同表 layer='chain'， 提智 /TODO-1）：
-            # 三层追责（Layer.CHAIN/SKILL/TOOL）此前只记账不加权（已知局限 G1）——
-            # 本段把链路（root 层 name=domain+verb+noun）的 correct 率折成权重，
-            # planner 侧消费点 = task_agent._plan 的【链路权重提示】（与工具权重同款）。
-            # 同步口径：只算有定论（correct IS NOT NULL）的链；含失败链路（链坏了
-            # 也是权重信号，与 tool 层同款）；低样本不改权重（防误判）。
-            # name 含 'unknown' 的不可归类链不产权重行（与酿造候选同口径排除）。
-            from .store import _sql_chain_norm
-            _nk = _sql_chain_norm("t.name")
-            cur.execute("""
-                SELECT %s AS chain_name,
-                       COUNT(*) AS n,
-                       AVG(CASE WHEN t.correct THEN 1.0 ELSE 0.0 END) AS win_rate
-                FROM qd_agent_traces t
-                WHERE t.layer = 'chain'
-                  AND t.correct IS NOT NULL
-                  AND t.exec_date >= %%s
-                  AND position('unknown' in t.name) = 0
-                GROUP BY %s
-            """ % (_nk, _nk), (since,))
-            for row in cur.fetchall():
-                cname, n, wr = row["chain_name"], int(row["n"]), float(row["win_rate"])
-                weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                cur.execute("""
-                    INSERT INTO qd_agent_weights
-                        (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
-                    VALUES ('chain', %s, NULL, %s, %s, %s, NOW())
-                    ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                    DO UPDATE SET
-                        weight = EXCLUDED.weight,
-                        win_rate = EXCLUDED.win_rate,
-                        sample_count = EXCLUDED.sample_count,
-                        last_updated = NOW()
-                    -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
-                    RETURNING name
-                """, (cname, weight, wr, n))
-                stats["chain_updated"] = stats.get("chain_updated", 0) + 1
+                    SELECT %s AS chain_name,
+                           COUNT(*) AS n,
+                           AVG(CASE WHEN t.correct THEN 1.0 ELSE 0.0 END) AS win_rate
+                    FROM qd_agent_traces t
+                    WHERE t.layer = 'chain'
+                      AND t.correct IS NOT NULL
+                      AND t.exec_date >= %%s
+                      AND position('unknown' in t.name) = 0
+                    GROUP BY %s
+                """ % (_nk, _nk), (since,))
+                for row in cur.fetchall():
+                    cname, n, wr = row["chain_name"], int(row["n"]), float(row["win_rate"])
+                    weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
+                    cur.execute("""
+                        INSERT INTO qd_agent_weights
+                            (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
+                        VALUES ('chain', %s, NULL, %s, %s, %s, NOW())
+                        ON CONFLICT (layer, name, COALESCE(skill_name, ''))
+                        DO UPDATE SET
+                            weight = EXCLUDED.weight,
+                            win_rate = EXCLUDED.win_rate,
+                            sample_count = EXCLUDED.sample_count,
+                            last_updated = NOW()
+                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
+                        RETURNING name
+                    """, (cname, weight, wr, n))
+                    stats["chain_updated"] = stats.get("chain_updated", 0) + 1
 
             conn.commit()
 
     except Exception as e:
-        logger.error("[Evaluator] 更新权重失败: %s", e)
+        logger.error("[Evaluator] 更新权重失败: %s", e, exc_info=True)
 
     logger.info("[Evaluator] 权重更新: skill 同步%d/更新%d/清理%d, tool 同步%d/更新%d/清理%d, "
                 "factor %d/清理 %d, chain %d",
@@ -989,7 +1027,8 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
         result["accountability"] = {"error": str(e)}
 
     #  统计层切片挖掘（②）已移入维护链 `chain/maintenance.py` 的 daily job（stat_mining）；
-    #  auto_evaluate 保持纯 T+N 评估：evaluate_pending → resolve_due_claims → weight_feed → report。
+    #  auto_evaluate 保持纯 T+N 评估：evaluate_pending → resolve_due_claims → weight_feed
+    #  → p_final_feed → report。
 
     #  追责 → 权重（闭环补头）
     # 上面判定出的 resolutions 此前**没有任何代码喂回权重表**，追责只是审计账本。
@@ -1006,6 +1045,24 @@ def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
     except Exception as e:
         logger.error("[AutoEval] 追责→权重失败(不影响报告): %s", e)
         result["weight_feed"] = {"error": str(e)}
+
+    #  校准质量 → 权重（S1：补上 p_final 这条哑腿）
+    # p_final（条件校准后的概率）此前只落 pair JSONL，从未接回选择权重 ⇒ 校验闭环
+    # 一条腿是哑的。本步按 domain 聚合 Brier 校准质量慢调写
+    # qd_agent_weights(layer='domain_calib')，由 chain/weight_hints 消费（校准偏差大的
+    # 域 → 提示放宽置信度）⇒ p_final 真正影响下一次规划的置信度处理。
+    # 与 weight_feed 的 layer='domain'（realized 命中率）**各写各的层、互不覆盖**。
+    # 独立 try：喂数失败不影响报告产出。
+    try:
+        from .p_final_feed import feed as _feed_pfinal
+        pf = _feed_pfinal()
+        result["p_final_feed"] = pf
+        _worker_health["last_p_final_feed"] = pf
+        if pf.get("updated"):
+            logger.info("[AutoEval] p_final→校准质量权重: %s", pf["updated"])
+    except Exception as e:
+        logger.error("[AutoEval] p_final→权重失败(不影响报告): %s", e)
+        result["p_final_feed"] = {"error": str(e)}
 
     try:
         report = get_eval_report()
@@ -1029,6 +1086,8 @@ _worker_health = {
     "last_accountability": None,
     # 追责→权重 上一次结果（同理：None = 没跑成功过）
     "last_weight_feed": None,
+    # p_final→校准质量权重 上一次结果（S1；None = 没跑成功过）
+    "last_p_final_feed": None,
 }
 
 def get_worker_health() -> Dict[str, Any]:
@@ -1111,9 +1170,7 @@ def _persist_worker_health(extra: Optional[Dict[str, Any]] = None) -> None:
         if extra:
             snap.update(extra)
         p = _health_file_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(json.dumps(snap, ensure_ascii=False, default=str) + "\n")
+        append_jsonl(p, [snap])
     except Exception as e:
         logger.warning("[EvalWorker] 健康落盘失败(不影响 worker): %s: %s",
                        type(e).__name__, e)

@@ -508,7 +508,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 仅 CLI 路径执行；dotenv 不在则靠环境变量，缺了 DB 源自然 fail-open 成空。
     try:
         from dotenv import load_dotenv
-        load_dotenv(Path(__file__).resolve().parents[3] / ".env", override=False)
+        from ..paths import backend_root
+        load_dotenv(backend_root() / ".env", override=False)
     except Exception:
         pass
 

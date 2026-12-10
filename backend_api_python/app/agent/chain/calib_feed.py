@@ -307,8 +307,9 @@ def load_samples() -> List[Dict[str, Any]]:
 
 #  系数：带缓存 + 落盘（τ 才有意义）
 def coef_dir() -> Path:
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
     return Path(os.getenv("QD_CALIB_DIR") or str(
-        Path(__file__).resolve().parents[3] / "data" / "calib"))
+        Path(__file__).resolve().parents[1] / "data" / "calib"))
 
 
 def coef_path() -> Path:

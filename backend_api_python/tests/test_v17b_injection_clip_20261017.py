@@ -83,10 +83,22 @@ def test_injection_points_use_clip():
                and any(isinstance(a, ast.Constant) and a.value == 200
                        for a in n.args)]
     assert clip200, "近史注入点未用 _clip(..., 200)"
-    # ② 参考资料注入点未变
-    assert "_clip(str(d.get('content', '')), 300)" in src, "参考资料注入点未用 _clip"
-    # ③ 技能正文注入点未变
-    assert "_clip(body, _SKILL_BODY_CAP)" in src, "技能正文注入点未用 _clip"
+    # ② 参考资料注入点：content 先 str(d.get('content','')) 赋值再 _clip(content, 300)，
+    #    字面形态随 2026-12 重构改名，断言改为同型语义（存在 _clip(..., 300) 调用）。
+    clip300 = [n for n in ast.walk(tree)
+               if isinstance(n, ast.Call)
+               and isinstance(n.func, ast.Name) and n.func.id == "_clip"
+               and any(isinstance(a, ast.Constant) and a.value == 300
+                       for a in n.args)]
+    assert clip300, "参考资料注入点未用 _clip(..., 300)"
+    # ③ 技能正文注入点：改为 _clip(scenario, _SKILL_BODY_CAP)（旧 body 形参已改名），
+    #    同型语义——存在 _clip(..., _SKILL_BODY_CAP) 调用即可。
+    clip_cap = [n for n in ast.walk(tree)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name) and n.func.id == "_clip"
+                and any(isinstance(a, ast.Name) and a.id == "_SKILL_BODY_CAP"
+                        for a in n.args)]
+    assert clip_cap, "技能正文注入点未用 _clip(..., _SKILL_BODY_CAP)"
     # ④ 裸切片防回退：近史/参考资料/技能正文三处不得用 str[:N] 硬切
     for n in ast.walk(tree):
         if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant):

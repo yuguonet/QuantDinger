@@ -69,9 +69,15 @@ def test_vwap_matches_hand_calc() -> None:
 
 
 def test_vwap_zero_volume_errors() -> None:
+    from app.agent.tools._base import ToolResult
     from app.agent.tools.finance.intraday_tools import compute_vwap
     bars = _bars_from([("09:31", 10, 10, 10, 10, 0)])
-    assert "error" in compute_vwap(bars)
+    out = compute_vwap(bars)
+    # 零成交量分支返回 ToolResult(success=False)（新契约）；旧 dict {"error":...} 兜底。
+    if isinstance(out, ToolResult):
+        assert not out.success and out.error
+    else:
+        assert "error" in out
 
 
 # ── ② 开盘区间 ───────────────────────────────────────────────

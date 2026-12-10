@@ -31,7 +31,8 @@ logger = logging.getLogger(__name__)
 # 快照 TTL（秒）。一夜一变的量，10 分钟足够新鲜；调 0 可强制每次回源（测试用）。
 _SNAPSHOT_TTL = float(os.getenv("QD_WEIGHT_TTL", "600") or 600)
 
-_cache: dict = {"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {}}
+_cache: dict = {"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {},
+                "domain_calib": {}}
 _cache_bad = {"ts": 0.0}   # 上次回源失败时间（避免故障时每轮都打库）
 
 
@@ -48,16 +49,16 @@ def _threshold() -> float:
 
 
 def _fetch() -> Optional[dict]:
-    """一次性取回 skill/tool/chain/domain 四层权重（一次连接，四次查询）。"""
+    """一次性取回 skill/tool/chain/domain/domain_calib 五层权重（一次连接，逐层查询）。"""
     try:
         from app.utils.db import get_db_connection
     except ImportError:
         return None
-    out = {"skill": {}, "tool": {}, "chain": {}, "domain": {}}
+    out = {"skill": {}, "tool": {}, "chain": {}, "domain": {}, "domain_calib": {}}
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()          # ★ 行是 RealDictRow：必须 row['k']
-            for layer in ("skill", "tool", "chain", "domain"):
+            for layer in ("skill", "tool", "chain", "domain", "domain_calib"):
                 cur.execute(
                     "SELECT name, weight FROM qd_agent_weights WHERE layer = %s",
                     (layer,))
@@ -137,12 +138,14 @@ def hint_text(available_tools: Optional[List[str]] = None,
         parts.append("以下历史工具组合胜率偏低，规划时避免原样沿用："
                      + "、".join(low_chains))
     dom = snapshot().get("domain", {}) or {}
+    calib = snapshot().get("domain_calib", {}) or {}
+    if query:
+        #  domain / domain_calib 用同一份命中域词典过滤（不引第二套口径）
+        qd = _query_domains(query)
+        dom = {k: v for k, v in dom.items() if k in qd}
+        calib = {k: v for k, v in calib.items() if k in qd}
+    th = _threshold()
     if dom:
-        if query:
-            dom = {k: v for k, v in dom.items() if k in _query_domains(query)}
-        if not dom:
-            return "；".join(parts)
-        th = _threshold()
         bad = sorted((k for k, v in dom.items() if v < th))
         good = sorted(((k, v) for k, v in dom.items() if v >= th),
                       key=lambda kv: -kv[1])[:3]
@@ -152,6 +155,13 @@ def hint_text(available_tools: Optional[List[str]] = None,
         if good:
             parts.append("领域历史判定命中率：" +
                          "，".join(f"{k} {v:.0%}" for k, v in good))
+    if calib:
+        #  ★ S1：domain_calib.weight = 可靠度(1 − Brier)，低于阈值 ⇔ 预测概率校准偏差偏大。
+        #  只提示"偏差大"的域（可操作、防每轮 token 噪声；校准良好不必播报）。
+        low_calib = sorted(k for k, v in calib.items() if v < th)
+        if low_calib:
+            parts.append("以下领域的预测概率校准偏差偏大，置信度请放宽并多给不确定性说明："
+                         + "、".join(low_calib))
     return "；".join(parts)
 
 
@@ -179,13 +189,15 @@ def report() -> dict:
         "ts": s.get("ts", 0),
         "age_sec": round(time.time() - float(s.get("ts", 0) or 0), 1),
         "counts": {k: len(s.get(k, {}) or {}) for k in
-                   ("skill", "tool", "chain", "domain")},
-        "low": {k: low_weight(k) for k in ("skill", "tool", "chain", "domain")},
+                   ("skill", "tool", "chain", "domain", "domain_calib")},
+        "low": {k: low_weight(k) for k in
+                ("skill", "tool", "chain", "domain", "domain_calib")},
         "threshold": _threshold(),
     }
 
 
 def reset() -> None:
     """清空缓存（测试用）。"""
-    _cache.update({"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {}})
+    _cache.update({"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {},
+                   "domain_calib": {}})
     _cache_bad["ts"] = 0.0

@@ -60,7 +60,8 @@ if hasattr(sys.stderr, "reconfigure"):
 #   ⚠ 残留（解释器行为，改不掉）：直接跑 `python app/agent/cli.py` 时 Python 会
 #   自动把脚本所在目录放进 sys.path[0]，裸名仍然可达 —— 所以**统一用
 #   `python -m app.agent.cli`**（docstring 里的用法），别直接跑脚本文件。
-_project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+from .paths import backend_root as _backend_root
+_project_root = str(_backend_root())
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 

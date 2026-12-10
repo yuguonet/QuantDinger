@@ -19,6 +19,32 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..utils.env_helpers import _warn_once
+
+
+def _failsoft(name: str):
+    """让 TraceAdapter 的落盘方法**永不抛**：失败时 warn-once 后吞掉（S3 可观测性）。
+
+    ★ 根因收敛在**汇点**而非散落回每个 `self.trace.emit(...)` 调用点的
+      `try/except: pass`：审计链的落盘失败（磁盘满/权限/序列化）此前被 8 处
+      `except: pass` 静默吞掉 ⇒ 失败不可见、只能靠 trace 文件事后排查。在 sink
+      处统一降级为"警告一次（进程内按方法去重）+ 丢弃本次事件"，既保住
+      "trace 失败不阻断主链"，又让失败**至少可见一次**（非每次刷屏）。
+    """
+    def _deco(fn):
+        def _wrap(self, *a, **kw):
+            try:
+                return fn(self, *a, **kw)
+            except Exception as e:
+                _warn_once("trace_adapter:" + name,
+                           "[TraceAdapter] %s 落盘失败（fail-soft，丢弃本次事件）: %s: %s",
+                           name, type(e).__name__, e)
+                return None
+        _wrap.__name__ = getattr(fn, "__name__", name)
+        _wrap.__doc__ = getattr(fn, "__doc__", None)
+        return _wrap
+    return _deco
+
 
 def _sha(obj: Any) -> str:
     return hashlib.sha256(
@@ -84,6 +110,7 @@ class TraceAdapter:
         }
 
     # 事件
+    @_failsoft("emit")
     def emit(self, event: str, **fields: Any) -> None:
         record = {"ts": round(time.time(), 3), "run_id": self.run_id, "event": event}
         record.update(fields)
@@ -93,11 +120,13 @@ class TraceAdapter:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
+    @_failsoft("run_start")
     def run_start(self, agent: Any, task: str) -> None:
         # 游标 = 本轮 task 入队前的消息数：本 run 只摘此后新增的消息。
         self._msg_cursor = len(getattr(agent, "messages", []) or [])
         self.emit("run_start", task_sha=_sha(task), repro=self.build_repro(agent))
 
+    @_failsoft("on_step")
     def on_step(self, agent: Any, step_idx: int) -> None:
         """从 messages 摘**本步新增**的 assistant/tool 事件。
 
@@ -134,9 +163,11 @@ class TraceAdapter:
                 )
         self._msg_cursor = len(msgs)
 
+    @_failsoft("on_error")
     def on_error(self, step_idx: int, exc: BaseException) -> None:
         self.emit("step_error", step=step_idx, error=repr(exc)[:500])
 
+    @_failsoft("run_finish")
     def run_finish(self, agent: Any, result: str, status: str) -> None:
         self.emit(
             "run_finish",

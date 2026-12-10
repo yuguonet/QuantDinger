@@ -33,6 +33,7 @@ import time as _time
 from typing import List, Optional
 
 from .qd_hooks import current_session_id
+from .utils.jsonl_io import append_jsonl
 from .upstream_compat import read_cache_tokens, read_token_stats
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -65,11 +66,8 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
         from pathlib import Path as _Path
         p = _Path(_FINAL_ANSWERS) if _FINAL_ANSWERS else (
             _Path(__file__).resolve().parent / "traces" / "final_answers.jsonl")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8") as fh:
-            fh.write(_json.dumps({"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                  "run_id": run_id, "final_answer": answer},
-                                 ensure_ascii=False) + "\n")
+        append_jsonl(p, [{"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+                          "run_id": run_id, "final_answer": answer}])
     except Exception:
         pass
 

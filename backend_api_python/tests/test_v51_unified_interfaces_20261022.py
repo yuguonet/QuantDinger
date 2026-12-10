@@ -30,11 +30,45 @@ def test_read_jsonl_contract(tmp_path):
     assert read_jsonl(tmp_path / "missing.jsonl") == []
 
 
-def test_read_jsonl_is_single_implementation():
-    """chain 下不允许再出现第二份 JSONL（行循环）读取实现（三处收敛的唯一性守卫）。
+def _iter_is_splitlines(node) -> bool:
+    """for 的迭代对象是否为 `….splitlines()` / `….readlines()`（容忍 `[1:]` 切片包装）。"""
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("splitlines", "readlines"))
 
-    判据取「splitlines + json.loads」行循环形态；整文件 JSON 读
-    （backtest_bridge/calib_feed 的 json.loads(read_text)）不是同一契约，不误伤。
+
+def _body_has_json_loads(body) -> bool:
+    """循环体内（任意深度）是否调用 `json.loads(...)`。"""
+    for stmt in body:
+        for c in ast.walk(stmt):
+            if (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "loads"
+                    and isinstance(c.func.value, ast.Name)
+                    and c.func.value.id == "json"):
+                return True
+    return False
+
+
+def _has_dup_jsonl_read(src: str) -> bool:
+    """源码里是否存在「for … in ….splitlines()/readlines(): 体内 json.loads(…)」行循环读。"""
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.For) and _iter_is_splitlines(node.iter)
+                and _body_has_json_loads(node.body)):
+            return True
+    return False
+
+
+def test_read_jsonl_is_single_implementation():
+    """chain 下不允许再出现第二份 JSONL 行循环读取实现（收敛唯一性守卫）。
+
+    ★ 收紧（2026-12-10）：原判据「全文同时含 splitlines 与 json.loads」过宽 ——
+      `evaluation_store.py` 的 `splitlines` 是 SQL/DDL 分块解析、`json.loads` 是
+      JSONB 列解码，二者无关却被误判。改为 **AST 精确判定**：只有「遍历
+      `….splitlines()/readlines()` 的 for 循环体内调用 `json.loads(...)`」才算重复
+      JSONL 读；整文件 JSON 读、以及无关的同文件共现不再误伤。
     """
     dup = []
     for root, dirs, files in os.walk(os.path.join(AGENT, "chain")):
@@ -43,9 +77,31 @@ def test_read_jsonl_is_single_implementation():
             if not f.endswith(".py") or f == "_jsonl.py":
                 continue
             src = io.open(os.path.join(root, f), encoding="utf-8-sig").read()
-            if "splitlines" in src and "json.loads" in src:
-                dup.append(f)
+            try:
+                if _has_dup_jsonl_read(src):
+                    dup.append(f)
+            except SyntaxError:
+                continue
     assert not dup, f"又出现了 JSONL 行循环读取实现: {dup}"
+
+
+def test_jsonl_dup_detector_still_bites():
+    """收紧后仍抓真重复；且不误伤「splitlines 用于非 JSONL 解析 + 别处 json.loads」共现。"""
+    real = ("import json\n"
+            "def r(p):\n"
+            "    out = []\n"
+            "    for line in open(p).read().splitlines():\n"
+            "        out.append(json.loads(line))\n"
+            "    return out\n")
+    assert _has_dup_jsonl_read(real) is True
+    # 同文件无关共现（splitlines 解析非 JSONL；json.loads 在循环外）：不得误判
+    unrelated = ("import json\n"
+                 "def sql(chunk):\n"
+                 "    cols = []\n"
+                 "    for line in chunk.splitlines()[1:]:\n"
+                 "        cols.append(line.strip())\n"
+                 "    return json.loads('{}')\n")
+    assert _has_dup_jsonl_read(unrelated) is False
 
 
 # ── ② classify_vol_price ────────────────────────────────────────

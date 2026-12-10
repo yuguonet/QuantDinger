@@ -183,17 +183,6 @@ class Tool(ABC):
         """
         ...
 
-    def get_function_schema(self) -> dict:
-        """
-        生成 OpenAI Function Calling 格式的 Schema
-        :return: Function Schema 字典
-        """
-        return {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.parameters or {"type": "object", "properties": {}},
-        }
-
     async def safe_execute(self, **kwargs) -> ToolResult:
         """
         安全执行（自动捕获异常）

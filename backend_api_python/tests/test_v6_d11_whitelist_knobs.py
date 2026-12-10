@@ -129,7 +129,7 @@ def test_executable_skills_matches_single_source(_reset_cache):
     from app.agent.scripts.skill_run import EXECUTABLE_SKILLS as WL
     got = qs._executable_skills()
     assert got == dict(WL), "取到的白名单必须等于真源（不是抄一份）"
-    assert "market-screener" in got and "strategy-debug" in got
+    assert "market-screener" in got and "stock-analyzer" in got
 
 
 def test_qd_service_does_not_read_skill_run(_reset_cache):
@@ -229,7 +229,7 @@ def test_executable_lookup_hits_after_normalization():
     钉住：①白名单键就是连字符口径；②归一化后的名字仍是白名单里的有效键。
     """
     wl = qs._executable_skills()
-    assert "market-screener" in wl and "strategy-debug" in wl, (
+    assert "market-screener" in wl and "stock-analyzer" in wl, (
         "EXECUTABLE_SKILLS 键应为连字符口径（与显示名/目录名统一）")
     fk = _FakeSkillsNames({"market-screener": "market-screener"})
     canon = qs._canonical_skill_name(fk, "market-screener")

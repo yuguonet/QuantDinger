@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import date, datetime
@@ -229,6 +230,9 @@ _schema_ok = False
 # _schema_ok 与 _schema_error 受 _schema_lock 互斥保护
 _schema_lock = threading.Lock()
 _schema_error = ""
+# 可观测对账结果（P2·2026-12-10）：None=未对账/跳过；[]=一致；非空=["table.col",...]=库缺列漂移。
+# 只告警 + 写入 schema_status()，**不 raise**（保 ensure_schema 的 fail-soft 契约，见 §9.2 护栏）。
+_schema_drift: Optional[List[str]] = None
 
 
 def enabled() -> bool:
@@ -255,13 +259,86 @@ def _debug(msg: str, *args) -> None:
         pass
 
 
+# 列约束行首关键字（对账解析时跳过，不当列名）
+_CONSTRAINT_LEAD = ("PRIMARY", "UNIQUE", "CONSTRAINT", "FOREIGN", "CHECK", "EXCLUDE")
+
+
+def _expected_columns() -> Dict[str, List[str]]:
+    """从 `_DDL` 自身解析每张表声明的列名（单一真源=代码 DDL，避免另维护手抄清单漂移）。
+
+    逐行解析：列一行一个、遇 `)` 收尾——**不用 find(')')**，因为 `VARCHAR(64)` /
+    `NUMERIC(4,3)` 带内嵌括号会误截断。约束行（PRIMARY/UNIQUE/...）跳过。
+    解析异常/某表解析不出列 ⇒ 该表不入结果（fail-soft：只可能少报漂移，不会误报）。
+    """
+    out: Dict[str, List[str]] = {}
+    try:
+        chunks = re.split(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+", _DDL, flags=re.I)
+    except Exception:
+        return out
+    for chunk in chunks[1:]:
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", chunk)
+        if not m:
+            continue
+        table = m.group(1)
+        cols: List[str] = []
+        for line in chunk.splitlines()[1:]:
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(")"):
+                break
+            if s.split(None, 1)[0].upper() in _CONSTRAINT_LEAD:
+                continue
+            cm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", s)
+            if cm:
+                cols.append(cm.group(1))
+        if cols:
+            out[table] = cols
+    return out
+
+
+def _reconcile_columns(conn) -> Optional[List[str]]:
+    """对账 `_DDL` 声明列是否都在库中。返回缺失 "table.col" 列表；无法对账→None（跳过、不误报）。
+
+    只查「代码声明列在库中缺失」（additive 漂移）；库多出的列不算漂移。全程 fail-soft。
+    """
+    try:
+        expected = _expected_columns()
+        if not expected:
+            return None
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ANY(%s)",
+            (list(expected.keys()),))
+        have: Dict[str, set] = {}
+        for row in (cur.fetchall() or []):
+            try:
+                tn, cn = row["table_name"], row["column_name"]
+            except (TypeError, KeyError):
+                tn, cn = row[0], row[1]
+            have.setdefault(tn, set()).add(cn)
+        cur.close()
+        missing: List[str] = []
+        for t in sorted(expected):
+            dbcols = have.get(t, set())
+            for c in expected[t]:
+                if c not in dbcols:
+                    missing.append("%s.%s" % (t, c))
+        return missing
+    except Exception as e:
+        _debug("表列对账跳过（fail-soft）: %s: %s", type(e).__name__, e)
+        return None
+
+
 def schema_status() -> Dict[str, Any]:
     return {"ok": bool(_schema_ok), "version": SCHEMA_VERSION,
-            "error": _schema_error, "enabled": enabled()}
+            "error": _schema_error, "enabled": enabled(),
+            "drift": _schema_drift, "drift_ok": _schema_drift == []}
 
 
 def ensure_schema(force: bool = False) -> bool:
-    global _schema_ok, _schema_error
+    global _schema_ok, _schema_error, _schema_drift
     if _schema_ok and not force:
         return True
     with _schema_lock:
@@ -272,7 +349,12 @@ def ensure_schema(force: bool = False) -> bool:
                 cur = conn.cursor()
                 cur.execute(_DDL)
                 conn.commit()
+                # P2：建表后对账（代码 DDL 声明列 vs 库）——fail-soft，只告警不抛
+                _schema_drift = _reconcile_columns(conn)
                 cur.close()
+            if _schema_drift:
+                _warn("表结构漂移（代码 DDL 声明列在库中缺失）: %s —— 核对 migrations/ 或补列",
+                      _schema_drift)
             _schema_ok = True
             _schema_error = ""
             return True

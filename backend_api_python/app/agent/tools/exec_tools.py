@@ -133,8 +133,8 @@ def _skill_run_timeout() -> int:
 
 
 def _jobs_root() -> Path:
-    """技能作业根：<backend_api_python>/tmp/skill_output/jobs（与旧扁平输出同根）。"""
-    return Path(__file__).resolve().parents[3] / "tmp" / "skill_output" / "jobs"
+    """技能作业根：<app/agent>/tmp/skill_output/jobs（agent 子项目根，随 agent 搬迁）。"""
+    return Path(__file__).resolve().parents[1] / "tmp" / "skill_output" / "jobs"
 
 
 def _new_job_dir(name: str) -> Path:
@@ -293,7 +293,8 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
         return result
 
     runner = Path(__file__).resolve().parent.parent / "scripts" / "skill_run.py"
-    backend_root = Path(__file__).resolve().parents[3]
+    from ..paths import backend_root as _bkroot
+    backend_root = _bkroot()
     timeout_s = _skill_run_timeout()
     job = _new_job_dir(name)
     _write_manifest(job, name=name, state="running", timeout_s=timeout_s,

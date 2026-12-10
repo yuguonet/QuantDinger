@@ -47,6 +47,7 @@ from typing import Any, Deque, Dict, List, Optional, Sequence
 #   同一个入口（`utils.mask.mask_user_text`）——两个 sink 必须同一个开关，
 #   否则会出现「traces 脱了、preselect 没脱」的半边脱敏。
 from ..utils.mask import mask_user_text as _mask_user_text
+from ..utils.jsonl_io import append_jsonl
 
 logger = __import__("logging").getLogger(__name__)
 
@@ -116,9 +117,7 @@ def snapshot() -> Optional[Dict[str, Any]]:
                if k not in ("recent_samples", "uptime_sec")}
         rec["pid"] = os.getpid()
         rec["boot_ts"] = _STARTED          # 进程启动时间戳 = 分组键
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(path, [rec])
     except Exception as e:
         logger.warning("[plan-stats] 快照写盘失败(fail-open): %s: %s",
                        type(e).__name__, e)
@@ -207,9 +206,7 @@ def record_task_calls(query: str, tools: Sequence[str]) -> Optional[Dict[str, An
            # 脱敏后再截断（先截断会把 `sk-xxx…` 切坏、抹不干净）
            "query": _mask_user_text(q)[:2000], "tools": seen}
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(path, [rec])
     except Exception as e:
         logger.warning("[plan-pairs] 配对写盘失败(fail-open): %s: %s",
                        type(e).__name__, e)

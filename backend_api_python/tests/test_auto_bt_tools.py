@@ -1,23 +1,19 @@
 # -*- coding: utf-8 -*-
 """auto_bt_tools 单测：命名红线（WRITE_PREFIXES）+ 载体分发 + 预算前置校验。
 
-Task 5/6（backtest_bridge_plan.md）+ 批次C质量审查修正（2026-10-15）：
+Task 5/8（backtest_bridge_plan.md）+ 批次C质量审查修正（2026-10-15）：
   - 失败形态按 finance 域约定断言**裸 {"error": ...}**（_fn_adapter._to_output 只对
     单键 error dict 置 success=False；双键 {"ok": False, "error"} 会把失败误标成功）；
   - 载体规整统一走桥 parse_carrier 单源，此前逃逸路径（畸形 proposal_json /
     非 object / days='abc' / 半③档静默降级 existing）在此钉死为可归一 error。
 
 易错点：
-  - 技能面用例经 spec_from_file_location 按路径加载 run.py（目录名带连字符，不可包
-    导入，照 market-screener 先例）；monkeypatch 必须在加载**之前**打在桥模块上 ——
-    run.py 的 `from ... import run_backtest_job` 在 exec_module 时才绑定；
-  - autouse 钉 QD_BT_ROOT：技能 run() 起手 gc_jobs() 会扫桥产物根，不钉的话单测
-    可能搬动开发机真实作业目录（GC 只动超 TTL 的目录，但测试不该有这个副作用）；
+  - autouse 钉 QD_BT_ROOT：桥落盘不碰真实 data/backtest_bridge；
   - 全部用例 fake 子进程/桥函数，零 DB 零网络（文件头部契约）。
+  - Task 6（技能面 skills/auto-backtest/）随技能删除已归档到
+    del/auto_backtest_skill_tests_20261210/。
 """
-import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 
@@ -40,20 +36,10 @@ def _has_err(out, sub):
     e = _rej_err(out)
     return e is not None and sub in e
 
-_SKILL_RUN = Path(__file__).resolve().parents[1] / "app/agent/skills/auto-backtest/scripts/run.py"
-
-
 @pytest.fixture(autouse=True)
 def _tmp_bt_root(tmp_path, monkeypatch):
     """桥产物根指向 tmp（技能 gc_jobs / 桥落盘都不碰真实 data/backtest_bridge）。"""
     monkeypatch.setenv("QD_BT_ROOT", str(tmp_path / "bt"))
-
-
-def _load_skill_run():
-    spec = importlib.util.spec_from_file_location("auto_bt_skill_run", _SKILL_RUN)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # ================================================================
@@ -175,66 +161,8 @@ def test_bridge_busy_normalized_before_bridge_error(monkeypatch):
     assert _has_err(out, "回测桥忙")
 
 
-# ================================================================
-# Task 6：技能面 skills/auto-backtest/
-# ================================================================
-
-def test_skill_registered_in_whitelist():
-    from app.agent.scripts.skill_run import EXECUTABLE_SKILLS
-    # 2026-12-03 Anthropic SKILL 迁移：可执行代码住 scripts/ 子目录，裸名随迁
-    assert EXECUTABLE_SKILLS.get("auto-backtest") == \
-        ("skills.auto-backtest.scripts.run", ("run",), "run")
-
-
-def test_skill_run_dispatches_scope_all(monkeypatch):
-    captured = {}
-
-    def fake_run(**kw):
-        captured.update(kw)
-        return {"ok": True, "job_id": "j1", "stats": {"n": 120},
-                "strategy_key": "break", "scope": "all", "days": 180,
-                "report_path": "/tmp/r.json", "summary_path": "/tmp/s.json",
-                "elapsed_seconds": 12.0}
-
-    monkeypatch.setattr("app.agent.chain.backtest_bridge.run_backtest_job", fake_run)
-    mod = _load_skill_run()
-    # Step 1.5 核对结论：skill_run.py 调用形态是 fn(**kwargs)（market-screener 同款），
-    # 非计划预填的 run(args: dict) —— 测试同步为关键字实参
-    out = mod.run(scope="all", strategy_key="break", days=180)
-    assert out["ok"] is True
-    assert captured["scope"] == "all" and captured["days"] == 180
-    # M4：preview 弱断言 → 必含 strategy_key 与 report_path（O(摘要) 的实质承诺）
-    assert "break" in out["preview"] and "/tmp/r.json" in out["preview"]
-    assert len(out["preview"]) <= 20000     # F7 预览上限口径
-
-
-def test_skill_run_rejects_missing_carrier():
-    mod = _load_skill_run()
-    out = mod.run(scope="all")
-    assert set(out) == {"error"}
-
-
-def test_skill_non_object_proposal_normalized():
-    """技能面同享 parse_carrier 单源：非 object proposal 归一为 error，不抛异常。"""
-    mod = _load_skill_run()
-    out = mod.run(scope="all", proposal_json='"just-a-string"')
-    assert _has_err(out, "JSON object")
-
-
-def test_skill_half_new_carrier_rejected(monkeypatch):
-    """技能面半③档（只给 py 不给 yaml）：必须 error，不许静默路由成 existing（C1）。"""
-    calls = []
-
-    def fake_run(**kw):
-        calls.append(kw)
-        return {"ok": True}
-
-    monkeypatch.setattr("app.agent.chain.backtest_bridge.run_backtest_job", fake_run)
-    mod = _load_skill_run()
-    out = mod.run(scope="all", strategy_py="print(1)")
-    assert _has_err(out, "strategy_yaml")
-    assert not calls
-
+# Task 6（技能面 skills/auto-backtest/）5 用例已随技能删除归档到
+# del/auto_backtest_skill_tests_20261210/（详见该目录 README）。
 
 # ================================================================
 # Task 8：svc 泳道工具 agent_backtest_svc（指标/脚本策略链桥）

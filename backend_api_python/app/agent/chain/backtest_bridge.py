@@ -100,8 +100,9 @@ from ..exec.job_runner import kill_tree
 from ..log import logger
 from ..utils.env_helpers import _env_int
 
-#backend 根（backtest_cli 要求 cwd=backend_api_python；parents[3]=chain←agent←app←backend）
-_BACKEND_ROOT = Path(__file__).resolve().parents[3]
+#backend 根（backtest_cli 要求 cwd=backend_api_python）；用向上搜索定位，与 agent 嵌套深度无关
+from ..paths import backend_root
+_BACKEND_ROOT = backend_root()
 
 ENV_OVERLAY_DIR = "QD_STRATEGY_YAML_OVERLAY_DIR"
 CLI_MODULE = "app.market_cn.auto.backtest_cli"
@@ -437,6 +438,17 @@ def _run_backtest_cli(job: Path, *, key: str, days: int, codes: Optional[list],
 
 # 主入口 / 审计 / GC
 
+def _bridge_lock():
+    """桥级跨进程文件锁（S8：并发预算「计数检查 + running 注册」原子）。
+
+    锁文件 = `<bridge_root>/bridge.lock`。复用 `utils.jsonl_io.file_lock`（fcntl/msvcrt）。
+    """
+    from ..utils.jsonl_io import file_lock
+    root = _bridge_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return file_lock(root / "bridge")
+
+
 def run_backtest_job(*, carrier: dict, scope: str = "codes",
                      codes: Optional[list] = None, days: int = 120,
                      strategy_key: str = "", exec_engine: str = "daily",
@@ -485,26 +497,29 @@ def run_backtest_job(*, carrier: dict, scope: str = "codes",
                          0 if scope == "all" else len(codes))
     timeout_s = (TIMEOUT_S if timeout_s is None
                  else _to_positive_int(timeout_s, "timeout_s"))
-    running = _running_jobs()
-    if len(running) >= MAX_CONCURRENT:
-        raise BridgeBusy(f"已有 {len(running)} 个作业在跑 "
-                         f"≥ QD_BT_MAX_CONCURRENT={MAX_CONCURRENT}: {running}")
+    # S8：并发预算 = 计数检查 + running manifest 注册 必须在同一把桥级文件锁内原子完成，
+    # 否则两进程各自 _running_jobs() 都读到未满、双双注册 running ⇒ 超 MAX_CONCURRENT。
+    with _bridge_lock():
+        running = _running_jobs()
+        if len(running) >= MAX_CONCURRENT:
+            raise BridgeBusy(f"已有 {len(running)} 个作业在跑 "
+                             f"≥ QD_BT_MAX_CONCURRENT={MAX_CONCURRENT}: {running}")
 
-    # ---- Phase 2: 作业目录 + manifest（此后失败一律诚实落盘，不抛）----
-    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
-    job_id = f"{time.strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
-    job = _bridge_root() / "jobs" / job_id
-    _assert_guards(job)                    # 先守卫后落盘：误配时不得在策略树内留作业目录
-    (job / "overlay").mkdir(parents=True, exist_ok=True)
-    manifest = {"job_id": job_id, "ts": ts, "state": "running", "lane": "auto",
-                "carrier": kind, "scope": scope, "days": days,
-                "codes_n": len(codes), "codes": codes,
-                "exec_engine": exec_engine, "strategy_key": strategy_key,
-                "session_id": session_id, "pid": os.getpid(),
-                "timeout_s": timeout_s,
-                "budget": {"max_days": MAX_DAYS, "max_codes": MAX_CODES,
-                           "max_concurrent": MAX_CONCURRENT}}
-    _write_manifest(job, manifest)
+        # ---- Phase 2: 作业目录 + manifest（此后失败一律诚实落盘，不抛）----
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        job_id = f"{time.strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
+        job = _bridge_root() / "jobs" / job_id
+        _assert_guards(job)                    # 先守卫后落盘：误配时不得在策略树内留作业目录
+        (job / "overlay").mkdir(parents=True, exist_ok=True)
+        manifest = {"job_id": job_id, "ts": ts, "state": "running", "lane": "auto",
+                    "carrier": kind, "scope": scope, "days": days,
+                    "codes_n": len(codes), "codes": codes,
+                    "exec_engine": exec_engine, "strategy_key": strategy_key,
+                    "session_id": session_id, "pid": os.getpid(),
+                    "timeout_s": timeout_s,
+                    "budget": {"max_days": MAX_DAYS, "max_codes": MAX_CODES,
+                               "max_concurrent": MAX_CONCURRENT}}
+        _write_manifest(job, manifest)
     try:
         if kind == "proposal":
             key = _materialize_proposal(job, carrier["proposal"], timeout_s=timeout_s)
@@ -852,30 +867,32 @@ def run_svc_backtest_job(*, carrier: dict, symbol: str, start_date: str,
     # I1：与 auto 泳道同款——0/负数/非数字串经 _to_positive_int 归一为 BridgeError
     timeout_s = (TIMEOUT_S if timeout_s is None
                  else _to_positive_int(timeout_s, "timeout_s"))
-    running = _running_jobs()
-    if len(running) >= MAX_CONCURRENT:
-        raise BridgeBusy(f"已有 {len(running)} 个作业在跑 "
-                         f"≥ QD_BT_MAX_CONCURRENT={MAX_CONCURRENT}: {running}")
+    # S8：与 auto 泳道同款——计数检查 + running 注册 在同一把桥级文件锁内原子完成。
+    with _bridge_lock():
+        running = _running_jobs()
+        if len(running) >= MAX_CONCURRENT:
+            raise BridgeBusy(f"已有 {len(running)} 个作业在跑 "
+                             f"≥ QD_BT_MAX_CONCURRENT={MAX_CONCURRENT}: {running}")
 
-    # ---- Phase 2: 作业目录 + snapshot.json（此后失败一律诚实落盘，不抛）----
-    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
-    job_id = f"{time.strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
-    job = _bridge_root() / "jobs" / job_id
-    _assert_guards(job)                    # 先守卫后落盘（批次E Minor 2：与 auto 泳道对称，
-                                           # 写域白名单原则对 svc 同样成立）
-    job.mkdir(parents=True, exist_ok=True)
-    (job / "snapshot.json").write_text(
-        json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
-    snapshot_digest = hashlib.sha256(
-        (job / "snapshot.json").read_bytes()).hexdigest()[:16]     # 改进 K：可复测证据
-    manifest = {"job_id": job_id, "ts": ts, "state": "running", "lane": "svc",
-                "carrier": kind, "symbol": symbol, "market": market,
-                "timeframe": timeframe, "cost_model": cost_model,
-                "start_date": str(start_dt.date()), "end_date": str(end_dt.date()),
-                "snapshot_digest": snapshot_digest, "session_id": session_id,
-                "pid": os.getpid(), "timeout_s": timeout_s,
-                "budget": {"max_days": MAX_DAYS, "max_concurrent": MAX_CONCURRENT}}
-    _write_manifest(job, manifest)
+        # ---- Phase 2: 作业目录 + snapshot.json（此后失败一律诚实落盘，不抛）----
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        job_id = f"{time.strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
+        job = _bridge_root() / "jobs" / job_id
+        _assert_guards(job)                    # 先守卫后落盘（批次E Minor 2：与 auto 泳道对称，
+                                               # 写域白名单原则对 svc 同样成立）
+        job.mkdir(parents=True, exist_ok=True)
+        (job / "snapshot.json").write_text(
+            json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+        snapshot_digest = hashlib.sha256(
+            (job / "snapshot.json").read_bytes()).hexdigest()[:16]     # 改进 K：可复测证据
+        manifest = {"job_id": job_id, "ts": ts, "state": "running", "lane": "svc",
+                    "carrier": kind, "symbol": symbol, "market": market,
+                    "timeframe": timeframe, "cost_model": cost_model,
+                    "start_date": str(start_dt.date()), "end_date": str(end_dt.date()),
+                    "snapshot_digest": snapshot_digest, "session_id": session_id,
+                    "pid": os.getpid(), "timeout_s": timeout_s,
+                    "budget": {"max_days": MAX_DAYS, "max_concurrent": MAX_CONCURRENT}}
+        _write_manifest(job, manifest)
     try:
         report = _run_svc_cli(job, start_date=str(start_dt.date()),
                               end_date=str(end_dt.date()), timeout_s=timeout_s)

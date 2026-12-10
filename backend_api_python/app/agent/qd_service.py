@@ -32,6 +32,7 @@ except ImportError:
 from .qd_config import is_transient_control
 from .prompts import load_prompt as _load_prompt
 from .session_names import normalize_session_id
+from .utils.env_helpers import _warn_once
 
 logger = logging.getLogger(__name__)
 
@@ -677,6 +678,23 @@ def _skill_seen_max() -> int:
     return v
 
 
+# 会话实例缓存容量上限（QD_SESSION_MAX，默认 256）：防长跑进程按会话数无界泄漏。
+# 与 _SKILL_SEEN_MAX 同约定：解析失败/非正一律回落默认（不抛；缓存挂了最多多建一次实例）。
+_SESSION_MAX_DEFAULT = 256
+
+
+def _session_max() -> int:
+    """`_sessions` 的会话容量上限（QD_SESSION_MAX，默认 256）。"""
+    raw = os.getenv("QD_SESSION_MAX")
+    if raw is None or not str(raw).strip():
+        return _SESSION_MAX_DEFAULT
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _SESSION_MAX_DEFAULT
+    return v if v >= 1 else _SESSION_MAX_DEFAULT
+
+
 _EXECUTABLE_SKILLS_CACHE: Optional[dict] = None
 
 
@@ -959,9 +977,14 @@ class QDAgentService:
         # 在此目录下）。CLI 从项目根启动时 env cwd=启动目录 ⇒ ModuleNotFoundError，
         # 模型对同一失败命令确定性重试（67 步螺旋病灶之一，实测 Error while find…）。
         # 钉死后 tmp/batch.json 落盘路径与 runner 的 DEFAULT_OUT_DIR 口径一致。
+        from .paths import backend_root
         self._env = get_environment({"environment_class": "local",
-                                     "cwd": str(_Path(__file__).resolve().parents[2])})
-        self._sessions: dict[str, QDAgent] = {}
+                                     "cwd": str(backend_root())})
+        # 会话实例缓存：带容量上限的 LRU（防长跑进程按会话数无界增长泄漏）。
+        # 与 _skill_seen 同款设计（D-12 先例）：OrderedDict 键序即热度（尾=最近），
+        # 唯一入口 _get_agent 里 move_to_end + 超容量淘汰；**活跃会话（锁被占用）不逐**。
+        # env QD_SESSION_MAX（默认 256）；淘汰即清实例+锁+去重集合，下次同会话重建（正确性不变）。
+        self._sessions: "OrderedDict[str, QDAgent]" = OrderedDict()
         # 会话级技能注入去重（降 token）：同会话已注入过的技能
         # 只发一行指针，不再每轮重复灌正文（5 轮 × 3000 字的重复实测存在）
         # D-12：改为**带容量上限的 LRU**。OrderedDict 的键顺序即热度
@@ -1007,7 +1030,30 @@ class QDAgentService:
                     self._model = _build_default_model()
                 agent = QDAgent(self._model, self._env, **self.agent_config)
                 self._sessions[key] = agent
+            # LRU：访问即刷新到队尾；超容量淘汰最久未访问的**非活跃**会话
+            self._sessions.move_to_end(key)
+            self._evict_sessions_locked()
             return agent
+
+    def _evict_sessions_locked(self) -> None:
+        """按容量上限淘汰 `_sessions`（调用方须已持 `self._lock`）。
+
+        LRU：从队首（最久未访问）淘汰；**跳过活跃会话**——其 per-session 锁被占用说明
+        正有 run 在用该实例，淘汰会造成同会话两实例并发。淘汰同步清 `_session_locks` /
+        `_skill_seen`，下次同会话重建（正确性不变，仅丢对话实例态）。
+        """
+        cap = _session_max()
+        if len(self._sessions) <= cap:
+            return
+        for k in list(self._sessions.keys()):
+            if len(self._sessions) <= cap:
+                break
+            lk = self._session_locks.get(k)
+            if lk is not None and lk.locked():
+                continue                      # 活跃会话不逐
+            self._sessions.pop(k, None)
+            self._session_locks.pop(k, None)
+            self._skill_seen.pop(k, None)
 
     def _skill_seen_for(self, session_id: Any) -> set:
         """取（并刷新）某会话的技能去重集合——`_skill_seen` 的**唯一**入口。
@@ -1435,7 +1481,9 @@ class QDAgentService:
                 try:
                     resolve_info = _resolve(message)
                 except Exception as e:      # fail-open（bridge 内部已兜一层，这里是双保险）
-                    logger.debug("[resolver] 解析不可用（已忽略）: %s: %s", type(e).__name__, e)
+                    _warn_once("resolver",
+                               "[resolver] 解析不可用（已忽略，fail-open）: %s: %s",
+                               type(e).__name__, e)
                     resolve_info = None
                 if resolve_info and resolve_info.get("clarify") and clarify_enabled():
                     logger.info("[resolver] 澄清反问（不进执行）: %s",
@@ -1492,8 +1540,9 @@ class QDAgentService:
             try:
                 skill_hint = str((agent.plan_prerun(message) or {}).get("skill") or "")
             except Exception as e:
-                logger.debug("[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
-                             ": %s: %s", type(e).__name__, e)
+                _warn_once("preselect",
+                           "[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
+                           ": %s: %s", type(e).__name__, e)
             # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
             #   候选快照 = 预选 report 的 skill_catalog.candidates（eligible 全集 +
             #   分数 + 曝光标记，漏斗 eligible_but_not_exposed 的判据源）；选中技能
@@ -1657,7 +1706,7 @@ class QDAgentService:
                     if _should_store_assistant(text):
                         asyncio.run(self.memory.add(session_id, "assistant", text))
                 except Exception as e:
-                    logger.debug("[memory] 历史写入失败（fail-open）: %s", e)
+                    _warn_once("memory_write", "[memory] 历史写入失败（fail-open）: %s", e)
             return text or ""
         finally:
             # 最终清理：先释放同会话锁（让同会话后续 run 可进），再删全局 _HOOKS[session_id]。

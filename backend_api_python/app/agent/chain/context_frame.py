@@ -47,15 +47,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..log import logger
+from ._jsonl import update_jsonl
 
 SCHEMA_VER = "cf1"
 
-# 落盘目录：默认 <backend_api_python>/data/context_frames（不用 tmp/，见模块头）
-# ★ parents 级数：context_frame.py 在 app/agent/chain/ 下 ⇒
-#   [0]=chain [1]=agent [2]=app [3]=backend_api_python。**别数错成 parents[2]**，
-#   那会落到 app/data/（与既有的 backend_api_python/data/ 不是一个目录）。
+# 落盘目录：默认 <app/agent>/data/context_frames（agent 子项目根，随 agent 搬迁；不用 tmp/）
+# ★ parents 级数：context_frame.py 在 app/agent/chain/ 下 ⇒ [0]=chain [1]=agent。
+#   用 parents[1]=agent 根（内部结构固定 ⇒ 与 agent 搬迁到的位置无关）。
 FRAMES_DIR = os.getenv("QD_CF_DIR") or str(
-    Path(__file__).resolve().parents[3] / "data" / "context_frames")
+    Path(__file__).resolve().parents[1] / "data" / "context_frames")
 
 # 必需字段（缺一个就少一个条件维度）
 REQUIRED_FIELDS: Tuple[str, ...] = (
@@ -363,13 +363,14 @@ def append_frame(frame: Dict[str, Any]) -> Path:
     except (ValueError, TypeError):
         raise ValueError(f"frame 缺合法 as_of: {frame.get('as_of')!r}")
     path = frame_path(as_of)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [r for r in _read(path) if str(r.get("as_of")) != as_of.isoformat()]
-    rows.append(frame)
-    rows.sort(key=lambda r: str(r.get("as_of") or ""))
-    with open(path, "w", encoding="utf-8") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
+
+    def _mut(rows: List[Dict[str, Any]]) -> None:
+        rows[:] = [r for r in rows if str(r.get("as_of")) != as_of.isoformat()]
+        rows.append(frame)
+        rows.sort(key=lambda r: str(r.get("as_of") or ""))
+
+    # 文件锁内 read→覆盖同日→append→sort→原子写（S2：防多进程并发丢行）
+    update_jsonl(path, _mut, read_fn=_read)
     return path
 
 

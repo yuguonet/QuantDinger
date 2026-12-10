@@ -45,7 +45,8 @@ def _bootstrap_path():
     只有 `python capabilities/scanner.py` 这种**直跑**场景才需要 backend 根
     （保证 `import app.*` 成立），因此挪进 `__main__` 块。
     """
-    base = Path(__file__).resolve().parents[3]   # backend_api_python
+    from ..paths import backend_root
+    base = backend_root()   # backend 根（向上搜索，与 agent 嵌套深度无关）
     if str(base) not in sys.path:
         sys.path.insert(0, str(base))
 
@@ -88,7 +89,8 @@ def is_write_name(name: str) -> bool:
 
 
 def _tmp_dir() -> Path:
-    return Path(__file__).resolve().parents[4] / "tmp"
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
+    return Path(__file__).resolve().parents[1] / "tmp"
 
 
 def _admission_keys():
@@ -199,7 +201,8 @@ def main():
     # dotenv 可选加载（个别模块导入期读 env）
     try:
         from dotenv import load_dotenv
-        load_dotenv(str(Path(__file__).resolve().parents[3] / ".env"), override=False)
+        from ..paths import backend_root
+        load_dotenv(str(backend_root() / ".env"), override=False)
     except Exception:
         pass
 

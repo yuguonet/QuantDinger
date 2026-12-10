@@ -158,35 +158,8 @@ def test_numeric_discipline_declares_precedence():
     assert "关键锚点" in seg and "复核" in seg, "价格/前高前低等锚点必须要求本轮复核"
 
 
-# ── #11 领域命中率提示必须按本轮 query 过滤 ───────────────────────────────
-
-def test_hint_filters_domains_by_query(monkeypatch):
-    """给了 query 时只提与本轮相关的域；不给 query 保持旧行为（老调用方零改动）。
-
-    run8 §2.6 实测：一轮普通个股分析也收到「finance 命中率偏低」——与本轮
-    无关，白占 token 还暗示"你的结论不可靠"。
-    """
-    from app.agent.chain import weight_hints as wh
-
-    snap = {"domain": {"screen": 0.30, "fundflow": 0.85}, "skill": {},
-            "tool": {}, "chain": {}, "ts": 0}
-    monkeypatch.setattr(wh, "snapshot", lambda *a, **k: dict(snap))
-    monkeypatch.setattr(wh, "low_weight", lambda *a, **k: [])
-
-    # 本轮问选股（detect_domains → screen）⇒ 只应看到 screen，且看不到无关的 fundflow
-    scoped = wh.hint_text([], query="帮我选几只强势涨停的股票")
-    assert "screen" in scoped, "本轮相关域必须出现"
-    assert "fundflow" not in scoped, "与本轮无关的域不得出现（run8 §2.6 的病根）"
-    # 本轮问资金流/行情 ⇒ 看得到 fundflow（高命中），看不到 screen
-    fund = wh.hint_text([], query="分析600519 的资金流和行情")
-    assert "fundflow" in fund and "screen" not in fund
-    # 本轮一个域都不命中（天气）⇒ 域提示整段不出现
-    assert "命中率" not in wh.hint_text([], query="今天北京天气怎么样")
-    # 老调用形态（不传 query）⇒ 全列旧行为
-    legacy = wh.hint_text([])
-    assert "screen" in legacy and "fundflow" in legacy, \
-        "不传 query 时必须保持全列（兼容 + fail-open）"
-
+# #11（domain 命中率按 query 过滤）用例已随 detect_domains 词面路由退役归档到
+# del/weight_hints_query_domain_test_20261210/（详见该目录 README）。
 
 # ── #F9 system 每会话只 seed 一次（冻结）⇒ now/tool_map 必须离开 system_template ──
 #  mimo agents/base.py:213 只在「会话第一条消息」seed system，之后跨轮复用；

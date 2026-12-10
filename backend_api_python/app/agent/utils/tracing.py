@@ -21,6 +21,7 @@ import time
 import uuid
 from datetime import date
 from pathlib import Path
+from .jsonl_io import append_jsonl
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -296,7 +297,8 @@ def _repro_meta(tool_manifest=None) -> dict:
         meta["tool_count"] = len(tool_manifest)
     # 代码版本标识：读 .git/HEAD → refs（文件读取，不执行 git 命令）
     try:
-        _git = Path(__file__).resolve().parents[3] / ".git"
+        from ..paths import backend_root
+        _git = backend_root() / ".git"
         _head = (_git / "HEAD").read_text(encoding="utf-8").strip()
         if _head.startswith("ref: "):
             _ref = _git / _head[5:]
@@ -527,12 +529,10 @@ class AgentTraceRecorder:
                 _p = Path(_pf).expanduser()
                 if not _p.is_absolute():
                     _p = _AGENT_DIR / _p
-                _p.parent.mkdir(parents=True, exist_ok=True)
-                with _p.open("a", encoding="utf-8") as _f:
-                    _f.write(json.dumps({"trace_id": self.trace_id,
-                                         "session_id": self.session_id,
-                                         "finished_at_ms": _now_ms(),
-                                         "panel": self._panel}, ensure_ascii=False) + "\n")
+                append_jsonl(_p, [{"trace_id": self.trace_id,
+                                   "session_id": self.session_id,
+                                   "finished_at_ms": _now_ms(),
+                                   "panel": self._panel}])
         except Exception:
             pass
 
@@ -597,8 +597,7 @@ class AgentTraceRecorder:
             "panel": (getattr(self, "_panel", None) or None),  # 0.9 计数器面板
             "events": self.events,
         }
-        with trace_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(_mask(record), ensure_ascii=False) + "\n")
+        append_jsonl(trace_file, [_mask(record)])
 
     # 评测侧车输出（E1 评测集取数）
 
@@ -635,9 +634,7 @@ class AgentTraceRecorder:
                 "used_tools": names,
                 "corpus": "\n".join(parts)[:_EVAL_CORPUS_MAX],
             }
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            append_jsonl(path, [payload])
         except Exception as e:
             # 附属出口失败不影响主链，但必须发声（不许静默降级）
             logger.warning("[Trace] 评测侧车写入失败 %s: %s", path, e)

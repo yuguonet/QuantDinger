@@ -50,11 +50,11 @@ def test_validate_frontmatter_clean_doc_has_no_issue():
 # ── 端到端：全量技能迁移后 tags/tools 仍从 metadata 成功解析 ──────
 def test_real_skills_parse_from_metadata_and_no_legacy_toplevel():
     adapter = sa.QDSkillAdapter()
-    # 2026-10-30 同型化（来源：个股分析独立化，用户裁定退役 3 个重叠分析技能）：
-    # 技能目录 7 → 5（退役 auto-agent / auto-finance-analysis-stock / auto-stock-analyze，
-    # 新增 stock-analyzer）。本断言是「全量解析没崩」的下限守卫，不是钉死技能数量，
-    # 故随退役同步下调；若将来再增删技能需再同步，并在本行注明。
-    assert len(adapter) >= 5
+    # 下限守卫（「全量解析没崩」），不是钉死技能数量：
+    # 2026-10-30 个股分析独立化 7→5；2026-12 技能职责重整再收敛到 3
+    # （market-prediction / market-screener / stock-analyzer，auto-backtest 等退役）。
+    # 若将来再增删技能需同步此下限并注明。
+    assert len(adapter) >= 3
     ms = adapter.get("market-screener")          # 走 display→name 映射
     assert ms is not None and ms.name == "market-screener"
     # v8.1.0（2026-10-15）起 tags 增 mid_term —— 技能定位「全市场短中线选股」
@@ -105,12 +105,14 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     """task_plan / wrapup / evidence / judge / skill_engineer / func_overlap
     的提示词必须来自 prompts/，禁止写回 .py 常量字面量。"""
     from app.agent.prompts import load_prompt, load_prompt_doc
-    # 可加载
-    assert len(load_prompt("wrapup_summary")) > 50
+    # 可加载（2026-12 prompt 收编：wrapup_summary/wrapup_budget_hint 合并为
+    # wrapup.yaml 的 summary/budget_hint 两键；tool_plan 改名 task_plan）。
+    wrapup = load_prompt_doc("wrapup")
+    assert len(wrapup["summary"]) > 50
     assert len(load_prompt("evidence_extract")) > 50
     assert len(load_prompt("verdict_judge")) > 50
     assert len(load_prompt("skill_revise")) > 50
-    pre = load_prompt_doc("tool_plan")
+    pre = load_prompt_doc("task_plan")
     assert "外部规划器" in pre["system"] and "{query}" in pre["user"]
     eng = load_prompt_doc("skill_engineer")
     assert "技能工程师" in eng["brew_system"]
@@ -118,7 +120,7 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     assert "{pairs}" in fo["judge_pairs"]
     eng = load_prompt_doc("skill_engineer")
     assert "generic_retry_suffix" in eng and "目标股票" in eng["generic_retry_suffix"]
-    assert "{reason}" in load_prompt("wrapup_budget_hint")
+    assert "{reason}" in wrapup["budget_hint"]
     # 源码侧：这些模块不得再出现原先的长字面量锚点
     from pathlib import Path
     root = Path(__file__).resolve().parents[1] / "app" / "agent"

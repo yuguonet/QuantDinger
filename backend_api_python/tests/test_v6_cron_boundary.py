@@ -59,7 +59,7 @@ _CONSUMER_FILES = (
     _BACKEND / "app" / "__init__.py",
     _BACKEND / "app" / "routes" / "cron.py",
     _BACKEND / "app" / "routes" / "health.py",
-    _BACKEND / "app" / "agent" / "tools" / "schedule" / "schedule_tools.py",
+    _BACKEND / "app" / "agent" / "tools" / "sysctl" / "schedule_tools.py",
 )
 
 # 扫描时排除的目录：tmp/ 一次性探针、del/ 已删文件不构成生产依赖

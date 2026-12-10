@@ -27,8 +27,16 @@ def _assert_ident(name: str, what: str) -> str:
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    """计算余弦相似度。"""
+    """计算余弦相似度。
+
+    ★ 维度必须一致：旧实现用 `zip` 会**静默截短到较短者**——换 embedding 模型后旧库/
+    新向量维度错位会算出「假性可信」的分数（级联错误源）。故显式校验，不一致即判 0。
+    """
     import math
+    if len(a) != len(b):
+        logger.warning("[PgVectorStore] 向量维度不一致 query=%d doc=%d ⇒ 判 0（疑似换模型未重建库）",
+                       len(a), len(b))
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(x * x for x in b))
@@ -91,6 +99,7 @@ class PgVectorStore:
 
     async def add_texts(self, texts: list[str], metadatas: Optional[list[dict]] = None) -> list[str]:
         """添加文本到向量存储。"""
+        conn = None
         try:
             import psycopg2
             conn = psycopg2.connect(self.dsn, connect_timeout=5)
@@ -124,9 +133,16 @@ class PgVectorStore:
         except Exception as e:
             logger.error("[PgVectorStore] 添加失败: %s", e)
             return []
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
 
     async def similarity_search(self, query: str, k: int = 5, filter: Optional[dict] = None) -> list[dict]:
         """相似度检索。"""
+        conn = None
         try:
             import psycopg2
             conn = psycopg2.connect(self.dsn, connect_timeout=5)
@@ -180,3 +196,9 @@ class PgVectorStore:
         except Exception as e:
             logger.warning("[PgVectorStore] 检索失败: %s", e)
             return []
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass

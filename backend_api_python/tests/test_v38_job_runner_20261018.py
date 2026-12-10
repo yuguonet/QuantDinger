@@ -315,12 +315,17 @@ def test_run_skill_timeout_and_stall_write_terminal_manifest(monkeypatch, tmp_pa
 
 def test_child_writes_result_into_job_dir(monkeypatch, tmp_path, capsys):
     mod = _load_skill_run()
+    # 本用例测 main() 的作业目录写入 IO，不测技能发现：注入假注册表
+    # （当前 3 个技能的 scripts/run.py 均无可执行入口 ⇒ 真注册表为空，会撞"未知技能"）。
+    monkeypatch.setattr(mod, "_executable_skills",
+                        lambda: {"fake-skill": ("skills.fake.scripts.run",
+                                                ("debug_strategy",), "debug_strategy")})
     monkeypatch.setattr("app.agent.modpath.import_module", lambda p: _fake_skill_module())
     job = tmp_path / "job"
     job.mkdir()
     monkeypatch.setenv("QD_SKILL_JOB_DIR", str(job))
     monkeypatch.setattr(sys, "argv",
-                        ["skill_run.py", "strategy-debug", '{"fn": "debug_strategy"}'])
+                        ["skill_run.py", "fake-skill", '{"fn": "debug_strategy"}'])
     rc = mod.main()
     assert rc == 0
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
@@ -334,11 +339,14 @@ def test_child_writes_result_into_job_dir(monkeypatch, tmp_path, capsys):
 def test_child_fallback_flat_output_without_job_env(monkeypatch, tmp_path, capsys):
     """人工直跑（无 QD_SKILL_JOB_DIR）保持旧扁平输出 —— 不是兜底，是文档化的直跑用法。"""
     mod = _load_skill_run()
+    monkeypatch.setattr(mod, "_executable_skills",
+                        lambda: {"fake-skill": ("skills.fake.scripts.run",
+                                                ("debug_strategy",), "debug_strategy")})
     monkeypatch.setattr("app.agent.modpath.import_module", lambda p: _fake_skill_module())
     monkeypatch.delenv("QD_SKILL_JOB_DIR", raising=False)
     monkeypatch.setattr(mod, "_OUT_DIR", tmp_path / "flat")
     monkeypatch.setattr(sys, "argv",
-                        ["skill_run.py", "strategy-debug", '{"fn": "debug_strategy"}'])
+                        ["skill_run.py", "fake-skill", '{"fn": "debug_strategy"}'])
     rc = mod.main()
     assert rc == 0
     assert len(list((tmp_path / "flat").glob("*.json"))) == 1

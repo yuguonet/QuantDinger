@@ -13,6 +13,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.agent.tools.finance import data_tools as dt  # noqa: E402
+from app.agent.tools._base import ToolResult  # noqa: E402
+
+
+def _has_error(out) -> bool:
+    """一致读取「错误」结果：新契约 ToolResult(success=False) / 旧裸 dict {"error":...}。"""
+    if isinstance(out, ToolResult):
+        return not out.success
+    return bool(out.get("error")) if isinstance(out, dict) else False
 
 
 class _FakeDS:
@@ -53,7 +61,7 @@ def test_volume_unit_survives_multi_and_error_paths():
         assert q["volume_unit"] == "股", (code, q)
     # 取不到行情的 code 不带 volume_unit（没有 volume 可标注，不造假单位）
     bad = dt.get_realtime_quote("")
-    assert bad["error"], bad
+    assert _has_error(bad), bad
 
 
 def test_provider_self_unit_key_cannot_override_tool_contract():

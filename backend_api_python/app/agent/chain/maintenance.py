@@ -29,8 +29,10 @@ from typing import Any, Dict, Optional
 
 from ..log import logger
 
-# 周幂等状态（traces/ 下，与其它运行产物同域）
-_STATE_PATH = Path(__file__).resolve().parents[3] / "traces" / "maintenance_state.json"
+# 周幂等状态（app/agent/traces/ 下，与 _observe 台账 / trace_adapter / final_answers
+# 同域）。根锚 **app/agent**（parents[1]），不随 cwd、也不用 backend 根 —— 与 agent
+# 子项目其它运行产物一致（app/agent 是子项目根）。
+_STATE_PATH = Path(__file__).resolve().parents[1] / "traces" / "maintenance_state.json"
 
 
 def _iso_week(d: date) -> str:

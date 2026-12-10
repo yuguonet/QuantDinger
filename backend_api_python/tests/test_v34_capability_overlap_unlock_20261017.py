@@ -14,8 +14,20 @@
 """
 import json
 
+import pytest
+
 from app.agent.capabilities import func_overlap as fo
 from app.agent.capabilities import loader
+
+
+def _require_admission():
+    """admission.json 未随仓库分发时 skip（loader 契约：缺失=空清单、不抛错）。
+
+    与 test_v14_preselect_capability_catalog._require_admission 同口径：
+    ④⑤ 两条守卫只在有真实准入清单时才有对象可校验，文件缺失即 skip，不伪造绿。
+    """
+    if not loader._ADMISSION_PATH.exists():
+        pytest.skip("admission.json 未随仓库分发（loader 契约=空清单/不抛错；能力层空转是现状设计）")
 
 
 def _adm(entries, note=""):
@@ -64,6 +76,7 @@ def test_doc_capped_at_160(tmp_path):
 
 # ── ④ 真实清单解锁：68 条准入全部有非空 doc ────────────────────────
 def test_real_admission_all_admitted_have_doc():
+    _require_admission()
     metas = loader.load_admitted_meta()
     assert metas, "admission.json 应可读"
     missing = [m["name"] for m in metas if not (m.get("doc") or "").strip()]
@@ -111,5 +124,6 @@ def test_summarize_report_accountability():
 
 # ── ⑧ admission 顶层 note 已登记真实计数（历史数字不擅改，只追加）──
 def test_admission_note_registers_actual_counts():
+    _require_admission()
     note = json.loads(loader._ADMISSION_PATH.read_text(encoding="utf-8"))["note"]
     assert "entries=71" in note and "admitted=68" in note, note[-200:]

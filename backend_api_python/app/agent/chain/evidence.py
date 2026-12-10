@@ -201,8 +201,9 @@ def build_evidence(*, subject: Optional[str] = None,
 
 # 落盘（JSONL，先落盘后进统计）
 def _ev_dir() -> str:
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
     return os.getenv("QD_EV_DIR") or str(
-        Path(__file__).resolve().parents[3] / "data" / "evidence")
+        Path(__file__).resolve().parents[1] / "data" / "evidence")
 
 
 def evidence_path(as_of: str) -> Path:

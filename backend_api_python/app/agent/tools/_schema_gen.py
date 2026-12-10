@@ -41,6 +41,7 @@ _TYPE_MAP = {
     float: "number",
     bool: "boolean",
     list: "array",
+    tuple: "array",
     dict: "object",
 }
 
@@ -52,7 +53,7 @@ def _python_type_to_json(tp) -> Dict[str, Any]:
         return {"type": "string"}
     if origin is dict:
         return {"type": "object"}
-    if origin is list:
+    if origin in (list, tuple):
         args = getattr(tp, "__args__", None)
         if args:
             return {"type": "array", "items": _python_type_to_json(args[0])}

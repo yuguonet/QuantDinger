@@ -183,7 +183,8 @@ def _read_params_text(raw_params: str) -> str:
     p = raw_params[1:]
     candidates = [p]
     try:
-        _backend = str(Path(__file__).resolve().parents[3])   # backend_api_python 根
+        from ..paths import backend_root
+        _backend = str(backend_root())   # backend 根（向上搜索，不依赖深度）
     except Exception:
         _backend = ""
     if os.name == "nt" and p.startswith("/"):

@@ -126,8 +126,8 @@ def _is_hard_denied(name: str) -> bool:
 
 
 def _output_dir() -> Path:
-    # capabilities/loader.py -> parents[4] = 仓库根; 大结果产物统一进 tmp/
-    return Path(__file__).resolve().parents[4] / "tmp" / "capability_output"
+    # 大结果产物落 agent 子项目根下 tmp/（parents[1]=app/agent，随 agent 搬迁）
+    return Path(__file__).resolve().parents[1] / "tmp" / "capability_output"
 
 
 def load_admitted(admission_path=None):

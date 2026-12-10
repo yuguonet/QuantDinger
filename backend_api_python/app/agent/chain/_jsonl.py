@@ -1,40 +1,20 @@
 # -*- coding: utf-8 -*-
-"""_jsonl — chain 三处 JSONL 读取的统一实现（2026-10-22 冗余收敛）。
+"""_jsonl — chain 侧 JSONL 读写统一入口（实现已上移到 `utils/jsonl_io`，S2 2026-12-10）。
 
-## 为什么抽这个
-
-`aggregator._read` / `collector._read` / `evidence._read` 三份实现逐字同型
-（10-19 审计 4 组 curated 重复之一）：JSONL 是 v5 采集/证据/配对的落盘格式，
-「读整个文件、坏行跳过、文件不存在当空」是共同契约。三处各写一遍 ⇒ 修契约
-（如换 errors 策略）要改三处，正是「同一语义两套记账」的温床。
-
-## 契约（改这里必须三处同收益，且不得 silently 改变行为）
-
-- 文件不存在 ⇒ `[]`（调用方按「今天没采」处理，不是错误）；
-- 空行/空白行跳过；
-- 单行 JSON 解析失败 ⇒ **跳过该行**，不抛（坏行不毁掉整个文件——
-  C 类数据不可重建，能读多少读多少）；
-- 返回 `List[dict]`；非 dict 的行（如 JSON 标量）也会被 json.loads 接受，
-  由调用方按需过滤（历史行为一致，不在此加严）。
+保留本模块只为**不破坏既有 `from ._jsonl import read_jsonl` 调用点**（aggregator/
+context_frame 等）。实现与完整契约见 `app/agent/utils/jsonl_io.py`：
+跨线程 + 跨进程文件锁、tmp+fsync+os.replace 原子写、RMW 与 append 并发安全。
 """
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Dict, List
+from ..utils.jsonl_io import (  # noqa: F401  —— 再导出保持向后兼容
+    append_jsonl,
+    file_lock,
+    read_jsonl,
+    update_jsonl,
+    write_jsonl_atomic,
+)
 
-
-def read_jsonl(path: Path) -> List[Dict[str, Any]]:
-    """读 JSONL 文件为 dict 列表（契约见模块 docstring）。"""
-    if not path.exists():
-        return []
-    out: List[Dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            out.append(json.loads(s))
-        except (ValueError, TypeError):
-            continue
-    return out
+__all__ = [
+    "read_jsonl", "write_jsonl_atomic", "update_jsonl", "append_jsonl", "file_lock",
+]

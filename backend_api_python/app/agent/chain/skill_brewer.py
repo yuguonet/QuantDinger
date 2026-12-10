@@ -778,8 +778,12 @@ if __name__ == "__main__":
     #   <python> app/agent/chain/skill_brewer.py [min_runs]
     import sys
     import os
-    _bp = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, _bp)   # 只挂 backend_api_python；不挂 app/agent（会造出两份 module）
+    try:
+        from ..paths import backend_root
+        _bp = backend_root()
+    except Exception:
+        _bp = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(_bp))   # 只挂 backend_api_python；不挂 app/agent（会造出两份 module）
     from dotenv import load_dotenv
     load_dotenv(_bp / ".env", override=False)   # 否则 DATABASE_URL 缺失 → 候选查询空转
     logging.basicConfig(level=logging.INFO,

@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""market-screener 实时覆盖层（bar vs rt 对账）守卫。
+"""实时覆盖层（bar vs rt 对账）守卫。
+
+注：apply_rt_overlay/fetch_rt_map/get_limit_pct/is_limit_locked 于 2026-12 技能职责
+重整中从 market-screener 迁入 stock-analyzer（common.py/_helpers.py），本守卫随之改指新位置。
 
 【锁住的缺陷】2026-10-14「明天买什么股」：deep_analyze tech 只吃本地日线，
 盘后 bar 滞后时 600408 报 close 3.69 / +4.53% / limit_up=false，实时却是
@@ -7,7 +10,7 @@
 11 步烧穿 token 预算。修法：fetch_rt_map + apply_rt_overlay —— 历史指标留 bar，
 可执行性字段（收盘/涨跌停）以 rt 为准，并显式标 stale_bar。
 
-包目录名含连字符（market-screener），常规 import 不成立，走 modpath.resolve
+包目录名含连字符（stock-analyzer），常规 import 不成立，走 modpath.resolve
 （与 skill_run.py 同口径）。
 """
 from __future__ import annotations
@@ -47,7 +50,7 @@ def test_apply_rt_overlay_limit_up_not_buyable():
 def test_get_limit_pct_board_and_st_and_new():
     """2026-10-15 重写：ST 跟随板；N/C 新股无涨跌幅。"""
     from app.agent.modpath import import_module
-    c = import_module("app.agent.skills.market-screener.common")
+    c = import_module("app.agent.skills.stock-analyzer.common")
     # 普通
     assert c.get_limit_pct("600000", "浦发银行") == 10.0
     assert c.get_limit_pct("300750", "宁德时代") == 20.0
@@ -67,7 +70,7 @@ def test_get_limit_pct_board_and_st_and_new():
 
 def _helpers():
     from app.agent.modpath import import_module
-    return import_module("app.agent.skills.market-screener._helpers")
+    return import_module("app.agent.skills.stock-analyzer._helpers")
 
 
 def test_apply_rt_overlay_corrects_stale_bar_limit_up():

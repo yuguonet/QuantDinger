@@ -752,6 +752,36 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 
 **配置项（`QD_OBS_*`）**：`MAX_BYTES`/`MAX_LINES`/`FIELD_MAX_BYTES`/`MAX_SPILL_BYTES`/`NAME_RAND`/`SPILL_ALWAYS`/`RETENTION_DAYS`/`DIR`/`LEDGER_DIR`。
 
+### 3.15 域拔插化（`domain_profiles/`：微内核 / 插件，框架零领域词）
+
+`chain/`（抽取契约层）、`resolvers/`（实体解析）、`plan/`（预选词典）三个部门硬编码金融领域逻辑，无注册表。拔插化 = 建**域 Profile 卡片**（frozen dataclass），主框架只认接口不认领域。
+
+**主框架（微内核）= 注册表 + 编排引擎**（极简两层，不含具体处理逻辑）：
+
+| 部分 | 职责 |
+|---|---|
+| **注册表** `load_profile`/`load_profiles` | 按 domain 加载卡片；enabled 前置判（开关本体在框架级 `_policy.py`）、coverage_gap 显性报错；只供段（卡片含 `prompts` 段整体返回，拼接在抽取节点） |
+| **编排引擎** | 复用现网 agent step 循环（`qd_agent.py`）+ 预选 LLM 输出做节点调度；穿插执行，节点间数据经缓存传递，决定用哪些节点、丢哪些 |
+
+**所有具体处理 = 可选钩子，可有可无**——钩子管有没有（卡片提供段数据，运行时挂载）、节点管跑不跑（编排引擎决定钩子何时跑、丢哪些）：
+
+| 钩子（管有没有） | 职责 |
+|---|---|
+| **前处理** | 「昨天贵州茅台」→「昨天(2026-12-08)贵州茅台(600519)」实体+日期一次转换 |
+| **claim 抽取** | 闸门→LLM→quote 子串校验→抽取 |
+| **claim 存储/回评** | 入库、T+N 回评 |
+| **多域选用** | 各域 resolver 按命中域选用 |
+
+**边界判据**：不依赖域的 = 主框架（通用控制流/通用流程/编排/schema 契约）；依赖域的 = 插件（卡片段产数据进缓存、框架决定用不用）。按「依赖域与否」切，不按目录切。
+
+**域卡片**（`domain_profiles/<domain>.py`，frozen dataclass）：1 域 = 1 卡片 = 多段，段三类——固定段 typed（`SubjectProfile`/`TimeProfile`，None=不挂载）/ 开放段 Mapping（direction/level/prompts/…，一对多 key，空=不挂载）/ 时间口径独立成段（`TimeProfile`）；段间隔离（各段自包含，节点契约枚举消费的段清单，越清单即违规）；开放段以不可变形式持有。finance 卡片当前唯一，code/sysctl 域待建。
+
+**生命周期（加载与卸载）**：启动急切装配（不再惰性——装配微秒级，惰性省不了什么却把 import 错误推迟到盘中；急切让错误启动即暴露，fail-fast 哲学）；装配面与 enabled 解耦（enabled 是每 resolve 实时读库的运维开关，不冻结进装配缓存——配置改动实时生效走库、代码改动重启生效走进程，生命周期单位 = 进程，与 skills/tools 装载同构）；卸载三档（③ 彻底退域四件套：库行 enabled=false 保留审计 + 删卡片 + 删 resolver + 删工具）；失败语义（装配期失败 = coverage_gap 显性报错、执行期失败 = fail-open + warning，坑 3 时机边界）。
+
+**多域**：领域同级无主副，命中多域卡片都加载、段可选；多域穿插执行（sysctl→finance→sysctl 交替，非串行链）；claim 级域归属（每条 claim 用其命中域词表，不跨域合并词表）；按路由分排执行优先序（优先序≠归属，超预算域降级为不跑抽取但 trace 记录）。
+
+**与《架构审查_层次倒置DDL双源巨类_评估_20261210.md》的分工**：本方案管抽取契约层（claim_extract_llm/claims/intake profile 化）；架构审查管评估闭环层（evaluator/store/sampler）+ DDL 双源 + 执行核巨类——两层不重叠。耦合点 = `qd_agent_claims.domain` 列：claim 级域归属判出后要入库，但表无该列（架构审查 §7 实测）——须 additive 补列（agent 内 additive DDL 惯例，复用 cached_tokens 先例，不碰 migrations/），闭环层按域统计/调权重依赖此列。
+
 ---
 
 ## 4 执行流程

@@ -38,7 +38,8 @@ def _cfg_path() -> Path:
 
 
 def _default_cfg_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "tmp" / "statmining"
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
+    return Path(__file__).resolve().parents[1] / "tmp" / "statmining"
 
 
 def _load_config() -> Dict[str, Any]:
@@ -210,7 +211,7 @@ def _write(report: Dict[str, Any], sm: Dict[str, Any], horizon: str, rd: str) ->
     """落盘（JSONL）：ok ⇒ 每切片一行；insufficient/error ⇒ 一条状态行。原子 .tmp。"""
     tpl = str((sm.get("output") or {}).get("path") or "tmp/statmining/slice_evidence_{horizon}_{run_date}.jsonl")
     rel = tpl.replace("{horizon}", horizon).replace("{run_date}", rd)
-    path = Path(__file__).resolve().parents[3] / rel
+    path = Path(__file__).resolve().parents[1] / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: List[Dict[str, Any]] = []
     if report.get("status") == "ok" and report.get("slices"):
@@ -283,7 +284,8 @@ if __name__ == "__main__":
     # CLI 直跑：.env 未由 run.py 加载 ⇒ 此处补（override=False，生产无副作用）
     try:
         from dotenv import load_dotenv
-        load_dotenv(Path(__file__).resolve().parents[3] / ".env", override=False)
+        from ..paths import backend_root
+        load_dotenv(backend_root() / ".env", override=False)
     except Exception:
         pass
     _rep = run(run_date=_a.date or None, horizon=_a.horizon)

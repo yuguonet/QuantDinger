@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..log import logger
-from ._jsonl import read_jsonl
+from ._jsonl import read_jsonl, update_jsonl
 
 AGG_VER = "agg1"
 
@@ -186,8 +186,9 @@ def _as_float(v: Any, default: float = 0.0) -> float:
 
 #  配对双跑留痕（Δp estimand 的原料）
 def _pair_dir() -> str:
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁；搬深搬浅都不变）
     return os.getenv("QD_PAIR_DIR") or str(
-        Path(__file__).resolve().parents[3] / "data" / "pairs")
+        Path(__file__).resolve().parents[1] / "data" / "pairs")
 
 
 def pair_path(as_of: str) -> Path:
@@ -219,15 +220,15 @@ def record_pair(claim_id: Any, p_base: Any, p_final: Any,
     }
     key = (_as_of, str(claim_id))
     path = pair_path(_as_of)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [r for r in read_jsonl(path)
-            if (str(r.get("as_of") or "")[:10], str(r.get("claim_id"))) != key]
-    rows.append(rec)
-    rows.sort(key=lambda r: (str(r.get("as_of") or ""), str(r.get("claim_id"))))
-    path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in rows)
-        + ("\n" if rows else ""),
-        encoding="utf-8")
+
+    def _mut(rows: List[Dict[str, Any]]) -> None:
+        rows[:] = [r for r in rows
+                   if (str(r.get("as_of") or "")[:10], str(r.get("claim_id"))) != key]
+        rows.append(rec)
+        rows.sort(key=lambda r: (str(r.get("as_of") or ""), str(r.get("claim_id"))))
+
+    # 文件锁内 read→过滤→append→sort→原子写（S2：防多进程并发丢行）
+    update_jsonl(path, _mut, read_fn=read_jsonl)
     return path
 
 

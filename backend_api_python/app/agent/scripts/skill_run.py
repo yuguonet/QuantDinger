@@ -41,6 +41,25 @@ from pathlib import Path
 from typing import Any
 
 
+def _find_backend() -> Path:
+    """向上搜索 backend 根（含 app/__init__.py 的目录），与 agent 嵌套深度无关。
+
+    skill_run 按**脚本路径**运行（非 `-m`），不能用包相对导入 ⇒ 内联本逻辑。
+    `QD_BACKEND_ROOT` env 可显式指定。
+    """
+    env = (os.getenv("QD_BACKEND_ROOT") or "").strip()
+    if env and Path(env).is_dir():
+        return Path(env).resolve()
+    p = Path(__file__).resolve().parent
+    for _ in range(16):
+        if (p / "app" / "__init__.py").is_file():
+            return p
+        if p.parent == p:
+            break
+        p = p.parent
+    return Path(__file__).resolve().parents[3]  # 兜底：app/agent/scripts → backend
+
+
 def _executable_skills_registry() -> dict[str, tuple[str, tuple[str, ...], str]]:
     """
     从 QDSkillAdapter 自动构建可执行技能注册表。
@@ -51,7 +70,7 @@ def _executable_skills_registry() -> dict[str, tuple[str, tuple[str, ...], str]]
     """
     try:
         # 确保 backend 根在 sys.path（main() 已挂，但保险起见）
-        backend_root = str(Path(__file__).resolve().parents[3])
+        backend_root = str(_find_backend())
         if backend_root not in sys.path:
             sys.path.insert(0, backend_root)
         
@@ -93,12 +112,10 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ★  迁址：原为 `parents[1]`（= app/agent）⇒ 产物落在 `app/agent/tmp/`
-#   skill_output/。随 `app/agent/tmp/` 整体移除，改到**项目级** `backend_api_python/tmp/`
-#   skill_output/ —— 与项目约定「临时文件/结果/日志一律放 tmp/」一致，也让 agent 包
-#   目录里不再夹带运行时产物（`app/agent` 只放代码）。
-#   parents: 0=scripts 1=agent 2=app 3=backend_api_python
-_OUT_DIR = Path(__file__).resolve().parents[3] / "tmp" / "skill_output"
+# 产物根锚 agent 子项目根（parents[1]=app/agent），随 agent 搬迁 —— agent 目录可迁移。
+#   （早前一度迁到 backend/tmp，与「app/agent 为子项目根、产物自带」原则冲突，已改回）
+#   parents: 0=scripts 1=agent
+_OUT_DIR = Path(__file__).resolve().parents[1] / "tmp" / "skill_output"
 # 预览裁剪（结构化裁剪替代字符盲切）
 # 预算推导（test_skill_run_preview.py ① 号契约锁定）：技能 run() 交付 =
 # rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+ 顶层信封 ⇒
@@ -291,7 +308,7 @@ def main() -> int:
         # （·）原本还挂 app/agent 让 `skills.*` 裸名成立 ——
         # 改造后包内相对导入，EXECUTABLE_SKILLS 里的裸名由 modpath.resolve 补前缀，
         # 不再需要把包目录塞进 sys.path（那正是 M-1 双实例的成因）。
-        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        sys.path.insert(0, str(_find_backend()))
         _touch(job_dir)   # F26-D2：作业启动即留进度戳（看门狗"已开工"证据）
         import importlib
         from app.agent.modpath import import_module

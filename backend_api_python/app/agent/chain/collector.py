@@ -51,8 +51,9 @@ def _collect_n() -> int:
 
 def _universe_dir() -> str:
     """样本落盘目录。**每次读 env**（便于测试与运维覆盖），不缓存成模块常量。"""
+    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
     return os.getenv("QD_COLLECT_UNIVERSE_DIR") or str(
-        Path(__file__).resolve().parents[3] / "data" / "daily_universe")
+        Path(__file__).resolve().parents[1] / "data" / "daily_universe")
 
 
 def universe_path(as_of: str) -> Path:
