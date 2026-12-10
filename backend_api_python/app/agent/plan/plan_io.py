@@ -285,12 +285,19 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         if _m:
             deliverables = [_m.group(1).strip()[:200]][:1]
 
-    # domains/skill：从"## 规划元信息"段提取
+    # domains/skill/task_mode：从"## 规划元信息"段提取
     domains = []
     skill = ""
+    task_mode = "数据"   # 默认数据（安全默认：保留既有执行面；方法论由规划器显式声明）
     _meta = re.search(r'##\s*规划元信息\s*\n(.+?)(?:\n##|\Z)', body, re.S)
     if _meta:
         _meta_text = _meta.group(1)
+        # 任务类型（2026-12-10 架构修复）：方法论问题（"如何评判/怎么分析"类）
+        # ⇒ 规划器输出 任务类型：方法论 ⇒ 执行器走轻路径（无取证、交付核对
+        # 豁免回炉）；漏声明 ⇒ 默认数据，行为与修复前一致（安全默认）。
+        _tm = re.search(r'任务类型[：:]\s*\**\s*(方法论|数据)\s*\**', _meta_text)
+        if _tm:
+            task_mode = _tm.group(1)
         _dm = re.search(r'领域[：:]\s*(\S+)', _meta_text)
         if _dm and _dm.group(1) in _valid_doms:
             domains = [_dm.group(1)]
@@ -346,6 +353,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         "parsed": False,          # 不再是 JSON 解析
         "plan_mode": plan_mode,
         "reference_skills": reference_skills,
+        "task_mode": task_mode,    # 方法论|数据（2026-12-10 架构修复：确定性路由字段）
     }
     if valid_skills:
         out["skill"] = skill

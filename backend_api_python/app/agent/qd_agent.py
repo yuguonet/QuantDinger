@@ -393,6 +393,67 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
+        # P2（2026-12-10 事故）：虚构标的护栏——「如何评判这只股票好坏?」问的是
+        # 方法论，模型却派发 stock-analyzer 后把**技能报错 hint 里的示例代码
+        # 002197 照抄执行**，对虚构标的跑完真实管线并落决策树/追责链（污染审计）。
+        # 机械判据：run_skill 参数里的 6 位代码若**整会话用户消息从未出现过**
+        # ⇒ 注入「先向用户确认标的」不执行（可救：用户消息补上代码后仍放行；
+        # 只拦"凭空出现"的代码，无误伤风险极低）。
+        if name == "run_skill":
+            _arg_raw = json.dumps(action.get("params") or {}, ensure_ascii=False)
+            _arg_codes = set(re.findall(r"(?<!\d)(\d{6})(?!\d)", _arg_raw))
+            if _arg_codes:
+                _user_codes: set = set()
+                for _m in (getattr(self, "messages", None) or []):
+                    if _m.get("role") == "user":
+                        _user_codes |= set(re.findall(r"(?<!\d)(\d{6})(?!\d)",
+                                                      str(_m.get("content") or "")))
+                _fabricated = _arg_codes - _user_codes
+                if _fabricated:
+                    _fc = sorted(_fabricated)[:3]
+                    if self.trace is not None:
+                        try:
+                            self.trace.emit("fabricated_entity",
+                                            tool="run_skill", codes=_fc,
+                                            step=self._steps_taken)
+                        except Exception:
+                            pass
+                    return {"output": (f"[虚构标的拦截] run_skill 参数里的代码 "
+                                   f"{', '.join(_fc)} 在用户消息里从未出现过——"
+                                   "疑似编造。用户没给标的时**先向用户要代码**，"
+                                   "拿到真实代码再重派。"),
+                            "success": False,
+                            "metadata": {"tool": "run_skill",
+                                         "fabricated_entity": True, "codes": _fc}}
+        # 任务类型门控（2026-12-10 架构修复）：方法论轮禁数据取证——规划器已声明
+        # 任务类型=方法论（用户问方法、非取证任务）时，域内数据工具直调被拦，
+        # 逼模型基于注入的技能框架/检索结果直接合成方法论答案。根除 1.log
+        # seq2-16「方法论问题被跑成 15 次取数管线」的病灶。只拦 FnToolAdapter 域内
+        # 工具（finance/knowledge/schedule…），common/meta（检索、元工具）与 mimo
+        # 原生工具（read/grep/glob/bash…）不动——方法论合成仍可读技能/检索。
+        if getattr(self, "_qd_task_mode", "数据") == "方法论":
+            _dom = ""
+            try:
+                _tool = self.tool_registry.get(name) if name else None
+                _dom = str(getattr(_tool, "domain", "") or "")
+            except Exception:
+                _dom = ""
+            if _dom and _dom not in ("common", "meta"):
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("methodology_gate", tool=name,
+                                        domain=_dom, step=self._steps_taken)
+                    except Exception:
+                        pass
+                return {"output": (f"[方法论轮门控] 本轮是方法论问答"
+                                   f"（任务类型=方法论），工具 {name}（域 {_dom}）"
+                                   "属数据取证——本轮不执行。请基于已注入的技能框架与"
+                                   "检索结果直接合成方法论交付；确需示例数据演示时，"
+                                   "用 search_resources 检索知识库，或如实标注"
+                                   "「该维度以示例数据演示」并说明数据缺口。"),
+                        "success": False,
+                        "metadata": {"tool": name, "methodology_gate": True,
+                                     "domain": _dom}}
         # P1（2026-12-10 审计）：技能调用语句逐字执行偏离检测。qd_system 行为红线
         # 「调用语句逐字照抄、即兴改值是实测事故源」此前只有 prompt 纪律、代码零
         # 强制（scope=stock 改成别的全放行）。此处对账：技能声明的非数字字面量
@@ -479,39 +540,6 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if (self.config.tool_tier_mode == "tiered" and name in self._defs_by_name
                 and name not in self._core_names and name not in self._activated):
             self.activate_tools([name])
-        t0 = _time.perf_counter()
-        try:
-            result = super().execute_action(action)
-        except Exception as e:
-            self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
-            raise
-        self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
-        # 工具失败判定（修正判据）：mimo `ToolOutput.to_dict()` 只有
-        # output/success/metadata/media —— **没有 "error" 键**（旧实现判
-        # result.get("error") 实际永不命中，连败提示从未触发过）。
-        # 现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
-        _failed = isinstance(result, dict) and result.get("success", True) is False
-        if _failed:
-            _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
-            if _tool_fail_ban_enabled():
-                self._qd_banned_tools[name] = _err or "执行失败"
-                if self.trace is not None:
-                    try:
-                        self.trace.emit("tool_banned", tool=name, error=_err or "执行失败",
-                                        step=self._steps_taken, rehit=False)
-                    except Exception:
-                        pass
-            else:
-                # 旧行为（env 回退）：同工具连败 ≥3 ⇒ 注入一次"换策略"提示
-                streak = (self._qd_tool_fail_streak.get(name, 0) + 1)
-                self._qd_tool_fail_streak[name] = streak
-                if streak >= 3 and not self._qd_tool_fail_notified.get(name, False):
-                    self._qd_tool_fail_notified[name] = True
-                    self._qd_tool_fail_streak[name] = 0
-                    self.add_message("user",
-                        f"（工具连败提示）工具 {name} 已连续失败 3 次。"
-                        "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
-                        "同一失败反复重试不会得到不同结果。")
         # bash 螺旋断路器（2026-12-10 升级·真短路）：劝告式断路对弱模型无效——
         # 实测转录 LLM #15-#22 劝告注入后 bash 连发 8+ 次、上下文逐轮膨胀
         # （13,314→13,832 字符/轮）。升级为递进强制阶梯（阈值 4 给足合法前奏：
@@ -578,6 +606,39 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     "停止换关键词/换条件穷举。改用一次批量（runner/多 codes 一次传完）、"
                     "或从已有结果直接交付；缺的维度在结论里如实标注「该维度未获取」，"
                     "不要再开新一轮相同工具的换参试探。")
+        t0 = _time.perf_counter()
+        try:
+            result = super().execute_action(action)
+        except Exception as e:
+            self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
+            raise
+        self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
+        # 工具失败判定（修正判据）：mimo `ToolOutput.to_dict()` 只有
+        # output/success/metadata/media —— **没有 "error" 键**（旧实现判
+        # result.get("error") 实际永不命中，连败提示从未触发过）。
+        # 现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
+        _failed = isinstance(result, dict) and result.get("success", True) is False
+        if _failed:
+            _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
+            if _tool_fail_ban_enabled():
+                self._qd_banned_tools[name] = _err or "执行失败"
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("tool_banned", tool=name, error=_err or "执行失败",
+                                        step=self._steps_taken, rehit=False)
+                    except Exception:
+                        pass
+            else:
+                # 旧行为（env 回退）：同工具连败 ≥3 ⇒ 注入一次"换策略"提示
+                streak = (self._qd_tool_fail_streak.get(name, 0) + 1)
+                self._qd_tool_fail_streak[name] = streak
+                if streak >= 3 and not self._qd_tool_fail_notified.get(name, False):
+                    self._qd_tool_fail_notified[name] = True
+                    self._qd_tool_fail_streak[name] = 0
+                    self.add_message("user",
+                        f"（工具连败提示）工具 {name} 已连续失败 3 次。"
+                        "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
+                        "同一失败反复重试不会得到不同结果。")
         # 每步调试输出：工具名+参数+观测正文，print 直出 stdout（不受日志级别过滤）。
         #    用户要求保留：还有很多问题待排查，暂不删。
         _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
@@ -774,10 +835,17 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     except Exception:
                         pass
                 if uncovered and not _cont:
-                    self._qd_continuation_used = True
-                    self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
-                        items="；".join(uncovered)))
-                    return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
+                    # 方法论轮（2026-12-10 架构修复）：交付核对从回炉触发降级为**只记录**——
+                    # 方法论答案是合成式散文，词面覆盖核对天然脆弱（1.log seq19-20：补充
+                    # 交付已覆盖、外层仍回炉重规划）。方法论轮直接收尾，不续跑不重规划
+                    # （框架漂移：首轮六维、回炉漂成五维的病灶根除）。
+                    if getattr(self, "_qd_task_mode", "数据") == "方法论":
+                        pass
+                    else:
+                        self._qd_continuation_used = True
+                        self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
+                            items="；".join(uncovered)))
+                        return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
         return result
 
     # run：数字溯源门（闭环②）+ 轨迹
@@ -829,12 +897,23 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 _uncovered = getattr(self, "_qd_uncovered", None) or []
                 # Idle=成功但交付核对仍有未覆盖 ⇒ 也回炉（让 plan 层出新 skill 补交付）；
                 # 非 Idle（失败/截断）本就回炉。二者同受 QD_PLAN_ROUNDS 同一上限管。
-                _failed = status not in ("Idle",) or bool(_uncovered)
+                # 方法论轮（2026-12-10）：未覆盖交付项不回炉——方法论答案是合成散文，
+                # 词面核对脆弱，补交付已覆盖仍被外层回炉（1.log seq21 六维漂五维）。
+                _failed = (status not in ("Idle",)
+                          or (bool(_uncovered)
+                              and getattr(self, "_qd_task_mode", "数据") != "方法论"))
                 if not _failed:
                     break
                 if _round >= _cap:
                     break
                 # 回炉：带完成摘要 / 错误 / 未覆盖项，让规划层重新规划。
+                # 框架结构携带（2026-12-10）：首轮规划的维度/步骤框架原文带进回炉
+                # 提示——否则规划器从零重规划，首轮六维框架漂成五维（1.log seq21）。
+                try:
+                    _prior_text = str(((getattr(self, "_qd_task_spec", None) or {})
+                                       .get("plan_text") or ""))[:1500]
+                except Exception:
+                    _prior_text = ""
                 self._plan_prerun = False
                 if _uncovered:
                     self._replan_hint = (
@@ -846,6 +925,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     self._replan_hint = (
                         f"第{_round}轮状态={status}；\n"
                         f"上一轮结论摘要：{(message or '')[:1500]}")
+                if _prior_text:
+                    self._replan_hint += (
+                        "\n上一轮规划框架（保持其维度结构，勿漂移）：\n"
+                        + _prior_text[:1200])
                 if self.trace is not None:
                     try:
                         self.trace.emit("plan_replan", round=_round, status=status)
@@ -894,6 +977,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
         self._qd_task_spec = None      # 技能搬运：plan 层产出的 goal/deliverables
+        self._qd_task_mode = "数据"    # 任务类型（方法论|数据）：方法论轮走轻路径
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
@@ -928,6 +1012,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         _plan_text = str(_rep.get("plan_text") or "").strip()
         _skill = str(_rep.get("skill") or "").strip()
         _plan_mode = str(_rep.get("plan_mode") or "").strip()
+        # 任务类型（2026-12-10 架构修复）：方法论轮走轻路径——execute_action 门控
+        # 数据工具、交付核对豁免回炉；漏声明默认数据（安全默认）。
+        _task_mode = str(_rep.get("task_mode") or "").strip() or "数据"
         _refs = [str(x).strip() for x in (_rep.get("reference_skills") or []) if str(x).strip()]
         _goal = str(_rep.get("goal") or "").strip()
         _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
@@ -973,6 +1060,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if _plan_text or _goal or _dels or _skill:
             self._qd_task_spec = {"goal": _goal, "deliverables": ([] if _plan_mode == "F" else _dels),
                                   "plan_text": _plan_text, "skill": _skill}
+            self._qd_task_mode = _task_mode
             lines = []
             if _skill:
                 # 模式 S（有现成技能）：主 agent 只认技能，**不贴 plan_text 手册**——
@@ -1003,7 +1091,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             if _step_count > 0 and int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
                 self.config.step_limit = min(24, 3 * _step_count + 2)
             # 派遣纪律只在模式 G（手工取数）下下发；模式 S 由技能内部处理，勿再催手工 runner。
-            if not _skill and not getattr(self, "_qd_forge_mode", False):
+            # 方法论轮同样不下发（2026-12-10）：不取证、无批量取数，发了就是催模型去取数。
+            if (not _skill and not getattr(self, "_qd_forge_mode", False)
+                    and _task_mode == "数据"):
                 lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
                              "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
                              "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"

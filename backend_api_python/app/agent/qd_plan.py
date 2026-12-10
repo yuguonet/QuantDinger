@@ -405,6 +405,9 @@ class PlanMixin:
         #   必须转发进 report；否则 _run_inner 读不到 plan_mode==F ⇒ F 永远退化成 S/G（真链从不 F 的根因）。
         report["plan_mode"] = plan.get("plan_mode") or ""
         report["reference_skills"] = plan.get("reference_skills") or []
+        # 任务类型（2026-12-10 架构修复）：方法论|数据，确定性路由字段——
+        # 方法论轮执行器走轻路径（无数据取证、交付核对豁免回炉），LLM 不参与路由。
+        report["task_mode"] = plan.get("task_mode") or "数据"
         selected = plan.get("tools") or []
         # 【口径】`llm_selected` = **模型自己点的**（补位之前），与
         # `skill_declared_added`（方法论合同补的）分列 ⇒ trace 上能直接对账

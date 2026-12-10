@@ -2033,8 +2033,9 @@ def analyze(code: str = "", deep: bool = False,
         return AnalyzerResult({
             "error": "code 不能为空（analyze 是单票诊断，必须给 6 位股票代码）",
             "hint": ("调用方式: arguments='{\"fn\": \"analyze\", \"kwargs\": "
-                     "{\"code\": \"002197\"}}'；deep=true 可选（追加多周期与龙虎榜，更慢）；"
-                     "code 不要平铺在 arguments 顶层"),
+                     "{\"code\": \"<用户消息里的 6 位代码>\"}}'；deep=true 可选（追加多周期与龙虎榜，更慢）；"
+                     "code 不要平铺在 arguments 顶层；"
+                     "★ 用户消息没给标的代码时**禁止编造**——先向用户要代码"),
         })
 
     gathered, missing = _gather(code, deep=bool(deep))

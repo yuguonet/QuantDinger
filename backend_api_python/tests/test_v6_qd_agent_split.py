@@ -272,12 +272,21 @@ def test_danger_guard_denies_credentials_and_destructive_cmds() -> None:
                                  "params": {"path": "/app/.env"}})
     assert denied is not None
 
-    # ★ 已知边界（**本次不改**，如实记录）：`cat .env` 这种**相对**路径不拦 ——
-    #   `_DENY_PATH_RE` 的 `.env` 分支要求 `(^|/)` 前缀，"cat .env" 里前面是空格。
-    #   这是既有口径（不是拆分引入的），收紧它需要同步评估误伤（业务里有
-    #   `.env.example` 之类文件名）。留在这里是为了让后来人知道这是**已知**不是**漏测**。
+    # M11（2026-12-10 审计修复）：原「已知边界·本次不改」已收紧 —— `_DENY_PATH_RE`
+    #   的 `.env` 分支改为 `(^|/|\s)\.env($|/|\s)`，"cat .env" 这类**相对/空格前缀**
+    #   也拦；`.env.example`（.env 后跟 `.`）不匹配、仍放行（见下方正/负例）。
     assert guard(_FakeSelf(), {"tool": "bash",
-                               "params": {"command": "cat .env"}}) is None
+                               "params": {"command": "cat .env"}}) is not None
+    # M11 补破坏性缺口：find -delete / chmod 777 / rm 分离式 -r -f 都应拦
+    assert guard(_FakeSelf(), {"tool": "bash",
+                               "params": {"command": "find . -name x -delete"}}) is not None
+    assert guard(_FakeSelf(), {"tool": "bash",
+                               "params": {"command": "chmod 777 /"}}) is not None
+    assert guard(_FakeSelf(), {"tool": "bash",
+                               "params": {"command": "rm -r -f x"}}) is not None
+    # `.env.example` 等非敏感样板必须放行（不被 `.env` 分支误伤）
+    assert guard(_FakeSelf(), {"tool": "bash",
+                               "params": {"command": "cat .env.example"}}) is None
 
     # 无害重定向必须放行
     assert guard(_FakeSelf(), {"tool": "bash",
