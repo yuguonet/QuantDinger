@@ -64,7 +64,8 @@ def test_real_skills_parse_from_metadata_and_no_legacy_toplevel():
     # 2026-12-07 锚点同步（P6 依赖合同修复，用户批准）：market-screener 的
     # tools 声明从内部工具平铺收窄为「执行器消费面」——run_skill（技能自身 run()
     # 流水线）+ 正文引用的 scan_eltdx_auction；内部 phase 工具不再是声明面。
-    assert ms.tools == ["run_skill", "scan_eltdx_auction"]
+    # 2026-12-12：薄壳化后 screen_pool 也属正文消费面（管道直调），补进声明。
+    assert ms.tools == ["run_skill", "screen_pool", "scan_eltdx_auction"]
     # 迁移完成后：任何技能都不应再报"非标准顶层字段"
     assert all(
         not any("非标准顶层字段" in i for i in issues)

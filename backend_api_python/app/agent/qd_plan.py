@@ -84,7 +84,7 @@ class PlanMixin:
                               valid: List[str], skill_tools_map: dict) -> tuple:
         """技能声明工具补位（2026-10-17 skill 进预选）。
 
-        【为什么需要它】run8 实证：auto-agent 步骤 1 就要 `agent_get_kline`，
+        【为什么需要它】run8 实证：单股分析技能首步就要主力行情工具，
         而预选器盲于技能正文（只看用户问题）⇒ 没点它 ⇒ 该步骤被静默跳过。
         frontmatter 的 `tools:` 是**方法论合同**，不是建议——技能作者写下的
         取数依赖，不该由预选模型"碰巧想起来"。
@@ -130,7 +130,7 @@ class PlanMixin:
         【为什么需要它】preselect 的技能补位只认 **planner 点名的 skill 字段**；
         而 prefetch 注入正文的 `best` 可能是**关键词回落** top-1（planner 未点名
         时）⇒ 正文引用的工具不在本轮工具面（run10 D1：注入 auto-stock-analyze
-        正文，但 `get_chip_distribution` 未激活 ⇒ 模型 `call_capability` 绕 3 轮
+        正文，但 `_get_chip_distribution` 未激活 ⇒ 模型 `call_capability` 绕 3 轮
         ≈60.5k tok / 50.5s）。⇒ 按**实际注入的技能**再补一次，与 preselect 补位
         **同源**（同一 `_merge_skill_declared` + 同一 `build_skill_catalog` +
         同一 `_preselect_skill_tools_max()` 上限），消除"注入正文却无工具"悬空。

@@ -482,7 +482,7 @@ def test_report_records_shadow_fields(monkeypatch):
     """report 记 mode/topk/total/shown/hidden/chars/funnel/explore + preselect_chars。"""
     _patch_registry(monkeypatch, states={}, recent=None)
     tools = _fn_tools("get_realtime_quote", "agent_get_kline",
-                      "get_chip_distribution", "get_capital_summary")
+                      "_get_chip_distribution", "stock_profile")
     items = [_skill(f"auto-hot{i}", _eligible_desc()) for i in (1, 2, 3, 4)]
     items += [_skill("auto-tail", "可转债套利与期权对冲策略")]
     s = _stand(tools, skills=_FakeSkills(items),

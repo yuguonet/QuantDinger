@@ -363,9 +363,9 @@ def tier_catalog_enabled(defs_by_name) -> bool:
 #   工具 = 预选器 LLM 点名（本模块，输入刻意剥掉 prefetch 注入块）
 # 结果不是"并行"而是**技能被工具面过滤**：预选在不知道本轮用哪套方法论的情况下
 # 选完工具即成既定工具面 ⇒ 技能正文要求的工具根本不在面里，步骤被静默跳过
-# （run8 实证：auto-agent 步骤 1 要 `agent_get_kline`，预选没给 ⇒ 该步消失）。
-# 更硬的证据：7 个技能里有 3 个都声明适用"分析某只股票"（auto-agent /
-# auto-finance-analysis-stock / auto-stock-analyze），关键词 top-1 在真歧义上
+# （run8 实证：单股分析技能首步要主力行情工具，预选没给 ⇒ 该步消失）。
+# 更硬的证据：技能目录里有多个技能都声明适用"分析某只股票"（同域多实现），
+# 关键词 top-1 在真歧义上
 # 是硬伤——这正是语义判断（LLM）比 2-gram 打分强的地方。
 # 【为什么不改模板】`PLAN_PROMPT` 是  逐字对拍契约；条件段按 T6 先例
 # （coding_hint）**完全在 Python 侧组装**：关掉时零痕迹，打开时拼进 catalog

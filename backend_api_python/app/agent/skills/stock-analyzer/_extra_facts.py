@@ -25,8 +25,7 @@
     在本地恒 None，绝不臆造庄家持仓成本/利润空间；形态是描述性事实、不进投票。
 
 【易错点】
-  · `get_chip_distribution` 与 `batch_valuation_compare` 返回裸结构（前者单股 dict、
-    后者 `{total, stocks}`），不走 `_unwrap`；其余六个返回 `{count, data:{code: ...}}`；
+  · `_get_chip_distribution` 返回裸结构（单股 dict），不走 `_unwrap`；其余六个返回 `{count, data:{code: ...}}`；
   · `profit_ratio` 是 0~1 小数，展示用 `profit_ratio_pct` 字符串，勿重复乘 100；
   · flow 的 `main_net` 是价格方向近似值，非主力/机构分类，口径必须随事实一起透出；
   · `search_intel` 顶层与 data[code] 都有同名字段，统一取 data[code] 避免单/多股漂移；
@@ -68,9 +67,9 @@ def _peaks(raw: Any) -> List[Dict[str, Any]]:
 
 
 def build_chip(code: str) -> Dict[str, Any]:
-    from ...tools.finance.chip_distribution import get_chip_distribution
+    from ...tools.finance.chip_distribution import _get_chip_distribution
 
-    d = _unwrap(get_chip_distribution(code), code)
+    d = _unwrap(_get_chip_distribution(code), code)
     if d is None:
         return {"ok": False, "reason": "筹码分布未返回该股数据"}
     band90 = {"lower": _num(d.get("concentration_90_lower")),
@@ -100,7 +99,7 @@ def build_chip(code: str) -> Dict[str, Any]:
 def build_flow_rhythm(code: str) -> Dict[str, Any]:
     from ...tools.finance.fund_flow_tools import get_fund_flow
 
-    one = _unwrap(get_fund_flow(scope="stock", codes=code), code)
+    one = _unwrap(get_fund_flow(codes=code), code)
     if one is None:
         return {"ok": False, "reason": "资金流未返回该股数据"}
     tail_n = max(1, _env_int("QD_STOCK_ANALYZER_TAIL_MINUTES", 10))
@@ -160,9 +159,9 @@ def build_intel(code: str, name: str = "") -> Dict[str, Any]:
 
 
 def build_capital(code: str) -> Dict[str, Any]:
-    from ...tools.finance.data_tools import get_capital_summary
+    from ...tools.finance.data_tools import stock_profile
 
-    one = _unwrap(get_capital_summary(code), code)
+    one = (_unwrap(stock_profile(code), code) or {}).get("capital")
     if one is None:
         return {"ok": False, "reason": "资本结构未返回该股数据"}
     s = one.get("summary") if isinstance(one.get("summary"), dict) else {}
@@ -191,9 +190,9 @@ def build_capital(code: str) -> Dict[str, Any]:
 
 
 def build_intraday(code: str, day: str, minutes: int = 15) -> Dict[str, Any]:
-    from ...tools.finance.intraday_tools import get_intraday_structure
+    from ...tools.finance.intraday_tools import _get_intraday_structure
 
-    one = _unwrap(get_intraday_structure(code, date=day, or_minutes=minutes), code)
+    one = _unwrap(_get_intraday_structure(code, date=day, or_minutes=minutes), code)
     if one is None:
         return {"ok": False, "reason": "日内结构未返回该股数据"}
     vwap = one.get("vwap") if isinstance(one.get("vwap"), dict) else {}
@@ -222,9 +221,9 @@ def build_intraday(code: str, day: str, minutes: int = 15) -> Dict[str, Any]:
 
 
 def build_multiframe(code: str, day: str) -> Dict[str, Any]:
-    from ...tools.finance.multiframe_tools import get_multiframe_direction
+    from ...tools.finance.multiframe_tools import _get_multiframe_direction
 
-    one = _unwrap(get_multiframe_direction(code, date=day), code)
+    one = _unwrap(_get_multiframe_direction(code, date=day), code)
     if one is None:
         return {"ok": False, "reason": "多周期方向未返回该股数据"}
     consensus = one.get("consensus") if isinstance(one.get("consensus"), dict) else {}
@@ -248,14 +247,13 @@ def build_multiframe(code: str, day: str) -> Dict[str, Any]:
 
 
 def build_valuation(code: str) -> Dict[str, Any]:
-    from ...tools.finance.data_tools import batch_valuation_compare
+    from ...tools.finance.data_tools import stock_profile
 
-    raw = batch_valuation_compare(code)
+    raw = (_unwrap(stock_profile(code, detail=False), code) or {}).get("info")
     if not isinstance(raw, dict) or raw.get("error"):
         return {"ok": False, "reason": f"估值快照未返回：{raw.get('error') if isinstance(raw, dict) else '空响应'}"}
-    one = next((s for s in (raw.get("stocks") or [])
-                if isinstance(s, dict) and s.get("code") == code), None)
-    if one is None:
+    one = raw  # 单码返回扁平 dict
+    if not one or one.get("error"):
         return {"ok": False, "reason": "估值快照未返回该股数据"}
     return {
         "ok": True,
@@ -278,7 +276,7 @@ def build_flow_daily(code: str) -> Dict[str, Any]:
     """
     from ...tools.finance.fund_flow_tools import get_fund_flow
 
-    one = _unwrap(get_fund_flow(scope="stock_daily", codes=code, days=30), code)
+    one = _unwrap(get_fund_flow(codes=code, mode="daily", days=30), code)
     if one is None:
         return {"ok": False, "reason": "日频资金流未返回该股数据"}
     return {
@@ -318,11 +316,11 @@ def build_flow_driver(code: str, bars: List[Dict[str, Any]],
 
     `bars` 由调用方复用 deep 同一份日线，避免重复取数；按 date 对齐逐日净额与日涨幅。
     """
-    from ...tools.finance.fund_flow_tools import get_fund_flow_daily
+    from ...tools.finance.fund_flow_tools import get_fund_flow
 
     n = max(1, days if days is not None
             else _env_int("QD_STOCK_ANALYZER_FLOW_DRIVER_DAYS", 20))
-    one = _unwrap(get_fund_flow_daily(code, days=n), code)
+    one = _unwrap(get_fund_flow(code, mode="daily", days=n), code)
     if one is None:
         return {"ok": False, "reason": "日频资金流未返回该股数据"}
     rows = [r for r in (one.get("data") or []) if isinstance(r, dict) and r.get("date")]

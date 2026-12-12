@@ -4,8 +4,9 @@ description: 从A股全市场筛选短中线标的。用户问"今天买什么�
 metadata:
   version: 1.0.0
   tags: market, screener, short_term, mid_term, a_share
-  tools: screen_pool, scan_eltdx_auction
-  # 管道工具化（2026-12-11）：选人层 universe 加载+KPI 过滤已迁 tools/finance/screen_pool（金融域通用，其他链可 search/直调）；本技能为薄壳（方法论+展示），_pools/_filter 仅 re-export 兼容面。
+  tools: run_skill, screen_pool, scan_eltdx_auction
+  # 管道工具化（2026-12-11）：选人层 universe 加载+KPI 过滤已迁 tools/finance/screen_pool（金融域通用，其他链可 search/直调）；本技能为薄壳（方法论+展示），管道经注册表标准执行面调用（落盘渐进披露）。
+  # 2026-12-12：tools 声明补齐正文实际消费面——run_skill（跑 run.py 流水线）+ screen_pool（薄壳管道直调）+ scan_eltdx_auction。
   entry_funcs: run, phase1, phase2, phase3, phase4, backfill
 ---
 
@@ -242,6 +243,9 @@ Phase 3 只产事实与标签，不接 LLM；Phase 4 才由 LLM 消费事实快�
 - 支撑位是**粗口径**（仅 MA5/MA10/MA20 与 20 日位置），非多方法交叉验证的精确价位
 
 ## 调用方式
+
+选人层管道已工具化：`screen_pool`（全市场六池加载 + 均线/换手过滤）属金融域通用工具，
+其他链可直接调用；本技能只负责方法论与展示，不重复实现该管道（2026-12-11 薄壳化）。
 
 经 `run_skill` 工具派活执行 `run.py::run()`（**Phase 1→2 交付入口**）；
 也可在 Python 侧直接调用分 Phase 入口（连字符目录名须用 `importlib`）：

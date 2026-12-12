@@ -130,7 +130,7 @@ def _compress_returns(text: str, max_chars: int = _RETURNS_MAX_CHARS) -> str:
     out = first + (" " + keys if keys else "")
     if warn:
         # 指路段压成紧凑「指路」行：提取 backtick 工具名，保留"缺口径去哪"的契约，
-        # 不整段保留（v17k 契约测试锁 get_stock_info/technical_analysis 不得丢）。
+        # 不整段保留（v17k 契约测试锁 stock_profile/_technical_analysis 不得丢）。
         names = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", warn)
         names = list(dict.fromkeys(names))
         if names:

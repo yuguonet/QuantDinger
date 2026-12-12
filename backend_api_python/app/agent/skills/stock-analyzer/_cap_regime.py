@@ -9,7 +9,7 @@
 
 口径边界：市场宽度 = realtime_snapshot 横截面逐票 change_pct 的正负家数，
 与板块判定同源。kline_index_5m 的 up_count/down_count 实测整列为 NULL，
-get_market_overview 只是上证/深成抽样，两者都不能当全市场宽度。
+market_flow(view="overview") 只是上证/深成抽样，两者都不能当全市场宽度。
 流通股本取 screen_query._shares_map（当前快照，82.6% 覆盖、已停更），
 缺失显式 None，不补默认值、不按市值硬筛。阈值全部走 env。
 """

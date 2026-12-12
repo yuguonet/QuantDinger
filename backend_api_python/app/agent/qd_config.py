@@ -457,7 +457,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # mimo 原版 `DefaultAgent._run_tool_calls` 用 ThreadPoolExecutor 并行执行同一
     # step 的多个 tool_calls，默认 workers=8；上游注释只管"别打爆推理服务"，
     # **不管数据源**。本项目金融工具多为**重工具**（内部再 fan-out 5-6 次行情/
-    # K线/筹码请求）：实测 4 个 technical_analysis 并行 = 20+ 路并发打同一批
+    # K线/筹码请求）：实测 4 个 _technical_analysis 并行 = 20+ 路并发打同一批
     # 接口 ⇒ zzshare/tencent/sohu 限流失败、个股数据缺失（会话日志）。
     # 默认降到 4：不同工具的独立取证仍并行，同批重工具的并发风暴收敛。
     # 0/1 ⇒ 串行（排查数据源限流时用）；QD_TOOL_PARALLEL_WORKERS 可调。

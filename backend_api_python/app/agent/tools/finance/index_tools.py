@@ -10,20 +10,35 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Union
 
 from .._base import as_code_envelope, ToolResult
+from ...log import logger
+
+
+def _index_minute_bars(code: str, days: int = 1) -> List[Dict[str, Any]]:
+    """指数 5m bar（kline_index_5m，本地优先；指数**没有 1m 源**）。
+
+    个股分时请走 _get_intraday_structure（同码 000001 在那边是个股=平安银行）。
+    """
+    try:
+        from app.market_cn.auto.core.data.hub import index_minute
+        rows = index_minute(code=code, days=days) or []
+    except Exception as e:
+        logger.warning("[index_tools] %s 指数分时读取失败: %s", code, e)
+        return []  # 内部 helper：失败返回空列表（不抛），调用方按无数据处理
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        t = r.get("time")
+        ts = t.strftime("%Y-%m-%d %H:%M:%S") if hasattr(t, "strftime") else str(t)[:19]
+        out.append({"time": ts, "t": ts, "open": r.get("open"), "high": r.get("high"),
+                    "low": r.get("low"), "close": r.get("close"),
+                    "volume": r.get("volume")})
+    return out
 
 
 def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
-    """代码归一 → 6 位裸码列表（兼容 '600519' / 'sh600519' / '600519.SH' / 逗号/中文逗号/空格分隔）。
-
-    ★ 2026-12-06 补实现：本函数此前**只有引用没有定义**——get_index_quote / get_index_kline
-    一调用即 `NameError: _norm_codes`，被 context_frame 指数源 fail-open 吞成 None ⇒
-    regime/vol_bucket 空 ⇒ condition_key 退化 unknown（② 统计层因此零可用切片）。
-    语义与 intraday_tools._normalize_codes 同口径（剥非数字取 6 位裸码），此处返回单列表。
-    str 或 list 均可入参；非 6 位段剔除。
-    """
+    """代码归一 → 6 位裸码列表（兼容 '600519' / 'sh600519' / '600519.SH' / 逗号/中文逗号/空格分隔）。"""
     import re as _re
     if codes is None:
         return []
@@ -39,132 +54,165 @@ def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
     return out
 
 
-def get_index_quote(codes: Union[str, List[str]] = "", scope: str = "single",
+def _looks_etf(code: str) -> bool:
+    """6 位代码是否为 ETF/LOF（沪市 5 开头、深市 159 开头）；指数前缀不在其列。"""
+    return len(code) == 6 and (code.startswith("5") or code.startswith("159"))
+
+
+# ── 指定指数 / ETF 实时 ──
+
+# tushare 名: realtime_quote
+def get_index_quote(codes: Union[str, List[str]] = "",
                     days: int = 60) -> Union[Dict[str, Any], ToolResult]:
-    """指数/ETF 行情统一入口：五大指数快照、指定指数实时、ETF 行情与指数日线。
-    指数日 K 另有 get_index_kline（与 scope=kline 同源同实现，同名让位项保留注册）。
+    """指数/ETF 实时行情：最新价、涨跌幅、成交量、开高低收。
+
+    codes 为空默认五大指数；6 位 5/159 开头代码自动走 ETF 通道（可混传指数+ETF）。
+    指数日 K/分时请用 get_kline(kind="index")；个股行情请用 get_realtime_quote。
 
     Args:
-        codes: 指数/ETF 代码，逗号分隔或列表。常用: 000001 上证, 000300 沪深300,
-               399001 深成指, 399006 创业板指, 000905 中证500；ETF: 510050, 510300…
-        scope: indices=五大指数快照 | single=指定指数实时（默认） | etf=指数对应 ETF
-               | kline=指数日线序列
-        days: K 线天数（scope=kline 用），默认60
-
-    Returns:
-        scope=indices → {"count", "indices": [{code,name,price,change_percent,...}]}。
-        scope=single/etf → {"count", "data": {code: {code,name,price,change_percent,...}}}，
-            单标的时顶层再镜像（双通道）；获取失败的代码其值为 {"code", "error"}。
-        scope=kline → {"count", "data": {code: [{t,o,h,l,c,v}...]}}（可直接 bar['c']；
-            无数据的代码其值为 {"error"}）。失败 → {"error", "retriable"}。
+        codes: 指数/ETF 代码，逗号分隔或列表。常用指数: 000001 上证, 000300 沪深300,
+               399001 深成指, 399006 创业板指, 000905 中证500；
+               常用 ETF: 510050 上证50ETF, 510300 沪深300ETF, 159919 沪深300ETF, 512880 证券ETF
+        days: 保留参数（兼容旧调用），当前不影响结果
     """
-    s = (scope or "single").strip().lower()
-    # 别名容错：模型常把枚举写成近似值（index / 大盘 / 日线 / 实时…）。把常见
-    # 近义词归一到合法枚举，别让一个措辞差异把整次调用判死（未知值仍按下面报错）。
-    if s in ("index", "indexes", "indexs", "大盘", "指数"):
-        # 给了具体 codes ⇒ 按 single 逐码取；否则给五大指数快照
-        s = "single" if _norm_codes(codes) else "indices"
-    elif s in ("realtime", "rt", "quote", "实时", "snapshot", "快照"):
-        s = "single"
-    elif s in ("daily", "day", "日k", "日线", "k线"):
-        s = "kline"
-    if s == "indices":
-        # 惰性 import：data_tools 与本模块同域，避免模块级环形 import 风险
-        from .data_tools import _get_market_indices
-        return _get_market_indices()
-    if s == "etf":
-        from .data_tools import _get_index_etf_quote
-        raw = _get_index_etf_quote(
-            codes if isinstance(codes, str) else ",".join(codes))
-        if not isinstance(raw, dict) or "error" in raw:
-            return raw
-        by_code = {str(r.get("code", "")): r for r in (raw.get("quotes") or [])
-                   if isinstance(r, dict)}
-        return {"count": len(by_code), "data": by_code}
-    if s == "kline":
-        code_list = _norm_codes(codes) or ["000001"]
-        data: Dict[str, Any] = {}
-        for c in code_list[:20]:
-            r = get_index_kline(c, days)
-            bars = r.get("bars") if isinstance(r, dict) else None
-            data[c] = bars if bars else {"error": (r or {}).get("error", "无指数K线数据")}
-        return {"count": len(data), "data": data}
-    if s != "single":
-        return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 indices|single|etf|kline",
-                          metadata={"retriable": False})
-    # scope=single：指定指数实时（原主体，零改动）
     code_list = _norm_codes(codes)
     if not code_list:
-        # 默认五大指数
         code_list = ["000001", "399001", "399006", "000300", "000688"]
-    try:
-        from app.market_cn.index import INDEX_CODES
-        #  Phase 3：原"优先 _rt_tencent → get_index_realtime 兜底"的双链已收口。
-        # get_index_realtime 内部即 coord_index("index_quote")：tencent 优先（真·多股单请求），
-        # mootdx 已按 kind_priority 降为兜底并在 provider 内过滤 price<=0
-        # （原"脏数据短路后续源"在源头解决，包装层不再需要 _has_good 二次挑源）。
-        from app.market_cn.index import get_index_realtime
-        rows: List[Dict[str, Any]] = get_index_realtime(codes=code_list, force=True) or []
-    except Exception as e:
-        return ToolResult(success=False, error=f"指数行情获取失败: {e}", metadata={"retriable": True})
 
+    etf_list = [c for c in code_list if _looks_etf(c)]
+    idx_list = [c for c in code_list if not _looks_etf(c)]
     by_code: Dict[str, Any] = {}
-    want_names = {INDEX_CODES.get(c, ""): c for c in code_list if INDEX_CODES.get(c)}
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        raw_code = str(r.get("code") or "")
-        name = str(r.get("name") or "")
-        c = None
-        for w in code_list:
-            if w == raw_code or w == raw_code[:6] or raw_code.startswith(w) or f"~{w}~" in raw_code:
-                c = w
-                break
-        if c is None and name in want_names:
-            c = want_names[name]
-        if c is None:
-            continue
+    idx_names: Dict[str, str] = {}
+
+    if idx_list:
         try:
-            price = float(r.get("price") or 0)
-        except Exception:
-            price = 0.0
-        if price <= 0:
-            continue
-        by_code[c] = {
-            "code": c,
-            "name": name or INDEX_CODES.get(c, c),
-            "price": price,
-            "open": r.get("open"),
-            "high": r.get("high"),
-            "low": r.get("low"),
-            "last_close": r.get("last_close"),
-            "change": r.get("change"),
-            "change_percent": r.get("change_percent"),
-            "volume": r.get("volume"),
-            "amount": r.get("amount"),
-        }
-    # 请求了但源里没有的：显式 error，避免模型拿空 dict 当 0 点
+            from app.market_cn.index import INDEX_CODES
+            from app.market_cn.index import get_index_realtime
+            idx_names = {c: INDEX_CODES.get(c, c) for c in idx_list}
+            rows: List[Dict[str, Any]] = get_index_realtime(codes=idx_list, force=True) or []
+        except Exception as e:
+            if not etf_list:
+                return ToolResult(success=False, error=f"指数行情获取失败: {e}", metadata={"retriable": True})
+            logger.warning("[index_tools] 指数行情获取失败（ETF 继续）: %s", e)
+            rows = []
+
+        want_names = {idx_names[c]: c for c in idx_list if idx_names.get(c) and idx_names[c] != c}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            raw_code = str(r.get("code") or "")
+            name = str(r.get("name") or "")
+            c = None
+            for w in idx_list:
+                if w == raw_code or w == raw_code[:6] or raw_code.startswith(w) or f"~{w}~" in raw_code:
+                    c = w
+                    break
+            if c is None and name in want_names:
+                c = want_names[name]
+            if c is None:
+                continue
+            try:
+                price = float(r.get("price") or 0)
+            except Exception:
+                price = 0.0
+            if price <= 0:
+                continue
+            by_code[c] = {
+                "code": c,
+                "name": name or idx_names.get(c, c),
+                "price": price,
+                "open": r.get("open"),
+                "high": r.get("high"),
+                "low": r.get("low"),
+                "last_close": r.get("last_close"),
+                "change": r.get("change"),
+                "change_percent": r.get("change_percent"),
+                "volume": r.get("volume"),
+                "amount": r.get("amount"),
+            }
+
+    if etf_list:
+        from .data_tools import _get_index_etf_quote
+        raw = _get_index_etf_quote(",".join(etf_list))
+        if isinstance(raw, dict) and "error" not in raw:
+            for r in raw.get("quotes") or []:
+                if isinstance(r, dict) and r.get("code"):
+                    by_code[str(r["code"])] = r
+        else:
+            err = (raw.get("error") if isinstance(raw, dict) else getattr(raw, "error", None)) or "ETF 行情获取失败"
+            for c in etf_list:
+                by_code[c] = {"code": c, "error": err}
+
     for c in code_list:
         if c not in by_code:
-            by_code[c] = {"code": c, "name": INDEX_CODES.get(c, c), "error": "未获取到行情"}
+            by_code[c] = {"code": c, "name": idx_names.get(c, c), "error": "未获取到行情"}
 
+    if etf_list and not idx_list:
+        source = "index_etf"
+    elif idx_list and not etf_list:
+        source = "index_realtime"
+    else:
+        source = "index_realtime+etf"
     if len(code_list) == 1:
-        return as_code_envelope(code_list[0], by_code.get(code_list[0], {}))
-    return {"count": len(by_code), "data": by_code}
+        out = as_code_envelope(code_list[0], by_code.get(code_list[0], {}))
+        out.setdefault("source", source)
+        return out
+    return {"count": len(by_code), "data": by_code, "source": source}
 
 
-def get_index_kline(code: str = "000001", days: int = 60) -> Union[Dict[str, Any], ToolResult]:
-    """指数日K线（qfq 等价口径，可直接下标 bar['c']）。
+# ── 指数 K 线（日 K / 分时 5m·15m·30m·1H） ──
 
-    Returns: {count, data:{code:[{t,o,h,l,c,v}...]}}；失败 → {error}。
+# tushare 名: index_daily / index_min
+def _resample_5m(bars: List[Dict[str, Any]], step: int) -> List[Dict[str, Any]]:
+    """5m bar → step 分钟 K 线（按交易分钟桶聚合，午休不裂开）。
+
+    step=15 → 3 根 5m 合 1 根 15m；step=60 → 12 根 5m 合 1 根 1H。
+    桶键 = (date, HH:MM 的分钟数 // step)，天然跨午休不合并。
     """
-    code = _norm_codes(code)[0] if _norm_codes(code) else "000001"
-    try:
-        from app.market_cn.index import get_index_daily_kline
-        raw = get_index_daily_kline(code, int(days) or 60, force=True) or []
-    except Exception as e:
-        return ToolResult(success=False, error=f"指数K线获取失败: {e}", metadata={"retriable": True})
-    bars = []
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for b in bars or []:
+        t = str(b.get("time") or b.get("t") or "")
+        if len(t) < 16:
+            continue
+        hm = t[11:16]
+        h, m = int(hm[:2]), int(hm[3:5])
+        bucket_key = f"{t[:10]} {h:02d}:{m // step * step:02d}:00"
+        buckets.setdefault(bucket_key, []).append(b)
+    out: List[Dict[str, Any]] = []
+    for key in sorted(buckets):
+        chunk = buckets[key]
+        if not chunk:
+            continue
+        out.append({
+            "time": key,
+            "open": chunk[0].get("open", chunk[0].get("o")),
+            "high": max(b.get("high", b.get("h"), chunk[0].get("close")) for b in chunk),
+            "low": min(b.get("low", b.get("l"), chunk[0].get("close")) for b in chunk),
+            "close": chunk[-1].get("close", chunk[-1].get("c")),
+            "volume": sum(b.get("volume", b.get("v"), 0) for b in chunk),
+        })
+    return out
+
+
+def _index_kline_rows(code: str, timeframe: str, days: int) -> List[Dict[str, Any]]:
+    """指数 K 线统一 rows（t/o/h/l/c/v）——get_kline(kind="index") 与内部指路共用。
+
+    日 K 走 `app.market_cn.index.get_index_daily_kline`；5m 直取 kline_index_5m，
+    15m/30m/1H 由 5m 按交易分钟桶聚合（午休不裂开）。指数无 1m 源。
+    """
+    if timeframe in ("5m", "15m", "30m", "1H"):
+        n_days = max(1, int(days)) if days and int(days) > 0 else 1
+        step = {"5m": 5, "15m": 15, "30m": 30, "1H": 60}[timeframe]
+        bars5 = _index_minute_bars(code, days=n_days)
+        bars = bars5 if timeframe == "5m" else _resample_5m(bars5, step)
+        return [{"t": b.get("time") or b.get("t"), "o": b.get("open"),
+                 "h": b.get("high"), "l": b.get("low"), "c": b.get("close"),
+                 "v": b.get("volume")} for b in (bars or [])]
+
+    n_bars = int(days) if days and int(days) > 0 else 60
+    from app.market_cn.index import get_index_daily_kline
+    raw = get_index_daily_kline(code, n_bars, force=True) or []
+    out: List[Dict[str, Any]] = []
     for b in raw:
         if not isinstance(b, dict):
             continue
@@ -174,14 +222,6 @@ def get_index_kline(code: str = "000001", days: int = 60) -> Union[Dict[str, Any
             continue
         o, h, l = b.get("open", b.get("o")), b.get("high", b.get("h")), b.get("low", b.get("l"))
         v = b.get("volume", b.get("v"))
-        bars.append({
-            "t": t, "o": float(o or cl), "h": float(h or cl), "l": float(l or cl),
-            "c": float(cl), "v": float(v or 0),
-            "time": t, "open": float(o or cl), "high": float(h or cl),
-            "low": float(l or cl), "close": float(cl), "volume": float(v or 0),
-        })
-    if not bars:
-        return ToolResult(success=False, error="无指数K线数据")
-    out = as_code_envelope(code, {"bars": bars, "count": len(bars)})
-    out.setdefault("bars", bars)
+        out.append({"t": t, "o": float(o or cl), "h": float(h or cl),
+                    "l": float(l or cl), "c": float(cl), "v": float(v or 0)})
     return out

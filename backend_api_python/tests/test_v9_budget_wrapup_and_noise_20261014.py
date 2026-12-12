@@ -190,8 +190,8 @@ def test_trace_on_step_does_not_reemit_history(tmp_path) -> None:
     ta.on_step(agent, 1)
 
     msgs.append({"role": "assistant", "content": "", "tool_calls": [
-        {"id": "c2", "function": {"name": "technical_analysis", "arguments": "{}"}}]})
-    msgs.append({"role": "tool", "name": "technical_analysis",
+        {"id": "c2", "function": {"name": "_technical_analysis", "arguments": "{}"}}]})
+    msgs.append({"role": "tool", "name": "_technical_analysis",
                  "tool_call_id": "c2", "content": "ok"})
     ta.on_step(agent, 2)
 

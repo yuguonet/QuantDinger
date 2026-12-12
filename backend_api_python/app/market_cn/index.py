@@ -490,38 +490,6 @@ def get_market_fund_flow_realtime(force: bool = False) -> Dict[str, Any]:
     out = coord_index("market_flow_rt")
     rows = (out.get("data") or {}).get("rows") or []
     if out.get("ok") and rows:
-        return rows[0]
-
-    logger.error("所有数据源获取大盘实时资金流均失败: %s", out.get("error"))
-    return {"source": "none", "error": "所有数据源均失败"}
-
-
-def get_market_fund_flow_daily(days: int = 120, force: bool = False) -> List[Dict[str, Any]]:
-    """获取大盘资金流向日线数据（沪深两市每日主力资金净流入/流出）。
-
-    数据源: 东财 push2his 日线（新浪/腾讯/同花顺/百度均无免费大盘资金流日线）。
-
-    Args:
-        days: 获取天数，默认 120
-
-    Returns:
-        成功: [{date, main_net, main_pct, super_net, large_net, mid_net, small_net}, ...]
-        失败: []
-
-    Example:
-        >>> data = get_market_fund_flow_daily(30)
-        >>> for d in data[-5:]:
-        ...     print(f"{d['date']}: 主力 {d['main_net']/1e8:.2f} 亿")
-    """
-    global _rt_max_mf_daily_days
-    _rt_max_mf_daily_days = min(max(_rt_max_mf_daily_days, days), _RT_MAX_MF_DAILY_DAYS)  # ① 峰值（有上限）
-    if not force and _rt_mf_daily and len(_rt_mf_daily) >= days:  # 内存缓存
-        return _rt_mf_daily[:days]
-
-    from app.data_sources.coord_index import coordinate as coord_index
-    out = coord_index("market_flow_daily", days=days)
-    rows = (out.get("data") or {}).get("rows") or []
-    if out.get("ok") and rows:
         return rows
 
     logger.error("所有数据源获取大盘资金流日线均失败: %s", out.get("error"))
@@ -533,7 +501,11 @@ def get_sector_fund_flow(indicator: str = "今日", force: bool = False,
     """获取板块资金流向排名（行业 / 概念）。
 
     数据源（由 coord_index 按 provider priority 选）:
-      新浪（仅当日行业）→ 同花顺（仅当日行业）→ 东财（行业/概念 × 今日/3日/5日/10日）
+      新浪（仅当日行业）→ 东财（行业/概念 × 今日/3日/5日/10日）
+      （同花顺 hexin 未实现 sector_flow——此前 docstring 误列，2026-12-12 核实删除）
+
+    粒度：**当日累计快照**（新浪 MoneyFlow.ssl_bkzj_bk / 东财 push2 clist，盘中实时刷新），
+      **不是 5m K 线序列**；3/5/10 日是东财的多日累计字段（同样不是逐日序列）。
 
     Args:
         indicator: 统计周期，可选 "今日"(默认) / "3日" / "5日" / "10日"
@@ -567,14 +539,35 @@ def get_sector_fund_flow(indicator: str = "今日", force: bool = False,
         logger.warning("不支持的统计周期: %s，使用'今日'", indicator)
         indicator = "今日"
 
-    from app.data_sources.coord_index import coordinate as coord_index
-    out = coord_index("sector_flow", indicator=indicator, board_type=board_type)
-    rows = (out.get("data") or {}).get("rows") or []
-    if out.get("ok") and rows:
-        return rows
-
-    logger.error("板块资金流获取失败(%s/%s): %s", board_type, indicator, out.get("error"))
-    return []
+    # 用户裁定（2026-12-12）：板块实时资金流**只保留新浪单源**——东财/同花顺出局，
+    #   避免跨源分类体系不同（新浪旧行业 48 板块 vs 东财 BK 100+）导致同名板块
+    #   数值互矛盾（实测「电力行业」20.41亿 vs 「电力」17.87亿）。
+    #   新浪仅支持「当日+行业」；概念/多周期 → 无可用源，返回 []（不静默降级到东财）。
+    from app.data_sources.dispatch import NotSupported
+    from app.data_sources.provider_index.sina import fetch_sector_flow as _sina_flow
+    try:
+        out = _sina_flow(indicator=indicator, board_type=board_type)
+    except NotSupported as e:
+        logger.warning("[sector_flow] 仅新浪单源，%s/%s 不支持: %s", board_type, indicator, e)
+        return []
+    except Exception as e:
+        logger.error("板块资金流(新浪)获取失败(%s/%s): %s", board_type, indicator, e)
+        return []
+    rows = (out or {}).get("rows") or []
+    if rows:
+        # 行级口径标注（单源=sina，分类体系固定）
+        try:
+            from app.utils.trading_calendar import current_data_day
+            _day = str(current_data_day())
+        except Exception:
+            _day = ""
+        for r in rows:
+            if isinstance(r, dict):
+                r.setdefault("source", "sina")
+                r.setdefault("caliber", "新浪旧行业分类（48 板块）")
+                if _day:
+                    r.setdefault("as_of", _day)
+    return rows
 
 
 # ═══ 内存缓存 + refresh（scheduler 调用）═══

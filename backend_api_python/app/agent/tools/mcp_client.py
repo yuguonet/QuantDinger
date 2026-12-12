@@ -407,6 +407,11 @@ class _StdioSession:
 # 与 mcp SDK 导入）。复用后同进程第二次调用起约 10ms。
 # 只按"服务器名"做键：同一 .env 配置下同名服务器永远是同一条命令；配置改了由指纹作废旧会话。
 _SESSION_LOCK = threading.Lock()
+# 首次拉起串行锁（2026-12-12 实测）：两个 uvx 服务器**并发首次启动**会同时
+# 装 mcp SDK → pywin32 wheel 装到同一 uv 缓存 tmp 目录互锁（os error 32，
+# 实测 time/fetch 双服务器并发拉起即撞）。串行化首次 open()；会话复用路径
+# 不持锁（快路径）；装完缓存热后第二次起秒级，锁代价仅首次。
+_STARTUP_LOCK = threading.Lock()
 _SESSIONS: Dict[str, dict] = {}          # name → {"sess": _StdioSession, "last_used", "sig"}
 _DEFAULT_SESSION_TTL = 120.0
 
@@ -451,7 +456,9 @@ def _acquire(name: str, cfg: dict) -> Tuple[_StdioSession, bool]:
         if entry:                      # 配置变了/进程死了：先关旧
             entry["sess"].close()
             _SESSIONS.pop(name, None)
-    fresh.open()                       # 拉进程不持锁：慢启动不阻塞其它服务器
+    # 首次拉起串行（uvx 装依赖互锁防护）；池命中复用不走到这
+    with _STARTUP_LOCK:
+        fresh.open()
     with _SESSION_LOCK:
         entry = _SESSIONS.get(name)    # 并发下别人可能已建好：以先登记的为准
         if entry and entry["sig"] == sig and entry["sess"].alive():
@@ -670,4 +677,18 @@ def mcp_call_tool(tool_name: str, arguments: str = "",
                               metadata={"server": name, "tool": tool_name})
         return out
     except Exception as e:
-        return _client_error(e, "mcp_call_tool(%s)" % name_for_log)
+        _r = _client_error(e, "mcp_call_tool(%s)" % name_for_log)
+        # 指路（2026-12-12 实测）：模型常把**本地工具面已有**的工具（sector_members/
+        # get_fund_flow 等金融数据工具）当 MCP 工具调 @default 服务器——配置里只有
+        # time/fetch 服务器，根本没有金融工具，白跑 uvx 还撞依赖安装锁。指路纠错。
+        if isinstance(_r, ToolResult) and not _r.success:
+            try:
+                from ._base import ToolProvider
+                _names = ToolProvider.get_or_build().get_functions() or {}
+                if str(tool_name).strip() in _names:
+                    _r.error = ("%s\n【指路】%s 是**本地工具面已有**的工具——"
+                              "直接调用它（不在 MCP 服务器上），不要用 mcp_call_tool。"
+                              % (_r.error, tool_name))
+            except Exception:
+                pass
+        return _r

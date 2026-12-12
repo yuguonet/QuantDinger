@@ -161,8 +161,8 @@ def test_group_conflict_strictest_wins():
     from app.agent.plan.tool_groups import expand_overrides
 
     out = expand_overrides({"trend": "deferred", "volume": "disabled"},
-                           {"trend": ["technical_analysis"], "volume": ["technical_analysis"]})
-    assert out.get("technical_analysis") == "disabled", out
+                           {"trend": ["_technical_analysis"], "volume": ["_technical_analysis"]})
+    assert out.get("_technical_analysis") == "disabled", out
 
 
 # ── 3 第四态 capability ───────────────────────────────────────────────

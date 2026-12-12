@@ -118,7 +118,7 @@ def _pup_inject_block(entity_code: str) -> str:
 #   内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
 #     与 _pup_inject_block 完全同构:Python 算指标→若触发注一段文本,
 # fail-open 任何异常返回空串。本函数目前纯静态(制度层);后续通过 QD_MARKET_RULES_INJECT
-# 扩为"今日事实"层(调用 trading_calendar + get_limit_pool 触发涨跌停事件)。
+# 扩为"今日事实"层(调用 trading_calendar + stock_rank(view="limit") 触发涨跌停事件)。
 
 from pathlib import Path as _Path  # noqa: E402
 
@@ -143,18 +143,18 @@ _MARKET_RULES_TEXT = _load_market_rules_text()
 def _market_today_facts_block() -> str:
     """R4 完整版:今日市场事实段(制度必背宪法层的"今日层")。
 
-    调用 trading_calendar 拿日期/星期 + get_limit_pool 拿涨停池/炸板池计数,
+    调用 trading_calendar 拿日期/星期 + market_flow 区的 stock_rank(view="limit") 拿涨停池/炸板池计数,
     触发条件(涨停 > 50 或炸板率 > 0.3)追加"事实段"——失败 fail-open 返回空串,
     不影响静态层。炸板率分母口径定死为 zt + broken(避免除以零)。
     """
     try:
         from app.utils.trading_calendar import current_data_day, is_trading_day
-        from .tools.finance.dragon_tools import get_limit_pool
+        from .tools.finance.stock_rank_tools import stock_rank
 
         date_eff = current_data_day()
         if not is_trading_day(date_eff):
             return ""
-        pool = get_limit_pool(date=date_eff, pool_type="all")
+        pool = stock_rank(view="limit", date=date_eff, pool_type="all")
         zt = int((pool.get("zt") or {}).get("count") or 0)
         broken = int((pool.get("broken") or {}).get("count") or 0)
         if zt + broken == 0:
@@ -1273,8 +1273,8 @@ class QDAgentService:
                 #    ① hint/高置信主技能（LLM 语义选择或 BM25 auto 段）
                 #    ② **显式点名扫描**：消息文本中出现技能目录里的完整技能名
                 #       （词边界整词匹配）。用户点名 = 明确意图，**绕过金融闸门**
-                #       （BM25 相关才需要闸门，点名不需要——"用 auto-agent 分析
-                #       我的持仓"不因任何语境而不给技能）。
+                #       （BM25 相关才需要闸门，点名不需要——"用某技能分析我的
+                #       持仓"不因任何语境而不给技能）。
                 #    ③ BM25 其余 auto 段候选（金融闸门内，语义信号弱于点名）。
                 #    MAX_AUTOLOAD（默认 3，env QD_SKILL_MAX_AUTOLOAD）预算封顶，
                 #    溢出技能并入一行名单（不注正文）。≥2 个实际注入 ⇒ 追加

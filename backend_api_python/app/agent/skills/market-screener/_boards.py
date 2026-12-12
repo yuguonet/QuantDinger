@@ -59,7 +59,8 @@ def _ranks(vals: Dict[str, float]) -> Dict[str, float]:
     return out
 
 
-def board_stats(rows: List[Dict[str, Any]], day: str) -> Dict[str, Any]:
+def board_stats(rows: List[Dict[str, Any]], day: str,
+                 board_stats_in: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """第二步入口：kept rows + 当日涨停/炸板池 + 板块资金流 → 板块/概念强弱预测。
 
     Args:
@@ -88,9 +89,9 @@ def board_stats(rows: List[Dict[str, Any]], day: str) -> Dict[str, Any]:
     broken_map: Dict[str, Dict[str, Any]] = {}
     try:
         import importlib
-        _pools = importlib.import_module("app.agent.skills.market-screener._pools")
-        zt_map = _pools.load_zt(day)
-        broken_map = _pools.load_broken(day)
+        _pools = importlib.import_module("app.agent.tools.finance.screen_pool")
+        zt_map = _pools._load_zt(day)
+        broken_map = _pools._load_broken(day)
     except Exception as e:
         missing.append(f"涨停/炸板池取数失败: {type(e).__name__}: {e}")
         logger.warning("[SCR] 板块封板资金: 涨停/炸板池取数失败: %s", e)
@@ -108,16 +109,31 @@ def board_stats(rows: List[Dict[str, Any]], day: str) -> Dict[str, Any]:
             missing.append(f"池成员映射失败: {type(e).__name__}: {e}")
             logger.warning("[SCR] 板块封板资金: board_members 失败: %s", e)
 
+    # 管道前移统计（2026-12-11）：screen_pool 已算好 zt_count/broken_count/
+    # seal_sum（key 同口径 (pool, board)，工具内以 "pool|board" 扁平键返回）——
+    # 直接消费，缺省 None 时自算（其他调用面兼容）。
     zt_count: Dict[Tuple[str, str], int] = defaultdict(int)
     broken_count: Dict[Tuple[str, str], int] = defaultdict(int)
     seal_sum: Dict[Tuple[str, str], float] = defaultdict(float)
-    for key, codes in pool_to_boards.items():
-        for c in codes:
-            if c in zt_map:
-                zt_count[key] += 1
-                seal_sum[key] += float(zt_map[c].get("seal_amount") or 0)
-            if c in broken_map:
-                broken_count[key] += 1
+    if isinstance(board_stats_in, dict) and board_stats_in.get("zt_count"):
+        for k, v in board_stats_in["zt_count"].items():
+            if "|" in str(k):
+                a, b = str(k).split("|", 1)
+                zt_count[(a, b)] = int(v)
+                seal_sum[(a, b)] = float(board_stats_in.get("seal_sum_yi", {})
+                                       .get(k) or 0) * 1e8
+        for k, v in board_stats_in["broken_count"].items():
+            if "|" in str(k):
+                a, b = str(k).split("|", 1)
+                broken_count[(a, b)] = int(v)
+    else:
+        for key, codes in pool_to_boards.items():
+            for c in codes:
+                if c in zt_map:
+                    zt_count[key] += 1
+                    seal_sum[key] += float(zt_map[c].get("seal_amount") or 0)
+                if c in broken_map:
+                    broken_count[key] += 1
 
     # ── 板块资金流：今日（realtime 块）+ 5日（daily 块），industry/concept 各取 ──
     # 4 路并发（2026-12-03）：东财源无响应时串行会各等一遍超时（实测 4×~7s ⇒

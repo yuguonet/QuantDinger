@@ -10,7 +10,7 @@ from typing import Union
 from .._base import ToolResult
 
 from ...log import logger
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from ._screener_config import (
     INDUSTRY_OPTIONS,
@@ -90,30 +90,32 @@ def _parse_stock_item(item: Dict[str, Any]) -> Dict[str, Any]:
 
 def search_stocks(
     query: str = "",
-    source: str = "auto",
+    source: Literal["auto", "eastmoney"] = "auto",
     filters: Optional[Dict[str, Any]] = None,
-    market: str = "全部",
-    top_n: int = 50,
+    market: Literal["全部", "A股", "沪深300", "中证500", "科创板", "创业板", "港股", "美股", "ETF基金"] = "全部",
+    top_n: int = 0,
+    presets: bool = False,
 ) -> Union[dict, ToolResult]:
     """选股：根据自然语言条件（如"PE<20 半导体"）或结构化 filters 从全市场筛选股票，
-    返回代码/名称/行业/价格/PE/PB等。
+    返回代码/名称/行业/价格/PE/PB等；presets=True 时改为返回可用筛选条件清单（字段名/示例）。
 
     Args:
         query: 自然语言选股条件（如 "半导体 净利增长>15%"、"PE在5到20之间"）
         source: 数据源 — auto(自动选择) / eastmoney(东财智能选股)
         filters: 结构化筛选条件字典（可选，与 query 互补）
-        market: 市场筛选（全部/A股/科创板/创业板/港股/美股/ETF基金）
-        top_n: 返回数量上限，默认50，最大200
-
-    Returns:
-        dict: {"stocks": [{"code", "name", "industry", ...}, ...], "count": N}
-        取第一个结果: result["stocks"][0]["code"]
+        market: 市场筛选（全部/A股/沪深300/中证500/科创板/创业板/港股/美股/ETF基金）
+        top_n: 返回条数上限；0（默认）=接口单页上限 200（结果落盘、按需取用），正数才截断
+        presets: True=只返回可用筛选条件分类/字段/示例（无需 query），False=正常选股
     """
-    top_n = min(max(top_n, 1), 200)
+    if presets:
+        return _screener_presets()
+
+    n = int(top_n or 0)
+    page_size = n if n > 0 else 200
 
     # 如果有 filters 但没 query，从 filters 生成 keyword
     if filters and not query:
-        query = build_keyword_from_filters(filters)
+        query = _build_keyword_from_filters(filters)
         if market == "全部" and filters.get("_market"):
             market = filters["_market"]
 
@@ -126,7 +128,7 @@ def search_stocks(
 
     # eastmoney / auto 模式
     if source in ("eastmoney", "auto"):
-        raw = _call_eastmoney_api(search_keyword, page_size=top_n)
+        raw = _call_eastmoney_api(search_keyword, page_size=page_size)
         if str(raw.get("code")) == "100":
             data = raw.get("data", {})
             result = data.get("result", {})
@@ -137,7 +139,7 @@ def search_stocks(
                   "total": total, "count": len(stocks), "stocks": stocks,
                   "hint": "一次调用即返回全市场候选（已达本接口上限）；请勿换关键词/条件"
                           "反复调用本工具——要多题材/多维度请改用 runner 批执行(@batch.json)"
-                          "或 get_sector_stocks 板块成分；候选已够时直接进入技术面/资金面验证。"}
+                          "或 sector_members 取板块成分；候选已够时直接进入技术面/资金面验证。"}
             import json
             return _r
         elif source == "eastmoney":
@@ -153,9 +155,6 @@ def search_stocks(
 
 def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
     """条件转关键词：将 filters 字典转为自然语言查询字符串，供 search_stocks 使用。
-
-    Returns:
-        str: 由 filters 拼成的自然语言查询串（**纯字符串**，非 dict）；无有效条件时返回空串。
 
     Args:
         filters: 筛选条件字典，如 {"market": "主板", "pe_range": [0, 30]}
@@ -463,14 +462,14 @@ def _build_keyword_from_filters(filters: Dict[str, Any]) -> str:
             parts.append(pledge_map[k])
 
     return "; ".join(parts)
-def get_screener_presets() -> dict:
+
+
+def _screener_presets() -> dict:
     """选股条件列表：返回所有可用筛选条件的分类、字段名、示例值。
 
-    Returns:
-        dict: {categories, markets, tips}。categories 是嵌套 dict（分类→groups→条件名
-        列表），markets 为 list，无 error 键。
     """
     return {
+        "source": "_screener_config(本地配置)",
         "categories": {
             "基本面": {
                 "groups": {
@@ -506,5 +505,14 @@ def get_screener_presets() -> dict:
             "也可直接用自然语言描述",
         ],
     }
+
+
+def __getattr__(name: str):
+    """兼容 app/routes/stock_screener_api.py 的旧 import（模块属性不参与工具注册）。"""
+    if name == "get_screener_presets":
+        return _screener_presets
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 #  工具声明
 

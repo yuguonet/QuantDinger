@@ -6,7 +6,7 @@ news_search_tools — Agent 新闻情报工具 (薄壳)
 返回: 总分 + 方向 + 摘要(一票否决置顶, 合计≤20条)
 """
 from __future__ import annotations
-from typing import Union
+from typing import Union, Literal
 
 import json
 
@@ -94,8 +94,17 @@ def _build_result(items: List[Dict[str, Any]], label: str) -> Dict[str, Any]:
     merged = veto_items + normal_items
     merged = merged[:20]
 
+    # 时效锚点：情报必须带最新发布时间（已按 published 倒序/置顶，取最大值）
+    _as_of = None
+    for _it in merged:
+        _p = str(_it.get("published") or "")
+        if _p and (_as_of is None or _p > _as_of):
+            _as_of = _p
+
     return {
         "label": label,
+        "source": "news_search",
+        "as_of": _as_of,
         "composite_score": score_info.get("composite_score", 0),
         "direction": score_info.get("direction", "中性"),
         "veto": veto,
@@ -105,9 +114,6 @@ def _build_result(items: List[Dict[str, Any]], label: str) -> Dict[str, Any]:
     }
 def _search_stock_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
     """个股情报搜索：返回指定股票的新闻、公告、研报列表及摘要。
-
-    Returns:
-        dict: {label, composite_score, direction, veto, count(新闻条数), news(list)}；多代码→{count(代码数), data:{代码:上述}}；error=失败。
 
     Args:
         codes: 多股用逗号分隔
@@ -135,10 +141,6 @@ def _search_stock_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
 def _search_sector_intel(market: str = "CNStock") -> dict:
     """板块情报搜索：返回指定板块的相关新闻和政策动态。
 
-    Returns:
-        {label, composite_score, direction, veto, veto_article, count, news[]}；
-        news 元素 {title, link, snippet?, source, published, sentiment, sentiment_score}。
-
     Args:
         market: 板块名称或关键词
     """
@@ -147,10 +149,6 @@ def _search_sector_intel(market: str = "CNStock") -> dict:
 def _search_policy_intel(market: str = "CNStock") -> dict:
     """政策情报搜索：返回最新财经政策、监管动态。
 
-    Returns:
-        {label, composite_score, direction, veto, veto_article, count, news[]}；
-        news 元素 {title, link, snippet?, source, published, sentiment, sentiment_score}。
-
     Args:
         market: 市场或政策关键词
     """
@@ -158,11 +156,6 @@ def _search_policy_intel(market: str = "CNStock") -> dict:
     return _build_result(items, f"政策:{market}")
 def _search_comprehensive_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
     """综合情报：同时搜索个股新闻+板块动态+政策面，返回合并结果。
-
-    Returns:
-        统一结构（单/多股一致，2026-09-22 起）：{"count": N, "data": {代码: 单股结果},
-        "error": None}；单股结果：{label, composite_score, direction, veto,
-        count(新闻条数), news(list)}；失败 → {"error": "...", "retriable": False}
 
     Args:
         codes: 多股用逗号分隔
@@ -188,7 +181,7 @@ def _search_comprehensive_intel(codes: str, name: str = "") -> Union[dict, ToolR
 
     return _batch_execute(_one, code_list)
 
-def search_intel(scope: str = "stock", codes: str = "", name: str = "",
+def search_intel(scope: Literal["stock", "sector", "policy", "all"] = "stock", codes: str = "", name: str = "",
                  market: str = "CNStock") -> Union[dict, ToolResult]:
     """情报检索统一入口：按 scope 返回个股/板块/政策的新闻情报。
 
@@ -197,13 +190,6 @@ def search_intel(scope: str = "stock", codes: str = "", name: str = "",
         codes: 股票代码，多股逗号分隔（scope=stock/all 必填），如 "000001,600519"
         name: 股票名称，如 "贵州茅台"
         market: 板块名称/政策关键词（scope=sector/policy 用），如 "半导体"
-
-    Returns:
-        信封格式（scope 决定结构）：
-        stock/all   → {"count": N, "data": {CODE: {composite_score, direction, veto,
-                       news:[{title, link, sentiment, ...}]}}}
-        sector/policy → {"count", "label", "composite_score", "news":[...]}（单对象，无 data 层）
-        统一顶层键: "data"/"count"/"error"(失败)。迭代新闻先取 result["data"][code]["news"]。
     """
     s = (scope or "stock").strip().lower()
     if s == "stock":

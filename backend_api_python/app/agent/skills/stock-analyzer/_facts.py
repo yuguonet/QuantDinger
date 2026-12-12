@@ -194,11 +194,11 @@ def market_state() -> Dict[str, Any]:
 
     # 三对账修正（2026-09-30）：旧实现拿平安银行（000001）个券资金流冒充“上证净流入”，
     # 且读 net_inflow（真实键 total_main_net）恒 0 → 情绪分恒基线。改走大盘口径
-    # （get_fund_flow scope=market，键 main_net，单位元），失败如实记 0。
+    # （market_flow(view="data")，键 main_net，单位元），失败如实记 0。
     net_inflow = 0
     try:
-        from ...tools.finance.fund_flow_tools import get_fund_flow
-        ff = get_fund_flow(scope="market")
+        from ...tools.finance.market_flow import market_flow
+        ff = market_flow(view="data")
         if isinstance(ff, dict) and not ff.get("error"):
             net_inflow = float(ff.get("main_net") or ff.get("total_main_net") or 0)
     except Exception as e:
@@ -243,7 +243,7 @@ def market_state() -> Dict[str, Any]:
     weak_sectors: List[Dict] = []
     sectors = fetch_hot_sectors()
     if isinstance(sectors, dict) and not sectors.get("error"):
-        # 三对账修正（2026-09-30）：get_hot_sectors 返回 {code,msg,data}，板块行在
+        # 三对账修正（2026-09-30）：sector_board 返回 {code,msg,data}，板块行在
         # data.industry 二级键——旧读顶层 industry 恒空，强弱板块永远为空。
         _sd = sectors.get("data") if isinstance(sectors.get("data"), dict) else sectors
         for s in (_sd.get("industry") or [])[:10]:

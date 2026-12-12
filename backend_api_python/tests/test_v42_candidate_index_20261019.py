@@ -37,7 +37,7 @@ class _FakeAdapter:
 
 _SKILL_INFOS = [
     {"name": "market-screener", "description": "从A股全市场筛选短中线标的，用户问今天买什么股时使用",
-     "tools": ["get_fund_flow", "technical_analysis"], "tags": ["market", "screener"]},
+     "tools": ["get_fund_flow", "_technical_analysis"], "tags": ["market", "screener"]},
     {"name": "auto-finance-query-stock", "description": "查询A股个股最新实时行情与涨跌幅信息",
      "tools": ["get_realtime_quote"], "tags": ["finance", "query"]},
     {"name": "auto-stock-analyze", "description": "对A股目标股票开展技术形态基本面筹码资金流综合诊断分析",
@@ -60,7 +60,7 @@ class _FakeProvider:
 _TOOL_SCHEMAS = [
     {"name": "get_realtime_quote", "description": "获取股票实时行情", "parameters": {"type": "object"}},
     {"name": "agent_get_kline", "description": "获取K线数据", "parameters": {"type": "object"}},
-    {"name": "technical_analysis", "description": "技术指标分析", "parameters": {"type": "object"}},
+    {"name": "_technical_analysis", "description": "技术指标分析", "parameters": {"type": "object"}},
 ]
 
 
@@ -103,7 +103,7 @@ def test_no_cross_contamination_between_pools():
 def test_skill_candidate_carries_declared_tools_and_facets():
     cands = ci.build_skill_candidates(_FakeAdapter(_SKILL_INFOS))
     ms = next(c for c in cands if c.name == "market-screener")
-    assert ms.declared_tools == ["get_fund_flow", "technical_analysis"]
+    assert ms.declared_tools == ["get_fund_flow", "_technical_analysis"]
     assert isinstance(ms.facets, dict)
 
 

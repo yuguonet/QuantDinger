@@ -34,21 +34,44 @@ def phase1(day: Optional[str] = None, *, with_lhb: bool = True,
         {"ok", "day", "count", "codes", "rows", "stages", "error"}
     """
     import importlib
+    import json as _json
     from app.utils.trading_calendar import current_data_day
-    _pools = importlib.import_module("app.agent.skills.market-screener._pools")
-    _filter = importlib.import_module("app.agent.skills.market-screener._filter")
     _leader = importlib.import_module("app.agent.skills.market-screener._leader")
 
     d = str(day or current_data_day())[:10]
     stages: Dict[str, Any] = {}
     try:
-        collected = _pools.collect(d, with_lhb=with_lhb)
+        # 标准工具调用（2026-12-11 用户裁定）：技能按注册表 + FnToolAdapter
+        # 标准执行面调 screen_pool（与 Agent 调工具同管线：ToolOutput 信封 +
+        # 观测落盘），不 importlib 绕注册表。信封是落盘紧凑视图（counts/top5/path），
+        # 技能从 path read 全量继续加工——渐进披露闭环。
+        from app.agent.tools._base import ToolProvider
+        from app.agent.tools._fn_adapter import FnToolAdapter
+        _fn = ToolProvider.get_or_build().get("screen_pool")
+        _tool = FnToolAdapter(_fn, domain="finance")
+        _out = _tool.execute({"day": d, "with_lhb": with_lhb})
+        # 标准执行面返回观测文本信封；全量数据在 screen_pool 落盘约定路径
+        # （tmp/universe_{day}.json，渐进披露：数据本体在文件，信封只做指针）。
+        # 技能按约定路径取全量继续加工——与 Agent 直调工具拿信封后 read 同款路径。
+        # 根定位（cwd 无关，同 screen_pool 落盘侧探测）
+        _f = os.path.abspath(__file__)
+        _root = ""
+        for _i in range(8):
+            _f = os.path.dirname(_f)
+            if os.path.isdir(os.path.join(_f, "app", "agent", "tools")):
+                _root = _f
+                break
+        _full = _json.load(open(os.path.join(
+            _root or os.getcwd(), "tmp", "universe_%s.json" % d),
+            encoding="utf-8"))
+        collected = _full["universe"]
+        pool_maps = _full["pools"]
         stages["pools"] = {
-            "universe": len(collected["universe"]),
-            "by_pool": {k: len(v) for k, v in collected["pools"].items()},
+            "universe": len(collected),
+            "by_pool": {k: len(v) for k, v in pool_maps.items()},
         }
 
-        filtered = _filter.apply(collected["universe"], d)
+        filtered = _full["filtered"]
         stages["filter"] = filtered["meta"]
 
         classified = _leader.classify(filtered["kept"], d)
@@ -107,7 +130,23 @@ def phase2(day: Optional[str] = None, p1: Optional[Dict[str, Any]] = None) -> Di
         _boards = importlib.import_module("app.agent.skills.market-screener._boards")
 
         market = _market.market_state(d)
-        boards = _boards.board_stats(r1["rows"], d)
+        # 前移统计消费（2026-12-11）：管道 screen_pool 已算好板块统计，技能从
+        # 落盘文件读 counts.boards 传参——板级 zt/broken/seal 不再由 AI 自算。
+        _bs_in = None
+        try:
+            _f = os.path.abspath(__file__)
+            _root = ""
+            for _i in range(8):
+                _f = os.path.dirname(_f)
+                if os.path.isdir(os.path.join(_f, "app", "agent", "tools")):
+                    _root = _f
+                    break
+            with open(os.path.join(_root or os.getcwd(), "tmp",
+                                  "universe_%s.json" % d), encoding="utf-8") as _fh:
+                _bs_in = (_json.load(_fh) or {}).get("counts", {}).get("boards")
+        except Exception:
+            _bs_in = None
+        boards = _boards.board_stats(r1["rows"], d, board_stats_in=_bs_in)
         ranked = _boards.rank_stocks(r1["rows"],
                                      {"industry": boards["industry"],
                                       "concept": boards["concept"]},

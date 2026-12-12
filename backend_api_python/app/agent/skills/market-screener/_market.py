@@ -41,14 +41,14 @@ def _env_str_list(name: str, default: str) -> List[str]:
 
 
 def _load_dt(day: str) -> Dict[str, Dict[str, Any]]:
-    """跌停池：与 _pools.load_zt 同纪律（fail-fast 由调用方捕获后降级留痕）。"""
+    """跌停池：与 _pools._load_zt 同纪律（fail-fast 由调用方捕获后降级留痕）。"""
     import importlib
     from app.data_sources.cn_stock_ext import limit_pool
     _pools = importlib.import_module("app.agent.tools.finance.screen_pool")
     rows = limit_pool("limit_down_pool", trade_date=day)
     out: Dict[str, Dict[str, Any]] = {}
     for r in rows:
-        code = _pools.norm_code(r.get("stock_code"))
+        code = _pools._norm_code(r.get("stock_code"))
         if code:
             out[code] = {"stock_name": str(r.get("stock_name") or "")}
     return out
@@ -107,13 +107,13 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
 
     # 涨停/跌停/炸板三池计数（复用 phase1 的 zt/broken 取数，dt 本地补）
     import importlib as _il
-    _pools = _il.import_module("app.agent.skills.market-screener._pools")
+    _pools = _il.import_module("app.agent.tools.finance.screen_pool")
     zt_pool: Dict[str, Any] = {}
     dt_pool: Dict[str, Any] = {}
     broken: Dict[str, Any] = {}
     try:
-        zt_pool = _pools.load_zt(d)
-        broken = _pools.load_broken(d)
+        zt_pool = _pools._load_zt(d)
+        broken = _pools._load_broken(d)
     except Exception as e:
         src_errors.append(f"涨停/炸板池源失败: {type(e).__name__}: {e}")
     try:

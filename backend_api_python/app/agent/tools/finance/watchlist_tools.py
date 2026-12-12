@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Watchlist tools — 用户自选股的读取与增删（写入域固定为 AGENT 分组）。
+"""Watchlist tools — 用户自选股的增加、删除、读取（写入域固定为 AGENT 分组）。
 
-增删读全部转调 `app.watchlist.entries`，工具层不重复实现校验与 SQL。
-
+一个接口三个语义：mode=read 读 / mode=add 增 / mode=remove 删。
+全部转调 `app.watchlist.entries`，工具层不重复实现校验与 SQL。
 注意（2026-10-29 用户裁定）：`routes/market.py` 的 `/watchlist/add|remove` 已回滚为
 原实现，**不再**与这里共用出口。两套实现并存是已知状态，差异见
 `app/watchlist/entries.py` 模块 docstring 的「同类写点」小节。
 """
 from __future__ import annotations
-from typing import Union
+from typing import Union, Literal
 from .._base import ToolResult
 
 from typing import Any, Dict, List
@@ -50,138 +50,122 @@ def _split_symbols(raw: str) -> List[str]:
     return out
 
 
-def get_watchlist(group_name: str = "", with_labels: bool = False,
-                  user_id: int = 1) -> Union[Dict[str, Any], ToolResult]:
-    """读取用户自选股列表（可按分组过滤，可附带系统标签）。
+# tushare 名: watch_list
+def watchlist(mode: Literal["read", "add", "remove"] = "read",
+              symbols: str = "", name: str = "",
+              group_name: str = "AGENT",
+              market: Literal["CNStock", "USStock", "Crypto", "Forex", "Futures"] = "CNStock",
+              with_labels: bool = False,
+              user_id: int = 1) -> Union[Dict[str, Any], ToolResult]:
+    """自选股三合一：mode=read 读取 / mode=add 增加 / mode=remove 删除。
+
+    read 模式返回全部自选（可按分组过滤，可附带系统标签）；
+    add / remove 模式支持多只逗号分隔（中文逗号同样识别），重复代码自动去重。
 
     Args:
-        group_name: 只看某个分组（"默认自选" / "自动策略组" / "AGENT" 等）；空 = 全部
-        with_labels: True 时附带每只的系统标签（等级/来源/评分与支撑压力 4 段/有效期）。
-                     标签来自本地标签表，不吃实时行情；需要现价请另调行情工具
-        user_id: 用户 ID。当前 agent 为单用户部署，默认 1（与其它工具同口径）
-
-    Returns:
-        {"count": N, "groups": [分组名...], "items": [{
-            market, symbol, name, group_name, id, sort_order,
-            label: {grade, source, price, change_pct, expires_at, sections, blank, ...} | null
-        }]}；失败 → {"error": ...}
-    """
-    try:
-        entries = _entries()
-        group = _clean_group(group_name)
-        rows = entries.list_entries(user_id, group)
-        groups = sorted({r.get("group_name") for r in rows if r.get("group_name")})
-        items = _merge_labels(rows, group, user_id) if with_labels and rows else rows
-        return {"count": len(items), "groups": groups, "items": items}
-    except Exception as e:
-        logger.warning("get_watchlist failed: %s", e)
-        return ToolResult(success=False, error=str(e))
-
-
-def add_watchlist(symbol: str, name: str = "", group_name: str = "AGENT",
-                  market: str = "CNStock", user_id: int = 1) -> Dict[str, Any]:
-    """把一只或多只股票加入用户自选股（默认写进 agent 独占的 "AGENT" 分组）。
-
-    Args:
-        symbol: 单只，或用逗号分隔的多只，如 "600519,000001,300750"（中文逗号同样识别）；
-                重复代码自动去重并保持顺序。CNStock 支持名称/拼音模糊解析
-        name: 名称，可省。**仅单只时生效**；多只时逐只从本地股票库补全
-        group_name: 目标分组，默认 "AGENT"（agent 专用，与用户手工分组物理隔离）
-        market: CNStock / USStock / Crypto / Forex / Futures，默认 CNStock；多只时共用
+        mode: read（默认）| add | remove
+        symbols: add/remove 时必填，多只逗号分隔如 "600519,000001"；read 时可空
+        name: 股票名称（add 时可选，空则从库内解析）；多只时统一用
+        group_name: 分组名，默认 AGENT（agent 独占写入分组）
+        market: 市场，默认 CNStock；**仅 add/remove 生效**（read 按 group 过滤、返回全组，
+                不按 market 过滤——避免默认 CNStock 把其余市场静默过滤掉）
+        with_labels: read 模式 True 时附带每只的系统标签（等级/来源/评分/有效期）
         user_id: 用户 ID（单用户部署，默认 1）
-
-    Returns:
-        {"added": 成功数, "failed": 失败数, "results": [
-            {"ok": true, "id", "user_id", "market", "symbol", "name", "group_name"} |
-            {"ok": false, "symbol", "error", "code", "candidates"}
-        ]}
-        逐只独立处理：某只不合法/不存在只记入该只的 failed，不影响其余标的上车。
-        `symbol` 归一后与入参不同时（如传名称解析成代码），results 里给实际入库代码。
     """
     ents = _entries()
-    codes = _split_symbols(symbol)
+
+    # ── read ──
+    if mode == "read":
+        try:
+            group = _clean_group(group_name)
+            rows = ents.list_entries(user_id, group)
+            groups = sorted({r.get("group_name") for r in rows if r.get("group_name")})
+            items = _merge_labels(rows, group, user_id) if with_labels and rows else rows
+            return {"count": len(items), "groups": groups, "items": items, "source": "qd_watchlist"}
+        except Exception as e:
+            logger.warning("watchlist read failed: %s", e)
+            return ToolResult(success=False, error=str(e))
+
+    # ── add / remove 共享前置 ──
+    codes = _split_symbols(symbols)
     if not codes:
-        return {"added": 0, "failed": 0, "results": [], "error": "symbol 不能为空"}
+        return ToolResult(success=False, error="symbols 不能为空（add/remove 模式必填）",
+                          metadata={"retriable": False})
 
-    multi = len(codes) > 1
-    results: List[Dict[str, Any]] = []
-    pending: List[tuple] = []
-
-    for code in codes:
+    group = ents.AGENT_GROUP
+    if group_name:
         try:
-            row = ents.upsert_entry(market=market, symbol=code,
-                                    name="" if multi else name,
-                                    group_name=group_name or ents.AGENT_GROUP,
-                                    user_id=user_id)
+            group = ents.validate_group(group_name)
         except ents.EntryError as ee:
-            results.append({"ok": False, "symbol": code, "error": ee.message,
-                            "code": ee.code, "candidates": ee.candidates})
-            continue
-        except Exception as e:
-            logger.warning("add_watchlist failed %s: %s", code, e)
-            results.append({"ok": False, "symbol": code, "error": str(e)})
-            continue
-        results.append({"ok": True, **row})
-        pending.append((row["market"], row["symbol"]))
+            return ToolResult(success=False, error=ee.message, metadata={"retriable": False})
 
-    if pending:
-        try:
-            from app.watchlist import enqueue_ensure
-            enqueue_ensure(pending)
-        except Exception as e:
-            logger.warning("add_watchlist label enqueue failed %s: %s", pending, e)
+    # ── add ──
+    if mode == "add":
+        results: List[Dict[str, Any]] = []
+        total_added = 0
+        for code in codes:
+            try:
+                stock_name = name
+                if not stock_name and market == "CNStock":
+                    try:
+                        from app.utils.basicinfo_db import get_stock_basic_db
+                        info = get_stock_basic_db().get_stock(code)
+                        if info:
+                            stock_name = info.get("name") or code
+                    except Exception:
+                        pass
+                stock_name = stock_name or code
 
-    added = sum(1 for r in results if r.get("ok"))
-    return {"added": added, "failed": len(results) - added, "results": results}
+                from app.utils.db import get_db_connection
+                with get_db_connection() as db:
+                    cur = db.cursor()
+                    cur.execute(
+                        """INSERT INTO qd_watchlist
+                           (user_id, market, symbol, name, group_name, created_at, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, NOW(), NOW())
+                           ON CONFLICT(user_id, market, symbol, group_name) DO UPDATE SET
+                               name = excluded.name, updated_at = NOW()""",
+                        (user_id, market, code, stock_name, group)
+                    )
+                    db.commit()
+                    cur.close()
+                try:
+                    from app.watchlist import enqueue_ensure
+                    enqueue_ensure([(market, code)])
+                except Exception as le:
+                    logger.warning("watchlist add label enqueue failed %s: %s", code, le)
+                results.append({"ok": True, "symbol": code, "name": stock_name})
+                total_added += 1
+            except Exception as e:
+                logger.warning("watchlist add failed %s: %s", code, e)
+                results.append({"ok": False, "symbol": code, "error": str(e)})
+        return {"added": total_added, "results": results, "source": "qd_watchlist"}
 
+    # ── remove ──
+    if mode == "remove":
+        results: List[Dict[str, Any]] = []
+        total_removed = 0
+        total_cleaned = 0
+        for code in codes:
+            try:
+                res = ents.remove_entry(symbol=code, market=market,
+                                        group_name=group, user_id=user_id)
+            except ents.EntryError as ee:
+                results.append({"ok": False, "symbol": code, "error": ee.message,
+                                "code": ee.code})
+                continue
+            except Exception as e:
+                logger.warning("watchlist remove failed %s: %s", code, e)
+                results.append({"ok": False, "symbol": code, "error": str(e)})
+                continue
+            removed = res.get("deleted", 0)
+            cleaned = res.get("labels_cleaned", 0)
+            total_removed += removed
+            total_cleaned += cleaned
+            results.append({"ok": True, "symbol": res.get("symbol"),
+                            "removed": removed, "labels_cleaned": cleaned})
+        return {"removed": total_removed, "labels_cleaned": total_cleaned,
+                "results": results, "source": "qd_watchlist"}
 
-def remove_watchlist(symbol: str, market: str = "CNStock",
-                     user_id: int = 1) -> Dict[str, Any]:
-    """把一只或多只股票从 **AGENT 分组**移出自选（不会动用户手工维护的分组）。
-
-    Args:
-        symbol: 单只准确代码，或用逗号分隔的多只，如 "600519,000001"（中文逗号同样识别）；
-                重复代码自动去重。**不做模糊解析**，必须是准确代码
-        market: 市场，默认 CNStock；多只时共用
-        user_id: 用户 ID（单用户部署，默认 1）
-
-    Returns:
-        {"removed": 删除总行数, "labels_cleaned": 孤儿标签清理总数, "results": [
-            {"ok": true, "symbol", "removed", "labels_cleaned"} |
-            {"ok": false, "symbol", "error", "code"}
-        ]}
-        removed=0 表示该分组里本来就没有这只票（不是报错）。逐只独立处理，
-        某只失败不影响其余只。
-    """
-    ents = _entries()
-    codes = _split_symbols(symbol)
-    if not codes:
-        return {"removed": 0, "labels_cleaned": 0, "results": [],
-                "error": "symbol 不能为空"}
-
-    results: List[Dict[str, Any]] = []
-    total_removed = 0
-    total_cleaned = 0
-
-    for code in codes:
-        try:
-            res = ents.remove_entry(symbol=code, market=market,
-                                    group_name=ents.AGENT_GROUP, user_id=user_id)
-        except ents.EntryError as ee:
-            results.append({"ok": False, "symbol": code, "error": ee.message,
-                            "code": ee.code})
-            continue
-        except Exception as e:
-            logger.warning("remove_watchlist failed %s: %s", code, e)
-            results.append({"ok": False, "symbol": code, "error": str(e)})
-            continue
-        removed = res.get("deleted", 0)
-        cleaned = res.get("labels_cleaned", 0)
-        total_removed += removed
-        total_cleaned += cleaned
-        results.append({"ok": True, "symbol": res.get("symbol"),
-                        "removed": removed, "labels_cleaned": cleaned})
-
-    return {"removed": total_removed, "labels_cleaned": total_cleaned,
-            "results": results}
-
+    return ToolResult(success=False, error=f"mode 无效: {mode!r}，可选 read|add|remove",
+                      metadata={"retriable": False})

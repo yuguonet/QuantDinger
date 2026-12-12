@@ -32,7 +32,7 @@ def _redirect_skills_dir(tmp_path, monkeypatch):
 
 class _FakeProvider:
     def get_tool_names(self):
-        return ["agent_get_kline", "technical_analysis", "get_realtime_quote"]
+        return ["agent_get_kline", "_technical_analysis", "get_realtime_quote"]
 
 
 class _FakeResp:
@@ -45,7 +45,7 @@ name: auto-brew-target
 description: 对目标集合开展分时资金流与盘口质量的交叉验证，输出异常嫌疑清单与复核顺序，仅供研究复盘使用。
 metadata:
   version: 0.1.0
-  tools: agent_get_kline, technical_analysis
+  tools: agent_get_kline, _technical_analysis
 ---
 
 # 酿造目标技能

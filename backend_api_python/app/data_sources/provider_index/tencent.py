@@ -58,6 +58,15 @@ def _parse_tencent_line(line: str) -> Optional[Dict[str, Any]]:
     except (ValueError, TypeError):
         return None
 
+    # 行情时点：v[30]=YYYYMMDDHHMMSS（实测 sh000001 v[30]='20261211161427'）。
+    #   此前未解析 → index_quote 行无时间，上层 get_index_realtime / get_realtime_quote
+    #   的指数项无法给 as_of（2026-12-12 核实为「解析时丢失」而非源缺失）。
+    _ts = str(v[30] or "").strip()
+    time_s = None
+    if len(_ts) == 14 and _ts.isdigit():
+        time_s = "%s-%s-%s %s:%s:%s" % (_ts[0:4], _ts[4:6], _ts[6:8],
+                                        _ts[8:10], _ts[10:12], _ts[12:14])
+
     return {
         "code": code,
         "name": v[1],
@@ -66,6 +75,7 @@ def _parse_tencent_line(line: str) -> Optional[Dict[str, Any]]:
         "open": open_,
         "high": high,
         "low": low,
+        "time": time_s,
         # 单位口径（2026-10-28 实测标定 sh000001: v36=417789532 / v37=67241440）：
         #   v[36] 本身就是"手"（4.18 亿手 ≈ 上证日成交量级），不可再 ×100 或 ÷100；
         #   v[37] 是"万元"（6724 万元×1e4 = 6724 亿元 ≈ 上证日成交额级），必须 ×1e4 得元。

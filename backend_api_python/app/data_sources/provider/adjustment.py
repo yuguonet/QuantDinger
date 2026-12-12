@@ -171,22 +171,12 @@ def _save_async(last_full_update: float):
     t.join(timeout=5)
 
 
-def _startup_update():
-    """启动时检查：缓存缺失或超过1天 → 后台全量更新。
-
-    延迟 5s 等待 Flask DB 初始化完成，失败静默（scheduler 会兜底重试）。
-    """
-    time.sleep(5)
-    try:
-        update_all_factors()
-    except Exception as e:
-        print(f"[复权因子] 启动更新失败: {e}")
-
-
 _load()
-# 启动时检查：缓存缺失或超过1天 → 后台线程全量更新
-if time.time() - _last_update_ts >= _UPDATE_INTERVAL:
-    threading.Thread(target=_startup_update, daemon=True, name="adj-factor-startup").start()
+# 2026-12-12 用户裁定：**import 时不再触发全量刷新**。
+#   原逻辑 `if time.time() - _last_update_ts >= _UPDATE_INTERVAL: Thread(_startup_update)`
+#   会在任一工具首次 import 本模块时扫全市场 5594 只拉因子，抢网络/DB 并把首次调用
+#   拖慢 10s+。全量刷新只由调度器 app/market_cn/scheduler.py 每日触发；
+#   单票因子缺失时由 fetch_qfq_factors(code) 按需懒加载（不扫全市场）。
 
 
 # ================================================================

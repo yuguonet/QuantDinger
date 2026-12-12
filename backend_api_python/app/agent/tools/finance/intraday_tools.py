@@ -3,7 +3,7 @@
 
 ## 解决什么
 
-`technical_analysis` / `_analyze_trend` 等主分析链全部锁死在**日线**，
+`_technical_analysis` / `_analyze_trend` 等主分析链全部锁死在**日线**，
 盘中「方向」没有结构量可依。本模块补的是**日内几何结构**，不是又一套评分：
 
   1. **vwap**        — 量加权均价（黄线/机构参考价），价在 VWAP 上/下
@@ -48,7 +48,6 @@ _VALID_OR_MINUTES = {5, 10, 15, 30}
 # 分时均线默认窗口（1m 收盘 MA）
 _DEFAULT_MA_WINDOWS = (5, 20, 60)
 
-
 #  取数：单日 1m（kline_1m 优先，snapshot 兜底当日）
 
 
@@ -65,7 +64,7 @@ def _to_float(v, default: float = 0.0) -> float:
 
 # 代码规整（ 补实现：本函数原先只有引用没有定义——
 # multiframe_tools `from .intraday_tools import _normalize_codes` 直接 ImportError，
-# 整个 multiframe_tools 模块注册失败；get_intraday_structure 运行到也炸 NameError）。
+# 整个 multiframe_tools 模块注册失败；_get_intraday_structure 运行到也炸 NameError）。
 # 语义（两使用方同构）：输入逗号分隔的股票串（600519 / sh600519 / sh.600519 /
 # 600519.SH / 000001 等混合形态均可），返回等长对齐的两列表——
 #   raw_codes  用户原始写法（做结果 dict 的 key，保留输入形态可回溯）
@@ -100,7 +99,7 @@ def _fetch_kline_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
         from app.utils.db_market import get_market_kline_writer
         writer = get_market_kline_writer()
         rows = writer.query(
-            code, "CNStock", "1m",
+            "CNStock", code, "1m",
             start_time=f"{date_str} 00:00:00",
             end_time=f"{date_str} 23:59:59",
             limit=0,
@@ -125,13 +124,20 @@ def _fetch_kline_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
             out.append(d)
     except Exception as e:
         logger.debug("[intraday] %s %s kline_1m 读失败: %s", code, date_str, e)
-        return []
+        return []  # 内部 helper：失败返回空列表（不抛），调用方按无数据处理
     out.sort(key=lambda b: b["time"])
     return out
 
 
 def _fetch_snapshot_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
-    """realtime_snapshot 合成当日 1m（仅当日有效；其它日期返回 []）。"""
+    """realtime_snapshot 合成当日 1m（仅当日有效；**仅个股**；其它日期返回 []）。
+
+    ⚠ 指数绝不走这里：realtime_snapshot 是个股表，000001 会被读成平安银行
+    （12 元）当作上证指数（3600 点）序列 —— 这比返回空更危险（2026-12-11 实测）。
+    """
+    if _index_kind(code, "auto") == "index":
+        logger.warning("[intraday] %s 为指数代码，禁止用个股快照合成 1m（同码歧义）", code)
+        return []
     try:
         from app.data_sources.cn_stock import CNStockDataSource
         ds = CNStockDataSource()
@@ -139,15 +145,35 @@ def _fetch_snapshot_1m_day(code: str, date_str: str) -> List[Dict[str, Any]]:
         return ds._snapshot_ticks_to_1m(rows) if rows else []
     except Exception as e:
         logger.debug("[intraday] %s %s snapshot 合成失败: %s", code, date_str, e)
-        return []
+        return []  # 内部 helper：失败返回空列表（不抛），调用方按无数据处理
 
 
-def fetch_day_1m(code: str, date_str: str) -> Dict[str, Any]:
-    """单日 1m 序列（**日内分析唯一入口**）。
+def _index_kind(code: str, kind: str = "auto") -> str:
+    """判定本次取数走「指数」还是「个股」通道（同码歧义唯一消解点）。
 
-    口径：kline_1m 有数据 → 用 kline_1m（准确）；否则当日回落 snapshot。
-    Returns:
-        {"bars": [...], "source": "kline_1m"|"realtime_snapshot"|"", "date": date_str}
+    000001=上证指数/平安银行、000688=科创50/个别个股：裸码**不猜**，按个股
+    （与 get_realtime_quote 的前缀优先消歧口径一致）；只有显式 kind="index"、
+    或带 .SH/.SZ 后缀/ sh|sz 前缀且属于指数集合时才走指数。
+    """
+    k = (kind or "auto").strip().lower()
+    if k in ("index", "stock"):
+        return k
+    raw = str(code or "").strip()
+    explicit = ("." in raw) or raw[:2].lower() in ("sh", "sz")
+    if not explicit:
+        return "stock"
+    try:
+        from app.data_sources.normalizer import is_index_or_etf
+        return "index" if is_index_or_etf(raw) else "stock"
+    except Exception:
+        return "stock"
+
+
+def _fetch_day_1m(code: str, date_str: str) -> Dict[str, Any]:
+    """单日 1m 序列（**个股专用内部取数**，不注册为工具）。
+
+    指数没有 1m 落库，且同码（000001=上证指数/平安银行）绝不能用个股快照顶替；
+    指数分时统一走 `get_kline(kind="index", timeframe="5m")`（指数工具）。
     """
     bars = _fetch_kline_1m_day(code, date_str)
     if bars:
@@ -163,15 +189,49 @@ def fetch_day_1m(code: str, date_str: str) -> Dict[str, Any]:
 
 #  纯计算（无 IO，可单测）
 
-def compute_vwap(bars: List[Dict[str, Any]]) -> Union[Dict[str, Any], ToolResult]:
-    """量加权均价（典型价近似）+ 现价相对位置。
+def _fmt_bar_time(t) -> str:
+    """bar 的 time 统一成 'YYYY-MM-DD HH:MM:SS'（兼容 unix ts / datetime / 字符串）。"""
+    if isinstance(t, datetime):
+        return t.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(t, (int, float)):
+        try:
+            return datetime.fromtimestamp(int(t)).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OSError):
+            return str(t)
+    return str(t)
+
+
+def _bars_table(bars: List[Dict[str, Any]], source: str = "",
+                granularity: str = "1m") -> Dict[str, Any]:
+    """OHLCV 序列 → tushare 同构列式（fields + items + units + granularity）。
+
+    ★ 样板（2026-12-11）：所有大数据量序列统一走这个形态。
+    items 与 fields 严格一一对齐；units 逐列声明；模型对 tushare 结构有稳定先验。
+    """
+    return {
+        "fields": ["time", "open", "high", "low", "close", "volume"],
+        "items": [[_fmt_bar_time(b.get("time")), b.get("open"), b.get("high"),
+                   b.get("low"), b.get("close"), b.get("volume")] for b in bars],
+        "units": {"time": "YYYY-MM-DD HH:MM:SS", "open": "元", "high": "元",
+                  "low": "元", "close": "元", "volume": "股"},
+        "granularity": granularity,
+        "source": source,
+    }
+
+
+def _compute_vwap(bars: List[Dict[str, Any]],
+                  with_series: bool = False) -> Union[Dict[str, Any], ToolResult]:
+    """量加权均价（典型价近似）+ 现价相对位置 + 可选逐分钟累计曲线。
 
     method="hlc3"：Σ((H+L+C)/3 × V) / Σ(V)。无成交额字段，故非精确 amount/volume。
+    with_series=True 时附 `series`（fields/items，[时间, 累计VWAP]），供画分时 VWAP 线；
+    注意曲线是**当日累计**（含截止当点），不是逐分钟独立均价。
     """
     if not bars:
         return ToolResult(success=False, error="无 1m 数据")
     cum_pv = 0.0
     cum_v = 0.0
+    series_items: List[List[Any]] = []
     for b in bars:
         h, l, c, v = (_to_float(b.get("high")), _to_float(b.get("low")),
                       _to_float(b.get("close")), _to_float(b.get("volume")))
@@ -180,12 +240,14 @@ def compute_vwap(bars: List[Dict[str, Any]]) -> Union[Dict[str, Any], ToolResult
         typ = (h + l + c) / 3.0 if (h or l or c) else c
         cum_pv += typ * v
         cum_v += v
+        if with_series and cum_v > 0:
+            series_items.append([_bar_time_hm(b), round(cum_pv / cum_v, 4)])
     if cum_v <= 0:
         return ToolResult(success=False, error="成交量全 0，无法计算 VWAP")
     vwap = cum_pv / cum_v
     last = _to_float(bars[-1].get("close"))
     pct = round((last - vwap) / vwap * 100, 3) if vwap else None
-    return {
+    out: Dict[str, Any] = {
         "value": round(vwap, 4),
         "method": "hlc3",
         "approx": True,
@@ -193,6 +255,14 @@ def compute_vwap(bars: List[Dict[str, Any]]) -> Union[Dict[str, Any], ToolResult
         "price_vs_vwap_pct": pct,
         "above": (last > vwap) if last else None,
     }
+    if with_series:
+        out["series"] = {
+            "fields": ["time", "vwap"],
+            "items": series_items,
+            "unit": "元",
+            "note": "当日累计 VWAP（含截止当点），method=hlc3 近似",
+        }
+    return out
 
 
 def _or_cutoff_hm(or_minutes: int) -> str:
@@ -204,7 +274,7 @@ def _or_cutoff_hm(or_minutes: int) -> str:
 def _bar_time_hm(bar: Dict[str, Any]) -> str:
     """bar → 'HH:MM'。三种形态：unix ts（int/数字串）、'YYYY-MM-DD HH:MM:SS'、裸 'HH:MM'。
 
-    2026-12-04 补定义：此前 compute_opening_range 引用本名但全库无定义，
+    2026-12-04 补定义：此前 _compute_opening_range 引用本名但全库无定义，
     开盘区间路径 NameError。取不到时回 ''（'' >= '09:30' 恒 False，时段
     过滤会剔除该 bar，不炸主链路）。
     """
@@ -224,7 +294,7 @@ def _bar_time_hm(bar: Dict[str, Any]) -> str:
     return ""
 
 
-def compute_opening_range(bars: List[Dict[str, Any]],
+def _compute_opening_range(bars: List[Dict[str, Any]],
                           or_minutes: int = _DEFAULT_OR_MINUTES) -> Union[Dict[str, Any], ToolResult]:
     """开盘区间：09:30 起 or_minutes 内的高低 + 现价相对位置/突破状态。
 
@@ -278,8 +348,23 @@ def compute_opening_range(bars: List[Dict[str, Any]],
     }
 
 
-def compute_intraday_ma(bars: List[Dict[str, Any]],
-                        windows: Tuple[int, ...] = _DEFAULT_MA_WINDOWS) -> Union[Dict[str, Any], ToolResult]:
+def _rolling_mean(closes: List[float], w: int) -> List[Any]:
+    """滚动均值序列（前 w-1 个为 None，与 closes 等长对齐）。"""
+    n = len(closes)
+    out: List[Any] = [None] * n
+    s = 0.0
+    for i in range(n):
+        s += closes[i]
+        if i >= w:
+            s -= closes[i - w]
+        if i >= w - 1:
+            out[i] = round(s / w, 4)
+    return out
+
+
+def _compute_intraday_ma(bars: List[Dict[str, Any]],
+                         windows: Tuple[int, ...] = _DEFAULT_MA_WINDOWS,
+                         with_series: bool = False) -> Union[Dict[str, Any], ToolResult]:
     """分时均线：1m 收盘 MA + 价相对位置 + 排列。
 
     这里的「分时均线」= 分钟图上的 MA（不是均价线；均价线即 vwap 字段）。
@@ -323,6 +408,27 @@ def compute_intraday_ma(bars: List[Dict[str, Any]],
 
     out["price"] = round(last, 4)
     out["bars"] = n
+    if with_series and n > 0:
+        cols: List[str] = []
+        seqs: List[List[Any]] = []
+        for w in windows:
+            try:
+                w = int(w)
+            except (TypeError, ValueError):
+                continue
+            if w <= 0 or n < w:
+                continue
+            cols.append("ma%d" % w)
+            seqs.append(_rolling_mean(closes, w))
+        if cols:
+            times = [_bar_time_hm(b) for b in bars]
+            out["series"] = {
+                "fields": ["time"] + cols,
+                "items": [[times[i]] + [seqs[j][i] for j in range(len(seqs))]
+                          for i in range(n)],
+                "unit": "元",
+                "note": "逐分钟 MA（不足窗口处为 null），与 bars 时间对齐",
+            }
     return out
 
 
@@ -376,38 +482,28 @@ def _parse_ma_windows(s: str) -> Tuple[int, ...]:
     return tuple(out) if out else _DEFAULT_MA_WINDOWS
 
 
-def get_intraday_structure(codes: str, date: str = "",
+# tushare 名: stk_mins（分钟需权限，粒度不同）
+def _get_intraday_structure(codes: str, date: str = "",
                            or_minutes: int = 15,
                            ma_windows: str = "5,20,60") -> Union[Dict[str, Any], ToolResult]:
-    """盘中结构三件套：VWAP + 开盘区间 + 分时均线（**单日 1m**，日内分析用）。
-
-    一次调用只分析**一个交易日**——跨日请自行多次调用；多日历史请走日线工具。
-    盘后/历史取 kline_1m_YYYY（准确）；盘中当日 kline_1m 未回填时自动用
-    realtime_snapshot 合成，source 字段标明来源。
+    """个股单日盘中结构：VWAP + 开盘区间 + 分时均线（**单日**，日内分析用）。
+    个股专用：盘后取 kline_1m，盘中当日未回填时用 realtime_snapshot 合成（source 标明）。
+    指数不在本工具（同码 000001 是平安银行），指数分时请用 get_kline(kind="index", timeframe="5m")。
+    bars 为 tushare 同构列式序列（fields+items，见 bars.units / bars.granularity）；
+    VWAP 为 HLC3 典型价近似（approx=true），非精确成交均价。
 
     Args:
-        codes: 股票代码，多股逗号分隔
+        codes: 股票代码（个股），多股逗号分隔
         date: 交易日 YYYY-MM-DD，默认今天
         or_minutes: 开盘区间长度（分钟），可选 5/10/15/30，默认 15
         ma_windows: 分时均线窗口，逗号分隔，默认 "5,20,60"
-
-    Returns:
-        {"count": N, "data": {代码: {
-            "date", "bars", "source", "is_forming_bar",
-            "vwap": {value, method, approx, price, price_vs_vwap_pct, above},
-            "opening_range": {minutes, high, low, range_pct, pos,
-                              breakout_up, breakout_down, high_at, low_at},
-            "intraday_ma": {ma5/ma20/ma60, price_vs_ma*, align, ...},
-            "day": {open, high, low, last, close_pos_in_day}
-        }}, "error": None}
-        单码/多码同构；失败码在 data[码] 内以 {"error": ...} 给出。
-        ⚠ vwap.approx=true：无成交额字段，HLC3 典型价近似，勿当精确成交均价。
     """
     raw_codes, bare_codes = _normalize_codes(codes)
     if not bare_codes:
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    date_str = (date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
+    from ._analysis_utils import default_data_day
+    date_str = (date or "").strip()[:10] or default_data_day()
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
@@ -423,7 +519,15 @@ def get_intraday_structure(codes: str, date: str = "",
 
     results: Dict[str, Any] = {}
     for raw, code in zip(raw_codes, bare_codes):
-        fetched = fetch_day_1m(code, date_str)
+        # 个股专用：指数同码（000001=上证指数/平安银行）不得用个股快照冒充，直接指路
+        if _index_kind(raw or code, "auto") == "index":
+            results[raw] = {
+                "error": "指数分时请用 get_kline(kind=\"index\", timeframe=\"5m\")"
+                         "（本工具只做个股，避免 000001 同码混淆）",
+                "date": date_str,
+            }
+            continue
+        fetched = _fetch_day_1m(code, date_str)
         bars = fetched.get("bars") or []
         if not bars:
             results[raw] = {"error": f"{date_str} 无 1m 数据（source 空）", "date": date_str}
@@ -431,13 +535,32 @@ def get_intraday_structure(codes: str, date: str = "",
         source = fetched.get("source") or ""
         results[raw] = {
             "date": date_str,
-            "bars": len(bars),
+            "bars_count": len(bars),
+            # tushare 同构的列式序列（2026-12-11 样板）：
+            # fields 与 items 一一对齐，模型对这套结构有稳定先验；
+            # 比对象数组省约 60% 体积，且不会因为字段名重复而读错列。
+            "bars": _bars_table(bars, source=source, granularity="1m"),
+            # 旧键保留一个版本（下游切换后删）：对象数组，deprecated
+            "bars_series": bars,
             "source": source,
+            "granularity": "1m",
             "is_forming_bar": _is_forming(date_str, source),
-            "vwap": compute_vwap(bars),
-            "opening_range": compute_opening_range(bars, or_minutes),
-            "intraday_ma": compute_intraday_ma(bars, windows),
+            "vwap": _compute_vwap(bars, with_series=True),
+            "opening_range": _compute_opening_range(bars, or_minutes),
+            "intraday_ma": _compute_intraday_ma(bars, windows, with_series=True),
             "day": _day_context(bars, date_str),
         }
 
-    return {"count": len(results), "data": results, "error": None}
+    return {
+        "count": len(results),
+        "data": results,
+        "error": None,
+        # 落盘回读溯源（2026-12-11 样板）：文件里没有调用参数与抓取时刻，
+        # 回读时必须能回答"这份数据是用什么参数、什么时候拉的"。
+        "meta": {
+            "api_name": "stk_mins",           # tushare 对应接口（新增工具命名对齐）
+            "params": {"codes": codes, "date": date_str,
+                       "or_minutes": or_minutes, "ma_windows": str(ma_windows)},
+            "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    }

@@ -557,7 +557,7 @@ class ToolFaceMixin:
                 #   fail-open 就地再激活。
                 # ★  审计 T3：预选 lint 覆盖补位加进来的工具带**原因**
                 #   标注（"任务涉及估值/基本面"）——旧版只列名字，模型不知道为何
-                #   多出一个没点过的工具，实测把能补 PE/PB 的 batch_valuation_compare
+                #   多出一个没点过的工具，实测把能补 PE/PB 的 stock_profile
                 #   白白放着没用，报告留了本可避免的"未获取"缺口。
                 #   来源：qd_agent 在预选后、渲染前写好 last_plan_report；
                 #   此处现算（不落新属性）——历史选择（qd_agent ≤420 拆分红线

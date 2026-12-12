@@ -25,7 +25,7 @@ TraceCollector — Agent 执行追踪器（mimo 新系统的决策树写入侧�
   │   └── tool: get_realtime_quote
   ├── skill: <技能名>
   │   └── tool: get_kline
-  └── tool: get_market_overview    ← 无 skill 归属，直接挂 chain
+  └── tool: market_flow(view="overview")  ← 无 skill 归属，直接挂 chain
 
 提取策略：JSON 优先，正则降级。
 """

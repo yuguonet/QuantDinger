@@ -41,6 +41,7 @@ from pathlib import Path
 BACKEND = Path(__file__).resolve().parents[1]
 ANALYSIS_UTILS = BACKEND / "app" / "agent" / "tools" / "finance" / "_analysis_utils.py"
 DATA_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "data_tools.py"
+KLINE_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "kline_tools.py"
 FUND_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "fund_flow_tools.py"
 CHIP_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "chip_distribution.py"
 TAPE = BACKEND / "app" / "market_cn" / "tape.py"
@@ -157,13 +158,13 @@ def test_fund_flow_streak_logic_matches_handcalc() -> None:
 
 def test_default_windows_are_30_30_60() -> None:
     """三个工具的默认窗口（权威落工具层，不依赖会被覆盖的 SKILL.md）。"""
-    from app.agent.tools.finance.chip_distribution import get_chip_distribution
-    from app.agent.tools.finance.data_tools import agent_get_kline
-    from app.agent.tools.finance.fund_flow_tools import get_fund_flow_daily
+    from app.agent.tools.finance.chip_distribution import _get_chip_distribution
+    from app.agent.tools.finance.kline_tools import get_kline as agent_get_kline
+    from app.agent.tools.finance.fund_flow_tools import get_fund_flow as get_fund_flow_daily
 
     assert inspect.signature(agent_get_kline).parameters["days"].default == 30
     assert inspect.signature(get_fund_flow_daily).parameters["days"].default == 30
-    assert (inspect.signature(get_chip_distribution)
+    assert (inspect.signature(_get_chip_distribution)
             .parameters["lookback_days"].default == 60)
 
 
@@ -179,7 +180,7 @@ def test_windows_were_actually_changed() -> None:
 
 
 def test_kline_returns_summary_key() -> None:
-    """agent_get_kline 返回必须**真的带** summary（源码字样不算，见变异 M1）。
+    """get_kline 返回必须**真的带** summary（源码字样不算，见变异 M1）。
 
     ★ 必须实测调用，不能只查源码里有没有 "summary" 字样——否则把返回体的
       summary 键删掉（工具实际不再返回摘要）文本断言仍恒绿（变异 M1 SURVIVED）。
@@ -195,13 +196,13 @@ def test_kline_returns_summary_key() -> None:
     assert "ma5" in s and "ma20" in s
 
     # 返回体契约：源码层确认 summary 键在 return 语句里（不是别处的字符串）
-    src = DATA_TOOLS.read_text(encoding="utf-8")
+    src = KLINE_TOOLS.read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn = [n for n in ast.walk(tree)
-          if isinstance(n, ast.FunctionDef) and n.name == "agent_get_kline"]
-    assert fn, "找不到 agent_get_kline"
+          if isinstance(n, ast.FunctionDef) and n.name == "get_kline"]
+    assert fn, "找不到 get_kline"
     rets = [n for n in ast.walk(fn[0]) if isinstance(n, ast.Return)]
-    assert rets, "agent_get_kline 无 return"
+    assert rets, "get_kline 无 return"
     has_summary = any(
         isinstance(n.value, ast.Dict)
         and any(k.value == "summary" for k in n.value.keys
@@ -209,7 +210,7 @@ def test_kline_returns_summary_key() -> None:
         for n in rets if n.value is not None
     )
     assert has_summary, (
-        "agent_get_kline 的**返回字典**里没有 summary 键（源码别处的字符串不算）")
+        "get_kline 的**返回字典**里没有 summary 键（源码别处的字符串不算）")
     assert "_kline_summary" in src, "未调用 _kline_summary"
 
 
@@ -224,12 +225,12 @@ def test_docstring_keeps_contract_only_no_long_rationale() -> None:
     本守卫钉两件事：① docstring 体积有上限；② 论证关键词不得出现在 docstring。
     """
     import inspect
-    from app.agent.tools.finance.chip_distribution import get_chip_distribution
-    from app.agent.tools.finance.data_tools import agent_get_kline
-    from app.agent.tools.finance.fund_flow_tools import get_fund_flow_daily
+    from app.agent.tools.finance.chip_distribution import _get_chip_distribution
+    from app.agent.tools.finance.kline_tools import get_kline as agent_get_kline
+    from app.agent.tools.finance.fund_flow_tools import get_fund_flow as get_fund_flow_daily
 
     for fn, limit in ((agent_get_kline, 800), (get_fund_flow_daily, 700),
-                      (get_chip_distribution, 600)):
+                      (_get_chip_distribution, 600)):
         doc = inspect.getdoc(fn) or ""
         assert len(doc) <= limit, (
             "%s docstring %d 字符 > 上限 %d：工具契约被论证文字淹没"
@@ -248,9 +249,9 @@ def test_rationale_moved_into_body_comments() -> None:
       "实测/依据"等词，会造成自我匹配的假判定）。
     """
     import io
-    for path, tool in ((DATA_TOOLS, "agent_get_kline"),
-                       (FUND_TOOLS, "get_fund_flow_daily"),
-                       (CHIP_TOOLS, "get_chip_distribution")):
+    for path, tool in ((KLINE_TOOLS, "get_kline"),
+                       (FUND_TOOLS, "get_fund_flow"),
+                       (CHIP_TOOLS, "_get_chip_distribution")):
         src = path.read_text(encoding="utf-8")
         lines = src.split("\n")
         tree = ast.parse(src)

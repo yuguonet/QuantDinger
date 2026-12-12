@@ -4,17 +4,17 @@ r"""A-05 / 设计 D-1：因子权重的**键名对齐**守卫（2026-10-14）。
 实测结论先行（`tmp/probe_factor_weights_20261014.py`，查库不是猜）：
   · `qd_agent_weights WHERE layer='factor'` → **0 行** ⇒ 两个消费方当前都走回退常量。
     这层会随样本自愈，**getter 实现本身是对的**（不是"恒空的实现问题"）。
-  · `technical_analysis` **键自洽**：它生产的 factors 名 = 趋势/指标/量价/形态/筹码/
+  · `_technical_analysis` **键自洽**：它生产的 factors 名 = 趋势/指标/量价/形态/筹码/
     流通盘，与自己的 `_DEFAULT_WEIGHTS` 键**同名** ⇒ 攒够样本自动命中，无需改键。
-  · `bull_bear_research` **现已对齐（2026-10-14 修复）**：外层 `factors` 的因子名
+  · `_bull_bear_research` **现已对齐（2026-10-14 修复）**：外层 `factors` 的因子名
     改为五维评分键 ma/macd/rsi/boll/kdj，与 `_BB_DEFAULT_WEIGHTS` 键**同名** ⇒
     校准闭环可命中（剩样本层 0 行随样本自愈，getter 实现没问题）。多空论据仍完整
     保留在 output_data.bull_case/bear_case，不丢信息。
 
 本文件的职责：
-  ① 用 AST 钉死 `technical_analysis` 的键自洽（一旦有人改了 factors 名或权重键
+  ① 用 AST 钉死 `_technical_analysis` 的键自洽（一旦有人改了 factors 名或权重键
      而忘了另一边，这里立刻报红 —— 键名漂移正是 D-1 的成因）。
-  ② 钉死 `bull_bear_research` 的键自洽（2026-10-14 已对齐：外层 factors 名 =
+  ② 钉死 `_bull_bear_research` 的键自洽（2026-10-14 已对齐：外层 factors 名 =
      `_BB_DEFAULT_WEIGHTS` 的五维键 ma/macd/rsi/boll/kdj，双向对称断言）。
      早期这里是 `xfail(strict=True)` 台账（产出"多头:xxx"论据名、加权用五维键，
      两套不交）；修复后 XPASS 会让 strict 报错 ⇒ 已转成真实断言。
@@ -28,8 +28,8 @@ from pathlib import Path
 import pytest
 
 _BACKEND = Path(__file__).resolve().parents[1]
-_TA = _BACKEND / "app" / "agent" / "tools" / "finance" / "technical_analysis.py"
-_BB = _BACKEND / "app" / "agent" / "tools" / "finance" / "bull_bear_research.py"
+_TA = _BACKEND / "app" / "agent" / "tools" / "finance" / "_technical_analysis.py"
+_BB = _BACKEND / "app" / "agent" / "tools" / "finance" / "_bull_bear_research.py"
 _STORE = _BACKEND / "app" / "agent" / "chain" / "store.py"
 
 
@@ -73,7 +73,7 @@ def _factor_names(tree: ast.Module) -> set:
     return names
 
 
-# ── ① technical_analysis：键必须自洽（D-1 里它是"只等样本"的那一半）──
+# ── ① _technical_analysis：键必须自洽（D-1 里它是"只等样本"的那一半）──
 
 def test_technical_analysis_factor_names_match_its_weight_keys():
     tree = _parse(_TA)
@@ -84,7 +84,7 @@ def test_technical_analysis_factor_names_match_its_weight_keys():
     # ① 每个加权键都必须有同名因子在产出 ⇒ 否则攒够样本也命中不了
     missing = weighted - produced
     assert not missing, (
-        f"technical_analysis 的权重键 {sorted(missing)} 没有同名因子产出 ⇒ "
+        f"_technical_analysis 的权重键 {sorted(missing)} 没有同名因子产出 ⇒ "
         f"攒够样本也命中不了（D-1 键名漂移）。生产端={sorted(produced)}")
     # ② 反向也必须成立：产出的因子名**不许**落在权重键之外。
     #    ★ 为什么两个方向都要：只查 ① 时，**只改一处**的漂移抓不到 ——
@@ -111,7 +111,7 @@ def test_bull_bear_factor_names_match_its_dimension_keys():
     """D-1 键名层已对齐：外层 factors 名 = 五维评分键，与 `_BB_DEFAULT_WEIGHTS` 同名
     ⇒ 校准闭环可命中。
 
-    ★ 双向对称断言（与 technical_analysis 同款）：produced 与 weighted 必须**完全相等**
+    ★ 双向对称断言（与 _technical_analysis 同款）：produced 与 weighted 必须**完全相等**
       —— 只查单向会漏掉"只改一处命名"的漂移（改了权重键忘改 factors，或反之）。
     """
     tree = _parse(_BB)

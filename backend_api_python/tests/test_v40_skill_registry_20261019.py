@@ -122,7 +122,7 @@ name: auto-test-skill
 description: 测试技能：对 A 股目标股票开展技术面综合诊断，输出短期走势参考结论。
 metadata:
   version: 0.1.0
-  tools: agent_get_kline, technical_analysis
+  tools: agent_get_kline, _technical_analysis
 ---
 
 # 测试技能
@@ -132,7 +132,7 @@ metadata:
 
 def _gate(doc, **kw):
     kw.setdefault("skill_id", "auto-test-skill")
-    kw.setdefault("provider_tools", {"agent_get_kline", "technical_analysis", "get_realtime_quote"})
+    kw.setdefault("provider_tools", {"agent_get_kline", "_technical_analysis", "get_realtime_quote"})
     return sr.validate_gates(doc, **kw)
 
 

@@ -572,7 +572,7 @@ def fetch_kline(code: str, days: int = 60) -> List[Dict]:
 
     2026-10-18 F23 收口：原实现直读 db_market writer（不复权原始价）+ 自调
     `unadj_to_qfq`，是 agent 内部最后一处绕开门面的 K 线取数。现改为经门面，
-    与追责链（evaluator）/ C3P（kline_feed）/ 工具面（agent_get_kline）同源：
+    与追责链（evaluator）/ C3P（kline_feed）/ 工具面（get_kline）同源：
     DB 优先 + snapshot lastbar（盘中）+ 远端补满（DB 不够新时）+ 出口 qfq。
     - **契约不变**：`days` = 回溯根数（_facts.multitimeframe docstring「日线
       回溯根数」）⇒ 直传 `limit=days`。旧实现用 `days*1.5` 日历窗近似，实测
@@ -831,7 +831,7 @@ def fetch_recent_zt_pools(days: int = 8) -> Dict[str, List[Dict]]:
 def batch_realtime_quotes(codes, workers=6):
     """分块并发获取实时行情——绕过 get_realtime_quote 内部 20 只硬截断（2026-10-20）。
 
-    data_tools.get_realtime_quote 固定只处理前 20 只（code_list[:20]），宽池回填
+    kline_tools.get_realtime_quote 固定只处理前 20 只（code_list[:20]），宽池回填
     会被静默截断。本函数按 20 只/块切分、线程池并发拉取后合并，块级失败只丢该块。
 
     Args:
@@ -844,9 +844,9 @@ def batch_realtime_quotes(codes, workers=6):
 
     Gotcha:
         函数内局部 import get_realtime_quote——测试通过替换
-        data_tools.get_realtime_quote 模块属性注入假数据，模块级 import 会绕过补丁。
+        kline_tools.get_realtime_quote 模块属性注入假数据，模块级 import 会绕过补丁。
     """
-    from ...tools.finance.data_tools import get_realtime_quote
+    from ...tools.finance.kline_tools import get_realtime_quote
 
     codes = [c for c in (codes or []) if c]
     if not codes:

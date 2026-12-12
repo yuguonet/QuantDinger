@@ -90,9 +90,9 @@ def _codes(rows: Any, key: str = "code") -> List[str]:
     for r in rows or []:
         if isinstance(r, dict):
             # ★ 各源字段名不统一，实测见到的有：
-            #   dragon_tools.get_limit_pool → stock_code
+            #   stock_rank_tools.stock_rank(view="limit") → stock_code
             #   basicinfo_db.get_all_stocks → symbol
-            #   sector_analysis_tools.get_sector_stocks → code
+            #   sector_analysis_tools.sector_members(mode="board_stocks") → code
             # 漏掉 stock_code 会让涨停池 46 只全被抽成空（实测踩到）。
             c = _norm_code(r.get(key) or r.get("code") or r.get("symbol")
                            or r.get("stock_code") or r.get("sec_code"))
@@ -119,47 +119,47 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
             logger.error("[sampler] 工具 %r 不在注册表（改名/下架未同步），该源降级为不可用", name)
         return fn
 
-    _fn_limit_pool = _tool("get_limit_pool")
-    _fn_dragon_tiger = _tool("get_dragon_tiger")
-    _fn_hot_rank = _tool("get_hot_rank")
-    _fn_hot_sectors = _tool("get_hot_sectors")
-    _fn_sector_stocks = _tool("get_sector_stocks")
+    _fn_stock_rank = _tool("stock_rank")
+    
+    
+    _fn_sector_board = _tool("sector_board")
+    _fn_sector_members = _tool("sector_members")
 
     def _limit(d: str, t: str) -> Optional[dict]:
         try:
-            return _fn_limit_pool(date=d, pool_type=t)
+            return _fn_stock_rank(view="limit", date=d, pool_type=t)
         except Exception as e:
             logger.debug("[sampler] 涨停/炸板池失败(%s): %s", t, e)
             return None
 
     def _dragon(d: str) -> Optional[dict]:
         try:
-            return _fn_dragon_tiger(date=d, days=1)
+            return _fn_stock_rank(view="dragon_tiger", date=d, days=1)
         except Exception as e:
             logger.debug("[sampler] 龙虎榜失败: %s", e)
             return None
 
     def _hot(n: int) -> Optional[dict]:
         try:
-            return _fn_hot_rank(top_n=n)
+            return _fn_stock_rank(view="hot", top_n=n)
         except Exception as e:
             logger.debug("[sampler] 热榜失败: %s", e)
             return None
 
     def _sectors() -> Optional[dict]:
         try:
-            return _fn_hot_sectors()
+            return _fn_sector_board(view="hot")
         except Exception as e:
             logger.debug("[sampler] 热门板块失败: %s", e)
             return None
 
     def _sector_stocks(name: str) -> Optional[dict]:
-        # ★ 必须用 **board_name** 而不是 board_code：get_hot_sectors 返回的 code
-        #   形如 "new_cmyl"，而 get_sector_stocks 会判它「非法板块代码」（实测
+        # ★ 必须用 **board_name** 而不是 board_code：sector_board(view="hot") 返回的 code
+        #   形如 "new_cmyl"，而 sector_members 会判它「非法板块代码」（实测
         #   5 个板块全部报 {code:0, msg:'非法板块代码'}）。
-        #   get_sector_stocks 内部有 _resolve_board_code(name) 做名字→代码映射。
+        #   sector_members 内部有 _resolve_board_code(name) 做名字→代码映射。
         try:
-            return _fn_sector_stocks(board_name=name)
+            return _fn_sector_members(mode="board_stocks", board_name=name)
         except Exception as e:
             logger.debug("[sampler] 板块成分股失败(%s): %s", name, e)
             return None

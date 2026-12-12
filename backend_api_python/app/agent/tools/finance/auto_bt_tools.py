@@ -6,11 +6,13 @@ Task 5 / Task 8，§5.7，2026-10-15）。
 走 §5.3 子进程+产物落盘）。**不塞进 backtest_tools.py** —— 那是指标/脚本策略链
 （BacktestService → qd_backtest_runs），与本桥（内存 trades / svc 纯计算、零写共享表）
 两套口径，混文件必把工具预选送错链（§5.7 与现网两条回测链的关系表）。
-双泳道：agent_backtest_strategy=auto 泳道（run_all 官方口径）；
-agent_backtest_svc=svc 泳道（指标/脚本策略直构 snapshot，Task 8）。
+双泳道：lane="auto"=auto 泳道（run_all 官方口径）；
+lane="svc"=svc 泳道（指标/脚本策略直构 snapshot，Task 8）。
+对外统一入口为 `agent_backtest(lane=...)`（2026-12-12 由两个独立工具合并）。
 
 命名红线：公开函数名避开 capabilities/scanner.WRITE_PREFIXES（run_/apply_ 等），
-"agent_backtest_strategy"/"agent_backtest_svc" 由此得名（§5.6 坑表「run_ 前缀硬拒」）。
+历史：两泳道曾分别叫 agent_backtest_strategy / agent_backtest_svc，因 admission 的
+「run_ 前缀硬拒」而用 agent_ 前缀（§5.6 坑表）；合并后入口 agent_backtest 沿用同一约定。
 
 易错点：
   - 本工具是 agent 上下文内的同步调用（分钟级）——预算钳制（QD_BT_*）保证不超时；
@@ -25,7 +27,7 @@ agent_backtest_svc=svc 泳道（指标/脚本策略直构 snapshot，Task 8）�
     钉住。
 """
 from __future__ import annotations
-from typing import Union
+from typing import Union, Literal
 from .._base import ToolResult
 
 import json
@@ -40,7 +42,7 @@ from app.agent.chain.backtest_bridge import (
 )
 
 
-def agent_backtest_strategy(
+def _agent_backtest_auto(
     strategy_key: str = "",
     proposal_json: str = "",
     strategy_py: str = "",
@@ -61,18 +63,12 @@ def agent_backtest_strategy(
     全盘回测（scope=all）不在此工具：请走 auto-backtest 技能。
 
     Args:
-        strategy_key: 现有策略 key（如 break/g56/dragon_callback）或新策略 key
+        strategy_key: 现有策略 key（如 break/g56/dragon_callbacks）或新策略 key
         proposal_json: proposal JSON 字符串（①/②档，schema 见上）
         strategy_py: 新策略 .py 全文（③档，@register + 折叠契约）
         strategy_yaml: 新策略 yaml 的 JSON 字符串（③档）
         codes: 逗号/空格分隔股票代码（必填，≤ QD_BT_MAX_CODES 个）
         days: 回看自然日数（默认 120，上限 QD_BT_MAX_DAYS）
-
-    Returns:
-        成功：桥 summary（ok=True/job_id/stats{n,winrate,pl_ratio,...}/report_path（全量逐笔，
-        agent 自取）/elapsed_seconds/scope/days/codes_n/codes_ok/overlay_digest/git_sha/
-        effective_params/summary_path——口径单源 core.backtest._summary）；
-        失败：裸 {"error": str}（含 stderr 尾部；畸形入参经 parse_carrier 归一）。
     """
     if not codes.strip():
         return ToolResult(success=False, error="codes 不能为空；全盘回测请走 auto-backtest 技能")
@@ -81,27 +77,31 @@ def agent_backtest_strategy(
             proposal_json=proposal_json, strategy_py=strategy_py,
             strategy_yaml=strategy_yaml, strategy_key=strategy_key,
             codes=codes, days=days)
-        return run_backtest_job(carrier=carrier, scope="codes", codes=code_list,
-                                days=days_int, strategy_key=strategy_key)
+        result = run_backtest_job(carrier=carrier, scope="codes", codes=code_list,
+                                  days=days_int, strategy_key=strategy_key)
     except BridgeBusy as e:
         return ToolResult(success=False, error=f"回测桥忙: {e}")
     except BridgeError as e:
         return ToolResult(success=False, error=str(e))
 
+    if isinstance(result, dict):
+        result.setdefault("source", "backtest_bridge")
+    return result
 
-def agent_backtest_svc(
+
+def _agent_backtest_svc(
     code: str = "",
-    run_type: str = "strategy_indicator",
+    run_type: Literal["strategy_indicator", "strategy_script"] = "strategy_indicator",
     strategy_id: int = 0,
     symbol: str = "",
-    market: str = "CNStock",
+    market: Literal["CNStock", "Crypto", "Forex", "USStock", "HKStock"] = "CNStock",
     start_date: str = "",
     end_date: str = "",
     timeframe: str = "1D",
     commission: float = 0.0,
     slippage: float = 0.0,
     leverage: int = 1,
-    trade_direction: str = "long",
+    trade_direction: Literal["long", "short"] = "long",
     strategy_config_json: str = "",
     initial_capital: float = 0.0,
     user_id: int = 1,
@@ -111,7 +111,7 @@ def agent_backtest_svc(
     载体二选一（互斥）：
       code —— agent 自拟策略：strategy_indicator（指标 DSL）或 strategy_script
        （含 on_bar 的 Python 脚本），直构 snapshot 回测，无需 DB 注册；
-      strategy_id —— 对照组：回测 DB 已注册策略（子进程内走 resolver，与 run_backtest 同语义）。
+      strategy_id —— 对照组：回测 DB 已注册策略（子进程内走 resolver，与 backtest(mode="run") 同语义）。
 
     口径与问责：commission/slippage 默认 0 = 零费率毛收益；A 股 T+1/涨跌停假设须传
     strategy_config_json（如 {"ashare_rules": {"t_plus_1": true, "limit_pct": 0.10}}）；
@@ -132,12 +132,6 @@ def agent_backtest_svc(
         strategy_config_json: 执行假设 JSON（如 ashare_rules），默认空
         initial_capital: 初始本金，默认 0=引擎默认 10000；仅 code 载体生效（对照组由 DB 配置决定）
         user_id: 用户 ID（对照组按此过滤策略归属），默认 1
-
-    Returns:
-        成功：桥 summary（ok=True/lane="svc"/job_id/summary_metrics{totalReturn,maxDrawdown,
-        winRate,...}（标量；trades/equityCurve 留 report.json，明细取 report_path）/
-        cost_model{market,commission,slippage,trade_direction,source}/snapshot_digest/
-        report_path/summary_path）；失败：裸 {"error": str}（含 stderr 尾部或校验原因）。
     """
     if bool(code) == bool(strategy_id):
         return ToolResult(success=False, error="code 与 strategy_id 必须二选一（互斥载体）")
@@ -170,7 +164,7 @@ def agent_backtest_svc(
             return ToolResult(success=False, error="initial_capital 必须是正数（0 = 不指定，用引擎默认 10000）")
         carrier = ({"kind": "svc_code", "run_type": run_type, "code": code} if code
                    else {"kind": "svc_strategy", "strategy_id": int(strategy_id)})
-        return run_svc_backtest_job(
+        result = run_svc_backtest_job(
             carrier=carrier, symbol=symbol.strip(), market=str(market),
             start_date=str(start_date), end_date=str(end_date), timeframe=str(timeframe),
             commission=float(commission), slippage=float(slippage),
@@ -187,3 +181,71 @@ def agent_backtest_svc(
         # BridgeBusy/BridgeError 之后——二者是 ValueError 子类，放前面会把桥的
         # 校验报文吞成通用文案。
         return ToolResult(success=False, error=f"strategy_id/commission/slippage/leverage/user_id 必须是数字: {e}")
+
+    if isinstance(result, dict):
+        result.setdefault("source", "backtest_bridge")
+    return result
+
+
+def agent_backtest(
+    lane: Literal["auto", "svc"] = "auto",
+    strategy_key: str = "",
+    proposal_json: str = "",
+    strategy_py: str = "",
+    strategy_yaml: str = "",
+    codes: str = "",
+    days: int = 120,
+    code: str = "",
+    run_type: Literal["strategy_indicator", "strategy_script"] = "strategy_indicator",
+    strategy_id: int = 0,
+    symbol: str = "",
+    market: Literal["CNStock", "Crypto", "Forex", "USStock", "HKStock"] = "CNStock",
+    start_date: str = "",
+    end_date: str = "",
+    timeframe: str = "1D",
+    commission: float = 0.0,
+    slippage: float = 0.0,
+    leverage: int = 1,
+    trade_direction: Literal["long", "short"] = "long",
+    strategy_config_json: str = "",
+    initial_capital: float = 0.0,
+    user_id: int = 1,
+) -> Union[dict, ToolResult]:
+    """回测 agent 策略（两条独立泳道，均零写共享表、删作业目录即回滚；全盘量级回测不在本工具，
+    请走 auto-backtest 技能）。lane=auto 对 auto 折叠策略跑回测（官方 run_all 口径）；
+    lane=svc 对指标/脚本策略跑回测（子进程纯计算）。只验证策略，不做策略生成、不下单。
+
+    Args:
+        lane: auto=auto 折叠策略桥 | svc=指标/脚本策略桥
+        strategy_key: auto 用：现有策略 key（如 break/g56）或新策略 key（agentbt_ 前缀）
+        proposal_json: auto 用：对现有策略的最小改动提案 JSON（与 strategy_py/yaml 互斥）
+        strategy_py / strategy_yaml: auto 用：全新策略 .py + yaml（成对，JSON 字符串）
+        codes: auto 用：逗号/空格分隔股票代码（必填，≤ QD_BT_MAX_CODES）
+        days: auto 用：回看自然日数，默认 120
+        code: svc 用：指标 DSL 或策略脚本全文（与 strategy_id 互斥）
+        run_type: svc 用：strategy_indicator（默认）| strategy_script
+        strategy_id: svc 用：DB 已注册策略 ID（对照组，与 code 互斥）
+        symbol: svc 用：标的（如 600519 / BTC/USDT，必填）
+        market: svc 用：CNStock（默认）| Crypto | Forex | USStock | HKStock
+        start_date / end_date: svc 用：YYYY-MM-DD（上限 QD_BT_MAX_DAYS，默认 365 天）
+        timeframe: svc 用：K 线周期，默认 1D
+        commission / slippage: svc 用：单边费率/滑点，默认 0（毛收益口径）
+        leverage: svc 用：杠杆倍数，默认 1
+        trade_direction: svc 用：long（默认）| short
+        strategy_config_json: svc 用：执行假设 JSON（如 ashare_rules 的 T+1/涨跌停）
+        initial_capital: svc 用：初始本金；0=引擎默认 10000（仅 code 载体生效）
+        user_id: 用户 ID，默认 1
+    """
+    if lane == "auto":
+        return _agent_backtest_auto(
+            strategy_key=strategy_key, proposal_json=proposal_json,
+            strategy_py=strategy_py, strategy_yaml=strategy_yaml,
+            codes=codes, days=days)
+    if lane == "svc":
+        return _agent_backtest_svc(
+            code=code, run_type=run_type, strategy_id=strategy_id, symbol=symbol,
+            market=market, start_date=start_date, end_date=end_date, timeframe=timeframe,
+            commission=commission, slippage=slippage, leverage=leverage,
+            trade_direction=trade_direction, strategy_config_json=strategy_config_json,
+            initial_capital=initial_capital, user_id=user_id)
+    return ToolResult(success=False, error=f"lane 必须是 auto|svc: {lane!r}")

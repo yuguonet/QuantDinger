@@ -68,10 +68,10 @@ _TOOL_MODULE_IMPORT_FAILURES: list = []
 
 # （零名单纪律·AP.8）tools/ 目录（含子目录）**全部自发现**，不再有
 # 任何"模块级/函数级屏蔽名单"。旧工具归组化中被聚合工具取代的
-# 18 个实现（get_market_fund_flow/search_stock_intel/analyze_trend 等）已降级为
+# 18 个实现（get_market_fund_flow→_market_fund_flow/search_stock_intel/analyze_trend 等）已降级为
 # `_` 前缀私有函数（_get_market_fund_flow/_search_stock_intel/_analyze_trend 等），
 # 天然退出 scan_directory 自发现；其公开入口由 get_fund_flow/search_intel/
-# technical_analysis 等统一工具承接。能力层同名让位判定继续依赖这些私有实现
+# _technical_analysis 等统一工具承接。能力层同名让位判定继续依赖这些私有实现
 # 存在（loader.py 先注册者胜出），故实现保留、仅不注册。
 # 历史沿革（indicator_tools/backtest_tools 下线与恢复，附录 AN）见 AGENT_DESIGN_v3.md。
 

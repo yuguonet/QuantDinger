@@ -649,7 +649,7 @@ def test_14_demo_task_discipline():
     check("任务范围纪律置顶", txt.find("任务范围纪律") < txt.find("数字纪律"))
     #  守卫(防回流):框架提示词不得再含金融领域专术语(领域内容只能走注入块外挂)
     _banned = ("涨停", "跌停", "涨跌幅", "top decile", "get_tail_scores",
-               "get_market_flow_state", "候选池全市场分位", "跑赢市场中位数",
+               "market_flow", "候选池全市场分位", "跑赢市场中位数",
                "横截面相对分位", "限_up")
     _hit = [w for w in _banned if w in txt]
     check("qd_system 无金融专用术语(防回流·P1-A2)", not _hit, ",".join(_hit))
@@ -920,8 +920,8 @@ def test_23_preselect_lint():
         return rep, apply_lint(sel, rep)
 
     # R4b：天气任务被硬塞 8 个股票工具（首版实测 30k→70.9k，+136% 的成因）
-    bad8 = ["get_realtime_quote", "get_fund_flow", "resolve_stock", "technical_analysis",
-            "search_stocks", "get_market_overview", "analyze_trend", "get_chip_distribution"]
+    bad8 = ["get_realtime_quote", "get_fund_flow", "resolve_stock", "_technical_analysis",
+            "search_stocks", "market_flow", "analyze_trend", "_get_chip_distribution"]
     rep, out = run("今天北京天气怎么样", bad8, "查询北京今日天气 温度 风力 空气质量")
     check("R4b 误判作废：天气被塞股票工具 → 清空", rep.misselected and out == [],
           f"misselected={rep.misselected} out={out}")
@@ -1658,11 +1658,15 @@ def test_30_toolface_import_health():
         #   （`reset` 能让模型清空观测计数器，是实打实的洞）。工具面 97 → 92，
         #   阈值同步 95 → 90；**不是**为了躲这条检查，是这 5 个本就不该计数。
         # ★  基线变更 -3：`finance` 三个模块整体下线——`kline_tools`(daily)
-        #   与 `backtest_tools`(run_backtest / get_backtest_history) 已由 `agent_get_kline`
+        #   与 `backtest_tools`(run_backtest / get_backtest_history) 已由 `get_kline`
         #   / `agent_backtest_strategy`·`agent_backtest_svc` 替代，`indicator_tools`
         #   (list_indicators / run_indicator_signal) 无替代直接退役 ⇒ 工具面 92 → 89，
         #   阈值同步 90 → 87（仍留 2 的余量，成片掉模块依旧会触发）。
-        check(f"工具面数量充足（{_n} ≥ 87）", _n >= 87, str(_n), env="tool_deps")
+        # ★  基线变更 -35（2026-12-12）：金融工具面按批次收敛（ETF→get_index_quote、
+        #   presets→search_stocks、竞价三合一、回测两族合一、指数K线→get_kline(kind=index)、
+        #   盘口→get_realtime_quote(include_order_book)），工具面 87 → 52；阈值同步 87 → 50
+        #   （仍留余量，成片掉模块照样触发）。
+        check(f"工具面数量充足（{_n} ≥ 50）", _n >= 50, str(_n), env="tool_deps")
     except Exception as e:
         check("工具面数量充足", False, f"{type(e).__name__}: {e}")
 
@@ -2916,7 +2920,7 @@ def test_46_p0_memory_pollution_guards():
     check("① 非法来源标签命中去重", len(hits) == 2, str(hits))
     check("① 合法工具来源不误伤",
           not check_illegal_sources(
-              "现价 6.21（来源：get_realtime_quote）；MA5=6.19（来源：technical_analysis）"))
+              "现价 6.21（来源：get_realtime_quote）；MA5=6.19（来源：_technical_analysis）"))
     check("① 合规历史引用格式不误伤",
           not check_illegal_sources(
               "昨收 6.16（来源：第2轮 get_realtime_quote，2026-12-02 口径）"))

@@ -151,7 +151,7 @@ def fallback_domain_tools(text: str, available_names: Iterable[str],
 #  二·补 确定性拦截名单退役登记（清理）
 # 旧「确定性快路由」（_FAST_ROUTE_DOMAINS / fast_route_tools）已删除：一级域化后
 # `detect_domains` 恒返回 [] ⇒ 它恒返回"无域命中"（功能休眠），留着只是死分支。
-# 指数治理表与 guard 亦已整体退役——docstring 已说清口径（technical_analysis
+# 指数治理表与 guard 亦已整体退役——docstring 已说清口径（_technical_analysis
 # 入参只收股票代码；get_index_quote 写明指数入口），预选 LLM 看全域目录自判。
 # 仍保留的 `single_target_anchor` 是通用锚点识别（供目录保底等使用），非快路由。
 
@@ -168,7 +168,7 @@ def _near_dup(a: str, b: str) -> bool:
         return a == b
 
 # 单标的（个股）分析的代表域：域词典里**面向个股**的细粒度域。
-# 出处 = auto-agent SKILL.md 单股分析任务书的取数维度（行情/K线/技术面/资金流/
+# 出处 = 单股分析技能任务书的取数维度（行情/K线/技术面/资金流/
 # 估值/筹码/量能/龙虎/情报/资本面）；不含 market/sector/screen/strategy/
 # knowledge——那些是多标的或非取数语境（"分析大盘"不会走单标的路径）。
 # 可用 QD_PRESELECT_SINGLE_DOMAINS 覆盖（逗号分隔）。
@@ -183,7 +183,7 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
     纯确定性（复用 `single_target_anchor` 锚点判定 + DATA_DOMAINS），零 LLM。
     非单标的（0/多个锚点）返回 [] ⇒ 调用方走原路径（不缩或域全收）。
 
-    【为什么需要】「分析600519」是 auto-agent 最标准的问法，但：
+    【为什么需要】「分析600519」是单股分析技能最标准的问法，但：
       · detect_domains 无「分析」这个词 ⇒ 域词典不命中；
       · 倒排索引 min_hits=3，短查询 token 太少 ⇒ 恒空；
       · 快路由要求恰好单域 ⇒ 不过。

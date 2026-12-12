@@ -15,38 +15,29 @@ from ._analysis_utils import _fetch_ohlcv, _safe_round, classify_vol_price, _VPR
 from .analysis_tools import (
     _calc_boll, _calc_kdj, _calc_macd, _calc_rsi,
 )
-from .data_tools import get_realtime_quote
+from .kline_tools import get_realtime_quote
 from .news_search_tools import _search_stock_intel, _search_policy_intel
-# 与 technical_analysis 的分工细节（自 docstring 移出，注入瘦身）：
+# 与 _technical_analysis 的分工细节（自 docstring 移出，注入瘦身）：
 # 本工具已自行取数并计算：实时行情 + 120 日 K 线 + 五维技术快照
 #   （score_model=bb5_weighted(...)）+ 个股情报；与 get_realtime_quote/
-#   agent_get_kline/technical_analysis 同批调用时后三者的取数与技术快照部分
+#   get_kline/_technical_analysis 同批调用时后三者的取数与技术快照部分
 #   是重复劳动（费 token，不影响正确性）；仅当需要它们独有输出（如
-#   technical_analysis 的六维加权分与 score_model=trend_composite(...) 复合
+#   _technical_analysis 的六维加权分与 score_model=trend_composite(...) 复合
 #   共振口径）时才值得同批调。
 # 多空论据完整保留在 output_data.bull_case/bear_case。
-def bull_bear_research(codes: str, stock_name: str = "") -> dict:
+def _bull_bear_research(codes: str, stock_name: str = "") -> dict:
     """多空研究：对单只股票做技术面+筹码+情报综合分析，返回多空评分和方向判断。
     已自行取数并计算（实时行情 + 120 日 K 线 + 五维技术快照 ma/macd/rsi/boll/kdj
-    + 个股情报），与 get_realtime_quote/agent_get_kline/technical_analysis 同批调用
+    + 个股情报），与 get_realtime_quote/get_kline/_technical_analysis 同批调用
     属重复取数；仅当需要它们独有输出时才值得同批调。
 
-    ⚠ score 是五维加权（score_model=bb5_weighted），与 technical_analysis 的六维加权
+    ⚠ score 是五维加权（score_model=bb5_weighted），与 _technical_analysis 的六维加权
     （tech6_weighted）是两套不同评分模型，分歧是设计使然；引用时必须带 score_model
     身份，不得互相当作同一指标对比或对冲。
 
     Args:
         codes: 股票代码，如 "600066"
         stock_name: 股票名称，可选
-
-    Returns:
-        dict — 多空综合报告。核心键: score(0-100), direction(bullish|bearish|neutral),
-        confidence(float), factors(list), analysis(str), hit_rate(float|None),
-        missing_data(list[str]), falsifiable_conditions(str),
-        output_data(bull_case/bear_case/verdict 嵌套)。
-        factors 同 technical_analysis 格式: list[dict{"name","score","direction"}]，
-        因子名 = 五维评分键 ma/macd/rsi/boll/kdj（与 _BB_DEFAULT_WEIGHTS 键同名，
-        校准闭环靠此对齐）；失败 → {"error": str, "retriable": bool}。
     """
         
     # 获取数据
@@ -169,7 +160,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
     # 有校准数据时 confidence 直接取 hit_rate（P(方向正确)），无则回退原因子数逻辑。
     try:
         from ...utils.calibration import apply as _cal_apply
-        hit_rate = _cal_apply("bull_bear_research", final_score)
+        hit_rate = _cal_apply("_bull_bear_research", final_score)
     except Exception:
         hit_rate = None
     if hit_rate is not None:
@@ -233,6 +224,7 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
     falsifiable_conditions = "；".join(_falsifiable) if _falsifiable else "数据不足"
 
     _r = {
+        "source": "_bull_bear_research",
         "score": final_score,
         "direction": direction,
         "confidence": confidence,
@@ -268,11 +260,11 @@ def bull_bear_research(codes: str, stock_name: str = "") -> dict:
 
 def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """技术趋势（内部复用）：五维加权模型（ma/macd/rsi/boll/kdj × _BB_DEFAULT_WEIGHTS），
-    仅供 bull_bear_research 内部调用，外部技术面分析请用 technical_analysis。
+    仅供 _bull_bear_research 内部调用，外部技术面分析请用 _technical_analysis。
 
     ⚠️ 与 analysis_tools._analyze_trend 的关系（2026-10-17 澄清）：
     这不是"过期副本"，而是**独立评分模型** —— 五维加权、校准命名空间
-    `bull_bear_research`（因子名 ma/macd/rsi/boll/kdj 与 _BB_DEFAULT_WEIGHTS
+    `_bull_bear_research`（因子名 ma/macd/rsi/boll/kdj 与 _BB_DEFAULT_WEIGHTS
     同名，A1a 闭环靠此对齐，见 test_v9_factor_weight_keys_20261014.py）。
     analysis_tools 那份是复合共振模型（共振过滤+背离+量能），**同股同数据
     给出不同分是设计使然**（各自服务不同消费方）。历史上两个模型输出同名
@@ -393,15 +385,15 @@ def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
             #      这层会随时间自愈，getter 本身实现是对的（不是恒空的实现问题）。
             #   ② 键名层：**已于  对齐** —— 外层 `factors` 的因子名现在就是
             #      ma/macd/rsi/boll/kdj（与下方 `_BB_DEFAULT_WEIGHTS` 键同名），与
-            #      `technical_analysis` 一样自洽 ⇒ 样本攒够即命中校准值，不再有"两套
+            #      `_technical_analysis` 一样自洽 ⇒ 样本攒够即命中校准值，不再有"两套
             #      东西"的错位（旧实现把"多头:xxx"/"空头:xxx"论据当因子名，与五维评分键
             #      永不相交）。多空论据仍完整保留在 output_data.bull_case/bear_case。
-            #   ⚠ 对照：`technical_analysis` 同样自洽（趋势/指标/量价/形态/筹码/流通盘）。
+            #   ⚠ 对照：`_technical_analysis` 同样自洽（趋势/指标/量价/形态/筹码/流通盘）。
             _BB_DEFAULT_WEIGHTS = {"ma": 0.30, "macd": 0.25, "rsi": 0.20,
                                    "boll": 0.15, "kdj": 0.10}
             try:
                 from ...chain.store import get_factor_weights
-                _bb_calibrated = get_factor_weights("bull_bear_research")
+                _bb_calibrated = get_factor_weights("_bull_bear_research")
             except Exception:
                 _bb_calibrated = {}
             if _bb_calibrated:
@@ -729,9 +721,9 @@ def _analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
     return {"count": len(results), "data": results}
 
 def _get_chip_distribution(codes: str, lookback_days: int = 120) -> Dict[str, Any]:
-    """筹码分布分析 — 委托给 chip_distribution.get_chip_distribution。"""
-    from .chip_distribution import get_chip_distribution
-    return get_chip_distribution(codes, lookback_days=lookback_days)
+    """筹码分布分析 — 委托给 chip_distribution._get_chip_distribution。"""
+    from .chip_distribution import _get_chip_distribution
+    return _get_chip_distribution(codes, lookback_days=lookback_days)
 
 def _get_indicator_snapshot(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """单次获取多个技术指标快照（MACD、RSI、BOLL、KDJ等）。

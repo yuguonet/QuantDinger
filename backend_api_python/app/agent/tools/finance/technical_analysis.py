@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """技术面综合分析 — 五维加权评分（趋势+指标+量价+形态+筹码），含流通盘修正。
 
-本文件只暴露 technical_analysis() 作为标准 tool。
+本文件只暴露 _technical_analysis() 作为标准 tool。
 内部辅助函数（_call_tools / _algo_analyze / _analyze_batch）以下划线开头，不注册。
 具体的分析工具（_analyze_trend 等）在 analysis_tools.py 中定义。
 
 【批量入口（2026-12-04 B 方案，署名：Loomy agent）】codes 支持逗号/空格分隔的多只，
 一次调用内部"行情一次批量预取 + 逐只串行分析"。为什么：实测 4 个并行
-technical_analysis = 20+ 路并发打同一批数据源（每个调用内部再 fan-out 5-6 次）
+_technical_analysis = 20+ 路并发打同一批数据源（每个调用内部再 fan-out 5-6 次）
 ⇒ zzshare/tencent/sohu 限流、个股数据缺失。批量入口把并行粒度从工具层收回到
 调用内，行情只发 1 批请求；其余维度是本地库快查，串行总耗时反而更短且稳定。
 """
@@ -22,7 +22,6 @@ from typing import Any, Dict, List
 _BATCH_MAX = 12
 #代码分隔符：逗号（中英）/顿号/分号（中英）/空白
 _CODE_SPLIT_RE = re.compile(r"[,，、;；\s]+")
-
 
 def _parse_codes(codes: Any) -> List[str]:
     """把 codes 入参解析成代码列表（去重保序）。
@@ -54,7 +53,7 @@ def _call_tools(stock_code: str, quote: Dict[str, Any] | None = None) -> Dict[st
     from app.utils.basicinfo_db import get_stock_basic_db
     from .analysis_tools import (
         _analyze_trend, _get_indicator_snapshot, _get_volume_analysis,
-        analyze_pattern, get_chip_distribution,
+        _analyze_pattern, _get_chip_distribution,
     )
     from ._analysis_utils import _get_ds
 
@@ -63,8 +62,8 @@ def _call_tools(stock_code: str, quote: Dict[str, Any] | None = None) -> Dict[st
         ("analyze_trend", lambda: _analyze_trend(stock_code)),
         ("get_indicator_snapshot", lambda: _get_indicator_snapshot(stock_code)),
         ("get_volume_analysis", lambda: _get_volume_analysis(stock_code)),
-        ("analyze_pattern", lambda: analyze_pattern(stock_code)),
-        ("get_chip_distribution", lambda: get_chip_distribution(stock_code)),
+        ("_analyze_pattern", lambda: _analyze_pattern(stock_code)),
+        ("_get_chip_distribution", lambda: _get_chip_distribution(stock_code)),
     ]:
         try:
             results[name] = fn()
@@ -87,6 +86,13 @@ def _call_tools(stock_code: str, quote: Dict[str, Any] | None = None) -> Dict[st
             )
         except Exception as e:
             results["realtime_quote"] = {"error": str(e)}
+
+    # 估值/换手率口径（turnover_pct/pe_ttm/pb/mcap_yi）——此前从未注入，换手率因子恒 0
+    try:
+        from .data_tools import _stock_info
+        results["stock_profile"] = {"info": _stock_info(stock_code, detail=False)}
+    except Exception as e:
+        results["stock_profile"] = {"error": str(e)}
 
     try:
         stock_db = get_stock_basic_db()
@@ -195,8 +201,9 @@ def _algo_analyze(
         # avg_volume_5d/avg_volume_20d/volume_ratio/volume_status/volume_trend/
         # vol_price_relation/is_intraday）⇒ 早期写法恒取到 0，
         # `if turnover > 10` 永不触发，换手率这个因子一直是死的。
-        # 换手率的真实来源是 `get_stock_info` 的 `turnover_pct`（data_tools.py:478）。
-        _si = tool_results.get("get_stock_info", {})
+        # 换手率真实来源：`stock_profile.info.turnover_pct`（data_tools._stock_info）。
+        _sp = tool_results.get("stock_profile", {}) or {}
+        _si = _sp.get("info") if isinstance(_sp, dict) else None
         turnover = ((_si.get("turnover_pct") if isinstance(_si, dict) else None)
                     or volume.get("turnover_rate") or 0)
         vol_trend = volume.get("volume_trend", "")
@@ -225,13 +232,13 @@ def _algo_analyze(
         factors.append({"name": "量价", "value": "数据缺失", "score": 50})
 
     # 4. 形态识别（权重 10%）
-    pattern = tool_results.get("analyze_pattern", {})
+    pattern = tool_results.get("_analyze_pattern", {})
     pattern_score = 50
     if isinstance(pattern, dict) and "error" not in pattern:
         raw_patterns = pattern.get("patterns", [])
         if not isinstance(raw_patterns, list):
             raw_patterns = []
-        # analyze_pattern 返回字符串列表，按关键词分看多/看空
+        # _analyze_pattern 返回字符串列表，按关键词分看多/看空
         bullish_kw = ["底部反转", "看涨", "早晨之星", "三连阳", "红三兵", "蜻蜓线", "刺透", "上升三法"]
         bearish_kw = ["顶部反转", "看跌", "黄昏之星", "三连阴", "黑三鸦", "墓碑线", "乌云盖顶", "下降三法"]
         bullish_count = sum(1 for p in raw_patterns if any(k in p for k in bullish_kw))
@@ -245,7 +252,7 @@ def _algo_analyze(
         factors.append({"name": "形态", "value": "数据缺失", "score": 50})
 
     # 5. 筹码分布（权重 5%）
-    chip = tool_results.get("get_chip_distribution", {})
+    chip = tool_results.get("_get_chip_distribution", {})
     chip_score = 50
     if isinstance(chip, dict) and "error" not in chip:
         # ⚠️ 两处与生产者（chip_distribution._calc_chip_distribution）契约对不上：
@@ -302,9 +309,9 @@ def _algo_analyze(
                         "形态": 0.10, "筹码": 0.05, "流通盘": 0.00}
     try:
         from ...chain.store import get_factor_weights
-        _calibrated = get_factor_weights("technical_analysis")
+        _calibrated = get_factor_weights("_technical_analysis")
     except Exception as _e:
-        logger.debug("[technical_analysis] 因子权重读取失败，回退常量: %s", _e)
+        logger.debug("[_technical_analysis] 因子权重读取失败，回退常量: %s", _e)
         _calibrated = {}
     if _calibrated:
         weights = _calibrated
@@ -349,7 +356,7 @@ def _algo_analyze(
     # 无校准则回退原"有效因子数"逻辑。
     try:
         from ...utils.calibration import apply as _cal_apply
-        hit_rate = _cal_apply("technical_analysis", final_score)
+        hit_rate = _cal_apply("_technical_analysis", final_score)
     except Exception:
         hit_rate = None
 
@@ -463,13 +470,15 @@ def _algo_analyze(
         "direction": direction,
         "confidence": confidence,
         # 评分模型自证：六维加权（趋势/指标/量价/形态/筹码/流通盘），
-        # 其中「趋势」维取自 _analyze_trend 的复合共振分；与 bull_bear_research 的
+        # 其中「趋势」维取自 _analyze_trend 的复合共振分；与 _bull_bear_research 的
         # 五维加权（score_model=bb5_weighted(...)）是两套口径，引用须带身份。
         "score_model": "tech6_weighted(趋势/指标/量价/形态/筹码/流通盘)",
         "signal": signal,
         "factors": factors,
         "analysis": analysis,
         "stock_code": stock_code,
+        # R6/R7 来源标注（本工具为本地六维加权计算，无外部数据源直供）
+        "source": "_technical_analysis(local)",
         # A1a：权重是否来自 qd_agent_weights 校准
         "calibrated": calibrated,
         # A1c：score→P(方向正确)，无校准数据时为 None
@@ -490,6 +499,9 @@ def _algo_analyze(
         "ma_alignment": ma_alignment,
         "vol_price_divergence": vol_price_divergence,
         "trend_strength_grade": trend_strength_grade,
+        # 中间结果全量透传（2026-12-11）：六个维度的原始结果与行情/基础信息一并给出，
+        # 结果落盘、上下文只读窗口；模型需要细节时直接看这里，不必重跑子分析。
+        "raw_components": tool_results,
     }
     return _r
 def _analyze_batch(codes: List[str]) -> dict:
@@ -507,14 +519,14 @@ def _analyze_batch(codes: List[str]) -> dict:
         ds = _get_ds("CNStock")
         qmap = {t.get("symbol"): t for t in (ds.get_tickers(used) or [])}
     except Exception as e:
-        logger.warning("[technical_analysis] 批量行情预取失败(fail-open，逐只回退): %s", e)
+        logger.warning("[_technical_analysis] 批量行情预取失败(fail-open，逐只回退): %s", e)
     results: Dict[str, Any] = {}
     failed: List[str] = []
     for code in used:
         try:
             results[code] = _algo_analyze(code, _call_tools(code, quote=qmap.get(code)))
         except Exception as e:
-            logger.warning("[technical_analysis] 批量分析单只失败 %s: %s: %s",
+            logger.warning("[_technical_analysis] 批量分析单只失败 %s: %s: %s",
                            code, type(e).__name__, e)
             results[code] = {"error": str(e), "retriable": True}
             failed.append(code)
@@ -525,7 +537,8 @@ def _analyze_batch(codes: List[str]) -> dict:
     return out
 
 
-def technical_analysis(codes: str) -> dict:
+# tushare 名: stk_factor（近似，非一一对应）
+def _technical_analysis(codes: str) -> dict:
     """技术面综合评分：聚合趋势/指标/量价/形态/筹码/流通盘六维分析，加权输出 0-100 分。
     支持单股深度分析，也支持**多只一次批量评分**——候选清单优先一次传完，不要逐只调用。
 
@@ -536,20 +549,15 @@ def technical_analysis(codes: str) -> dict:
     {"mode":"batch","count","codes","results":{code:单只报告},"failed":[...]}。
 
     ⚠️ 评分口径：本分数是六维加权（score_model=tech6_weighted），「趋势」维取自复合
-    共振分析。与 bull_bear_research 的五维加权（bb5_weighted）是两套不同模型，同股
+    共振分析。与 _bull_bear_research 的五维加权（bb5_weighted）是两套不同模型，同股
     给出不同分属设计使然，不得互相当作同一指标对比或对冲，引用时必须带 score_model。
     ⚠️ **只吃日线**。盘中结构 / 多周期方向不要在本工具分数里找：
-      · VWAP/开盘区间/分时均线 → `get_intraday_structure`
-      · 日线+15m+5m 方向与一致/冲突 → `get_multiframe_direction`
+      · VWAP/开盘区间/分时均线 → `_get_intraday_structure`
+      · 日线+15m+5m 方向与一致/冲突 → `_get_multiframe_direction`
 
     Args:
         codes: 股票代码（6位数字），支持逗号/空格分隔的**多只**（≤12），如 "600519,000858"
 
-    Returns:
-        dict — 单只：综合评分报告（核心键: score(0-100), direction(bullish|bearish|neutral),
-        confidence(high|medium|low), factors(list[dict: {"name","value","score"}])...）；
-        多只：{"mode":"batch", "results": {code: 单只报告}}。失败 → {"error": str, "retriable": bool}。
-        ⚠ factors 是 list，取值 r["factors"] 后按 f["name"] 过滤（.get() 会报错）。
     """
     parsed = _parse_codes(codes)
     if len(parsed) <= 1:

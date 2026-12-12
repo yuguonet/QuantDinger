@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Dragon Tools — 龙虎榜/涨跌停/热榜。
+Stock Rank Tools — 当日个股榜单（人气榜/涨跌停池/龙虎榜，单入口 stock_rank）。
 
 数据源：market_cn.dragon_limit（HTTP优先 + AkShare兜底，已有多源容灾）
 """
 from __future__ import annotations
-from typing import Union
+from typing import Literal, Union
 from .._base import ToolResult
 import json
 
@@ -13,9 +13,8 @@ from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
 
-
-
-def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
+# tushare 名: top_list / top_inst
+def _dragon_tiger(codes: str = "", date: str = "", days: int = 30,
                      detail: bool = False) -> Union[dict, ToolResult]:
     """龙虎榜：返回上榜股票的买卖金额、上榜原因（涨幅/跌幅/换手异常等）、日期。
     codes 为空时返回全市场龙虎榜；非空时返回该股票的历史龙虎榜记录；
@@ -27,12 +26,6 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
         days: 回溯天数，默认30
         detail: 是否展开席位/机构明细（仅单股模式生效；全市场模式忽略）
 
-    Returns:
-        统一结构（单/多股一致）：{"count": N, "data": {代码: 单股结果},
-        "error": None}；失败 → {"error": "...", "retriable": False}。单股结果字段：
-        {stock_code, count, records:[...]}（records 含个股龙虎榜明细；不传代码时
-        data 为日期汇总 {date, count, stocks:[...]}）。detail=True 时单股结果追加
-        seats{buy,sell} 与 institution{}（席位与机构动向，与单股返回同构）。
     """
     def _one(stock_code: str) -> dict:
         from datetime import datetime, timedelta
@@ -40,7 +33,8 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
 
         if stock_code and stock_code.strip():
             if not date:
-                _date = datetime.now().strftime("%Y-%m-%d")
+                from ._analysis_utils import default_data_day
+                _date = default_data_day()
             else:
                 _date = date
             start_date = (datetime.now() - timedelta(days=max(1, min(days, 365)))).strftime("%Y-%m-%d")
@@ -48,14 +42,16 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
             code = stock_code.strip().replace(".", "").upper()
             data = [r for r in all_data if str(r.get("stock_code", "")).replace(".", "").upper() == code
                     or stock_code.strip() in str(r.get("code", ""))]
-            return {"stock_code": stock_code, "days": days, "count": len(data), "records": data}
+            return {"stock_code": stock_code, "days": days, "count": len(data),
+                    "records": data, "source": "market_cn.dragon_limit", "as_of": _date}
         else:
             if not date:
                 _date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
             else:
                 _date = date
             data = _get(_date, _date)
-            return {"date": _date, "days": 1, "count": len(data), "stocks": data}
+            return {"date": _date, "days": 1, "count": len(data), "stocks": data,
+                    "source": "market_cn.dragon_limit"}
 
     # codes 为空时走全市场逻辑（不经过批量）；detail 仅单股模式生效
     if not codes or not codes.strip():
@@ -66,6 +62,8 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
     base = _batch_execute(_one, code_list)
+    if isinstance(base, dict):
+        base.setdefault("source", "market_cn.dragon_limit")
     if not detail:
         return base
 
@@ -115,20 +113,29 @@ def get_dragon_tiger(codes: str = "", date: str = "", days: int = 30,
             row["detail_error"] = str(e)
     return base
 
-def get_hot_rank(top_n: int = 30) -> dict:
+def _hot_rank(top_n: int = 0) -> dict:
     """人气榜：返回当日市场关注度最高的股票排名及热度分数。
 
     Args:
-        top_n: 返回前N名，默认30，最大100
+        top_n: 返回前N名；0（默认）=全量（数据源给多少给多少），正数才截断
 
-    Returns:
-        {"count": N, "stocks": [{code, name, rank, hot_score, ...}]} —— dict，stocks 是二级键下的列表
     """
-    from app.market_cn.dragon_limit import get_hot_rank as _get
-    top_n = min(max(int(top_n or 30), 1), 100)
-    data = _get()
-    return {"count": len(data[:top_n]), "stocks": data[:top_n]}
-def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: int = 0) -> dict:
+    from app.market_cn import dragon_limit as _dl
+    n = int(top_n or 0)
+    data = _dl.get_hot_rank() or []
+    if not data:
+        # 缓存未热（子进程/手工调用）→ 现拉一次，与 get_zt_pool 同型修法；
+        # 失败 fail-open 返回空并标注，不静默当成"今日无人气榜"。
+        try:
+            _dl.refresh_hot_rank()
+            data = _dl.get_hot_rank() or []
+        except Exception as e:
+            logger.warning("[_hot_rank] 缓存未热且现拉失败: %s", e)
+    rows = data[:n] if n > 0 else data
+    return {"count": len(rows), "stocks": rows, "total": len(data),
+            "source": "market_cn.dragon_limit"}
+def _limit_pool(date: str = "", pool_type: Literal["zt", "dt", "broken", "all"] = "zt",
+                   min_continuous_days: int = 0) -> dict:
     """涨跌停池：返回当日涨停/跌停/炸板股票列表，含封板时间、连板天数。
 
     Args:
@@ -136,11 +143,6 @@ def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: i
         pool_type: zt=涨停池, dt=跌停池, broken=炸板池, all=全部（非法值返回 success=False + error，不静默）
         min_continuous_days: 仅 zt 有效，最少连板天数，0=全部
 
-    Returns:
-        {"date": "YYYY-MM-DD", "zt": {"count": N, "stocks": [{code, name, ...}]}}
-        —— stocks 列表在二级键下（zt/dt/broken），不要对返回值直接切片/迭代；
-        无数据时对应键缺失，取值前用 .get() 并判空；非法 pool_type 直接返回
-        {"success": False, "error", "valid_values"}（不再静默回 {date}）。
     """
     # 参数校验前置（先于数据源 import）：非法枚举显式报错，避免"静默只回 {date}、
     # 模型以为拿到了"——历史 bug：planner 写 pool_type="limit_up" 时拿到空却当成功。
@@ -160,9 +162,10 @@ def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: i
     )
 
     if not date:
-        date = datetime.now().strftime("%Y-%m-%d")
+        from ._analysis_utils import default_data_day
+        date = default_data_day()
 
-    result: Dict[str, Any] = {"date": date}
+    result: Dict[str, Any] = {"date": date, "source": "market_cn.dragon_limit"}
 
     if pool_type in ("zt", "all"):
         zt = _zt(date)
@@ -179,3 +182,51 @@ def get_limit_pool(date: str = "", pool_type: str = "zt", min_continuous_days: i
         result["broken"] = {"count": len(broken), "stocks": broken}
 
     return result
+
+
+def stock_rank(view: Literal["hot", "limit", "dragon_tiger"] = "hot",
+               top_n: int = 0,
+               date: str = "",
+               pool_type: Literal["zt", "dt", "broken", "all"] = "zt",
+               min_continuous_days: int = 0,
+               codes: str = "",
+               days: int = 30,
+               detail: bool = False) -> Union[dict, ToolResult]:
+    """当日个股榜单：view=hot 人气榜（关注度排名+热度分）；limit 涨停/跌停/炸板池（封板时间+连板天数）；
+    dragon_tiger 龙虎榜（买卖额/上榜原因，detail=true 展开席位/机构明细）。
+    只给当日榜单事实，不做个股技术面/资金面分析。
+
+    Args:
+        view: hot=人气榜 | limit=涨跌停池 | dragon_tiger=龙虎榜
+        top_n: hot 用：前 N 名；0（默认）=全量
+        date: limit/dragon_tiger 用：交易日 YYYY-MM-DD，默认今天（全市场龙虎榜默认最近交易日）
+        pool_type: limit 用：zt=涨停 | dt=跌停 | broken=炸板 | all=全部
+        min_continuous_days: limit 用：仅 zt 有效，最少连板天数，0=全部
+        codes: dragon_tiger 用：逗号分隔股票代码；空=当日全市场
+        days: dragon_tiger 单股用：回溯天数，默认 30
+        detail: dragon_tiger 单股用：是否展开席位/机构明细（全市场模式忽略）
+    """
+    if view == "hot":
+        return _hot_rank(top_n=top_n)
+    if view == "limit":
+        out = _limit_pool(date=date, pool_type=pool_type,
+                          min_continuous_days=min_continuous_days)
+        # 涨停/跌停/炸板池是「当日全量」语义（盘后常 100~200 条），大池直接进模型
+        # 会占满窗口；top_n>0 时逐池按条数截断（count_all 留原量，可回溯）。
+        if isinstance(out, dict):
+            n = int(top_n or 0)
+            if n > 0:
+                for k in ("zt", "dt", "broken"):
+                    blk = out.get(k)
+                    if isinstance(blk, dict) and isinstance(blk.get("stocks"), list):
+                        blk["count_all"] = blk.get("count")
+                        blk["stocks"] = blk["stocks"][:n]
+                        blk["count"] = len(blk["stocks"])
+            out.setdefault("as_of", out.get("date"))
+            out.setdefault("note", "涨停/跌停/炸板为当日全量口径；凌晨或非交易日源可能为空（count=0 即未产出，不是无涨停）")
+        return out
+    if view == "dragon_tiger":
+        return _dragon_tiger(codes=codes, date=date, days=days, detail=detail)
+    return ToolResult(success=False,
+                      error=f"view 必须是 hot|limit|dragon_tiger: {view!r}",
+                      metadata={"retriable": False})

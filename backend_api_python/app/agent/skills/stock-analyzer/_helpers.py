@@ -71,7 +71,7 @@ def resolve_names(code_list: List[str]) -> Dict[str, str]:
     if not code_list:
         return {}
     try:
-        from ...tools.finance.data_tools import get_realtime_quote
+        from ...tools.finance.kline_tools import get_realtime_quote
         q = get_realtime_quote(",".join(code_list))
         name_map = {}
         if isinstance(q, dict):
@@ -150,7 +150,7 @@ def _num_or_none(v: Any) -> Optional[float]:
 
     与 _f 的分工：_f 适合「有缺省值」的数值字段；本函数用于 **0 与缺失语义
     不同的字段**（涨跌停价 / 涨跌幅）——契约上 0/-1 是「无涨跌幅限制」哨兵、
-    None 是「源未给」（腾讯增补偶发失败，见 data_tools.get_realtime_quote），
+    None 是「源未给」（腾讯增补偶发失败，见 kline_tools.get_realtime_quote），
     _f(None)=0.0 会把「未知」伪造成「0 价」→ _parse_limit_px 判 no_limit →
     封板票 buyable=True 进可买表（C1，2026-10-21；missing≠no_limit，
     见 references/limit-rules.md）。
@@ -1610,7 +1610,7 @@ def flow_summary(code: str) -> Dict[str, Any]:
     2026-10-30 扩展（用户缺陷①②：只看当天看不出资金「总体」，也防不住开盘几千万
     拉升后抛盘）—— 两个既有工具各取所需，不做重复聚合：
       · 当日块 + `intraday`（开盘/其后分段）
-      · `get_fund_flow(scope="stock_daily", days=30)` 日线聚合 → `recent`（5/20日累计、
+      · `get_fund_flow(mode="daily", days=30)` 日线聚合 → `recent`（5/20日累计、
         连续方向、逐日符号、剔除最大单日、上一完整交易日、资金趋势判定）
     失败返回 ok=False + 原因，不静默；recent / intraday 各自带 ok，单块失败不拖垮另一块。
 
@@ -1705,7 +1705,7 @@ def flow_summary(code: str) -> Dict[str, Any]:
     fp_last_net_wan = None
     try:
         from ...tools.finance.fund_flow_tools import get_fund_flow
-        df = get_fund_flow(scope="stock_daily", codes=code, days=30) or {}
+        df = get_fund_flow(codes=code, mode="daily", days=30) or {}
         one = (df.get("data") or {}).get(code) or {}
         if isinstance(one, dict) and not one.get("error") and one.get("data"):
             rows = one.get("data") or []

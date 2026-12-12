@@ -71,15 +71,12 @@ def get_hot_stocks_with_reason(date: str = "") -> Union[dict, ToolResult]:
     """当日强势股：同花顺数据源，返回涨幅居前个股及其涨停/强势的题材归因。
 
     Args:
-        date: 日期 YYYY-MM-DD，默认今天
+        date: 日期 YYYY-MM-DD，默认最近交易日
 
-    Returns:
-        {"date": str, "total": int, "stocks": [{code, name, change_pct, reason, ...}],
-         "hot_tags": [(题材, 次数), ...]} —— dict，股票列表在二级键 stocks 下，
-        不要对返回值直接切片/迭代；接口异常时返回 {"error": ...}
     """
     if not date:
-        date = datetime.now().strftime("%Y-%m-%d")
+        from ._analysis_utils import default_data_day
+        date = default_data_day()
     # 盘前/非交易日：请求日期无当日数据，数据源会返回最近收盘日数据但响应不带真实日期
     # → 必须把返回值的 date 标成真实数据日期，否则模型把昨日数据当今日实时（盘前事故）
     data_date, market_state = _resolve_data_date(date)
@@ -132,6 +129,7 @@ def get_hot_stocks_with_reason(date: str = "") -> Union[dict, ToolResult]:
             "date": data_date,          # 真实数据日期（≠请求日期，盘前/非交易日时回落）
             "market_state": market_state,
             "requested_date": date,
+            "source": "同花顺(10jqka)",
             "total": len(stocks),
             "stocks": compact_stocks,
             "hot_tags": hot_tags,
@@ -144,11 +142,6 @@ def get_hot_stocks_with_reason(date: str = "") -> Union[dict, ToolResult]:
 
 def _get_stock_concept_blocks(codes: str) -> Union[dict, ToolResult]:
     """个股概念归属：返回股票所属的行业板块和概念板块列表。
-
-    Returns:
-        统一结构（单/多股一致，2026-09-22 起）：{"count": N, "data": {代码: 单股结果},
-        "error": None}；失败 → {"error": "...", "retriable": False}。单股结果字段：{stock_code, total, boards:[{name,code,change_pct,lead_stock}],
-        concept_tags:[...]}（板块列表在 boards）。
 
     Args:
         codes: 多股用逗号分隔
@@ -188,6 +181,7 @@ def _get_stock_concept_blocks(codes: str) -> Union[dict, ToolResult]:
                 "total": len(boards),
                 "boards": boards,
                 "concept_tags": [b["name"] for b in boards],
+                "source": "eastmoney(push2)",
             }
         except Exception as e:
             logger.warning("_get_stock_concept_blocks(%s) failed: %s", code, e)
@@ -198,10 +192,6 @@ def _get_stock_concept_blocks(codes: str) -> Union[dict, ToolResult]:
 
 def get_lockup_expiry(codes: str, forward_days: int = 90) -> Union[dict, ToolResult]:
     """限售解禁日历：返回指定股票未来解禁日期、解禁数量、占总股本比例。
-
-    Returns:
-        单代码 → {stock_code, history[], upcoming[], upcoming_count}（限售解禁日历）；
-        多代码 → {"count": N, "data": {代码: 上述dict}}；失败 → {"error", "retriable"}。
 
     Args:
         codes: 逗号分隔的股票代码，如 "002475" 或 "002475,600519"
@@ -248,6 +238,7 @@ def get_lockup_expiry(codes: str, forward_days: int = 90) -> Union[dict, ToolRes
 
         _r = {
             "stock_code": code,
+            "source": "eastmoney(datacenter)",
             "history": history,
             "upcoming": upcoming,
             "upcoming_count": len(upcoming),
@@ -257,21 +248,20 @@ def get_lockup_expiry(codes: str, forward_days: int = 90) -> Union[dict, ToolRes
     return _batch_execute(_one, code_list)
 # 行业排名
 
-def _get_industry_ranking(top_n: int = 20) -> Union[dict, ToolResult]:
+def _get_industry_ranking(top_n: int = 0) -> Union[dict, ToolResult]:
     """行业涨跌幅排名：返回当日各行业板块涨跌幅、领涨股、成交额排名。
 
     数据源：market_cn.hot_sectors（东财 + 新浪双源）
 
-    Returns:
-        dict: {top:[{name,code,change_pct,lead_stock,limit_up_count,...}], total}。行业列表在 r['top']（list）；异常含 error。
-
     Args:
-        top_n: 返回前N个行业，默认20
+        top_n: 返回前N个行业；0（默认）=全量（接口能力内），正数才截断
     """
     from app.market_cn.hot_sectors import get_hot_industry_boards as _get
     try:
-        data = _get(limit=top_n)
-        return {"top": data[:top_n], "total": len(data)}
+        n = int(top_n or 0)
+        data = _get(limit=(n if n > 0 else 500)) or []
+        return {"top": (data[:n] if n > 0 else data), "total": len(data),
+                "source": "market_cn.hot_sectors"}
     except Exception as e:
         logger.warning("_get_industry_ranking failed: %s", e)
         return ToolResult(success=False, error=str(e))
@@ -279,10 +269,6 @@ def _get_industry_ranking(top_n: int = 20) -> Union[dict, ToolResult]:
 
 def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> Union[dict, ToolResult]:
     """龙虎榜详情：返回个股上榜日期、买卖席位明细、机构/游资动向。
-
-    Returns:
-        单代码 → {stock_code, records[], seats{}, institution{}}（龙虎榜明细）；
-        多代码 → {"count": N, "data": {代码: 上述dict}}；失败 → {"error", "retriable"}。
 
     Args:
         codes: 逗号分隔的股票代码，如 "002475" 或 "002475,600519"
@@ -358,6 +344,7 @@ def _get_dragon_tiger_detail(codes: str, look_back_days: int = 30) -> Union[dict
 
         _r = {
             "stock_code": code,
+            "source": "eastmoney(datacenter)",
             "detail_date": records[0]["date"] if records else None,
             "records": records,
             "seats": seats,

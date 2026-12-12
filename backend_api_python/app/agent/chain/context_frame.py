@@ -16,13 +16,13 @@ v5 §19.3 / v4 §21.2：市场 L0、板块 L1 L2 只能按天积累，**不能�
     as_of          最近**已收盘**交易日（见下方"未开盘陷阱"）
     index_ret      上证当日涨跌幅   ← index_tools.get_index_quote.change_percent
     turnover       上证成交额(元)   ← index_tools.get_index_quote.amount
-    limit_up_cnt   涨停家数         ← dragon_tools.get_limit_pool(date=).zt.count
-    vol_bucket     20日年化波动分档 ← index_tools.get_index_kline 的收盘序列
+    limit_up_cnt   涨停家数         ← stock_rank_tools.stock_rank(view="limit", date=).zt.count
+    vol_bucket     20日年化波动分档 ← index_tools._index_kline_rows 的收盘序列（get_kline kind="index"）
     regime         市场状态分档     ← 收盘 vs MA20 + 20日涨跌方向
-    theme_heat     题材热度分档     ← sector_analysis_tools.get_hot_sectors 头部涨幅均值
+    theme_heat     题材热度分档     ← sector_analysis_tools.sector_board(view="hot") 头部涨幅均值
 
 【★ 未开盘陷阱（实测，2026-10-13 01:15）】
-凌晨跑时 `get_limit_pool` / `get_hot_rank` / `get_dragon_tiger` **全部返回 count=0**
+凌晨跑时 `stock_rank(view="limit"|"hot"|"dragon_tiger")` **全部返回 count=0**
 （今天还没开盘）。若拿「今天」当 as_of，档案里就会记下「某日 0 只涨停」，
 那是个**假的**事实 —— 真相是「当日尚未开盘」。
 ⇒ 默认 as_of 取**最近已收盘交易日**：当日为交易日且已过收盘时刻才用今天，
@@ -134,13 +134,13 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
         return fn
 
     _fn_index_quote = _tool("get_index_quote")
-    _fn_index_kline = _tool("get_index_kline")
-    _fn_limit_pool = _tool("get_limit_pool")
-    _fn_hot_sectors = _tool("get_hot_sectors")
+    _fn_kline = _tool("get_kline")
+    _fn_stock_rank = _tool("stock_rank")
+    _fn_sector_board = _tool("sector_board")
 
     def _quote(code: str) -> Optional[dict]:
         try:
-            r = _fn_index_quote(code, scope="single")
+            r = _fn_index_quote(code)
         except Exception as e:
             logger.debug("[context_frame] 指数行情失败: %s", e)
             return None
@@ -148,17 +148,17 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
 
     def _kline(code: str, days: int) -> Optional[dict]:
         try:
-            r = _fn_index_kline(code, days)
+            r = _fn_kline(code, timeframe="1D", days=days, kind="index")
         except Exception as e:
             logger.debug("[context_frame] 指数K线失败: %s", e)
             return None
-        node = _unwrap(r, code) or {}
-        bars = node.get("bars") or []
+        data = r.get("data") if isinstance(r, dict) else None
+        bars = (data or {}).get(code) or []
         return {"bars": bars} if bars else None
 
     def _limit(d: str) -> Optional[dict]:
         try:
-            r = _fn_limit_pool(date=d, pool_type="zt")
+            r = _fn_stock_rank(view="limit", date=d, pool_type="zt")
         except Exception as e:
             logger.debug("[context_frame] 涨停池失败: %s", e)
             return None
@@ -171,7 +171,7 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
 
     def _hot() -> Optional[dict]:
         try:
-            r = _fn_hot_sectors()
+            r = _fn_sector_board(view="hot")
         except Exception as e:
             logger.debug("[context_frame] 热门板块失败: %s", e)
             return None

@@ -6,7 +6,7 @@
   1. **数据域词典单源**：全仓只允许 `plan/tool_plan.py::DATA_DOMAINS` 一份。
      此前 `tools/finance/domain_meta.py::_DATA_DOMAINS` 是第二份，且**早已与活的
      分叉**（realtime_quote vs quote、fund_flow vs fundflow，还引用了已下线的
-     index_daily / day_series）—— 同一件事两个事实源，改一处漏一处。
+     get_index_kline / day_series）—— 同一件事两个事实源，改一处漏一处。
   2. **DomainSpec 字段只留活的**：`primary`/`intent_verbs`/`data_domains`/
      `list_producers`/`list_consumers` 五个字段连同 6 个零消费方函数已删。
      删它们的判据是「只被零消费方函数读」，不是「看着没用」。
@@ -95,7 +95,7 @@ def test_data_domain_dict_has_exactly_one_source() -> None:
         f"数据域词典的定义处应为唯一一处 `preselect/domain_state.py::DATA_DOMAINS`"
         f"（2026-11-29 P7 拆分随迁），"
         f"实际：{hits}\n第二份词典迟早与活的漂移（历史上已经漂过："
-        f"realtime_quote vs quote、fund_flow vs fundflow，还带已下线的 index_daily）")
+        f"realtime_quote vs quote、fund_flow vs fundflow，还带已下线的 get_index_kline）")
 
 
 def test_domain_spec_keeps_only_live_fields() -> None:

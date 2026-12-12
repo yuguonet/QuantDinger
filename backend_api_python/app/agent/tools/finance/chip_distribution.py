@@ -25,7 +25,6 @@ from ...log import logger
 from ._analysis_utils import _fetch_klines
 from app.services.chip_service import compute_chip_core
 
-
 # 筹码展示组装（agent 口径；数学全在 compute_chip_core）
 
 
@@ -43,24 +42,6 @@ def _calc_chip_distribution(
         lookback_days: 回看天数，截取最近 N 条 K 线
         num_buckets: 价格桶数量
 
-    Returns:
-        {
-            "stock_code": ...,
-            "avg_cost": 加权平均成本,
-            "current_price": 最新收盘价,
-            "profit_ratio": 获利比例(0~1),
-            "loss_ratio":  亏损比例(0~1),
-            "concentration_90": "低/中/高",
-            "concentration_90_upper": 90%区间上沿,
-            "concentration_90_lower": 90%区间下沿,
-            "concentration_90_width": 区间宽度百分比,
-            "support_prices": [支撑位列表],
-            "resistance_prices": [阻力位列表],
-            "chip_peaks": [筹码峰(price, strength)],
-            "total_volume_analyzed": 分析总成交量,
-            "analyzed_days": 分析 K 线数,
-        }
-        失败返回 {"error": "<原因>"}
     """
     core = compute_chip_core(klines, lookback_days=lookback_days, num_buckets=num_buckets)
     if "error" in core:
@@ -129,8 +110,10 @@ def _calc_chip_distribution(
 
     support_prices = [p["price"] for p in peaks if p["price"] < current_price]
     resistance_prices = [p["price"] for p in peaks if p["price"] > current_price]
-    support_prices = sorted(support_prices, reverse=True)[:3]
-    resistance_prices = sorted(resistance_prices)[:3]
+    support_prices_all = sorted(support_prices, reverse=True)
+    resistance_prices_all = sorted(resistance_prices)
+    support_prices = support_prices_all[:3]
+    resistance_prices = resistance_prices_all[:3]
 
     return {
         "stock_code": stock_code,
@@ -150,9 +133,18 @@ def _calc_chip_distribution(
         "concentration_70_width_pct": f"{round(c70_width * 100, 1)}%",
         "support_prices": support_prices,
         "resistance_prices": resistance_prices,
+        # 全量峰位/支撑/阻力（2026-12-11）：不再只给前 3/前 5，结果落盘承载，
+        # 需要画筹码分布或找次级峰位时直接用，不必自己再估。
+        "support_prices_all": support_prices_all,
+        "resistance_prices_all": resistance_prices_all,
         "chip_peaks": peaks[:5],
+        "chip_peaks_all": peaks,
         "total_volume_analyzed": round(core["total_chips"], 0),
         "analyzed_days": core["kline_count"],
+        # R6/R7 时间与来源三件套
+        "source": "chip_service.compute_chip_core",
+        "as_of": (klines[-1].get("date") or klines[-1].get("time")) if klines else None,
+        "trade_date": (klines[-1].get("date") or klines[-1].get("time")) if klines else None,
     }
 
 
@@ -198,7 +190,8 @@ def _format_chip_markdown(r: Dict[str, Any]) -> str:
 
 # 算法（自 docstring 移出，注入瘦身）：按日K线的 high/low 区间
 # 分配成交量到价格档位，用指数衰减加权（近期筹码权重更高）汇总各维度。
-def get_chip_distribution(codes: str, lookback_days: int = 60) -> Union[Dict[str, Any], ToolResult]:
+# tushare 名: cyq_perf / cyq_chips
+def _get_chip_distribution(codes: str, lookback_days: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """筹码分布：返回获利比例、平均成本、90%筹码集中度、套牢/获利盘比例。
     从日K线计算，不依赖数据源原生接口（算法见代码旁注释）。
 
@@ -206,11 +199,6 @@ def get_chip_distribution(codes: str, lookback_days: int = 60) -> Union[Dict[str
         codes: 多股用逗号分隔（也兼容 search_stock 返回的 dict）
         lookback_days: 回看天数，默认 60
 
-    Returns:
-        dict: {avg_cost, current_price, profit_ratio, loss_ratio,
-        concentration_90/70(含 lower/upper/width_pct), support_prices/resistance_prices,
-        chip_peaks, analyzed_days}；多代码 → {count, data:{代码: 上述}}；error=失败。
-        输出为纯摘要（均价/获利比例/集中度/支撑阻力均为聚合值，末尾附筹码峰明细）。
     """
     # 默认窗口 60 的依据（实测 600121）
     # 论证刻意**不进 docstring**：docstring 是工具契约，模型逐轮读它，只该讲
@@ -243,7 +231,7 @@ def get_chip_distribution(codes: str, lookback_days: int = 60) -> Union[Dict[str
             klines = _fetch_klines(stock_code, lookback_days)
             return _calc_chip_distribution(klines, stock_code=stock_code, lookback_days=lookback_days)
         except Exception as e:
-            logger.error("get_chip_distribution(%s) failed: %s", stock_code, e, exc_info=True)
+            logger.error("_get_chip_distribution(%s) failed: %s", stock_code, e, exc_info=True)
             return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:

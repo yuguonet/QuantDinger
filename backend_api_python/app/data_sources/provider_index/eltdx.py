@@ -95,6 +95,19 @@ def fetch_index_quote(code: Optional[str] = None,
         if price <= 0:
             logger.debug("[eltdx] index_quote %s: price<=0，丢弃", c)
             continue
+        # 行情时点：本源只给 update_time_raw=HHMMSS（实测 153058 → 15:30:58），无日期；
+        #   日期按 trading_calendar.current_data_day() 补（盘中/盘后=今日，盘前/非交易日=上一交易日）。
+        #   与 tencent v[30]（完整 YYYYMMDDHHMMSS）对齐成同一 time 口径。
+        _ut = str(r.get("update_time_raw") or "").strip()
+        _time_s = None
+        if len(_ut) == 6 and _ut.isdigit():
+            try:
+                from app.utils.trading_calendar import current_data_day
+                _day = str(current_data_day())
+            except Exception:
+                _day = ""
+            if _day:
+                _time_s = "%s %s:%s:%s" % (_day, _ut[0:2], _ut[2:4], _ut[4:6])
         rows.append({
             "code": c,
             "name": "",
@@ -105,6 +118,7 @@ def fetch_index_quote(code: Optional[str] = None,
             "low": float(r.get("low_price") or 0),
             "volume": float(r.get("total_hand") or 0),   # 手（族内契约）
             "amount": float(r.get("amount") or 0),        # 元
+            "time": _time_s,
             "change": round(price - last, 4),
             "change_percent": round((price - last) / last * 100, 4) if last else 0,
         })

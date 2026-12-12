@@ -102,9 +102,9 @@ _REPORT_GUIDE = {
         "## 风险（≤3 行）\n"
         "指标罗列、漏斗数字不进正文。保留代码+看多看空+跌破 X（喂 claims）。"
     ),
-    "STEPS": "run_skill 一次即可交付；起手不要 get_hot_sectors / get_market_overview（market 已在本结果）；"
-             "禁止 search_tools / read_skill / get_dragon_tiger / 二次 run_skill / 逐只 quote；"
-             "**禁止 agent_get_kline / get_index_kline**——analyzed_rank 已给 ma5/ma10/ma20/hi20/lo20 "
+    "STEPS": "run_skill 一次即可交付；起手不要 sector_board / market_flow（market 已在本结果）；"
+             "禁止 search_tools / read_skill / stock_rank / 二次 run_skill / 逐只 quote；"
+             "**禁止 get_kline（个股/指数 kind）**——analyzed_rank 已给 ma5/ma10/ma20/hi20/lo20 "
              "绝对值，买点/止损/压力据此直接算，不需要原始 K 线；"
              "funnel.baseline=保底候选只数（恒入 deep，风险软排序后先于加法层）；"
              "funnel.baseline_risk=保底候选中高连板且远离 MA5 的风险提示数；"
@@ -203,7 +203,7 @@ _REPORT_GUIDE = {
               "主论据= 强度四件套 / MA 排列 / flow / p_up；rt 看现价/涨跌停",
     "board_cut": "zt_streak>=3 默认只写 T+1",
     "words": "方向用 看多/中性/看空/回避；用户问持仓才写「兑现」",
-    "market": "market_mood/stock_mood/资金/热点已由 run_skill 覆盖；不要再 get_market_overview / get_hot_sectors；"
+    "market": "market_mood/stock_mood/资金/热点已由 run_skill 覆盖；不要再 market_flow / sector_board；"
               "**环境决定姿态，两个方向都要用**：cautious=true 或 market_mood 偏弱 → 提高门槛、减少只数、"
               "只做有支撑的票、买点压深一档；market_mood 偏强 + fund_flow_days 净流入 → 放宽（可给突破买点、"
               "容忍较高乖离、只数可多）。不要只取「收紧」这一半。"
@@ -305,7 +305,7 @@ def _rank_row(card: dict) -> dict:
     """把一张满卡压成一行横向可比字段（只搬已有值，不做新计算）。
 
     价位 ma5/ma10/ma20/hi20/lo20 让 LLM 直接算买点/止损/压力：只给百分比推不出
-    具体价，模型会自己去调 agent_get_kline 补（实测一次 19.9s / 3.3k token）。
+    具体价，模型会自己去调 get_kline 补（实测一次 19.9s / 3.3k token）。
     sup/res 是同一个「关键位置」表的**两侧**（sup=现价下方最近、res=现价上方最近）：
     只给 sup 时模型的买点会 3/3 直接照抄 sup.px ⇒ 全部低于现价 ⇒ 可执行 0 只，
     强环境该用的「突破 res 追」分支根本没有数可用（2026-10-31 对拍实测）。

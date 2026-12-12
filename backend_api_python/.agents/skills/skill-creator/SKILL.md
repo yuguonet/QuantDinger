@@ -1,9 +1,10 @@
 ---
 name: skill-creator
 description: "Interactive guide for creating, reviewing, and improving agent skills (SKILL.md folders). Use when the user wants to build a new skill ('create a skill', 'make a skill for X', 'write a SKILL.md', 'turn this workflow into a skill'), review or improve an existing skill, fix a skill that never triggers or triggers too often, or validate a skill folder before sharing it. Do NOT use for general prompt writing, MCP server development, or editing arbitrary markdown files."
-version: 1.0.0
 license: MIT
 platforms: [linux, macos, windows]
+metadata:
+  version: 1.0.0
 ---
 
 # Skill Creator

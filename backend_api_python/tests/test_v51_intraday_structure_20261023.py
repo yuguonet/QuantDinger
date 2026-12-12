@@ -2,11 +2,11 @@
 """盘中结构三件套守卫（2026-10-23）。
 
 【钉什么】
-  ① compute_vwap：HLC3 典型价量加权，与手算一致；approx=true 必须在；
-  ② compute_opening_range：只取上午 OR 窗口（标签 ≤ 09:30+minutes），
+  ① _compute_vwap：HLC3 典型价量加权，与手算一致；approx=true 必须在；
+  ② _compute_opening_range：只取上午 OR 窗口（标签 ≤ 09:30+minutes），
      不把午后 bar 混进开盘区间；breakout_up/down 与 pos 一致；
-  ③ compute_intraday_ma：窗口不足**不给键**（不回落 0）；align 三态；
-  ④ get_intraday_structure 契约：count/data/error 同构、单日、source 标注。
+  ③ _compute_intraday_ma：窗口不足**不给键**（不回落 0）；align 三态；
+  ④ _get_intraday_structure 契约：count/data/error 同构、单日、source 标注。
 
 【纪律】纯函数 + 注入 bars，不联网、不建库。
 """
@@ -51,7 +51,7 @@ def _day_bars():
 # ── ① VWAP ───────────────────────────────────────────────────
 
 def test_vwap_matches_hand_calc() -> None:
-    from app.agent.tools.finance.intraday_tools import compute_vwap
+    from app.agent.tools.finance.intraday_tools import _compute_vwap
     # 两根 bar，手算 HLC3×V
     # bar1: typ=(11+9+10)/3=10, v=100 → pv=1000
     # bar2: typ=(12+10+12)/3=34/3, v=300 → pv=3400
@@ -60,7 +60,7 @@ def test_vwap_matches_hand_calc() -> None:
         ("09:31", 10, 11, 9, 10, 100),
         ("09:32", 10, 12, 10, 12, 300),
     ])
-    v = compute_vwap(bars)
+    v = _compute_vwap(bars)
     expect = (1000 + (12 + 10 + 12) / 3 * 300) / 400
     assert abs(v["value"] - expect) < 1e-6, (v["value"], expect)
     assert abs(v["value"] - 11.0) < 1e-6
@@ -70,9 +70,9 @@ def test_vwap_matches_hand_calc() -> None:
 
 def test_vwap_zero_volume_errors() -> None:
     from app.agent.tools._base import ToolResult
-    from app.agent.tools.finance.intraday_tools import compute_vwap
+    from app.agent.tools.finance.intraday_tools import _compute_vwap
     bars = _bars_from([("09:31", 10, 10, 10, 10, 0)])
-    out = compute_vwap(bars)
+    out = _compute_vwap(bars)
     # 零成交量分支返回 ToolResult(success=False)（新契约）；旧 dict {"error":...} 兜底。
     if isinstance(out, ToolResult):
         assert not out.success and out.error
@@ -84,14 +84,14 @@ def test_vwap_zero_volume_errors() -> None:
 
 def test_opening_range_excludes_afternoon() -> None:
     """午后创新高不得污染开盘区间。"""
-    from app.agent.tools.finance.intraday_tools import compute_opening_range
+    from app.agent.tools.finance.intraday_tools import _compute_opening_range
     bars = _bars_from([
         ("09:31", 10, 10.2, 9.9, 10.1, 100),
         ("09:40", 10.1, 10.3, 10.0, 10.2, 100),    # OR 内（cutoff 09:45）
         ("09:50", 10.2, 10.25, 10.1, 10.15, 100),  # OR 外
         ("14:00", 10.15, 11.0, 10.1, 10.9, 100),   # 午后暴涨
     ])
-    orr = compute_opening_range(bars, 15)
+    orr = _compute_opening_range(bars, 15)
     assert orr["high"] == 10.3, orr          # 09:40，不是 09:50/14:00
     assert orr["low"] == 9.9, orr
     assert orr["breakout_up"] is True        # last=10.9 > 10.3
@@ -99,33 +99,33 @@ def test_opening_range_excludes_afternoon() -> None:
 
 
 def test_opening_range_inside_and_down() -> None:
-    from app.agent.tools.finance.intraday_tools import compute_opening_range
+    from app.agent.tools.finance.intraday_tools import _compute_opening_range
     bars = _bars_from([
         ("09:31", 10, 10.5, 9.5, 10, 100),
         ("09:45", 10, 10.1, 9.6, 9.7, 100),
         ("10:30", 9.7, 9.8, 9.4, 9.5, 100),
     ])
-    orr = compute_opening_range(bars, 15)
+    orr = _compute_opening_range(bars, 15)
     assert orr["high"] == 10.5 and orr["low"] == 9.5
     assert orr["pos"] == "inside"
     assert orr["breakout_up"] is False and orr["breakout_down"] is False
 
     bars2 = bars[:-1] + _bars_from([("10:30", 9.7, 9.8, 9.0, 9.1, 100)])
-    orr2 = compute_opening_range(bars2, 15)
+    orr2 = _compute_opening_range(bars2, 15)
     assert orr2["pos"] == "below" and orr2["breakout_down"] is True
 
 
 def test_opening_range_invalid_minutes_falls_back() -> None:
-    from app.agent.tools.finance.intraday_tools import compute_opening_range, _DEFAULT_OR_MINUTES
+    from app.agent.tools.finance.intraday_tools import _compute_opening_range, _DEFAULT_OR_MINUTES
     bars = _day_bars()
-    orr = compute_opening_range(bars, 7)     # 非法 → 默认 15
+    orr = _compute_opening_range(bars, 7)     # 非法 → 默认 15
     assert orr["minutes"] == _DEFAULT_OR_MINUTES
 
 
 # ── ③ 分时均线 ───────────────────────────────────────────────
 
 def test_intraday_ma_keys_and_align() -> None:
-    from app.agent.tools.finance.intraday_tools import compute_intraday_ma
+    from app.agent.tools.finance.intraday_tools import _compute_intraday_ma
     # 单边上涨 ⇒ 短 MA > 长 MA ⇒ 多头
     rows = []
     base = datetime(2026, 10, 23, 9, 31)
@@ -134,16 +134,16 @@ def test_intraday_ma_keys_and_align() -> None:
         p = 10 + i * 0.05
         rows.append((t.strftime("%H:%M"), p, p, p, p, 100))
     bars = _bars_from(rows)
-    m = compute_intraday_ma(bars, (5, 20, 60))
+    m = _compute_intraday_ma(bars, (5, 20, 60))
     assert "ma5" in m and "ma20" in m and "ma60" in m
     assert m["align"] == "多头", m
     assert m["ma5"] > m["ma20"] > m["ma60"]
 
 
 def test_intraday_ma_short_window_missing_key() -> None:
-    from app.agent.tools.finance.intraday_tools import compute_intraday_ma
+    from app.agent.tools.finance.intraday_tools import _compute_intraday_ma
     bars = _bars_from([("09:31", 10, 10, 10, 10, 100)] * 8)
-    m = compute_intraday_ma(bars, (5, 20, 60))
+    m = _compute_intraday_ma(bars, (5, 20, 60))
     assert "ma5" in m
     assert "ma20" not in m and "ma60" not in m, "窗口不足不得回落 0：%s" % m
 
@@ -152,18 +152,18 @@ def test_intraday_ma_short_window_missing_key() -> None:
 
 def test_tool_schema_and_day_scope() -> None:
     import inspect
-    from app.agent.tools.finance.intraday_tools import get_intraday_structure
+    from app.agent.tools.finance.intraday_tools import _get_intraday_structure
     from app.agent.tools._schema_gen import func_to_openai_schema
 
-    schema = func_to_openai_schema(get_intraday_structure)
+    schema = func_to_openai_schema(_get_intraday_structure)
     fn = schema.get("function") or {}
-    assert fn.get("name") == "get_intraday_structure"
+    assert fn.get("name") == "_get_intraday_structure"
     desc = fn.get("description") or ""
     assert "VWAP" in desc and "开盘区间" in desc and "分时均线" in desc
     assert "单日" in desc or "一个交易日" in desc
     assert "approx" in desc  # 近似口径必须写进契约
 
-    sig = inspect.signature(get_intraday_structure)
+    sig = inspect.signature(_get_intraday_structure)
     assert "codes" in sig.parameters
     assert sig.parameters["or_minutes"].default == 15
 

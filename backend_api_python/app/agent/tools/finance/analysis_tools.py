@@ -738,13 +738,10 @@ def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
 
     ⚠️ 评分模型标识（2026-10-17）：本函数的 `trend_score` 是**复合共振模型**
     （多指标加权 + 多重共振过滤 + 背离/量能修正），与
-    `bull_bear_research._analyze_trend` 的**五维加权模型**（ma/macd/rsi/boll/kdj）
+    `_bull_bear_research._analyze_trend` 的**五维加权模型**（ma/macd/rsi/boll/kdj）
     **是两套不同口径**，同股同数据给出不同分是设计使然（各自服务不同消费方与
     校准命名空间），不是 bug。输出以 `score_model` 键自证身份；跨工具引用评分
     时必须核对 `score_model`，不得把两个模型的分数当同一指标对比或对冲。
-
-    Returns:
-        dict: {trend_score(0-100), trend, strength, all_signals(list), macd/rsi/kdj/boll 各为 dict}；多代码→{count, data:{代码:上述}}；error=失败。
 
     Args:
         codes: 多股用逗号分隔
@@ -1117,12 +1114,16 @@ def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 "trend_score": total_score,
                 "trend": overall,
                 "strength": strength,
-                # 评分模型自证：与 bull_bear_research 的五维加权模型
+                # 评分模型自证：与 _bull_bear_research 的五维加权模型
                 # 区分，防下游把两套口径的分数当同一指标对比（实测同股 17 vs 52）。
                 "score_model": "trend_composite(共振+背离+量能+波动)",
                 "all_signals": all_signals,
                 "evaluation": evaluation,
                 "data_points": len(closes),
+                # R6/R7 时间与来源三件套
+                "source": "kline(_fetch_ohlcv)",
+                "as_of": data.get("last_date"),
+                "trade_date": data.get("last_date"),
             }
         except Exception as e:
             logger.error("_analyze_trend(%s) failed: %s", stock_code, e)
@@ -1134,11 +1135,6 @@ def _analyze_trend(codes: str) -> Union[Dict[str, Any], ToolResult]:
     return _batch_run(code_list, _one)
 def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Union[Dict[str, Any], ToolResult]:
     """均线指标：返回多个周期均线的 MA 值、斜率和趋势方向。
-
-    Returns:
-        **始终**含 `count`/`data:{代码: {...}}`；单码时顶层再镜像扁平键（双通道）。
-        每周期一组键（如 ma5/ma5_slope/ma5_trend）；访问推荐 `r["data"][code]` 或单码 `r["ma5"]`。
-        失败 → {error}。
 
     Args:
         codes: 多股用逗号分隔
@@ -1191,11 +1187,6 @@ def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Union[Dict[str
     return _batch_run(code_list, _one)
 def _get_volume_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """量能分析：返回量比、近5/20日均量与量能趋势（放量/缩量/平量）、量价关系。
-
-    Returns:
-        dict: {stock_code, latest_volume, avg_volume_5d, avg_volume_20d, volume_ratio,
-        volume_status, volume_trend, vol_price_relation, is_intraday}；
-        多代码→{count, data:{代码:上述}}；失败→{error}。
 
     Args:
         codes: 多股用逗号分隔
@@ -1277,6 +1268,10 @@ def _get_volume_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 "volume_trend": vol_trend,
                 "vol_price_relation": vol_price_relation,
                 "is_intraday": is_intraday,
+                # R6/R7 时间与来源三件套
+                "source": "kline(_fetch_ohlcv)",
+                "as_of": data.get("last_date"),
+                "trade_date": data.get("last_date"),
             }
         except Exception as e:
             logger.error("_get_volume_analysis(%s) failed: %s", stock_code, e)
@@ -1320,16 +1315,12 @@ def _get_volume_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
         return r
 
     return _batch_run(code_list, _one_with_vr)
-def analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
+def _analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """K线形态识别：返回当日出现的形态信号（锤子线/十字星/吞没/三连阳等）及含义。
 
     Args:
         codes: 多股用逗号分隔
 
-    Returns:
-        dict: {stock_code, latest_candle(open/high/low/close), body_size, upper_shadow,
-        lower_shadow, patterns(list[str]), pattern_count}；
-        多代码→{count, data:{代码:上述}}；失败→{error}。
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
@@ -1527,22 +1518,23 @@ def analyze_pattern(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 "lower_shadow": _safe_round(lower_shadow),
                 "patterns": patterns,
                 "pattern_count": len([p for p in patterns if "无明显" not in p]),
+                # R6/R7 时间与来源三件套
+                "source": "kline(_fetch_ohlcv)",
+                "as_of": data.get("last_date"),
+                "trade_date": data.get("last_date"),
             }
         except Exception as e:
-            logger.error("analyze_pattern(%s) failed: %s", stock_code, e)
+            logger.error("_analyze_pattern(%s) failed: %s", stock_code, e)
             return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
         return _one(code_list[0])
 
     return _batch_run(code_list, _one)
-# get_chip_distribution 已迁移至 chip_distribution.py
-from .chip_distribution import get_chip_distribution  # noqa: F401
+# _get_chip_distribution 已迁移至 chip_distribution.py
+from .chip_distribution import _get_chip_distribution  # noqa: F401
 def _get_indicator_snapshot(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """指标快照：一次返回MACD/RSI/BOLL/KDJ/KD的最新数值和金叉/死叉/超买超卖状态。
-
-    Returns:
-        dict: {stock_code, latest_close, ma5~ma120(视数据长度可能缺失), macd/rsi/boll/kdj 各为 dict, volume_ratio}；多代码→{count, data:{代码:上述}}；error=失败。
 
     Args:
         codes: 多股用逗号分隔
@@ -1592,6 +1584,10 @@ def _get_indicator_snapshot(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 else:
                     result["volume_ratio"] = _safe_round(vol / avg5, 2) if avg5 else 0
 
+            # R6/R7 时间与来源三件套
+            result["source"] = "kline(_fetch_ohlcv)"
+            result["as_of"] = data.get("last_date")
+            result["trade_date"] = data.get("last_date")
             return result
         except Exception as e:
             logger.error("_get_indicator_snapshot(%s) failed: %s", stock_code, e)
@@ -1777,17 +1773,13 @@ def _detect_chan_fractals(highs: List[float], lows: List[float],
         "recent_strokes": strokes[-3:] if len(strokes) >= 3 else strokes,
     }
 
-def analyze_chart_patterns(codes: str) -> Union[Dict[str, Any], ToolResult]:
+def _analyze_chart_patterns(codes: str) -> Union[Dict[str, Any], ToolResult]:
     """图表形态识别：头肩顶/底、双顶/双底、三角形、旗形、楔形、矩形、杯柄等经典形态。
     基于枢轴点（局部极值）检测多K线结构性形态，一次调用完成取数与判定。
 
     Args:
         codes: 多股用逗号分隔
 
-    Returns:
-        dict: {stock_code, latest_close, patterns(list[str]), pattern_count,
-        pattern_score(0-100), direction(看多/看空/中性), signals(list)}；
-        多代码→{count, data:{代码:上述}}；失败→{error}。
     """
     code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
     if not code_list:
@@ -2007,9 +1999,13 @@ def analyze_chart_patterns(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 "pattern_score": pattern_score,
                 "direction": "看多" if pattern_score >= 60 else ("看空" if pattern_score <= 40 else "中性"),
                 "signals": signals,
+                # R6/R7 时间与来源三件套
+                "source": "kline(_fetch_ohlcv)",
+                "as_of": data.get("last_date"),
+                "trade_date": data.get("last_date"),
             }
         except Exception as e:
-            logger.error("analyze_chart_patterns(%s) failed: %s", stock_code, e)
+            logger.error("_analyze_chart_patterns(%s) failed: %s", stock_code, e)
             return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
@@ -2022,11 +2018,6 @@ def _get_obv_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
 
     OBV 是累计成交量指标，价格上涨日加上成交量，价格下跌日减去成交量。
     用于验证趋势是否得到量能支撑。
-
-    Returns:
-        dict: {stock_code, latest_close, obv, obv_prev, obv_slope, obv_trend(上升/下降),
-        obv_vs_ma, divergence, signals(list), volume_ratio, price_change_pct, vol_price_assessment}；
-        多代码→{count, data:{代码:上述}}；失败→{error}。
 
     Args:
         codes: 多股用逗号分隔
@@ -2074,6 +2065,10 @@ def _get_obv_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
                 "volume_ratio": vol_ratio,
                 "price_change_pct": price_change_pct,
                 "vol_price_assessment": vol_price_assessment,
+                # R6/R7 时间与来源三件套
+                "source": "kline(_fetch_ohlcv)",
+                "as_of": data.get("last_date"),
+                "trade_date": data.get("last_date"),
             }
         except Exception as e:
             logger.error("_get_obv_analysis(%s) failed: %s", stock_code, e)
@@ -2088,18 +2083,13 @@ def _get_obv_analysis(codes: str) -> Union[Dict[str, Any], ToolResult]:
 # 存在理由（自 docstring 移出，注入瘦身）：实测「分析X股」任务里
 # 模型无工具可算波动带/持有胜率时会挤到 bash 自行算（155s+128s 墙钟）。
 # 本工具一次给出，避免 shell 代算。
-def get_price_stats(codes: str, days: int = 120) -> Union[dict, ToolResult]:
+def _get_price_stats(codes: str, days: int = 120) -> Union[dict, ToolResult]:
     """价格统计：±σ 价格带 + T+N 历史胜率（经验分布，非预测）。一次给出波动带/持有胜率，避免模型自行用 shell 代算。
 
     Args:
         codes: 股票代码，逗号分隔支持批量
         days: 回看窗口（默认 120 个交易日）
 
-    Returns:
-        单只 → {code, n_bars, close, mean, std, band_1sigma, band_2sigma,
-        t_plus_win_rates: {"T+1": {...}, "T+3", "1W", "1M"}}；多只 → {count, data: {code: {...}}}。
-        t_plus_win_rates 为历史经验频率（样本内收盘更高的占比），不是预测概率；
-        字段缺失/数据不足时对应键为 null 或 error，不编造。
     """
     # T+N 交易日近似：T+1=1, T+3=3, 1W≈5, 1M≈21
     _HORIZONS = (("T+1", 1), ("T+3", 3), ("1W", 5), ("1M", 21))
@@ -2148,6 +2138,8 @@ def get_price_stats(codes: str, days: int = 120) -> Union[dict, ToolResult]:
             "band_2sigma": bands["band_2sigma"],
             "t_plus_win_rates": win,
             "note": "win_rate 为窗口内历史经验频率（收盘更高的占比），非预测概率",
+            # R6/R7 来源标注（_fetch_closes 不带日期，as_of 显式 None）
+            "source": "kline(_fetch_closes)", "as_of": None, "trade_date": None,
         }
 
     code_list = [c.strip() for c in str(codes or "").split(",") if c.strip()]

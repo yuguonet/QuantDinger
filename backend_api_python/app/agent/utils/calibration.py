@@ -3,11 +3,11 @@
 评分校准（方案 A1b，2026-09-26）：把工具输出的启发式 score(0-100) 映射到
 P(方向正确=hit_rate) —— 用 sklearn IsotonicRegression 拟合 qd_agent_traces 历史 (score, correct)。
 
-单一事实源：technical_analysis / bull_bear_research 的 hit_rate 字段一律从本模块取，
+单一事实源：_technical_analysis / _bull_bear_research 的 hit_rate 字段一律从本模块取，
 禁止各工具自己算概率（项目红线：不各写一套阈值）。
 
 存储：qd_agent_weights(layer='calibration')，复用现有表结构，不加新列
-  name        = skill_name（如 'technical_analysis'）
+  name        = skill_name（如 '_technical_analysis'）
   skill_name  = score 桶字符串（如 '0'/'10'/.../'100'，主键第三列）
   weight      = 该桶的方向正确率 hit_rate
   win_rate    = 同 weight（冗余便于查询）

@@ -29,7 +29,7 @@ _REPORT_GUIDE: Dict[str, str] = {
     "STEPS": (
         "一次 run_skill 即交付：先读 market 定基调，再读 top/rest 写候选表，"
         "最后读 boards 写板块集群与风险。禁止再派本技能（codes 过滤除外），"
-        "禁止逐只 quote / technical_analysis 重验。"
+        "禁止逐只 quote / _technical_analysis 重验。"
     ),
     "CONTRACT": (
         "本结果即全部证据：没有 analyzed/tech/flow/p_up/rt 字段（旧口径，别等、别补、"
@@ -95,7 +95,7 @@ _REPORT_GUIDE: Dict[str, str] = {
     ),
     "FOLLOWUP": (
         "追问某只票的池内明细：再派一次 run_skill 并传 codes（如 688820,301316；"
-        "会重跑一次流水线，只回该票完整行）；仍不要逐只 quote / technical_analysis。"
+        "会重跑一次流水线，只回该票完整行）；仍不要逐只 quote / _technical_analysis。"
     ),
     "FLOW": (
         "market 已含大盘资金方向与板块资金；fund_flow_days 口径："
@@ -103,7 +103,7 @@ _REPORT_GUIDE: Dict[str, str] = {
         "direction_seq=近5日方向序列、direction=末日方向——禁止把末日单日值写成5日累计；"
         "realtime.fund_flow_yi=盘中快照(亿)，与 daily 口径不同，不得并列当成同一口径。"
         "若用户明确问高低切换/资金性质，"
-        "按系统纪律另调一次 get_market_flow_state（≤1 轮），不要逐只取数。"
+        "按系统纪律另调一次 market_flow(view=\"state\")（≤1 轮），不要逐只取数。"
     ),
     "CHIPS": (
         "筹码近似字段：profit_pct=获利盘比例%(近N日日线量价均匀分布近似，非精确CYQ)；"

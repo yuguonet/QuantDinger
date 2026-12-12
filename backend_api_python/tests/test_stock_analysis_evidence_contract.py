@@ -5,7 +5,7 @@
 _ANALYZE_REPORT_GUIDE）的三个守卫随技能一并退役；本文件保留锁**工具层**契约
 的四个用例（资金流近似口径、龙虎榜日期一致性、signal_tools.detail_date 回归）。
 """
-from app.agent.tools.finance import dragon_tools, fund_flow_tools, signal_tools
+from app.agent.tools.finance import fund_flow_tools, signal_tools, stock_rank_tools
 
 
 def test_stock_daily_flow_marks_legacy_main_net_as_approximate(monkeypatch):
@@ -23,7 +23,8 @@ def test_stock_daily_flow_marks_legacy_main_net_as_approximate(monkeypatch):
         lambda fn, codes: {"error": None, "data": {code: fn(code) for code in codes}},
     )
 
-    result = fund_flow_tools.get_fund_flow("stock_daily", "000915")
+    # 2026-12-12 签名升级：旧 (scope, codes) → 现 (codes, mode)；日频走 mode="daily"
+    result = fund_flow_tools.get_fund_flow(codes="000915", mode="daily")
     stock = result["data"]["000915"]
 
     assert stock["approx"] is True
@@ -36,7 +37,7 @@ def _mock_dragon_tool(monkeypatch, records, detail):
     monkeypatch.setattr(source, "get_dragon_tiger", lambda *_args: records)
     monkeypatch.setattr(signal_tools, "_get_dragon_tiger_detail", lambda *_args, **_kwargs: detail)
     monkeypatch.setattr(
-        dragon_tools,
+        stock_rank_tools,
         "_batch_execute",
         lambda fn, codes: {"error": None, "data": {code: fn(code) for code in codes}},
     )
@@ -53,7 +54,7 @@ def test_dragon_detail_requires_matching_record_date(monkeypatch):
         },
     )
 
-    result = dragon_tools.get_dragon_tiger("000915", detail=True)
+    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
     stock = result["data"]["000915"]
 
     assert "institution" not in stock
@@ -73,7 +74,7 @@ def test_dragon_detail_is_attached_when_record_date_matches(monkeypatch):
         },
     )
 
-    result = dragon_tools.get_dragon_tiger("000915", detail=True)
+    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
     stock = result["data"]["000915"]
 
     assert stock["detail_date"] == "2026-11-03"
@@ -89,7 +90,7 @@ def test_dragon_detail_skips_when_no_record_date(monkeypatch):
         lambda *_args, **_kwargs: detail_calls.append(True),
     )
 
-    result = dragon_tools.get_dragon_tiger("000915", detail=True)
+    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
 
     assert not detail_calls
     assert result["data"]["000915"]["detail_error"] == "无可核验的上榜日期，已跳过席位明细"

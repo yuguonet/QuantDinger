@@ -42,7 +42,7 @@ _DEFS = {
          {"code": {}, "market": {}}),
         ("agent_get_kline", "获取股票日线周线K线历史走势数据",
          {"code": {}, "period": {}, "limit": {}}),
-        ("technical_analysis", "技术面综合分析：均线 MACD KDJ 趋势形态指标",
+        ("_technical_analysis", "技术面综合分析：均线 MACD KDJ 趋势形态指标",
          {"code": {}, "indicators": {}}),
         ("get_fund_flow", "获取个股资金流主力净流入大单超大单数据",
          {"code": {}, "days": {}}),
@@ -51,14 +51,13 @@ _DEFS = {
         ("search_stocks", "按条件选股筛选强势涨停榜单排行", {"filters": {}}),
         ("batch_valuation_compare", "批量估值对比市盈率PE市净率PB财报业绩",
          {"codes": {}}),
-        ("get_chip_distribution", "筹码分布成本套牢获利盘集中度", {"code": {}}),
-        ("get_dragon_tiger", "龙虎榜席位游资机构专用明细", {"code": {}}),
-        ("get_capital_summary", "账户可用资金持仓仓位市值盈亏", {}),
+        ("_get_chip_distribution", "筹码分布成本套牢获利盘集中度", {"code": {}}),
+        ("stock_rank", "当日个股榜单人气榜涨停池龙虎榜", {"view": {}}),
+        ("stock_profile", "个股档案基本信息估值与基本面摘要", {}),
         ("search_intel", "搜索新闻公告研报消息舆情政策", {"query": {}}),
         ("search_knowledge", "检索知识库文档资料笔记", {"query": {}}),
         ("get_index_quote", "获取大盘指数上证深证创业板实时报价", {"code": {}}),
-        ("get_market_overview", "两市大盘概览涨跌统计", {}),
-        ("get_order_book", "获取盘口买卖五档成交量量比换手", {"code": {}}),
+        ("market_flow", "大盘资金概览分时曲线结构化判定", {"view": {}}),
     )
 }
 NAMES = sorted(_DEFS)
@@ -80,7 +79,7 @@ _RAW = {
                  '"tools":["get_realtime_quote","agent_get_kline"]}',
     "fenced": '```json\n{"goal":"资金流","deliverables":["主力净额"],'
               '"tools":["get_fund_flow"]}\n```',
-    "bare_array": '["get_realtime_quote", "technical_analysis"]',
+    "bare_array": '["get_realtime_quote", "_technical_analysis"]',
     "dict_no_tools": '{"goal":"看看大盘","deliverables":["指数"]}',
     "dict_alt_key": '{"selected":["get_index_quote"],"goal":"大盘"}',
     "garbage": "我觉得这个问题不需要工具",
@@ -144,7 +143,7 @@ def collect() -> dict:
     # ④ 提示词
     out["messages"] = {
         q: T.build_plan_messages(t, cat, 5, already=["search_tools"],
-                                      history_hint="低权重: get_order_book")
+                                      history_hint="低权重: get_sector_board")
         for q, t in _QUERIES.items()
     }
     out["messages_no_hist"] = T.build_plan_messages("测试", cat, 3)
@@ -182,16 +181,16 @@ def collect() -> dict:
         "normal": ("帮我看看 600519 的行情", ["get_realtime_quote", "search_intel"],
                    _PLAN_TEXT, True, (), ()),
         "weather_all_irrelevant": ("今天北京天气怎么样",
-                                   ["get_realtime_quote", "technical_analysis",
-                                    "get_fund_flow", "get_dragon_tiger"],
+                                   ["get_realtime_quote", "_technical_analysis",
+                                    "get_fund_flow", "stock_rank"],
                                    "查询北京今日天气", True, (), ()),
         "unparsed_no_cut": ("帮我看看 600519 的行情", ["get_realtime_quote", "search_intel"],
                             "", False, (), ()),
         "cap_yield": ("资金流和主力", ["get_fund_flow"], "主力资金流",
                       True, ("get_fund_flow",), ("get_fund_flow", "get_sector_fund_flow")),
-        "protected": ("行情", ["get_realtime_quote", "get_order_book"], "无关描述",
-                      True, ("get_realtime_quote", "get_order_book"), ()),
-        "dict_gap": ("龙虎榜", ["get_dragon_tiger"], "龙虎榜席位", True, (), ()),
+        "protected": ("行情", ["get_realtime_quote", "get_sector_board"], "无关描述",
+                      True, ("get_realtime_quote", "get_sector_board"), ()),
+        "dict_gap": ("龙虎榜", ["stock_rank"], "龙虎榜席位", True, (), ()),
     }
     for name, (q, sel, plan_txt, parsed, caps, doms) in cases.items():
         rep = T.lint_selection(

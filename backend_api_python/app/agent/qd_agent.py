@@ -438,9 +438,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
-        # P2（2026-12-10 事故）：虚构标的护栏——「如何评判这只股票好坏?」问的是
-        # 方法论，模型却派发 stock-analyzer 后把**技能报错 hint 里的示例代码
-        # 002197 照抄执行**，对虚构标的跑完真实管线并落决策树/追责链（污染审计）。
+        # P2（2026-12-10 事故）：虚构标的护栏——方法论问题被派发诊断技能后，
+        # 模型照抄**技能报错 hint 里的示例代码 002197**执行，对虚构标的跑完真实
+        # 管线并落决策树/追责链（污染审计）。
         # 机械判据：run_skill 参数里的 6 位代码若**整会话用户消息从未出现过**
         # ⇒ 注入「先向用户确认标的」不执行（可救：用户消息补上代码后仍放行；
         # 只拦"凭空出现"的代码，无误伤风险极低）。
@@ -1169,7 +1169,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     "`run_skill(name=%r, arguments='{}')`（**不给 fn** ⇒ 走技能默认入口，勿写死 run；"
                     "非 run 入口技能如 predict_market/analyze 靠此生效），按返回包 "
                     "report_guide/market/boards/top/rest 直接写结论，"
-                    "**禁止**再逐票 quote/technical_analysis 重验、禁止手工重跑其内部取数。" % _skill)
+                    "**禁止**对技能已产出的标的再逐一调重复取数工具重验、"
+                    "禁止手工重跑其内部取数（技能返回即全部证据）。" % _skill)
                 lines.append(
                     "- 方法论型（未标执行型）⇒ `read_skill(name=%r)` 读正文，按正文方法执行。" % _skill)
             elif _plan_text:

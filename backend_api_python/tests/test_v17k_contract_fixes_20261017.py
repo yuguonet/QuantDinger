@@ -23,6 +23,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 QD_SYSTEM = BACKEND / "app" / "agent" / "prompts" / "qd_system.txt"
 QD_CORE_BASE = BACKEND / "app" / "agent" / "prompts" / "qd_core_base.txt"
 DATA_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "data_tools.py"
+KLINE_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "kline_tools.py"
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +76,7 @@ def test_skill_declared_tools_exist_in_registry(_registry_names):
 
 def test_realtime_quote_schema_promises_only_real_fields():
     """对着**发给模型的 schema 描述**验（不是对着源码注释）——描述才是契约。"""
-    from app.agent.tools.finance.data_tools import get_realtime_quote
+    from app.agent.tools.finance.kline_tools import get_realtime_quote
     from app.agent.tools._base import func_to_openai_schema
 
     desc = (func_to_openai_schema(get_realtime_quote).get("function") or {}).get("description") or ""
@@ -83,28 +84,29 @@ def test_realtime_quote_schema_promises_only_real_fields():
     for phantom in ("换手率", "量比", "PE", "PB", "总市值"):
         assert phantom not in head, (
             f"描述首段仍承诺「{phantom}」，但实现不返回（旧承诺 2026-10-17 已移除）")
-    assert "get_stock_info" in desc, "撤掉承诺必须同时给出路（要这口径去哪个工具）"
-    # 指路必须指对：量比在 technical_analysis（量价维聚合），不在 get_order_book
+    assert "stock_profile" in desc, "撤掉承诺必须同时给出路（要这口径去哪个工具）"
+    # 指路必须指对：量比在 _technical_analysis（量价维聚合）；get_order_book 已于
+    # 2026-12-12 并入 get_realtime_quote(include_order_book=True)，该名不应再出现
     # （修 A 类时一度指错——指错=制造新幻觉，性质与原 bug 同级）
-    assert "technical_analysis" in desc and "get_order_book（量比）" not in desc
+    assert "_technical_analysis" in desc and "get_order_book（量比）" not in desc
 
 
 def test_order_book_schema_promises_only_real_fields():
     """`get_order_book` 同型过承诺（首行承诺换手率/PE/市值，返回只有 bid/ask）。"""
-    from app.agent.tools.finance.data_tools import get_order_book
+    from app.agent.tools.finance.data_tools import _order_book_quote as get_order_book
     from app.agent.tools._base import func_to_openai_schema
 
     desc = (func_to_openai_schema(get_order_book).get("function") or {}).get("description") or ""
     head = desc.split("⚠")[0]
     for phantom in ("换手率", "PE", "市值"):
         assert phantom not in head, f"get_order_book 描述首段仍承诺「{phantom}」"
-    assert "get_stock_info" in desc
+    assert "stock_profile" in desc
 
 
 def test_realtime_quote_docstring_lists_returned_fields():
     """Returns 段列出的字段必须与实现的出口字段一致（防再次漂回模糊描述）。"""
-    doc = DATA_TOOLS.read_text(encoding="utf-8")
-    seg = doc.split("def get_realtime_quote(")[1].split("def agent_get_kline(")[0]
+    doc = KLINE_TOOLS.read_text(encoding="utf-8")
+    seg = doc.split("def get_realtime_quote(")[1].split("def get_kline(")[0]
     for real in ("last", "changePercent", "volume", "volume_unit",
                  "limit_up", "limit_down"):
         assert real in seg, f"Returns 段漏了实际返回字段 {real}"
@@ -147,14 +149,20 @@ def test_core_base_has_no_hardcoded_native_tool_list():
 # ── #5 数字纪律与「续接不要重复取数」必须写清优先级 ───────────────────────
 
 def test_numeric_discipline_declares_precedence():
-    """两条规则争同一件事（能否用历史数字）⇒ 必须显式定优先级，否则模型只能猜。
+    """两条规则争同一件事（能否用历史数字）⇒ 必须显式定口径，否则模型只能猜。
 
     注意断言方向：**不得**给历史数字开口子（那正是 run8「前高 1363.35 用会话
     记忆未复核」的病根），正确口径是"可引用但须标来源与时点 + 关键锚点本轮复核"。
+
+    ★ 2026-12-12 断言升级：原 `## 数字纪律` 独立小节已并入 `## 行为红线` 的
+      **数字纪律**条目（架构重构），裁定直接写进条目本身（"续用历史数字必须标
+      「来源轮次+数据时点」"），不再有独立的"优先级"段；本用例跟随结构、锁语义。
     """
     txt = QD_SYSTEM.read_text(encoding="utf-8")
-    seg = txt.split("## 数字纪律")[1].split("##")[0]
-    assert "优先级" in seg, "数字纪律节必须写明与『续接不要重复取数』的优先级"
+    seg = txt.split("## 行为红线")[1].split("##")[0]
+    assert "数字纪律" in seg, "行为红线里必须有数字纪律条目"
+    assert "续用历史数字必须标" in seg and "来源轮次" in seg, (
+        "历史数字的口径必须显式（标来源轮次+数据时点），不得给开口子")
     assert "关键锚点" in seg and "复核" in seg, "价格/前高前低等锚点必须要求本轮复核"
 
 
@@ -168,11 +176,17 @@ def test_numeric_discipline_declares_precedence():
 #  tool_availability 是进程内不变量，仍留 system（仅首轮算一次）。
 
 def test_system_prompt_has_no_per_turn_vars():
+    """per-turn 变量必须离开（会话冻结）system_template。
+
+    ★ 2026-12-12 断言升级：动态块（时间行/工具地图）已统一改为**拼在本轮 task 末尾**
+      （见 test_dynamic_context_prefixes_task），system 不再保留 `[当前时间]` 指向行；
+      只保留 `[工具地图]` 说明（"本轮 task 末尾的 [工具地图] 块…"）。
+    """
     txt = QD_SYSTEM.read_text(encoding="utf-8")
     assert "{{ now }}" not in txt, "now 是 per-turn，必须离开（会话冻结）的 system_template"
     assert "{{ tool_map }}" not in txt, "tool_map 依赖每轮激活面，必须离开 system_template"
     assert "{{ tool_availability }}" in txt, "进程内不变量仍留 system（只渲染一次）"
-    assert "[当前时间]" in txt and "[工具地图]" in txt, "必须留指向行，引导模型看 task 头部"
+    assert "[工具地图]" in txt, "必须留指向行，引导模型看本轮 task 末尾的 [工具地图]"
 
 
 def _make_face():

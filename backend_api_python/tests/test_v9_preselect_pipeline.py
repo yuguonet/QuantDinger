@@ -122,7 +122,7 @@ def test_parse_falls_back_to_name_scan_when_no_tools_field():
     """
     from app.agent.plan import parse_tool_names
 
-    names = ["get_realtime_quote", "technical_analysis", "get_fund_flow"]
+    names = ["get_realtime_quote", "_technical_analysis", "get_fund_flow"]
     raw = '{"goal":"用 get_realtime_quote 查现价和走势","deliverables":["现价"]}'
     assert parse_tool_names(raw, names, 5) == ["get_realtime_quote"]
 
@@ -135,7 +135,7 @@ def test_parse_respects_explicit_empty_tools():
     """
     from app.agent.plan import parse_tool_names
 
-    names = ["get_realtime_quote", "technical_analysis"]
+    names = ["get_realtime_quote", "_technical_analysis"]
     raw = '{"goal":"纯聊天，提到 get_realtime_quote 但不需要","tools":[]}'
     assert parse_tool_names(raw, names, 5) == []
 

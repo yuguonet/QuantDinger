@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from ...log import logger
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 from ...utils.md_format import _to_md
+from .._base import ToolResult
 # 显式依赖检查
 try:
     from app.services.strategy import StrategyService
@@ -37,56 +38,42 @@ _METRIC_KEYS = (
 _TRADE_KEYS = ("time", "type", "price", "amount", "profit", "reason")
 
 
-def run_backtest(
+def _backtest_run(
     strategy_id: int,
     stock_code: str,
     start_date: str,
     end_date: str,
-    timeframe: str = "1D",
+    timeframe: Literal["1m", "5m", "15m", "30m", "1H", "4H", "1D", "1W"] = "1D",
     user_id: int = 1,
 ) -> Dict[str, Any]:
-    """策略回测：返回指定策略在指定股票上的胜率、盈亏比、最大回撤、交易次数等绩效指标。
-
-    Args:
-        strategy_id: 策略 ID
-        stock_code: 股票代码（如 600519）或交易对（如 BTC/USDT）
-        start_date: 回测开始日期 YYYY-MM-DD
-        end_date: 回测结束日期 YYYY-MM-DD
-        timeframe: K 线周期，默认 1D（可选 1H, 4H, 1W）
-        user_id: 用户 ID，默认 1
-
-    Returns:
-        dict: {success, summary:{totalReturn, annualReturn, maxDrawdown, sharpeRatio,
-        winRate, profitFactor, totalTrades, totalProfit}, trade_count,
-        recent_trades:[{time,type,price,amount,profit,reason}]}
-    """
+    """内部：指定策略在某股某区间的回测执行（backtest(mode="run") 的实现）。"""
     if not _BACKTEST_DEPS_OK:
-        return {"success": False, "error": f"回测依赖缺失: {_BACKTEST_DEPS_ERROR}"}
+        return ToolResult(success=False, error=f"回测依赖缺失: {_BACKTEST_DEPS_ERROR}")
 
     # 参数校验
     try:
         start_dt = datetime.strptime(start_date, "%Y-%m-%d")
         end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
     except ValueError:
-        return {"success": False, "error": "日期格式错误，请使用 YYYY-MM-DD"}
+        return ToolResult(success=False, error="日期格式错误，请使用 YYYY-MM-DD")
 
     if end_dt <= start_dt:
-        return {"success": False, "error": "结束日期必须晚于开始日期"}
+        return ToolResult(success=False, error="结束日期必须晚于开始日期")
 
     days_diff = (end_dt - start_dt).days
     tf_limits = {"1m": 30, "5m": 180, "15m": 365, "30m": 365, "1H": 730, "4H": 730, "1D": 1095, "1W": 1095}
     max_days = tf_limits.get(timeframe, 1095)
     if days_diff > max_days:
-        return {"success": False, "error": f"{timeframe} 周期最多回测 {max_days} 天，您选择了 {days_diff} 天"}
+        return ToolResult(success=False, error=f"{timeframe} 周期最多回测 {max_days} 天，您选择了 {days_diff} 天")
 
     # 获取策略
     try:
         svc = StrategyService()
         strategy = svc.get_strategy(strategy_id, user_id=user_id)
         if not strategy:
-            return {"success": False, "error": f"策略 {strategy_id} 不存在"}
+            return ToolResult(success=False, error=f"策略 {strategy_id} 不存在")
     except Exception as e:
-        return {"success": False, "error": f"获取策略失败: {e}"}
+        return ToolResult(success=False, error=f"获取策略失败: {e}")
 
     # 构建快照
     try:
@@ -98,7 +85,7 @@ def run_backtest(
         snapshot = resolver.resolve(strategy, {"symbol": stock_code, "timeframe": timeframe})
         snapshot["user_id"] = user_id
     except Exception as e:
-        return {"success": False, "error": f"构建策略快照失败: {e}"}
+        return ToolResult(success=False, error=f"构建策略快照失败: {e}")
 
     # 跑回测
     try:
@@ -106,10 +93,10 @@ def run_backtest(
         result = bt_svc.run_strategy_snapshot(snapshot, start_date=start_dt, end_date=end_dt)
 
         if not result:
-            return {"success": False, "error": "回测返回空结果"}
+            return ToolResult(success=False, error="回测返回空结果")
         if result.get("error"):
             # script 类策略的失败路径直接返回 {"error": ...}（无 success 键）
-            return {"success": False, "error": str(result["error"])}
+            return ToolResult(success=False, error=str(result["error"]))
 
         # 绩效指标：平铺在 result 顶层（camelCase，见 _METRIC_KEYS 注释）。
         # script 类策略的 output 键由脚本自定义，可能一个标准指标都没有 → 明确说明，
@@ -128,6 +115,7 @@ def run_backtest(
         ]
         return {
             "success": True,
+            "source": "backtest_service",
             "summary": summary,
             "trade_count": len(trades),
             "recent_trades": recent_trades,
@@ -135,29 +123,23 @@ def run_backtest(
             "equityCurve": result.get("equityCurve") or [],
         }
     except Exception as e:
-        logger.error("run_backtest failed: %s", e, exc_info=True)
-        return {"success": False, "error": f"回测执行失败: {e}"}
+        logger.error("_backtest_run failed: %s", e, exc_info=True)
+        return ToolResult(success=False, error=f"回测执行失败: {e}")
 
-def get_backtest_history(
+def _backtest_history(
     strategy_id: int,
     user_id: int = 1,
-    limit: int = 10,
+    limit: int = 0,
+    include_result: bool = False,
 ) -> Dict[str, Any]:
-    """回测历史：返回指定策略过往回测的时间、股票、绩效指标记录。
-
-    Returns:
-        dict: {runs:[{id, strategy_id, symbol, timeframe, status, created_at,
-        total_return, annual_return, win_rate, total_trades}], count}；失败→{runs:[], count:0, error}
-
-    Args:
-        strategy_id: 策略 ID
-        user_id: 用户 ID，默认 1
-        limit: 返回条数，默认 10
-    """
+    """内部：指定策略过往回测记录（backtest(mode="history") 的实现）。"""
     if not _BACKTEST_DEPS_OK:
-        return {"runs": [], "count": 0, "error": f"回测依赖缺失: {_BACKTEST_DEPS_ERROR}"}
+        return ToolResult(success=False, error=f"回测依赖缺失: {_BACKTEST_DEPS_ERROR}")
 
-    limit = min(max(limit, 1), 50)
+    if limit > 0:
+        limit = min(limit, 50)
+    else:
+        limit = 1000000  # 0=全量
 
     try:
         bt_svc = BacktestService()
@@ -178,12 +160,53 @@ def get_backtest_history(
             # result_json 里的 totalReturn/winRate/... 抽成 total_return/win_rate/... 落在行上。
             # 易错： 前这里自己解 result 并按 `total_return_pct` 取（键不存在 ⇒ 恒 0），
             # 既失效又与行上已有的字段重复。
-            d.pop("result", None)  # 不返回完整结果，太大
+            if not include_result:
+                # 完整 result（权益曲线等）体积大且已存库；列表场景默认不带，
+                # 需要时 include_result=true（结果全量落盘、上下文只读窗口）。
+                d.pop("result", None)
             runs.append(d)
 
-        _r = {"runs": runs, "count": len(runs)}
+        _r = {"runs": runs, "count": len(runs), "source": "backtest_service"}
         return _r
     except Exception as e:
-        logger.error("get_backtest_history failed: %s", e, exc_info=True)
-        return {"runs": [], "count": 0, "error": str(e)}
+        logger.error("_backtest_history failed: %s", e, exc_info=True)
+        return ToolResult(success=False, error=str(e))
+
+
+def backtest(
+    mode: Literal["run", "history"] = "run",
+    strategy_id: int = 0,
+    stock_code: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    timeframe: Literal["1m", "5m", "15m", "30m", "1H", "4H", "1D", "1W"] = "1D",
+    user_id: int = 1,
+    limit: int = 0,
+    include_result: bool = False,
+) -> Union[Dict[str, Any], ToolResult]:
+    """回测（指标/脚本策略链，BacktestService → qd_backtest_runs）：mode=run 对指定策略在某股
+    某区间跑回测（胜率/盈亏比/最大回撤/交易次数/权益曲线）；mode=history 查该策略过往回测记录。
+    只验证已有策略，不做策略生成、不下单。
+
+    Args:
+        mode: run=跑一次回测 | history=查历史记录
+        strategy_id: 策略 ID（两模式必填）
+        stock_code: 回测标的（run 必填；如 600519 或 BTC/USDT）
+        start_date / end_date: 回测区间 YYYY-MM-DD（run 必填）
+        timeframe: K 线周期（run 用），默认 1D
+        user_id: 用户 ID，默认 1
+        limit: history 返回条数；0（默认）=全量，正数上限 50
+        include_result: history 是否附带每次完整 result（含权益曲线，体积大，落盘承载）
+    """
+    try:
+        sid = int(strategy_id or 0)
+    except (TypeError, ValueError):
+        return ToolResult(success=False, error=f"strategy_id 必须是整数: {strategy_id!r}")
+    if mode == "history":
+        return _backtest_history(strategy_id=sid, user_id=user_id,
+                                 limit=limit, include_result=include_result)
+    if mode != "run":
+        return ToolResult(success=False, error=f"mode 必须是 run|history: {mode!r}")
+    return _backtest_run(strategy_id=sid, stock_code=stock_code, start_date=start_date,
+                         end_date=end_date, timeframe=timeframe, user_id=user_id)
 

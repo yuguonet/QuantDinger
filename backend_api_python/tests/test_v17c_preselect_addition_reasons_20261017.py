@@ -51,7 +51,7 @@ def test_additions_only_from_auto_added():
             "coverage": [
                 {"domain": "finance", "tool": "batch_valuation_compare",
                  "auto_added": True},
-                {"domain": "finance", "tool": "agent_get_kline",
+                {"domain": "finance", "tool": "get_kline",
                  "auto_added": False},          # 模型自己点的：不算补充
             ],
             "additions": ["batch_valuation_compare"],

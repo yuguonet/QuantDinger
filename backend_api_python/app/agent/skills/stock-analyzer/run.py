@@ -466,7 +466,7 @@ def _match_industry_board(industry: Any, boards: List[Dict[str, Any]]) -> Option
 def _sector_corr(raw: Any, code: str, chg_pct: Optional[float]) -> Dict[str, Any]:
     """把个股当日涨跌拆成 β（板块/概念）+ α（自身）。
 
-    数据只用事实字段：get_stock_sector_info 的 boards[].change_pct（板块当日涨跌幅）
+    数据只用事实字段：sector_members(mode="stock_boards") 的 boards[].change_pct（板块当日涨跌幅）
     与 basicinfo 的 industry 归属。α = 个股涨跌 − 板块基准涨跌。
 
     基准按契约「行业板优先，缺则所属板块均值」取：命中行业板就用行业板涨跌幅，
@@ -1636,8 +1636,8 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
                             with_mtf=bool(deep))
 
     def _t_sector():
-        from ...tools.finance.sector_analysis_tools import get_stock_sector_info
-        return get_stock_sector_info(code)
+        from ...tools.finance.sector_analysis_tools import sector_members
+        return sector_members(mode="stock_boards", codes=code)
 
     def _t_market():
         from ._deps import _market_state
@@ -1648,8 +1648,8 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
         return get_lockup_expiry(code, forward_days=60)
 
     def _t_dragon():
-        from ...tools.finance.dragon_tools import get_dragon_tiger
-        return get_dragon_tiger(codes=code, detail=True)
+        from ...tools.finance.stock_rank_tools import stock_rank
+        return stock_rank(view="dragon_tiger", codes=code, detail=True)
 
     def _t_chip():
         from ._extra_facts import build_chip
@@ -1685,8 +1685,8 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
         return build_flow_daily(code)
 
     def _t_sector_flow():
-        from ...tools.finance.fund_flow_tools import get_fund_flow
-        return get_fund_flow(scope="sector", indicator="今日")
+        from ...tools.finance.fund_flow_tools import get_sector_fund_flow
+        return get_sector_fund_flow(indicator="今日")
 
     tasks = {"deep": _t_deep, "sector": _t_sector, "market": _t_market, "lockup": _t_lockup,
              "chip": _t_chip, "flow_rhythm": _t_flow_rhythm,

@@ -116,7 +116,7 @@ def test_new_layer_wiring_allowlist():
         "coordinator.py",          # 调用 dispatch 提交/异常分类原语（2026-10-27）
         # ↓ 2026-10-28「外围不再自拉远端」收口批次
         "hot_sectors.py",          # coord_index sector_list/sector_stocks
-        "index_daily.py",          # coord_index index_kline（删 akshare/baostock/tushare 自建链）
+        "get_index_kline.py",          # coord_index index_kline（删 akshare/baostock/tushare 自建链）
         "emotion.py",              # coord_index emotion_cycle
         "eastmoney_search.py",     # coord_pool em_stock_search
         "sector_flow.py",          # ext_params：coord_index sector_list/sector_flow

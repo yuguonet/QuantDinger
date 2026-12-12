@@ -9,7 +9,7 @@
 
   markdown / 单股 ── 紧凑中文字符串，面向 LLM/Agent，省 token。
   markdown / 多股 ── TSV 表格（制表符分隔），面向 LLM/Agent，省 token。
-  json             ── 完整 dict，面向代码层调用（bull_bear_research 等）。
+  json             ── 完整 dict，面向代码层调用（_bull_bear_research 等）。
 
 设计原则：
   - markdown/tsv 是给人和 LLM 看的，核心目标是省 token，用中文 label，紧凑拼接。
@@ -21,12 +21,28 @@ from __future__ import annotations
 from typing import Union
 from .._base import ToolResult
 
+import contextvars
 import math
 import re
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 
 # 数据源
+
+def default_data_day() -> str:
+    """默认取数日 = 最近交易日（盘中/午休/收盘后取今日，盘前/非交易日取上一交易日）。
+
+    直接 `datetime.now()` 会在周末/法定假日/盘前拿到无数据日（2026-12-12 周六实测
+    分时结构返回空、竞价/榜单同样空）。所有「不传 date 即取当日」的工具入口统一走这里。
+    """
+    try:
+        from app.utils.trading_calendar import current_data_day
+        return str(current_data_day())
+    except Exception:
+        from datetime import datetime
+        return datetime.now().strftime("%Y-%m-%d")
+
 
 def _get_ds(market: str = "CNStock"):
     """获取数据源实例。"""
@@ -34,8 +50,38 @@ def _get_ds(market: str = "CNStock"):
     return DataSourceFactory.get_source(market)
 
 
+# 调用级 K 线复用作用域（2026-12-11 日线族样板）
+# 背景：日线族 6 个分析各取一次 1D K 线（120/30/10 根），同一份数据被拉 5~6 次。
+# 机制：`kline_scope()` 内按 (code, interval) 只取一次**最长**序列，其余按 days 切片，
+#      作用域结束即释放；不引入全局缓存，不改变作用域外行为。
+_KLINE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("qd_kline_scope", default=None)
+
+
+@contextmanager
+def kline_scope():
+    """调用级 K 线复用作用域（仅在同一工具的一次调用内生效，退出即清空）。"""
+    token = _KLINE_SCOPE.set({})
+    try:
+        yield
+    finally:
+        _KLINE_SCOPE.reset(token)
+
+
 def _fetch_klines(stock_code: str, days: int = 120) -> List[Dict[str, Any]]:
-    """获取原始K线数据（含 OHLCV）。"""
+    """获取原始K线数据（含 OHLCV）。
+
+    在 `kline_scope()` 作用域内：同 code 只取一次最长序列，按 days 切尾复用；
+    作用域外保持原行为（每次直取）。
+    """
+    cache = _KLINE_SCOPE.get()
+    if cache is not None:
+        key = (str(stock_code), "1D")
+        hit = cache.get(key)
+        if hit is None:
+            need = max(int(days or 120), 120)
+            hit = _get_ds("CNStock").get_kline(stock_code, "1D", need) or []
+            cache[key] = hit
+        return hit[-days:] if days else hit
     ds = _get_ds("CNStock")
     return ds.get_kline(stock_code, "1D", days) or []
 
@@ -200,7 +246,7 @@ def _kline_summary(bars: List[Dict[str, Any]], ma_windows=(5, 10, 20, 60, 120),
                    timeframe: str = "1D", last_bar_ts=None) -> Dict[str, Any]:
     """把原始 OHLCV 序列压成**聚合摘要**（均线 / 关键高低点 / 量能）。
 
-    【为什么需要】`agent_get_kline` 返回的是逐日 OHLCV 明细。实测一只票 120 天
+    【为什么需要】`get_kline` 返回的是逐日 OHLCV 明细。实测一只票 120 天
     = 4,212 字符，而模型最终输出只引用 4 个日期（最近 6–20 个交易日内的前高/前低/
     套牢区/顶底分型）—— 明细表里绝大多数行是**冗余**。更要紧的是：模型为了写
     "均���/量比/关键位"这类结论，得**自己从长表逐行算**，这既费 token 又容易算错
@@ -270,7 +316,7 @@ def _safe_round(v: float, n: int = 4) -> float:
 
 # 量价关系四分支判定（冗余收敛）
 # 收敛前：analysis_tools 量能分析（盘中/非盘中双套）+ analysis_tools 批量快诊
-# （简版）+ bull_bear_research（警惕版）各写一遍 if/elif，阈值口径相同
+# （简版）+ _bull_bear_research（警惕版）各写一遍 if/elif，阈值口径相同
 # （放量 >1.3× / 缩量 <0.7×）但标签文案三处不同。
 # **分支逻辑在此唯一**；标签是模型可见输出，各调用方历史文案逐字保留
 # （四套标签常量在下方，改输出文案需单独拍板，不在此偷偷统一）。

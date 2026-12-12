@@ -235,7 +235,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
 
     # 工具名提取：优先「## 工具清单」段（纯名列），回退调用语句（取括号前）
     # 规划文本新增「## 工具清单」段（仿 SKILL.md frontmatter tools 字段），
-    #   机器提取的可靠来源；调用语句（`get_fund_flow(scope="stock",...)`）仍保留供
+    #   机器提取的可靠来源；调用语句（`工具名(参数="值",...)`）仍保留供
     #   执行器照抄（防改入参），但提取工具名用清单段优先。
     tools = []
     _seen = set()

@@ -94,7 +94,7 @@ def _batch_execute(fn, codes: List[str]) -> Any:
 
     历史：单股曾直接返回扁平结果、多股返回 {count, data}——二义性导致模型按
     data['代码'] 取值时单股场景 KeyError（07:22 轮 get_stock_concept_blocks 实测）。
-    现统一为与 agent_get_kline 相同的三键结构：无论单多股，取数路径一致。
+    现统一为与 get_kline 相同的三键结构：无论单多股，取数路径一致。
 
     Args:
         fn: 单股执行函数 fn(code) -> Any

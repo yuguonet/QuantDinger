@@ -1020,6 +1020,28 @@ def sector_fund_flow_realtime(board_type: str = "industry",
         return []
     day_nets = [(d, _stock_nets_from_snapshot(d)) for d in dts]
     rows = _aggregate_sector(board_type, day_nets)
+    # 2026-12-12 修正：多周期（3/5/10日）必须按板块**累计**成一行，而不是逐日分块
+    #   （原实现 day_nets 直接产行 ⇒ indicator=5日 返回 5×板块数 行，与 docstring「求和」不符）。
+    if n > 1:
+        agg: Dict[str, Dict[str, Any]] = {}
+        last_day = dts[-1] if dts else None
+        for r in rows:
+            k = str(r.get("name") or "")
+            if not k:
+                continue
+            if k not in agg:
+                a = dict(r)
+                a["trade_date"] = last_day
+                agg[k] = a
+            else:
+                a = agg[k]
+                for f in ("main_net", "in_net", "out_net", "turnover"):
+                    a[f] = round(float(a.get(f) or 0) + float(r.get(f) or 0), 2)
+                a["nsym"] = max(int(a.get("nsym") or 0), int(r.get("nsym") or 0))
+        for a in agg.values():
+            to = float(a.get("turnover") or 0)
+            a["main_pct"] = round(float(a.get("main_net") or 0) / to * 100, 2) if to > 0 else 0.0
+        rows = list(agg.values())
     for r in rows:
         r["source"] = "realtime_snapshot"
         r["indicator"] = indicator
@@ -1028,6 +1050,12 @@ def sector_fund_flow_realtime(board_type: str = "industry",
 
 
 def upsert_sector(rows: List[Dict[str, Any]]) -> int:
+    """写板块资金流派生表（同主键 ON CONFLICT DO UPDATE：后写覆盖）。
+
+    2026-12-12 用户裁定：**盘中实时近似 → 盘后 1m 定稿覆盖** 是正确顺序
+    （实时快照本就不精确；盘后 backfill_sector_from_1m 以 kline_1m 重算覆盖，
+    source 随之变为 kline_1m，表里最终留下的是定稿值）。
+    """
     if not rows:
         return 0
     ensure_fund_flow_tables()

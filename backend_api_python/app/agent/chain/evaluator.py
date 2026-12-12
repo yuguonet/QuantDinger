@@ -138,7 +138,7 @@ def _get_actual_return(
         from app.data_sources.cn_stock import CNStockDataSource
         from datetime import datetime as _dt
 
-        # 直接走底层数据源 cn_stock（agent_get_kline 工具即其封装 + 归一）。
+        # 直接走底层数据源 cn_stock（get_kline 工具即其封装 + 归一）。
         # 不再 import 工具包装层，避免破坏拔插式单一真相源。
         # 取数窗口必须覆盖 from_date
         # 原实现固定取 max(hold_days + 10, 1) 根（T+3 ⇒ 仅 13 根），且是「截至当前」取的。
@@ -178,7 +178,7 @@ def _get_actual_return(
                 return str(ts)
 
         # 规整成 evaluator 下游依赖的 {t,o,h,l,c,v} 形态。
-        # 注：键名与 agent_get_kline 一致，但 t **必须**是完整日期——工具侧 "%m-%d"
+        # 注：键名与 get_kline 一致，但 t **必须**是完整日期——工具侧 "%m-%d"
         # 只用于给模型展示，本函数的 t 要被 date.fromisoformat 回解析。
         klines = [{
             "t": (k.get("date") or _ts_to_date(k.get("time", 0)))[:10],

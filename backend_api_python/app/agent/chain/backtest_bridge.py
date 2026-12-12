@@ -69,7 +69,7 @@
     参数与字段保留为 reserved（禁止降智，不删）；将来若要会话归因，设计路径
     仍是覆写 get_tool_context() 补 session_id（与旧 M4 同族，按裁定搁置）。
     svc 的 user_id 仅对照组 resolver 的策略归属过滤用：默认 1 = 单用户部署
-    假设，LLM 可经工具显式传（auto_bt_tools.agent_backtest_svc 已暴露）。
+    假设，LLM 可经工具显式传（auto_bt_tools.agent_backtest(lane="svc") 已暴露）。
   - GC 二段回收（2026-10-15 P2-⑭）：jobs/ 超龄移 _del/（JOB_TTL_DAYS，只搬不删）
     → _del/ 归档按 DEL_TTL_DAYS 真删、runs/ 审计行按 RUNS_TTL_DAYS 真删；
     _del 条目 move 时打 mtime=now ⇒ TTL 从归档时刻起算（沿用作业创建时的旧

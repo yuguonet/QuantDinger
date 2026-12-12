@@ -3,7 +3,7 @@
 
 ## 解决什么
 
-`technical_analysis` / `bull_bear_research` 是**两套 0-100 评分**，同股同数据
+`_technical_analysis` / `_bull_bear_research` 是**两套 0-100 评分**，同股同数据
 会打架；且全部锁死日线，没有「日线定势 + 分钟定节奏」的对照。本模块只回答
 一个问题：**各周期方向是什么、它们是否一致？**
 
@@ -17,7 +17,7 @@
 · **日线**：`CNStockDataSource.get_kline(1D)`，默认 60 根（定势需要 MA20/60）。
 · **分钟**：**只吃一个交易日**的 1m（跨日取数会把分析拖慢、方向语义也漂）。
   盘后/历史 → `kline_1m_YYYY`；盘中当日 → snapshot 合成。见
-  `intraday_tools.fetch_day_1m`。
+  `intraday_tools._fetch_day_1m`（个股专用；指数分时走 `get_kline(kind="index", timeframe="5m")`）。
 · **15m/5m 由 1m 按交易分钟桶聚合**（午休归桶，不按「前 N 根」硬切）——
   停牌缺拍时按根数切会把下午混进上午桶。
 · 分钟窗内 MA 长窗可能不够（15m 全日仅 16 根 ⇒ 无 MA20）⇒ **窗口不足不给键**，
@@ -44,7 +44,7 @@ from .intraday_tools import (
     _is_forming,
     _normalize_codes,
     _to_float,
-    fetch_day_1m,
+    _fetch_day_1m,
 )
 
 # 分钟周期 → 聚合步长（A 股 1m 源本地聚合；15m/5m 查表恒空，勿直查）
@@ -54,7 +54,6 @@ _DEFAULT_DAILY_BARS = 60
 # 方向投票用的短/长窗（分钟帧长窗可因根数不足而缺）
 _SHORT_WIN = 5
 _LONG_WIN = 20
-
 
 #  1m → 5m/15m 按交易分钟桶聚合（纯函数）
 
@@ -82,8 +81,11 @@ def _trading_minute_index(ts) -> int:
     return minutes - (13 * 60) + 119    # 13:01..15:00 → 120..239
 
 
-def resample_trading(bars: List[Dict[str, Any]], step: int = 1) -> List[Dict[str, Any]]:
-    """1m → step 分钟 K 线（按交易分钟 // step 分桶，午休不裂开）。"""
+def _resample_trading(bars: List[Dict[str, Any]], step: int = 1) -> List[Dict[str, Any]]:
+    """1m → step 分钟 K 线（按交易分钟 // step 分桶，午休不裂开）。
+
+    私有：纯计算 helper，不注册为工具（工具面只留业务入口）。
+    """
     step = max(1, int(step))
     buckets: Dict[int, List[Dict[str, Any]]] = {}
     for b in bars or []:
@@ -118,15 +120,10 @@ def _ma(closes: List[float], w: int) -> Optional[float]:
     return sum(closes[-w:]) / w
 
 
-def frame_direction(bars: List[Dict[str, Any]],
+def _frame_direction(bars: List[Dict[str, Any]],
                     short: int = _SHORT_WIN,
                     long: int = _LONG_WIN) -> Dict[str, Any]:
     """单周期几何方向：价 vs 短 MA、短 vs 长 MA、短窗动量 —— 全同意才定向。
-
-    Returns:
-        {direction: "up"|"down"|"range"|"insufficient",
-         signals: {close, ma_short, ma_long, close_vs_ma_short, ma_align, mom_pct,
-                   up_streak, down_streak}, bars}
     """
     n = len(bars or [])
     if n < short:
@@ -211,16 +208,10 @@ def frame_direction(bars: List[Dict[str, Any]],
 # 是否等回踩），不得单独把 T+1 翻多空。旧版三帧等权投票会把
 # 「日线 up + m15 down」抬成 conflict，等于让分时否掉 T+1 主方向 —— 过度恐吓。
 
-def frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
+def _frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
     """多帧 direction → **日线优先**共识（T+1 语义）。
 
     frames: {"daily": "up", "m15": "up", "m5": "down"}；缺失/insufficient 可为 None。
-
-    Returns:
-        {state, t1_bias, timing, directions, missing, agree, count}
-        · t1_bias — T+1 方向，**优先 daily**，缺日线才降级 m15→m5
-        · timing  — 分时节奏（m15/m5）：strong=同向 / weak=反向 / mixed=半同 / n/a
-        · state   — 层级标签，见下；分时反向 **不**再叫 conflict
     """
     order = ("daily", "m15", "m5")
     known = {k: frames.get(k) for k in order
@@ -287,19 +278,12 @@ def frame_consensus(frames: Dict[str, Optional[str]]) -> Dict[str, Any]:
 #   **分歧时更不得**拿大盘盖过个股（否则预判被大盘拖后腿）——个股信号可**提前**下；
 #   只对「弱转强 / 强转分歧」做轻量修正注记（boost/discount/heavier/lighter）。
 
-def market_relative_view(stock: Dict[str, Any],
+def _market_relative_view(stock: Dict[str, Any],
                          market: Dict[str, Any]) -> Dict[str, Any]:
     """个股 vs 大盘相对强弱 → 真强/真弱/…（**修正注记**，不参与主判定）。
 
     Args:
         stock / market: {"direction": up|down|range|None, "change_pct": float|None}
-    Returns:
-        {label, excess_pct, weak_to_strong_adj, divergence_adj,
-         stock_dir, market_dir, role}
-        · label: true_strong | true_weak | market_carried | market_dragged | sync | insufficient
-        · role: 恒为 "correction" —— 提醒消费方：这是注记层，不是主分析点
-        · weak_to_strong_adj / divergence_adj: boost|discount|heavier|lighter|neutral
-          （只许轻微修正措辞与置信，**不得**单独翻多空或压过个股证据）
     """
     sd = (stock or {}).get("direction") or None
     md = (market or {}).get("direction") or None
@@ -381,7 +365,7 @@ def _fetch_daily(code: str, days: int = _DEFAULT_DAILY_BARS) -> List[Dict[str, A
         return _fetch_klines(code, days) or []
     except Exception as e:
         logger.debug("[multiframe] %s 日线取数失败: %s", code, e)
-        return []
+        return []  # 内部 helper：失败返回空列表（不抛），调用方按无数据处理
 
 
 def _fetch_market_daily(days: int = 60) -> List[Dict[str, Any]]:
@@ -404,7 +388,7 @@ def _fetch_market_daily(days: int = 60) -> List[Dict[str, Any]]:
         return out
     except Exception as e:
         logger.debug("[multiframe] 大盘日线取数失败: %s", e)
-        return []
+        return []  # 内部 helper：失败返回空列表（不抛），调用方按无数据处理
 
 
 def _day_change_pct(bars: List[Dict[str, Any]]) -> Optional[float]:
@@ -420,7 +404,7 @@ def _day_change_pct(bars: List[Dict[str, Any]]) -> Optional[float]:
 
 #  工具入口
 
-def get_multiframe_direction(codes: str, date: str = "",
+def _get_multiframe_direction(codes: str, date: str = "",
                              daily_bars: int = 60) -> Union[Dict[str, Any], ToolResult]:
     """多周期方向：日线定势 + 15m/5m 定节奏；**日线权重 > 分时**（T+1 语义）。
 
@@ -441,27 +425,13 @@ def get_multiframe_direction(codes: str, date: str = "",
         codes: 股票代码，多股逗号分隔
         date: 分钟帧交易日 YYYY-MM-DD，默认今天
         daily_bars: 日线回溯根数，默认 60（范围 30~120）
-
-    Returns:
-        {"count": N, "data": {代码: {
-            "date", "is_forming_bar", "source",
-            "daily": {direction, signals, bars},
-            "m15": {direction, signals, bars},
-            "m5": {direction, signals, bars},
-            "consensus": {state, t1_bias, timing, directions, missing, agree, count},
-            "rel_strength": {label, excess_pct, weak_to_strong_adj, divergence_adj}
-        }}, "error": None}
-        单码/多码同构；失败码在 data[码] 内 {"error": ...}。
-        ⚠ 分钟帧 is_forming_bar=true 时方向为动态值；缺周期写在 consensus.missing，
-        **不是**「中性」。state 词表：aligned_up/down、t1_up/down_timing_weak|mixed、
-        t1_up/down_solo、range、range_timing_split、insufficient。
-        rel_strength.label：true_strong/true_weak/market_carried/market_dragged/sync/insufficient。
     """
     raw_codes, bare_codes = _normalize_codes(codes)
     if not bare_codes:
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    date_str = (date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
+    from ._analysis_utils import default_data_day
+    date_str = (date or "").strip()[:10] or default_data_day()
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
@@ -475,7 +445,7 @@ def get_multiframe_direction(codes: str, date: str = "",
 
     # 大盘晴雨表（一次取，全批次共用）
     mkt_bars = _fetch_market_daily(daily_bars)
-    mkt_frame = frame_direction(mkt_bars, _SHORT_WIN, _LONG_WIN) if mkt_bars else {}
+    mkt_frame = _frame_direction(mkt_bars, _SHORT_WIN, _LONG_WIN) if mkt_bars else {}
     mkt_view = {
         "direction": mkt_frame.get("direction"),
         "change_pct": _day_change_pct(mkt_bars) if mkt_bars else None,
@@ -488,25 +458,25 @@ def get_multiframe_direction(codes: str, date: str = "",
         if not d_bars:
             results[raw] = {"error": "日线数据不足", "date": date_str}
             continue
-        daily = frame_direction(d_bars, _SHORT_WIN, _LONG_WIN)
+        daily = _frame_direction(d_bars, _SHORT_WIN, _LONG_WIN)
 
         # 分钟节奏（单日 1m → 15m/5m）
-        fetched = fetch_day_1m(code, date_str)
+        fetched = _fetch_day_1m(code, date_str)
         m_bars = fetched.get("bars") or []
         source = fetched.get("source") or ""
         forming = _is_forming(date_str, source)
 
-        m15 = frame_direction(resample_trading(m_bars, 15), _SHORT_WIN, _LONG_WIN)
-        m5 = frame_direction(resample_trading(m_bars, 5), _SHORT_WIN, _LONG_WIN)
+        m15 = _frame_direction(_resample_trading(m_bars, 15), _SHORT_WIN, _LONG_WIN)
+        m5 = _frame_direction(_resample_trading(m_bars, 5), _SHORT_WIN, _LONG_WIN)
 
-        consensus = frame_consensus({
+        consensus = _frame_consensus({
             "daily": daily.get("direction"),
             "m15": m15.get("direction"),
             "m5": m5.get("direction"),
         })
 
         # 大盘相对强弱（真强/真弱，修正弱转强·强转分歧）
-        rel = market_relative_view(
+        rel = _market_relative_view(
             {"direction": daily.get("direction"),
              "change_pct": _day_change_pct(d_bars)},
             mkt_view,
@@ -523,4 +493,5 @@ def get_multiframe_direction(codes: str, date: str = "",
             "rel_strength": rel,
         }
 
-    return {"count": len(results), "data": results, "error": None}
+    return {"count": len(results), "data": results, "error": None,
+            "source": "multiframe", "as_of": date_str}

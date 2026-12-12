@@ -1,4 +1,4 @@
-"""get_capital_summary 金额单位自描述守卫（2026-10-17，审计 O1）。
+"""_capital_summary（原 get_capital_summary）金额单位自描述守卫（2026-10-17，审计 O1）。
 
 **背景（一次系统性 ÷100 幻觉）**：600519 复跑报告内部自相矛盾——
 结论段写「当前价位 13.29 万元」（真值 1329 元）、K线表 BOLL 上轨「13.13」、
@@ -129,8 +129,10 @@ def test_margin_return_keys_carry_wan_suffix():
     #   起单位名——实测把「164.51 亿元」写成「164.51 万万元」。亿元键让它照抄。
     assert "rz_balance_yi" in keys and "rq_balance_yi" in keys, (
         f"缺亿元键（键名即口径，模型不该自己做换算）：{sorted(keys)}")
+    # 可观测三件套（source/as_of/trade_date）属口径元数据，非 money 键，允许并列。
     assert keys <= {"rz_balance_wan", "rz_balance_yi", "rq_balance_wan",
-                    "rq_balance_yi", "rz_5d_change_pct", "signal"}, keys
+                    "rq_balance_yi", "rz_5d_change_pct", "signal",
+                    "source", "as_of", "trade_date"}, keys
 
 
 def test_financials_summary_keys_carry_wan_suffix():
@@ -233,7 +235,7 @@ def test_docstrings_still_document_units():
         ("_get_margin_trading", "万元"),
         ("_get_financial_statements", "单位：万元"),
         ("_get_holder_count", "AVG_MARKET_CAP"),
-        ("get_capital_summary", "_wan"),
+        ("_capital_summary", "_wan"),
     ]
     for fn_name, needle in cases:
         doc = inspect.getdoc(getattr(data_tools, fn_name)) or ""

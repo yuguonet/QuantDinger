@@ -5,7 +5,7 @@
 （auction_series_YYYY / auction_0925_YYYY，后者含 close_* 收盘列）；本模块不连主站、不写库。
 """
 from __future__ import annotations
-from typing import Union
+from typing import Union, Literal
 from .._base import ToolResult
 
 import os
@@ -19,7 +19,9 @@ from app.data_sources.eltdx_auction import query_series, query_snapshots, query_
 def _day(s: str) -> str:
     d = (s or "").strip()
     if not d:
-        return datetime.now().strftime("%Y-%m-%d")
+        from ._analysis_utils import default_data_day
+        return default_data_day()
+
     try:
         datetime.strptime(d[:10], "%Y-%m-%d")
     except ValueError:
@@ -54,7 +56,7 @@ def _pct(a: Any, b: Any) -> Optional[float]:
     return round((x / y - 1) * 100, 3)
 
 
-def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Union[Dict[str, Any], ToolResult]:
+def _eltdx_auction_detail(codes: str, date: str = "", phase: Literal["", "open", "tail"] = "") -> Union[Dict[str, Any], ToolResult]:
     """查询指定日期的集合竞价撮合快照和过程点（从本地库读，不连主站）。
 
     数据由 eltdx_auction 作业落库；未落库的日期返回空 data。
@@ -63,17 +65,6 @@ def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Union[Dict
         codes: 股票代码，逗号分隔，如 '000001,sh600000'；空串=当日全市场
         date: 交易日 YYYY-MM-DD，默认今天
         phase: 过程点阶段过滤 open=早盘09:15~09:25 / tail=尾盘14:57~15:00 / 空=不过滤
-
-    Returns:
-        {"date": 日期, "count": N, "data": {代码: {
-            "snapshot": {open_price, pre_close_price, open_volume, open_amount,
-                         open_change_pct, match_price, match_volume, order_count, side},
-            "series": [{time_label, phase, price, matched_volume, unmatched_volume,
-                        unmatched_direction_raw}],
-            "series_count": 过程点数,
-            "close": {close_price, close_volume, close_amount, order_count,
-                      price_delta_raw, side} 或 None（15:00 正式收盘撮合）}},
-         "error": None}；代码无数据时 data[码]={"error": "无竞价数据"}
     """
     try:
         day = _day(date)
@@ -123,13 +114,13 @@ def get_eltdx_auction(codes: str, date: str = "", phase: str = "") -> Union[Dict
                     "side": cl.get("side"),
                 } if cl else None,
             }
-        return {"date": day, "count": len(out), "data": out, "error": None}
+        return {"date": day, "count": len(out), "data": out, "error": None, "source": "eltdx_auction"}
     except Exception as e:
-        logger.warning("get_eltdx_auction failed: %s", e)
+        logger.warning("_eltdx_auction_detail failed: %s", e)
         return ToolResult(success=False, error=str(e), metadata={"retriable": False})
 
 
-def analyze_eltdx_auction(codes: str, date: str = "") -> Union[Dict[str, Any], ToolResult]:
+def _eltdx_auction_analyze(codes: str, date: str = "") -> Union[Dict[str, Any], ToolResult]:
     """分析集合竞价强弱：高开幅度、撮放量、未匹配方向、抢筹/撤单特征。
 
     全部基于本地库竞价数据计算，不接主站、不臆造信号。字段语义：
@@ -144,33 +135,6 @@ def analyze_eltdx_auction(codes: str, date: str = "") -> Union[Dict[str, Any], T
     Args:
         codes: 股票代码，逗号分隔；空串=当日全市场
         date: 交易日 YYYY-MM-DD，默认今天
-
-    Returns:
-        {"date": 日期, "count": N, "data": {代码: {
-            "gap_pct": 开盘涨幅, "gap_level": 高开/平开/低开分档,
-            "amount_yi": 竞价成交额亿元, "match_volume": 撮合量手,
-            "order_count": 撮合笔数,
-            "open_pts": 早盘过程点数, "tail_pts": 尾盘过程点数,
-            "open_price_drift_pct": 早盘首末价漂移%,
-            "matched_growth_pct": 早盘已匹配量增幅%,
-            "unmatched_last": 早盘末点未匹配量,
-            "unmatched_dir_last": 早盘末点原始方向码,
-            "tail_drift_pct": 尾盘首末价漂移%,
-            "tail_matched_first": 尾盘首点已匹配量(手),
-            "tail_matched_last": 尾盘末点已匹配量(手,14:59:51快照,非15:00正式撮合),
-            "tail_matched_growth_pct": 尾盘已匹配量增幅%（首点基数近0，
-                全市场普遍极高、无个股区分度，仅作参考，勿作抢筹证据）,
-            "tail_unmatched_last": 尾盘末点未匹配量(手),
-            "tail_unmatched_max": 尾盘未匹配量峰值(手),
-            "tail_price_high": 尾盘过程最高价, "tail_price_low": 尾盘过程最低价,
-            "tail_price_last": 尾盘过程末点价(14:59:51快照,非15:00正式撮合价),
-            "close_price": 15:00正式收盘价, "close_volume": 收盘撮合量手,
-            "close_amount": 收盘成交额元, "close_order_count": 收盘撮合笔数,
-            "close_gap_pct": 收盘价相对前收涨幅%,
-            "close_vs_tail_last_pct": 收盘价相对尾盘过程末点跳变%,
-            "close_price_delta_raw": 主站原始涨跌分（相对14:57末笔）,
-            "signals": [信号串]}},
-         "error": None}；无数据码在 data[码] 内给 {"error": ...}
     """
     try:
         day = _day(date)
@@ -278,9 +242,9 @@ def analyze_eltdx_auction(codes: str, date: str = "") -> Union[Dict[str, Any], T
             bare = c.strip().lstrip("shszbj")
             if bare not in out and c not in out:
                 out[c] = {"error": "无竞价数据"}
-        return {"date": day, "count": len(out), "data": out, "error": None}
+        return {"date": day, "count": len(out), "data": out, "error": None, "source": "eltdx_auction"}
     except Exception as e:
-        logger.warning("analyze_eltdx_auction failed: %s", e)
+        logger.warning("_eltdx_auction_analyze failed: %s", e)
         return ToolResult(success=False, error=str(e), metadata={"retriable": False})
 
 
@@ -306,28 +270,47 @@ _SCAN_GUIDE = {
 }
 
 
-def scan_eltdx_auction(date: str = "", top_n: int = 25,
-                       min_amount_yi: float = 0.1) -> Union[Dict[str, Any], ToolResult]:
-    """全市场集合竞价异动快速扫描（本地 auction_0925 落库口径，盘前/盘中可调）。
+def scan_eltdx_auction(date: str = "", top_n: int = 0,
+                       min_amount_yi: float = 0.1,
+                       codes: str = "",
+                       analyze: bool = False) -> Union[Dict[str, Any], ToolResult]:
+    """集合竞价：全市场异动扫描（热度榜+隔夜承接比），或指定个股竞价明细/强弱分析（本地 auction_0925）。
 
-    扫描当日全市场开盘竞价（09:25 撮合快照），结合**昨日收盘竞价撮合**
-    计算隔夜承接比：今开竞价金额 ÷ 昨收竞价金额。按今日竞价金额降序返回
-    前 top_n 只，用于早盘快速预判（竞价热度榜 / 抢筹 / 兑现分歧识别）。
+    codes 为空 → 全市场扫描：按今日开盘竞价金额降序，隔夜承接比=今开竞价金额/昨收竞价金额；
+    codes 非空 → 个股明细：snapshot + 过程点 series + 收盘 close，analyze=True 追加高开/撮放量/
+    未匹配方向/尾盘与收盘强弱字段。收盘一律取 close_* 列（日线 close 可能只是 14:57 连续竞价末价）；
+    不接主站、不臆造信号、不单独定方向。
 
     Args:
         date: 交易日 YYYY-MM-DD，默认今天
-        top_n: 返回条数上限（默认 25，范围 1~100）
-        min_amount_yi: 竞价金额门槛（亿，默认 0.1），过滤无信息量的小票
-
-    Returns:
-        {"date", "prev_date", "count", "top": [{code, name?, gap_pct, gap_level,
-        open_price, pre_close, amount_yi, match_volume_wan, order_count,
-        yc_amount_yi, overnight_ratio, signals}], "report_guide": {...},
-        "meta": {caliber, n_market, n_pass}, "error": None}
+        top_n: 全市场扫描返回条数上限；0（默认）=全量，正数才截断（个股模式忽略）
+        min_amount_yi: 全市场扫描竞价金额门槛（亿，默认 0.1），过滤无信息量小票（个股模式忽略）
+        codes: 个股代码，逗号分隔（如 '000001,sh600000'）；空=全市场扫描
+        analyze: 个股模式是否附带强弱分析字段；全市场扫描忽略
     """
     try:
         day = _day(date)
-        top_n = max(1, min(100, int(top_n)))
+        code_list = _codes(codes)
+        if code_list:
+            raw = _eltdx_auction_detail(codes, day)
+            if isinstance(raw, ToolResult):
+                return raw
+            if not analyze:
+                return raw
+            an = _eltdx_auction_analyze(codes, day)
+            if isinstance(an, ToolResult):
+                return an
+            bucket = raw.get("data") or {}
+            for c, item in (an.get("data") or {}).items():
+                tgt = bucket.get(c)
+                if isinstance(tgt, dict):
+                    tgt["analysis"] = item
+                else:
+                    bucket[c] = {"analysis": item}
+            raw["data"] = bucket
+            raw["count"] = len(bucket)
+            return raw
+        n = int(top_n or 0)
         min_amt = float(min_amount_yi)
 
         from app.data_sources.eltdx_auction import query_snapshots
@@ -391,15 +374,17 @@ def scan_eltdx_auction(date: str = "", top_n: int = 25,
             })
         rows.sort(key=lambda r: -(r.get("amount_yi") or 0))
         n_pass = len(rows)
+        top = rows[:n] if n > 0 else rows
         return {
             "date": day,
             "prev_date": prev_day,
-            "count": min(len(rows), top_n),
-            "top": rows[:top_n],
+            "count": len(top),
+            "top": top,
             "report_guide": dict(_SCAN_GUIDE),
             "meta": {"caliber": "auction_0925_open+prev_close", "n_market": len(snaps),
                      "n_pass": n_pass, "min_amount_yi": min_amt},
             "error": None,
+            "source": "eltdx_auction",
         }
     except Exception as e:
         logger.warning("scan_eltdx_auction failed: %s", e)
