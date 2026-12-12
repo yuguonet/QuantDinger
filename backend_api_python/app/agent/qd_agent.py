@@ -108,6 +108,51 @@ _DELIVERY_CHECK_PROMPT = (
     "（交付核对）你的上一轮回答未覆盖技能中的以下交付要求：{items}。"
     "请补交付后收尾；环境描述只是铺垫，不构成任务完成。"
 )
+
+# 日期编造检测（2026-12-11 事故）：弱模型在「资金流曲线」类交付里拼出含未来
+# 日期的表格（今天 12-11 却出现 12-12~12-16，工具不可能给出未来数据）。只查
+# **MM-DD 短日期**（编造的日线序列表用此格式；解禁日历等合法未来信息一律用
+# YYYY-MM-DD 全日期，不受影响）。月份/日期超范围的（版本号/区间）不算日期。
+_FUTURE_MMDD_RE = re.compile(r"(?<![\d\-+/.])(\d{1,2})-(\d{1,2})(?![\d])")
+
+
+def _future_mmdd_in(text: str, today) -> list:
+    """最终文本里晚于今天的 **MM-DD 短日期**（编造检测，fail-open 空表）。
+
+    Args:
+        text: 最终交付文本
+        today: datetime.date（或 None → 不判，返回空）
+
+    Returns:
+        晚于今天的 MM-DD 单元格列表（去重，保持出现顺序）
+    """
+    if not text or today is None:
+        return []
+    out: list = []
+    for m in _FUTURE_MMDD_RE.finditer(str(text)):
+        try:
+            mo, d = int(m.group(1)), int(m.group(2))
+        except ValueError:
+            continue
+        if 1 <= mo <= 12 and 1 <= d <= 31 and (mo, d) > (today.month, today.day):
+            cell = m.group(0)
+            if cell not in out:
+                out.append(cell)
+    return out
+def _breaker_env(key: str, default: int) -> int:
+    """断路器策略参数（env 参数化，2026-12-11）：阈值调优不动代码。
+
+    断路器阈值是运营级明细节（模型变弱/变强、场景变化都要跟着调），
+    硬编码=每次调值都改代码。默认值 = 2026-12-11 事故修复时的实测口径。
+    env 留空/非法/非正 ⇒ 回默认（fail-safe，取值口径同其它介入型 env）。
+    """
+    try:
+        v = int(str(os.getenv(key, "")).strip() or 0)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
 def _last_assistant_text(messages: list) -> str:
     """最后一条 assistant 消息的纯文本（content 兼容 str / list-of-parts）。"""
     for m in reversed(messages):
@@ -482,7 +527,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                                     occurrence=_n)
                 except Exception:
                     pass
-            if _n >= 2:
+            if _n >= _breaker_env("QD_DEV_BAN_OCCURRENCE", 2):
                 return {"output": (f"[技能调用语句熔断] 工具 {name} 的调用语句"
                                    f"被偏离 {_n} 次：{'；'.join(_devs[:4])}。"
                                    "请按技能声明的字面量原样调用；如确需替换参数值，"
@@ -509,10 +554,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         _n = (_prev[1] + 1) if (_prev and _prev[0] == _sha) else 1
         _streak[name] = (_sha, _n)
         self._qd_call_streak = _streak
-        if _n >= 3:
+        _no_prog = _breaker_env("QD_NO_PROGRESS_STREAK", 3)
+        if _n >= _no_prog:
             return {"output": (f"[无进展断路] 工具 {name} 已连续 {_n} 次以完全相同参数"
-                               "调用且未产生新信息——停止重复。若需不同结果请改变"
-                               "参数/策略，或直接基于已有数据交付。"),
+                               f"（阈值 {_no_prog}）且未产生新信息——停止重复。"
+                               "若需不同结果请改变参数/策略，或直接基于已有数据交付。"),
                     "success": False,
                     "metadata": {"tool": name, "no_progress": True, "streak": _n}}
         # 工具失败熔断（严格，1 次失败即本轮禁用）
@@ -544,14 +590,18 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 实测转录 LLM #15-#22 劝告注入后 bash 连发 8+ 次、上下文逐轮膨胀
         # （13,314→13,832 字符/轮）。升级为递进强制阶梯（阈值 4 给足合法前奏：
         #   write batch.json + runner 批调用 + 读摘要；非 bash 工具调用即清零）：
-        #   ≥4 劝告一次；≥7 **不执行 bash**（镜像无进展断路，返回固定观测，
-        #   不调 super、不花成本）；≥10 把 bash 摘出本轮工具面（append 进
+        #   三阈值由 env 参数化（QD_BASH_ADVISE/BLOCK/DISABLE_STREAK，默认
+        #   4/7/10）：≥advise 劝告一次；≥block **不执行 bash**（镜像无进展
+        #   断路，返回固定观测，不调 super、不花成本）；≥kill 把 bash 摘出
         #   `_disabled_names`，`_active_tool_definitions` 实时过滤 ⇒ 下轮 schema
         #   消失；fail-open 直调仍可救，§8.3 回退语义不变）。
         if name == "bash":
             streak = (getattr(self, "_qd_bash_streak", 0) + 1)
             self._qd_bash_streak = streak
-            if streak >= 10:
+            _kill = _breaker_env("QD_BASH_DISABLE_STREAK", 10)
+            _block = _breaker_env("QD_BASH_BLOCK_STREAK", 7)
+            _advise = _breaker_env("QD_BASH_ADVISE_STREAK", 4)
+            if streak >= _kill:
                 _dn = getattr(self, "_disabled_names", None)
                 if isinstance(_dn, list) and "bash" not in _dn:
                     _dn.append("bash")
@@ -561,28 +611,29 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                                         step=self._steps_taken, streak=streak)
                     except Exception:
                         pass
-                return {"output": ("[bash 已熔断] 连续 10+ 次 bash 调用且无收敛"
-                                   "——bash 已从本轮工具面摘除。用**已取到的数据**"
-                                   "直接给出结论交付；缺的维度如实标注"
+                return {"output": (f"[bash 已熔断] 连续 {streak} 次 bash 调用（阈值 "
+                                   f"{_kill}）且无收敛——bash 已从本轮工具面摘除。"
+                                   "用**已取到的数据**直接给出结论交付；缺的维度如实标注"
                                    "「该维度未获取」。"),
                         "success": False,
                         "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
-            if streak >= 7:
-                return {"output": ("[bash 已熔断] 连续 7 次 bash 调用且无收敛——"
+            if streak >= _block:
+                return {"output": (f"[bash 已熔断] 连续 {_block} 次 bash 调用且无收敛——"
                                    "本轮停止执行 bash。用**已取到的数据**直接给出"
                                    "结论交付；数据不够就在结论里如实标注"
                                    "「该维度未获取」，不要再开新的探索。"),
                         "success": False,
                         "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
-            if (streak >= 4 and not getattr(self, "_qd_bash_spiral_notified", False)):
+            if (streak >= _advise
+                    and not getattr(self, "_qd_bash_spiral_notified", False)):
                 self._qd_bash_spiral_notified = True
-                # 不清零：streak 连续计数直达 7/10 硬短路/摘除（方案精确口径：
-                # 清零会把硬短路推迟到第 11 次）
+                # 不清零：streak 连续计数直达 block/kill（清零会把硬短路推迟）
                 self.add_message("user",
-                    "（bash 螺旋断路）已连续 4 次 bash 调用——停止读源码、"
-                    "翻目录、cat 全文（那会把上下文滚到上限）。用**已取到的"
-                    "数据**直接给出结论交付；数据不够就在结论里如实标注"
-                    "「该维度未获取」，不要再开新的探索。")
+                    f"（bash 螺旋断路）已连续 {streak} 次 bash 调用（阈值 "
+                    f"{_advise}）——停止读源码、翻目录、cat 全文"
+                    "（那会把上下文滚到上限）。用**已取到的数据**直接给出"
+                    "结论交付；数据不够就在结论里如实标注「该维度未获取」，"
+                    "不要再开新的探索。")
         else:
             self._qd_bash_streak = 0
         # 换参螺旋断路（补盲区）：同参短路只拦「完全相同参数」、bash 断路只认 bash——
@@ -713,9 +764,27 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         return ", ".join(bits)
 
     def after_step(self) -> None:
-        super().after_step()
         # 成本熔断必须在埋点**之前**：超预算就直接终止，不再往下走。
         self._account_budget()
+        # 收尾守卫（2026-12-11）：步数将尽（余量 ≤2）时注入交付指令——mimo 步数
+        # 打满是**硬截断**（LimitsExceeded，base.py），模型没机会基于已取数据合成
+        # 交付、证据全丢、回炉重来（对照预算熔断有 _budget_summary_turn 纯文字
+        # 收尾，步数此前无对等物）。早一轮提醒，给模型一个纯收尾回合。
+        _sl = int(getattr(self.config, "step_limit", 0) or 0)
+        if _sl > 0 and self._steps_taken >= _sl - 2 \
+                and not getattr(self, "_qd_step_wrapup_notified", False):
+            self._qd_step_wrapup_notified = True
+            if self.trace is not None:
+                try:
+                    self.trace.emit("step_wrapup",
+                                step=self._steps_taken, limit=_sl)
+                except Exception:
+                    pass
+            self.add_message("user",
+                "（步数将尽）剩余步骤不足——停止新的取证，基于**已取到的数据**"
+                "直接合成交付；缺的维度如实标注「该维度未获取」，"
+                "不要为补维度再开新工具。本条之后无取证回合。")
+        super().after_step()
         if self.trace is not None:
             try:
                 self.trace.on_step(self, self._steps_taken)
@@ -846,6 +915,32 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                         self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
                             items="；".join(uncovered)))
                         return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
+        # 日期编造检测（2026-12-11 事故，只在 Idle 收工判）：最终文本里出现
+        # 晚于今天的 MM-DD 单元格（工具不可能给出未来数据）⇒ 纠偏注入一次，
+        # 逼模型如实标注「该序列未获取」或用工具实际返回的日期重述。每 run 至多
+        # 一次，不阻断收尾。
+        if result is None:
+            try:
+                import datetime as _dt
+                _fd = _future_mmdd_in(
+                    _last_assistant_text(self.messages), _dt.date.today())
+                if _fd and not getattr(self, "_qd_future_date_notified", False):
+                    self._qd_future_date_notified = True
+                    if self.trace is not None:
+                        try:
+                            self.trace.emit("future_dates_fabricated",
+                                        dates=_fd[:10], step=self._steps_taken)
+                        except Exception:
+                            pass
+                    self.add_message("user",
+                        "（日期溯源核对）上一轮回答里出现了晚于今天的日期："
+                        + "、".join(_fd[:6]) + "。工具不可能给出未来日期的数据——"
+                        "这些序列是凭印象拼出的。请如实重写：该序列未获取就标注"
+                        "「该序列未获取」；确需曲线请改用工具实际返回的日期重述，"
+                        "不要再列未来日期。")
+                    return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上纠偏指令）
+            except Exception:
+                pass
         return result
 
     # run：数字溯源门（闭环②）+ 轨迹
@@ -978,6 +1073,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
         self._qd_task_spec = None      # 技能搬运：plan 层产出的 goal/deliverables
         self._qd_task_mode = "数据"    # 任务类型（方法论|数据）：方法论轮走轻路径
+        self._qd_future_date_notified = False  # 日期编造纠偏（每 run 至多一次）
+        self._qd_step_wrapup_notified = False   # 步数将尽收尾守卫（每 run 至多一次）
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
@@ -1077,9 +1174,44 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     "- 方法论型（未标执行型）⇒ `read_skill(name=%r)` 读正文，按正文方法执行。" % _skill)
             elif _plan_text:
                 # 模式 G（无现成技能）：plan_text 即本轮新造 skill 正文，注入执行。
-                lines.append("【技能·本轮】（本轮生成的技能；skill 给什么就做什么；"
-                             "步骤顺序可按数据实况调整；交付要求是硬判据，终审逐条核对）")
-                lines.append(_plan_text)
+                # 渐进披露（2026-12-11）：超大规划（> QD_PLAN_BODY_CAP）不整篇灌——
+                # 技能 _skill_block 早有此机制（场景+小节清单+按需读路标），plan_text
+                # 此前漏接：回测框架级规划 3k+ 字每轮重复注入，挤执行器上下文、抬
+                # 压缩水位。存盘 tmp/plan_body_*.md + 场景段内联 + 小节清单外列，
+                # 执行到对应节时 read 全文。小规划零成本（逐字不变）。
+                _cap = int(os.getenv("QD_PLAN_BODY_CAP", "2200"))
+                if len(_plan_text) > _cap:
+                    import time as _t
+                    _p = os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)),
+                        "tmp", f"plan_body_{int(_t.time())}.md")
+                    try:
+                        os.makedirs(os.path.dirname(_p), exist_ok=True)
+                        with open(_p, "w", encoding="utf-8") as _fh:
+                            _fh.write(_plan_text)
+                    except Exception:
+                        _p = ""   # 存盘失败 ⇒ 退回全量注入（fail-open，不断链）
+                    _secs = re.split(r"(?m)^##\s*", _plan_text)
+                    _head = (_secs[0].strip() if _secs else "")[:600]
+                    _titles = [s.splitlines()[0].strip()
+                              for s in _secs[1:]
+                              if s.splitlines() and s.splitlines()[0].strip()][:24]
+                    lines.append(
+                        "【技能·本轮·大规划分节披露】（本轮生成的技能；"
+                        "场景与交付要求是硬判据，终审逐条核对）")
+                    if _head:
+                        lines.append(_head)
+                    lines.append(
+                        f"[技能大纲] 正文共 {len(_plan_text)} 字符、分 "
+                        f"{len(_titles)} 节：{'；'.join(_titles) or '（无小节）'}\n"
+                        + (f"[按需读取] 执行到对应步骤时用 "
+                           f"read(file_path=\"{_p}\") 读全文小节。"
+                           if _p else
+                           "[按需读取] 正文过长且存盘失败，按上下文小节标题依序展开。"))
+                else:
+                    lines.append("【技能·本轮】（本轮生成的技能；skill 给什么就做什么，"
+                                 "步骤顺序可按数据实况调整；交付要求是硬判据，终审逐条核对）")
+                    lines.append(_plan_text)
             elif _goal:
                 lines.append(f"goal={_goal}")
             if _dels and _plan_mode != "F":   # 锻造轮禁答：不列用户交付要求（否则 agent 会去交付而非锻造）
@@ -1089,7 +1221,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             import re as _re
             _step_count = 0 if _skill else len(_re.findall(r'^###\s+\d+\.', _plan_text or '', _re.M))
             if _step_count > 0 and int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
-                self.config.step_limit = min(24, 3 * _step_count + 2)
+                # 上限放宽（2026-12-11）：24 → 48（env 可调）——大规划 3k 字
+                # 场景（回测框架级）按旧上限 3×步骤+2 会被腰斩；倍数同步 3→4。
+                self.config.step_limit = min(
+                    int(os.getenv("QD_PLAN_STEP_CAP", "64")),
+                    int(os.getenv("QD_PLAN_STEP_MULT", "5")) * _step_count + 4)
             # 派遣纪律只在模式 G（手工取数）下下发；模式 S 由技能内部处理，勿再催手工 runner。
             # 方法论轮同样不下发（2026-12-10）：不取证、无批量取数，发了就是催模型去取数。
             if (not _skill and not getattr(self, "_qd_forge_mode", False)

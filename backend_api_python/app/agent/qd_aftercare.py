@@ -505,6 +505,23 @@ class AftercareMixin:
                     if e][:3]
             if errs:
                 failures.append("工具调用错误：" + "；".join(errs))
+            # 交付覆盖率失败标签（2026-12-11 闭环）：数据轮交付核对仍有未覆盖项
+            # ⇒ 案例带「交付未覆盖 N/M」标签——案例记忆从此可按交付质量检索。方法论轮
+            # 豁免（合成散文词面核对天然脆弱，标注无意义、会污染标签）。
+            if getattr(self, "_qd_task_mode", "数据") == "数据":
+                try:
+                    _unc = [str(u) for u in
+                            (getattr(self, "_qd_uncovered", None) or []) if str(u)]
+                    if _unc:
+                        _spec = getattr(self, "_qd_task_spec", None) or {}
+                        _dels = [str(d) for d in
+                                 (_spec.get("deliverables") or []) if str(d)]
+                        failures.append(
+                            "交付未覆盖 %d/%d 项：%s" % (
+                                len(_unc), max(len(_dels), len(_unc)),
+                                "、".join(_unc[:3])))
+                except Exception:
+                    pass
             cost = {
                 "steps": int(getattr(self, "_steps_taken", 0) or 0),
                 "tokens": int(getattr(stats, "total_tokens", 0) or 0),

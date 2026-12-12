@@ -204,7 +204,8 @@ def build_intraday(code: str, day: str, minutes: int = 15) -> Dict[str, Any]:
         "date": one.get("date"),
         "source": one.get("source"),
         "is_forming_bar": bool(one.get("is_forming_bar")),
-        "bars": one.get("bars"),
+        # bars 已从"根数"改为 tushare 列式对象；数量读新键 bars_count（旧版回退到 bars）
+        "bars": one.get("bars_count") if one.get("bars_count") is not None else one.get("bars"),
         "vwap": {"value": _num(vwap.get("value")),
                  "price_vs_vwap_pct": _num(vwap.get("price_vs_vwap_pct")),
                  "above": vwap.get("above"), "approx": bool(vwap.get("approx"))},

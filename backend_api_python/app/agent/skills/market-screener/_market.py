@@ -44,7 +44,7 @@ def _load_dt(day: str) -> Dict[str, Dict[str, Any]]:
     """跌停池：与 _pools.load_zt 同纪律（fail-fast 由调用方捕获后降级留痕）。"""
     import importlib
     from app.data_sources.cn_stock_ext import limit_pool
-    _pools = importlib.import_module("app.agent.skills.market-screener._pools")
+    _pools = importlib.import_module("app.agent.tools.finance.screen_pool")
     rows = limit_pool("limit_down_pool", trade_date=day)
     out: Dict[str, Dict[str, Any]] = {}
     for r in rows:

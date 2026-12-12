@@ -2,8 +2,13 @@
 """
 Fund Flow Tools — 资金流向（个股/板块/大盘）。
 
-个股：本地量价派生（kline_1m 日级 / realtime_snapshot 分钟级），
-      口径是「价格方向净额」，**不是**主力/机构资金，详见 get_fund_flow_daily。
+个股分层取数（2026-12-11 扩展，全部本地零外网）：
+  盘中（竞价/连续竞价/午休） → realtime_snapshot 分钟级派生（快照 60s/拍）
+  盘后（当日 1m 已定稿）      → kline_1m 当日全天派生（优先，见 _fund_flow_stock_realtime）
+  盘前/非交易日              → kline_1m 最近已定稿交易日
+  逐笔真实主动买卖（可选）    → tape.get_fund_flow_from_ticks（仅交易时段）
+口径统一是「价格方向净额」，**不是**主力/机构资金；返回值必带 source/trade_date/as_of/
+stale，本地数据时间有效性由 _freshness 核验（缺失维度不猜、不编造）。
 板块/大盘：远端多源（market_cn.index 已内置多源容灾）。
 """
 from __future__ import annotations
@@ -11,16 +16,152 @@ from typing import Union
 from .._base import ToolResult
 import json
 
+from datetime import datetime, time as _dtime
+
 from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
 
 _STOCK_FLOW_CALIBER = "价格方向净额近似（按涨跌方向分配成交额；非真实主力/机构资金分类）"
 
+# ── 指数级资金流真源：kline_index_fflow ──────────────────────────────────────
+# 口径（source=EM fflow）：1 分钟粒度、**当日累计值**、四档拆分（super/big/mid/small），
+# 主力 = 超大单 + 大单；四档净额合计 ≈ 0（互为对手盘）。
+# 时效：盘中经 delay host 轮询，**实测滞后约 15 分钟**，故 stale 阈值比个股快照放宽；
+#      每 5 分钟由 scheduler 全量重写当日（幂等），盘后 sync_index_fflow 定稿。
+# 这是「大盘实时资金流」的唯一真源；qd_fund_flow_market 是 kline_1m 量价派生（近似）。
+_INDEX_FFLOW_INDICES = (
+    ("000001", "上证指数"), ("399001", "深证成指"), ("399006", "创业板指"),
+    ("000300", "沪深300"), ("000016", "上证50"), ("000905", "中证500"),
+    ("000852", "中证1000"), ("399005", "中小100"), ("000688", "科创50"),
+)
+_FFLOW_LAG_TOL_MIN = 25          # EM delay host 实测滞后 ~15 分钟 + 10 分钟余量
+# caliber 用机器可读短码（与既有 price_direction_full_day/board_aggregated_intraday 同风格），
+# 长描述放 caliber_note —— 下游（market_flow_state 等）按前缀分流，不能靠中文长句。
+_FFLOW_CALIBER = "index_component_main_flow"
+_FFLOW_CALIBER_NOTE = (
+    "指数成分股主力净额（主力=超大单+大单，当日累计，亿元，EM fflow 口径）；"
+    "四档净额合计≈0（互为对手盘）；指数成分口径≠全市场合计，"
+    "与板块汇总/qd_fund_flow_market 量价近似不可互比")
+
+# 盘中本地快照时效阈值：快照 60s/拍，落后超过 10 分钟（≈10 拍）即判不新鲜。
+# 只对竞价/连续竞价判定；午休无新拍属正常，不做滞后判定（只判数据日）。
+_STALE_MINUTES = 10
+_TYPE_TICK_NOTE = ("逐笔主动买卖统计（真实方向），仅交易时段可用；"
+                   "与量价近似口径不同，不可混算或互相印证")
+
+
 # 行业资金流合法时间维度（与 app.market_cn.index.get_sector_fund_flow 支持集对齐）。
 # 在本层显式校验：index 层对非法值只 WARNING 回落「今日」、且回包仍顶着原参数名，
 # 会让下游把「今日」数据当成别的时间维度 → 口径错配。这里提前拒绝，返回明确错误。
 _SECTOR_FLOW_INDICATORS = ("今日", "3日", "5日", "10日")
+
+
+def _f(v) -> float:
+    """安全转 float（None/异常 → 0.0）。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _yi(v):
+    """元 → 亿元（None 原样返回 None：宁缺勿假，不把缺失读成 0）。"""
+    if v is None:
+        return None
+    try:
+        return round(float(v) / 1e8, 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _session_state(now: datetime = None) -> str:
+    """当前时段：pre_open|auction|intraday|lunch|post_close|non_trading|unknown。
+
+    与 trading_calendar 的分工：`is_in_quote_session` 回答「要不要向远端再拉一次行情」；
+    本函数回答「本地数据此刻该走哪条通道、时效怎么判」。两者不可互替。
+    日历不可用返回 unknown —— 调用方不猜时段，只做数据自身时间戳校验（fail-open）。
+    """
+    now = now or datetime.now()
+    try:
+        from app.utils.trading_calendar import is_trading_day, is_in_quote_session
+        if not is_trading_day(now.date().isoformat()):
+            return "non_trading"
+        t = now.time()
+        if t <= _dtime(9, 15):
+            return "pre_open"
+        if is_in_quote_session(now):
+            return "auction" if t < _dtime(9, 30) else "intraday"
+        if t >= _dtime(15, 1):
+            return "post_close"
+        return "lunch"
+    except Exception as e:
+        logger.debug("[fund_flow] 交易时段判定不可用: %s", e)
+        return "unknown"
+
+
+def _expected_day(now: datetime = None) -> str:
+    """期望数据日：`current_data_day` 唯一口径（盘中/午休=今日，盘前/非交易日=上一交易日）。"""
+    now = now or datetime.now()
+    try:
+        from app.utils.trading_calendar import current_data_day
+        return current_data_day(now)
+    except Exception:
+        return now.strftime("%Y-%m-%d")
+
+
+def _parse_dt(v):
+    """'YYYY-MM-DD HH:MM[:SS]' → datetime；解析不了返回 None。"""
+    if not v:
+        return None
+    s = str(v)[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _freshness(as_of, exp_day: str, state: str, now: datetime = None,
+               lag_tol_min: int = _STALE_MINUTES) -> dict:
+    """本地数据时间有效性核验：数据日 / 截止时刻 / 是否过期。
+
+    规则（与用户 2026-12-11 裁定一致：宁可标 stale，不得把旧数据当实时）：
+      · 竞价/连续竞价：数据日必须=期望日，且滞后 ≤ lag_tol_min；
+      · 午休：只判数据日（11:30 后无新拍属正常，不按滞后判死）；
+      · 盘后/盘前/非交易日：只判数据日（日频定稿无分钟时刻）。
+    lag_tol_min 由调用方按源特性给：个股快照 60s/拍用 10；指数资金流 EM
+    delay host 实测滞后 ~15 分钟，用 _FFLOW_LAG_TOL_MIN。
+    时间戳缺失 ⇒ stale=True + reason（不静默放行）。
+    """
+    now = now or datetime.now()
+    dt = _parse_dt(as_of)
+    out: Dict[str, Any] = {"as_of": as_of, "expected_day": exp_day,
+                           "stale": None, "lag_minutes": None}
+    if dt is None:
+        out["stale"] = True
+        out["reason"] = "数据未带可解析时间戳，无法核验时效"
+        return out
+    data_day = dt.strftime("%Y-%m-%d")
+    out["data_day"] = data_day
+    if state in ("auction", "intraday"):
+        lag = max(0, int((now - dt).total_seconds() // 60))
+        out["lag_minutes"] = lag
+        if data_day != exp_day:
+            out["stale"] = True
+            out["reason"] = f"数据日 {data_day} ≠ 期望 {exp_day}（本地快照可能未采集/断档）"
+        elif lag > lag_tol_min:
+            out["stale"] = True
+            out["reason"] = f"数据截止 {dt:%H:%M}，已滞后 {lag} 分钟（阈值 {lag_tol_min}）"
+        else:
+            out["stale"] = False
+    else:
+        out["stale"] = data_day != exp_day
+        if out["stale"]:
+            out["reason"] = f"数据日 {data_day} ≠ 期望 {exp_day}"
+    return out
+
 
 def _mark_stock_flow_caliber(result: dict) -> dict:
     """Make the stock-level proxy caliber explicit alongside legacy main_net names."""
@@ -31,45 +172,195 @@ def _mark_stock_flow_caliber(result: dict) -> dict:
     return result
 
 
-def _fund_flow_stock_realtime(codes: str) -> Union[dict, ToolResult]:
-    """个股当日「价格方向净额」摘要 + 5日/20日累计（本地派生，非主力资金口径）。
+def _sum_recent(rows: List[Dict[str, Any]], n: int) -> Dict[str, Any]:
+    """最近 n 个交易日的净额累计与「区间净额÷成交额」（%，跨票可比）。"""
+    seg = [r for r in (rows or []) if isinstance(r, dict)][-n:]
+    if not seg:
+        return {"days": 0, "main_net": None, "net_ratio": None}
+    net = sum(_f(r.get("main_net")) for r in seg)
+    to = sum(_f(r.get("turnover")) for r in seg)
+    return {"days": len(seg), "main_net": round(net, 2),
+            "net_ratio": (round(net / to * 100, 2) if to else None)}
 
-    仅交付摘要字段（code / points / total_main_net / total_amount / main_pct /
-    recent_5d/20d_*）。tape.get_fund_flow_realtime 返回的分钟级 `data` 序列在此
-    **裁剪掉**：单只 100+ 分钟点、多只即上千点，直调多只会把上下文撑爆触发压缩。
-    需要分钟级结构分析请用 fetch_day_1m / get_intraday_structure，不要在本工具取。
+
+def _fund_flow_stock_realtime(codes: str, with_ticks: bool = False,
+                              include_minutes: bool = False) -> Union[dict, ToolResult]:
+    """个股资金流摘要 —— 分层取数 + 时间有效性核验（本地零外网）。
+
+    通道选择：
+      · 竞价/连续竞价/午休 → realtime_snapshot 分钟级派生（盘中唯一可得）
+      · 盘后               → 当日 kline_1m 定稿优先；未落库才退回快照（final=false）
+      · 盘前/非交易日       → kline_1m 最近已定稿交易日
+    每只票必带 source / trade_date / as_of / stale（+stale_reason），
+    时间戳缺失或数据日≠期望日一律 stale=true，不把旧数据当实时。
+    分钟级 `data` 序列默认裁剪（100+ 点/只，多只直调会撑爆上下文），
+    需要时显式 include_minutes=True；逐笔真实主动买卖需 with_ticks=True（仅交易时段）。
     口径见 get_fund_flow_daily：比较强度用 main_pct / net_ratio，不用绝对金额。
     私有函数不注册（_ 前缀），仅供 get_fund_flow(scope="stock") 分发。
     """
     if not codes or not codes.strip():
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
+    code_list = [c.strip() for c in codes.split(",") if c.strip()][:20]
+    if not code_list:
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
 
-    codes = [c.strip() for c in codes.split(",") if c.strip()][:20]
-    from app.market_cn.tape import get_fund_flow_realtime, get_fund_flow_daily
+    # 资金流唯一出入口（fund_flow_api）：snapshot/kline_1m 派生都在其内部，
+    # 工具层不再直连 tape.get_fund_flow_realtime/daily（避免绕开口径收口）。
+    from app.market_cn.fund_flow_api import (
+        stock_fund_flow_realtime as _rt,
+        stock_fund_flow_history as _hist,
+    )
 
-    results = {}
-    for code in codes:
+    state = _session_state()
+    exp_day = _expected_day()
+    warnings: List[str] = []
+    results: Dict[str, Any] = {}
+
+    def _from_snapshot(code: str):
+        rt = _rt(code)
+        if not isinstance(rt, dict) or rt.get("error"):
+            return None, None
+        series = rt.get("data") or []
+        as_of = series[-1].get("time") if series else None
+        fresh = _freshness(as_of, exp_day, state)
+        rec = {
+            "code": code,
+            "granularity": "minute",
+            "source": rt.get("source") or "realtime_snapshot",
+            "approx": True,
+            "caliber": _STOCK_FLOW_CALIBER,
+            "trade_date": fresh.get("data_day"),
+            "as_of": as_of,
+            "stale": fresh.get("stale"),
+            "lag_minutes": fresh.get("lag_minutes"),
+            "points": rt.get("points", len(series)),
+            "total_main_net": rt.get("total_main_net"),
+            "main_net_yi": _yi(rt.get("total_main_net")),
+            "total_amount": rt.get("total_amount"),
+            "total_amount_yi": _yi(rt.get("total_amount")),
+            "main_pct": rt.get("main_pct"),
+        }
+        if fresh.get("reason"):
+            rec["stale_reason"] = fresh["reason"]
+        return rec, series
+
+    def _from_kline_day(code: str, hist_rows: List[Dict[str, Any]], want_day: str):
+        """最近定稿日；want_day 给定则要求恰为该日，否则取最新一行（空串=不限）。
+
+        hist_rows 由调用方预取一次（days=30）复用，避免同一票重复查库/重复现算 1m。
+        """
+        if not hist_rows:
+            return None
+        row = hist_rows[-1]
+        day = str(row.get("trade_date") or "")[:10]
+        if want_day and day != want_day:
+            return None
+        rec = {
+            "code": code,
+            "granularity": "day",
+            "source": row.get("source") or "kline_1m",
+            "approx": bool(row.get("approx", True)),
+            "caliber": _STOCK_FLOW_CALIBER,
+            "trade_date": day,
+            "as_of": day,
+            "stale": day != exp_day,
+            "lag_minutes": None,
+            "points": 0,
+            "total_main_net": row.get("main_net"),
+            "main_net_yi": _yi(row.get("main_net")),
+            "total_amount": row.get("turnover"),
+            "total_amount_yi": _yi(row.get("turnover")),
+            "main_pct": row.get("main_pct"),
+        }
+        if rec["stale"]:
+            rec["stale_reason"] = f"定稿日 {day} ≠ 期望 {exp_day}"
+        return rec
+
+    for code in code_list:
         try:
-            rt = get_fund_flow_realtime(code)
-            # 补全多日累计（daily 有就合并进 realtime 结果）
-            if isinstance(rt, dict) and "error" not in rt:
-                try:
-                    daily = get_fund_flow_daily(code, days=30)
-                    if isinstance(daily, dict) and "error" not in daily:
-                        rt["recent_5d_main_net"] = daily.get("recent_5d_main_net")
-                        rt["recent_20d_main_net"] = daily.get("recent_20d_main_net")
-                        rt["recent_5d_net_ratio"] = daily.get("recent_5d_net_ratio")
-                        rt["recent_20d_net_ratio"] = daily.get("recent_20d_net_ratio")
-                except Exception as e:
-                    logger.debug("_fund_flow_stock_realtime(%s) daily 汇总失败: %s", code, e)
-                rt = _mark_stock_flow_caliber(rt)
-                # 裁剪分钟级 data 序列：stock 口径只交付摘要，避免多只直调时上下文爆炸。
-                rt.pop("data", None)
-            results[code] = rt
-        except Exception as e:
-            results[code] = {"error": str(e)}
+            # 30 日历史只取一次：既供「定稿日」判定，也供近 5/20 日累计复用
+            try:
+                hist30 = _hist(code, days=30) or []
+            except Exception as e:
+                logger.debug("[fund_flow] %s 历史取数失败: %s", code, e)
+                hist30 = []
 
-    return {"count": len(results), "data": results}
+            rec, series = None, None
+            if state == "post_close":
+                rec = _from_kline_day(code, hist30, want_day=exp_day)
+                if rec is None:
+                    rec, series = _from_snapshot(code)
+                    if rec is not None:
+                        rec["final"] = False
+                        warnings.append(
+                            f"{code}: 当日 kline_1m 尚未定稿，退回快照累计口径（final=false）")
+            elif state in ("pre_open", "non_trading", "unknown"):
+                rec = _from_kline_day(code, hist30, want_day="")
+                if rec is None:
+                    rec, series = _from_snapshot(code)
+            else:  # auction / intraday / lunch：本地快照分钟级
+                rec, series = _from_snapshot(code)
+
+            if rec is None:
+                results[code] = {"error": "本地快照与 1m 均无数据", "code": code}
+                continue
+
+            # 多日累计（近 5/20 日）——与 get_fund_flow_daily 同口径
+            try:
+                r5, r20 = _sum_recent(hist30, 5), _sum_recent(hist30, 20)
+                rec["recent_5d_main_net"] = r5["main_net"]
+                rec["recent_20d_main_net"] = r20["main_net"]
+                rec["recent_5d_net_ratio"] = r5["net_ratio"]
+                rec["recent_20d_net_ratio"] = r20["net_ratio"]
+            except Exception as e:
+                logger.debug("[fund_flow] %s daily 汇总失败: %s", code, e)
+
+            # 逐笔真实主动买卖（可选；仅交易时段；独立子结构，不并入量价近似）
+            if with_ticks and state in ("auction", "intraday"):
+                try:
+                    from app.market_cn.tape import get_fund_flow_from_ticks as _ticks
+                    tf = _ticks(code, limit=2000)
+                    if isinstance(tf, dict) and not tf.get("error"):
+                        rec["ticks"] = {
+                            "source": "ticks",
+                            "ticks_count": tf.get("ticks_count"),
+                            "main_net": tf.get("main_net"),
+                            "main_net_yi": _yi(tf.get("main_net")),
+                            "total_buy": tf.get("total_buy"),
+                            "total_sell": tf.get("total_sell"),
+                            "note": _TYPE_TICK_NOTE,
+                        }
+                    else:
+                        rec.setdefault("warnings", []).append(
+                            "逐笔源不可用（非交易时段或无数据）")
+                except Exception as e:
+                    rec.setdefault("warnings", []).append(f"逐笔统计失败: {e}")
+
+            # 分钟序列默认裁剪；显式要求时保留（多只时提示体量）
+            if include_minutes:
+                if series:
+                    rec["data"] = series
+                else:
+                    rec["series_note"] = ("当前为日频定稿通道（kline_1m 日聚合），无分钟序列；"
+                                          "分钟结构请用 get_intraday_structure")
+            if rec.get("stale"):
+                warnings.append(f"{code}: {rec.get('stale_reason') or '数据不满足实时要求'}")
+            results[code] = rec
+        except Exception as e:
+            results[code] = {"error": str(e), "code": code}
+
+    if include_minutes and len(code_list) > 3:
+        warnings.append("include_minutes 已对多只票保留分钟序列，上下文占用较大，建议按需减少 codes")
+    return {
+        "count": len(results),
+        "data": results,
+        "error": None,
+        "session": state,
+        "expected_day": exp_day,
+        "note": "盘中=本地快照分钟级；盘后=当日 kline_1m 定稿；均为量价方向近似，"
+                "非主力/机构分类。stale=true 表示数据日或滞后不满足实时要求。",
+        "warnings": warnings,
+    }
 
 
 def _fund_flow_trend(rows: List[Dict[str, Any]]) -> dict:
@@ -110,44 +401,30 @@ def _fund_flow_boards_view(src: dict) -> dict:
 
 
 def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
-                  indicator: str = "今日") -> Union[dict, ToolResult]:
-    """资金流向入口：scope=stock|stock_daily|market|sector|concept；days仅stock_daily；indicator=今日|5日|10日仅板块/概念
+                  indicator: str = "今日", with_ticks: bool = False,
+                  include_minutes: bool = False) -> Union[dict, ToolResult]:
+    """资金流向入口：scope=stock|stock_daily|market|market_daily|sector|concept
 
-    个股返回「价格方向净额」，板块/大盘返回远端板块汇总净额。字段名沿用上游
-    main_net/main_pct，但不含东财四档主力/机构/散户单型拆分：
-    日线口径是 kline_1m 量价方向近似（涨计流入、跌计流出），远端板块/大盘
-    同样是板块汇总。对外只能写「资金净额」「全市场净离场」，不得写
-    「主力净流入/主力净流出」。
+    个股(stock)为量价方向近似：盘中走本地实时快照分钟级，盘后自动切当日
+    kline_1m 定稿；每只票带 source/trade_date/as_of/stale，stale=true 不得当实时引用。
+    大盘(market)优先读 kline_index_fflow（EM fflow：1 分钟当日累计、四档可拆，
+    主力=超大+大单，盘中滞后约 15 分钟），带 as_of/lag_minutes/stale；不可用时降级
+    远端板块汇总。大盘历史(market_daily)给沪深指数成分合计逐日序列+分位。
+    板块/概念(sector/concept)为远端板块汇总。所有口径都只有「资金净额」，
+    不得写成「主力净流入/流出」；不同口径之间不可互比。
 
     Args:
-        scope: stock | stock_daily | market | sector | concept
+        scope: stock | stock_daily | market | market_daily | sector | concept
         codes: 股票代码，多股逗号分隔（scope=stock/stock_daily 用）
-        days: 历史回溯天数（scope=stock_daily 用），默认120
+        days: 回溯天数（stock_daily 默认120；market_daily 默认30，>60 按30）
         indicator: 时间维度（scope=sector/concept 用），"今日"|"5日"|"10日"
-
-    Returns:
-        信封格式（scope 决定结构）：
-        stock       → {"count": N, "data": {CODE: {caliber, approx, total_main_net, main_pct,
-                        recent_5d_main_net, recent_5d_net_ratio, ...}}}
-                      （无分钟级 data 字段；需要分钟序列请用 fetch_day_1m/get_intraday_structure）
-        stock_daily → {"count": N, "data": {CODE: {caliber, approx,
-                        data:[{date, main_net, net_ratio,...}]}}}
-        market      → {"source","main_net","in_net","out_net",...}
-                      main_pct = main_net/(in_net+out_net)*100，分母是
-                      流入+流出总额、不是成交额；对外写「资金净占比」，
-                      不得写成「占成交额比例」，也不得重复作证；data 为板块明细，
-                      Σ(板块 main_net) = main_net，加总为负即全市场净离场，
-                      仅凭少数板块净流入不能判「资金在板块间切换」。
-        sector/concept → {"indicator","count","boards":[{name, main_net, ...}]}
-                      与 get_sector_fund_flow / 板块概念工具同源（仅键名 sectors→boards），
-                      不可当作独立数据源交叉验证；
-                      源不可用/无数据时 count=0、boards=[]，表示「未获取」；
-                      不得据此写任何净额、合计、板块数或守恒比数字。
-        统一顶层键: "data"/"count"/"error"(失败)。切片迭代先取 result["data"]。
+        with_ticks: 个股盘中附带逐笔主动买卖统计（真实方向，仅交易时段有数）
+        include_minutes: 个股返回分钟级净额序列（默认裁剪；多只票慎用）
     """
     s = (scope or "stock").strip().lower()
     if s == "stock":
-        return _fund_flow_stock_realtime(codes)
+        return _fund_flow_stock_realtime(codes, with_ticks=with_ticks,
+                                         include_minutes=include_minutes)
     if s == "stock_daily":
         out = get_fund_flow_daily(codes, days)
         data = out.get("data") if isinstance(out, dict) else None
@@ -157,12 +434,14 @@ def get_fund_flow(scope: str = "stock", codes: str = "", days: int = 120,
                     one["资金趋势判定"] = _fund_flow_trend(one.get("data") or [])
         return out
     if s == "market":
-        return _get_market_fund_flow()
+        return _get_market_flow_layered()
+    if s in ("market_daily", "market_flow_daily"):
+        return _index_flow_daily(days)
     if s == "sector":
         return _fund_flow_boards_view(get_sector_fund_flow(indicator))
     if s == "concept":
         return _fund_flow_boards_view(_get_concept_fund_flow(indicator))
-    return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 stock|stock_daily|market|sector|concept",
+    return ToolResult(success=False, error=f"scope 无效: {scope!r}，可选 stock|stock_daily|market|market_daily|sector|concept",
                       metadata={"retriable": False})
 def get_sector_fund_flow(indicator: str = "今日") -> Union[dict, ToolResult]:
     """行业资金流向：返回各行业板块资金净流入排名。
@@ -213,8 +492,10 @@ def get_fund_flow_daily(codes: str, days: int = 30) -> Union[dict, ToolResult]:
         days: 回溯天数，默认 30
 
     Returns:
-        统一结构：{"count": N, "data": {代码: 单股结果}, "error": None}；
-        失败 → {"error": "...", "retriable": False}。单股结果字段：
+        统一结构：{"count": N, "data": {代码: 单股结果}, "error": None,
+        "expected_day": "期望数据日"}；失败 → {"error": "...", "retriable": False}。
+        单股结果除下列字段外另带时效键：as_of（末日）/ stale（末日≠期望日）/
+        stale_reason；stale=true 时不得把该末日当最新交易日引用。字段：
         {code, total_days,
          recent_5d_main_net, recent_20d_main_net（近5/20日净额累计，元）,
          recent_5d_net_ratio, recent_20d_net_ratio（区间净额÷成交额，%，跨票可比）,
@@ -242,7 +523,249 @@ def get_fund_flow_daily(codes: str, days: int = 30) -> Union[dict, ToolResult]:
             logger.warning("get_fund_flow_daily(%s) failed: %s", stock_code, e)
             return ToolResult(success=False, error=str(e))
 
-    return _batch_execute(_one, code_list)
+    out = _batch_execute(_one, code_list)
+    # 时效核验（2026-12-11）：日频末行必须等于期望数据日，否则显式 stale。
+    # 缺失维度不猜：末日取不到 → stale=true + reason，不静默当最新。
+    if isinstance(out, dict):
+        exp_day = _expected_day()
+        for rec in (out.get("data") or {}).values():
+            if not isinstance(rec, dict) or rec.get("error"):
+                continue
+            rows = rec.get("data") or []
+            as_of = str((rows[-1] or {}).get("date") or "")[:10] if rows else ""
+            rec["as_of"] = as_of or None
+            rec["expected_day"] = exp_day
+            rec["stale"] = (as_of != exp_day) if as_of else True
+            if rec["stale"]:
+                rec["stale_reason"] = (f"末日 {as_of} ≠ 期望 {exp_day}" if as_of
+                                       else "该股无日频数据")
+        out["expected_day"] = exp_day
+    return out
+def _index_flow_rows(days: int = 1) -> Dict[str, List[Dict[str, Any]]]:
+    """读各指数资金流分钟序列（kline_index_fflow；本地优先，断档才远端兜底）。
+
+    走 `hub.index_fflow` 契约（app/market_cn/auto/core/data/hub.py → cn_stock_ext），
+    不直连表、不另造读取实现。hub 内部已有新鲜度闸门与远端 300s 熔断。
+    """
+    from app.market_cn.auto.core.data.hub import index_fflow as _hub
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for code, _name in _INDEX_FFLOW_INDICES:
+        try:
+            rows = _hub(code=code, days=days) or []
+        except Exception as e:
+            logger.debug("[fund_flow] index_fflow(%s) 读取失败: %s", code, e)
+            rows = []
+        if rows:
+            out[code] = rows
+    return out
+
+
+def _index_flow_realtime() -> Union[dict, ToolResult]:
+    """大盘（指数维度）实时资金流：kline_index_fflow 最新一拍 + 四档 + 沪深合计。
+
+    这是「大盘实时资金流」的真源（EM fflow，1 分钟当日累计，四档可拆）。
+    输出保留旧 market 契约关键键（main_net 元 / main_pct / in_net / out_net /
+    timestamp / data），避免既有调用方（market_flow_state 等）断链；真实口径
+    见 caliber/as_of/stale/indices。main_pct 给 None：EM fflow 不给流入/流出总额
+    分母，不编造占比。
+    """
+    rows_by = _index_flow_rows(days=1)
+    if not rows_by:
+        return ToolResult(success=False, error="kline_index_fflow 无数据")
+    state = _session_state()
+    exp_day = _expected_day()
+    indices: Dict[str, Any] = {}
+    as_of = ""
+    warnings: List[str] = []
+    for code, name in _INDEX_FFLOW_INDICES:
+        rows = rows_by.get(code) or []
+        if not rows:
+            warnings.append(f"{name}({code}) 该日无数据")
+            continue
+        last = rows[-1]
+        t = str(last.get("time") or "")
+        indices[code] = {
+            "name": name,
+            "main_net": last.get("main_net"),
+            "main_net_yi": _yi(last.get("main_net")),
+            "super_net_yi": _yi(last.get("super_net")),
+            "big_net_yi": _yi(last.get("big_net")),
+            "mid_net_yi": _yi(last.get("mid_net")),
+            "small_net_yi": _yi(last.get("small_net")),
+            "as_of": t,
+            "bars": len(rows),
+        }
+        if t > as_of:
+            as_of = t
+    if not indices:
+        return ToolResult(success=False, error="kline_index_fflow 各指数均无数据")
+
+    fresh = _freshness(as_of, exp_day, state, lag_tol_min=_FFLOW_LAG_TOL_MIN)
+    # 沪深指数成分合计（000001 与 399001 成分不重叠，可相加；非全市场口径）
+    sh = (indices.get("000001") or {}).get("main_net")
+    sz = (indices.get("399001") or {}).get("main_net")
+    sh_sz = None
+    if sh is not None and sz is not None:
+        sh_sz = round(float(sh) + float(sz), 2)
+    else:
+        warnings.append("上证或深证成指缺失，沪深合计不可用")
+    if fresh.get("stale"):
+        warnings.append(f"数据时效: {fresh.get('reason')}")
+    return {
+        "source": "kline_index_fflow",
+        "caliber": _FFLOW_CALIBER,
+        "caliber_note": _FFLOW_CALIBER_NOTE,
+        "timestamp": as_of,
+        "as_of": as_of,
+        "session": state,
+        "expected_day": exp_day,
+        "stale": fresh.get("stale"),
+        "lag_minutes": fresh.get("lag_minutes"),
+        "lag_tolerance_min": _FFLOW_LAG_TOL_MIN,
+        # 兼容旧 market 契约（既有调用方直接读这几个键）
+        "main_net": sh_sz,
+        "main_pct": None,
+        "in_net": None, "out_net": None,
+        "sectors_count": None,
+        "data": None,
+        "sh_sz_main_net_yi": _yi(sh_sz),
+        "indices": indices,
+        "note": _FFLOW_CALIBER_NOTE,
+        "warnings": warnings,
+    }
+
+
+def _index_flow_daily(days: int = 30) -> Union[dict, ToolResult]:
+    """大盘资金流按日序列：kline_index_fflow 每日末拍（=当日累计收盘值）。
+
+    默认给「沪深指数成分合计」逐日序列 + 各指数末日摘要 + 方向序列 + 分位。
+    每日拍数 < 200（正常约 240）标 suspect —— 残缺日不进方向/分位判定，
+    这是 qd_fund_flow_market「写入即定稿」脏行（如 2026-12-01）在真源侧的对照。
+    """
+    try:
+        d = int(days or 30)
+    except (TypeError, ValueError):
+        d = 30
+    if d < 1 or d > 60:
+        d = 30
+    rows_by = _index_flow_rows(days=d + 5)
+    if not rows_by:
+        return ToolResult(success=False, error="kline_index_fflow 无数据")
+
+    per_index: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for code, _name in _INDEX_FFLOW_INDICES:
+        agg: Dict[str, Dict[str, Any]] = {}
+        for r in rows_by.get(code) or []:
+            day = str(r.get("time") or "")[:10]
+            if not day:
+                continue
+            slot = agg.get(day)
+            if slot is None:
+                agg[day] = {"last": r, "bars": 1}
+            else:
+                slot["last"] = r
+                slot["bars"] += 1
+        if agg:
+            per_index[code] = agg
+    if not per_index:
+        return ToolResult(success=False, error="kline_index_fflow 无按日数据")
+
+    all_days = sorted({day for agg in per_index.values() for day in agg})[-d:]
+    sh_agg = per_index.get("000001") or {}
+    sz_agg = per_index.get("399001") or {}
+    series: List[Dict[str, Any]] = []
+    for day in all_days:
+        a, b = sh_agg.get(day), sz_agg.get(day)
+        if not a or not b:
+            series.append({"date": day, "main_net_yi": None, "suspect": True,
+                           "reason": "沪深之一缺该日数据"})
+            continue
+        la, lb = a["last"], b["last"]
+        bars = min(int(a["bars"]), int(b["bars"]))
+        def _sum_yi(field):
+            return _yi(float(la.get(field) or 0) + float(lb.get(field) or 0))
+        series.append({
+            "date": day,
+            "main_net_yi": _sum_yi("main_net"),
+            "super_net_yi": _sum_yi("super_net"),
+            "big_net_yi": _sum_yi("big_net"),
+            "mid_net_yi": _sum_yi("mid_net"),
+            "small_net_yi": _sum_yi("small_net"),
+            "bars": bars,
+            "suspect": bars < 200,
+        })
+
+    valid = [x for x in series if not x.get("suspect") and x.get("main_net_yi") is not None]
+    nets = sorted(float(x["main_net_yi"]) for x in valid)
+
+    def _q(p):
+        if not nets:
+            return None
+        return nets[min(len(nets) - 1, max(0, int(round((len(nets) - 1) * p))))]
+
+    percentile = None
+    latest = valid[-1] if valid else None
+    if latest and nets:
+        rank = sum(1 for v in nets if v <= float(latest["main_net_yi"])) / len(nets)
+        percentile = {"p25": _q(.25), "p50": _q(.50), "p75": _q(.75),
+                      "latest": latest["main_net_yi"],
+                      "latest_rank_pct": round(rank * 100, 1), "sample": len(nets)}
+
+    # 各指数末日摘要（只给最新一天，避免 9×N 全表撑上下文）
+    by_index_last_day: Dict[str, Any] = {}
+    for code, name in _INDEX_FFLOW_INDICES:
+        agg = per_index.get(code) or {}
+        last_day = max(agg) if agg else None
+        if not last_day:
+            continue
+        r = agg[last_day]["last"]
+        by_index_last_day[code] = {
+            "name": name, "date": last_day,
+            "main_net_yi": _yi(r.get("main_net")),
+            "super_net_yi": _yi(r.get("super_net")),
+            "big_net_yi": _yi(r.get("big_net")),
+            "bars": agg[last_day]["bars"],
+            "suspect": agg[last_day]["bars"] < 200,
+        }
+
+    direction_seq = [
+        ("inflow" if (x.get("main_net_yi") or 0) > 0 else
+         ("outflow" if (x.get("main_net_yi") or 0) < 0 else "flat"))
+        for x in series
+    ]
+    return {
+        "source": "kline_index_fflow",
+        "caliber": _FFLOW_CALIBER,
+        "caliber_note": _FFLOW_CALIBER_NOTE,
+        "scope_desc": "沪深指数成分合计（上证+深证成指，成分不重叠；非全市场）",
+        "days": len(series),
+        "series": series,
+        "direction_seq": direction_seq,
+        "percentile": percentile,
+        "by_index_last_day": by_index_last_day,
+        "suspect_days": [x["date"] for x in series if x.get("suspect")],
+        "note": _FFLOW_CALIBER_NOTE,
+    }
+
+
+def _get_market_flow_layered() -> Union[dict, ToolResult]:
+    """大盘资金流分层：指数真源 → 远端板块汇总 → qd_fund_flow_market 日行。"""
+    local = _index_flow_realtime()
+    if isinstance(local, dict) and not local.get("error"):
+        return local
+    err = getattr(local, "error", "") or "kline_index_fflow 不可用"
+    remote = _get_market_fund_flow()
+    if isinstance(remote, dict) and not remote.get("error"):
+        out = dict(remote)
+        out.setdefault("caliber", "board_aggregated_intraday")
+        out["fallback_chain"] = ["kline_index_fflow(failed)", remote.get("source") or "remote"]
+        w = list(out.get("warnings") or [])
+        w.append(f"指数真源不可用（{err}），已降级为远端板块汇总口径")
+        out["warnings"] = w
+        return out
+    return remote
+
+
 def _get_market_fund_flow() -> Union[dict, ToolResult]:
     """大盘资金流向：远端板块汇总的当日累计净额，不含主力/散户单型拆分。
 
@@ -259,7 +782,35 @@ def _get_market_fund_flow() -> Union[dict, ToolResult]:
         return _get()
     except Exception as e:
         logger.warning("_get_market_fund_flow failed: %s", e)
-        return ToolResult(success=False, error=str(e))
+    # 远端拒连回退本地（2026-12-11 用户裁定）：东财/sina 远端被拒时本地
+    # qd_fund_flow_market 表有每日定稿数据——不让整条链断在源上。交本地口径，
+    # source/caliber 标注清楚（量价方向净额，与远端板块汇总不同口径），
+    # 远端失败不静默吞掉（ToolResult 会让规划器看到「未获取」而非错数据）。
+    try:
+        from app.market_cn.fund_flow_api import market_flow_summary
+        s = market_flow_summary(days=1)
+        rows = list(s.get("history") or [])
+        if not rows:
+            return ToolResult(success=False,
+                             error="大盘资金远端与本地表均无数据（本地表可能断档）")
+        last = rows[-1]
+        net_yi = _f(last.get("net_yi"))
+        pct = _f(last.get("pct"))
+        return {
+            "source": "qd_fund_flow_market",
+            "caliber": "price_direction_full_day",
+            "timestamp": s.get("trade_date"),
+            "main_net": round((net_yi or 0.0) * 1e8, 2),   # 亿 → 元，与远端信封同单位
+            "main_pct": pct,
+            "in_net": None, "out_net": None,
+            "sectors_count": 0,
+            "data": rows,
+            "fallback": "远端板块汇总不可用，交本地全天量价方向口径；"
+                        "与远端板块汇总不同源，不可互相印证比分位",
+        }
+    except Exception as e2:
+        logger.warning("_get_market_fund_flow local fallback failed: %s", e2)
+        return ToolResult(success=False, error=f"远端与本地均失败: {e2}")
 #  移除 `get_northbound_flow`：上游（同花顺 hexin 实时接口）已不可用，
 # 调用恒返回 {"error": ...}。留在工具面只会诱导模型反复试探、白烧步数与 token。
 # 底层 `app.market_cn.index.get_northbound_realtime` 仍被 fear_greed_index 与

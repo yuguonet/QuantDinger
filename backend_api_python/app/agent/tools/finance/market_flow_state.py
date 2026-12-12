@@ -180,10 +180,16 @@ def get_market_flow_state(indicator: str = "今日", days: int = 30) -> dict:
     in_net, out_net = _num(mkt.get("in_net")), _num(mkt.get("out_net"))
     denom = (in_net + out_net) if (in_net is not None and out_net is not None) else None
     pct_ok = bool(denom and denom > 0)
+    # 口径由数据源给（2026-12-11）：market 已优先走 kline_index_fflow（指数成分主力净额），
+    # 不再固定标 board_aggregated_intraday；不同 caliber 的 label_note 不同，不得混用结论。
+    caliber = mkt.get("caliber") or "board_aggregated_intraday"
+    is_index_caliber = str(caliber).startswith("index_")
     out["market"] = {
         "source": mkt.get("source"),
         "timestamp": mkt.get("timestamp"),
-        "caliber": "board_aggregated_intraday",
+        "as_of": mkt.get("as_of") or mkt.get("timestamp"),
+        "stale": mkt.get("stale"),
+        "caliber": caliber,
         "net_yi": round(net / 1e8, 2) if net is not None else None,
         "in_net_yi": round(in_net / 1e8, 2) if in_net is not None else None,
         "out_net_yi": round(out_net / 1e8, 2) if out_net is not None else None,
@@ -191,14 +197,23 @@ def get_market_flow_state(indicator: str = "今日", days: int = 30) -> dict:
         "net_pct_denominator": "in_net+out_net" if pct_ok else "不可用(源未给流入/流出总额)",
         "direction": ("inflow" if net > 0 else ("outflow" if net < 0 else "flat"))
                      if net is not None else "unknown",
-        "boards_count": mkt.get("sectors_count"),
-        "main_pct_note": "main_pct = 净额/(流入+流出总额)×100，分母不是成交额；"
-                         "对外写「资金净占比」，不得写成「占成交额比例」，一次论证只引用一次",
-        "label_note": "口径为板块汇总的量价方向净额，不含主力/散户单型分类；"
-                      "对外写「资金净额」，不得写「主力净流出」",
+        "boards_count": None if is_index_caliber else mkt.get("sectors_count"),
+        "main_pct_note": ("EM fflow 口径不提供流入/流出总额，net_pct 不可用；"
+                          "不得用成交额或分位口径补算占比"
+                          if is_index_caliber else
+                          "main_pct = 净额/(流入+流出总额)×100，分母不是成交额；"
+                          "对外写「资金净占比」，不得写成「占成交额比例」，一次论证只引用一次"),
+        "label_note": ("指数成分股主力净额（主力=超大单+大单，四档可拆，当日累计）；"
+                       "对外写「资金净额」，不得写成「主力净流出」；与板块汇总/量价近似不可互比"
+                       if is_index_caliber else
+                       "口径为板块汇总的量价方向净额，不含主力/散户单型分类；"
+                       "对外写「资金净额」，不得写「主力净流出」"),
     }
     if not pct_ok:
-        warnings.append("大盘 main_pct 分母不可用（源未给 in_net/out_net），不得据此论证流出占比")
+        warnings.append("大盘 main_pct 不可用" +
+                        ("（EM fflow 不提供流入/流出总额分母，属口径限制）"
+                         if is_index_caliber else "（源未给 in_net/out_net）") +
+                        "，不得据此论证流出占比")
 
     board_rows: Dict[str, Any] = {}
     for label, scope in (("industry", "sector"), ("concept", "concept")):

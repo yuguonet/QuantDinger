@@ -425,6 +425,25 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
                          code or "(空)", q_m.group(1), kind)
             code = q_m.group(1)
         known = set(v["codes"]) | ({q_m.group(1)} if q_m else set())
+        # 指数别名兜底（2026-12-11 事故）：大盘/上证类 claim 的 code 常被 LLM 抽成
+        # 别名（「大盘」）而非 6 位码——指数问句/回答里都没有 6 位码 ⇒ 指数类 claim
+        # 整类被前置丢弃（实测 7/7 全丢、T+N 追责断档）。别名归一到卡片映射的
+        # 6 位码后放行（大盘→000001，与 guess_subject 同源）。
+        _idx = getattr(getattr(v["prof"], "subject", None), "index_alias", None) or ()
+        _alias_map: Dict[str, str] = {}
+        if isinstance(_idx, dict):
+            _alias_map = {str(a): str(c).split(".")[0] for a, c in _idx.items()}
+        elif _idx:
+            _alias_map = {str(a): str(c).split(".")[0] for a, c in _idx}
+        if code in _alias_map:
+            code = _alias_map[code]
+        # 白名单补全（2026-12-11 二修）：问句/回答出现**任一**指数别名 ⇒ 其映射码
+        # 全部成为合法标的——LLM 已直接抽「000001」（正确），但问句/回答里都没有
+        # 该字样字面 ⇒ known 空 ⇒ 又全丢（实测抽出=0 丢弃=9）。别名出现即补。
+        _hay = f"{query or ''}\n{answer or ''}"
+        for _aa, _cc in _alias_map.items():
+            if _aa in _hay:
+                known.add(_cc)
         if not re.fullmatch(r"\d{6}", code) or code not in known:
             dropped += 1
             continue

@@ -402,6 +402,17 @@ def _fetch_market_daily(days: int) -> List[Dict[str, Any]]:
     return [r for r in out if r["trade_date"]]
 
 
+def _incomplete_kline1m(row: Dict[str, Any]) -> bool:
+    """写入闸门第二道：带 coverage 且明确 complete=False 的 kline_1m 行禁止落库。
+
+    只拦「行自带 coverage 且标记不全」的；DB 读回的行没有 coverage（未知），放行，
+    避免误伤历史回填/远端行。第一道在 _market_from_kline1m/_stock_from_kline1m。
+    """
+    return (str(row.get("source") or "") == "kline_1m"
+            and isinstance(row.get("coverage"), dict)
+            and row["coverage"].get("complete") is False)
+
+
 def upsert_market(rows: List[Dict[str, Any]]) -> int:
     if not rows:
         return 0
@@ -410,6 +421,10 @@ def upsert_market(rows: List[Dict[str, Any]]) -> int:
     with _pool().connection() as conn:
         with conn.cursor() as cur:
             for r in rows:
+                if _incomplete_kline1m(r):
+                    logger.warning("[fund_flow_api] %s 覆盖不全，upsert_market 跳过落库",
+                                   r.get("trade_date"))
+                    continue
                 cur.execute(
                     f"""INSERT INTO {T_MARKET}
                         (trade_date, main_net, super_net, large_net, mid_net,
@@ -654,6 +669,10 @@ def upsert_stock(rows: List[Dict[str, Any]]) -> int:
             for r in rows:
                 if not r.get("code") or not r.get("trade_date"):
                     continue
+                if _incomplete_kline1m(r):
+                    logger.warning("[fund_flow_api] %s %s 覆盖不全，upsert_stock 跳过落库",
+                                   r.get("code"), r.get("trade_date"))
+                    continue
                 cur.execute(
                     f"""INSERT INTO {T_STOCK}
                         (trade_date, code, main_net, super_net, large_net,
@@ -687,6 +706,46 @@ def upsert_stock(rows: List[Dict[str, Any]]) -> int:
 # 本段补「单日全市场批量聚合 -> upsert」+ 最近 N 日缺失自愈,
 # 由 scheduler 每日调用, 长期攒出可判定的样本量(1m 现有仅 ~110 交易日)。
 MIN_SYMBOLS_PER_DAY_STORE = 3000   # 当日覆盖票数低于此值 => 源未就绪, 不落库
+
+# ── 写入闸门（2026-12-11 根因修复）──────────────────────────────────────────
+# 背景: 2026-12-01 17:11 写入时当日 1m 只回填了约 13 分钟，`_flow_from_1m_day`
+#   按残缺数据算出 turnover=882 亿（正常 ~1.3 万亿）并**永久留库**（写入即定稿，
+#   之后再无重算）。个股侧早有覆盖率闸门（MIN_SYMBOLS_PER_DAY_STORE），大盘侧漏了。
+# 判据（写入前判，不达标即拒绝落库，宁缺勿脏）:
+#   ① 末日 bar 必须到收盘前 LAST_BAR_MIN_HM（14:57），否则视为未回填完；
+#   ② 大盘: 覆盖票数 ≥ MIN_SYMBOLS_PER_DAY_STORE；个股: 当日 bar 数 ≥ MIN_STOCK_BARS_1M。
+# 拒绝后该日无完整行：快照兜底会写 source=snapshot_approx 的盘中/全天行（口径不同
+#   但 turnover 完整），刷新记录 leave missing_dates 可见，不会被误当完整日。
+LAST_BAR_MIN_HM = "14:57"
+MIN_STOCK_BARS_1M = 180            # 个股当日 1m 最少 bar 数（正常 240，留 60 根容错）
+
+
+def _kline_1m_day_ready(day: str,
+                        min_symbols: int = MIN_SYMBOLS_PER_DAY_STORE) -> Dict[str, Any]:
+    """轻量覆盖度判定（只查 max(time) + 覆盖票数），供批量落库前闸门复用。
+
+    用于「已经自己聚合过、没有走 _flow_from_1m_day」的写入路径：
+    upsert_stock_day_from_1m / backfill_sector_from_1m。判据与 _flow_from_1m_day
+    的 coverage 同源（末日 bar ≥ 14:57 ∧ 覆盖票数 ≥ 阈值）。
+    """
+    day_s = str(day)[:10]
+    year = int(day_s[:4])
+    table = _kline_1m_year_table(year)
+    try:
+        with _pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT max(time), count(DISTINCT symbol) FROM {table} "
+                    f"WHERE time >= %s::timestamp AND time < %s::timestamp + interval '1 day'",
+                    (day_s, day_s))
+                mx, nsym = cur.fetchone()
+    except Exception as e:
+        logger.warning("[fund_flow_api] %s 1m 覆盖度查询失败: %s", day_s, e)
+        return {"complete": False, "nsym": 0, "last_bar": None, "error": str(e)}
+    last_bar = str(mx)[:16] if mx else None
+    complete = bool(last_bar and last_bar >= f"{day_s} {LAST_BAR_MIN_HM}"
+                    and int(nsym or 0) >= int(min_symbols))
+    return {"complete": complete, "nsym": int(nsym or 0), "last_bar": last_bar}
 
 
 def _stock_flows_from_1m_day(day: str) -> list:
@@ -746,6 +805,12 @@ def upsert_stock_day_from_1m(day: str) -> int:
     if len(rows) < MIN_SYMBOLS_PER_DAY_STORE:
         logger.warning("[fund_flow_api] %s 覆盖票数 %d < %d => 跳过落库(源未就绪)",
                        day, len(rows), MIN_SYMBOLS_PER_DAY_STORE)
+        return 0
+    # 写入闸门（2026-12-11）：票数够但 1m 只到半日（如只回填到 10:00）同样不落库
+    cov = _kline_1m_day_ready(day)
+    if not cov.get("complete"):
+        logger.warning("[fund_flow_api] %s 1m 覆盖不全(last_bar=%s, nsym=%s) => 跳过落库",
+                       day, cov.get("last_bar"), cov.get("nsym"))
         return 0
     ensure_fund_flow_tables()
     payload = [(day, code, net, amt, "kline_1m", True) for code, net, amt in rows]
@@ -890,6 +955,13 @@ def backfill_sector_from_1m(days: int = 7,
             logger.warning("[fund_flow_api] 板块 %s 覆盖票数 %d < %d => 跳过落库(源未就绪)",
                            day, len(nets), MIN_SYMBOLS_PER_DAY_STORE)
             skipped.append({"day": day, "nsym": len(nets)})
+            continue
+        cov = _kline_1m_day_ready(day)
+        if not cov.get("complete"):
+            logger.warning("[fund_flow_api] 板块 %s 1m 覆盖不全(last_bar=%s) => 跳过落库",
+                           day, cov.get("last_bar"))
+            skipped.append({"day": day, "nsym": len(nets),
+                            "last_bar": cov.get("last_bar")})
             continue
         for bt in need:
             rows = _aggregate_sector(bt, [(day, nets)])
@@ -1234,7 +1306,9 @@ def _flow_from_1m_day(day: str, code: Optional[str] = None,
     sql = (
         "WITH t AS ("
         "  SELECT symbol, time, open, close, volume,"
-        "         lag(close) OVER (PARTITION BY symbol ORDER BY time) AS pc"
+        "         lag(close) OVER (PARTITION BY symbol ORDER BY time) AS pc,"
+        # 覆盖度（2026-12-11 写入闸门）：末日 bar + 总 bar 数，随同一次扫描取出
+        "         max(time) OVER () AS mx, count(*) OVER () AS nb"
         f"  FROM {table} WHERE {where}"
         "), s AS ("
         "  SELECT symbol,"
@@ -1242,27 +1316,29 @@ def _flow_from_1m_day(day: str, code: Optional[str] = None,
         #   实测 240 根 bar 中 239 根落入 ELSE 0, 全天净额只由开盘首根决定。
         #   正确的 ref 是**前一根 close**(pc), 首根才用 open。
         "         CASE WHEN pc IS NOT NULL THEN pc ELSE open END AS ref,"
-        "         close, volume"
+        "         close, volume, mx, nb"
         "  FROM t"
         "), d AS ("
         "  SELECT symbol,"
         "         CASE WHEN close > ref THEN volume * close"
         "              WHEN close < ref THEN -(volume * close)"
         "              ELSE 0 END AS net,"
-        "         volume * close AS amt"
+        "         volume * close AS amt, mx, nb"
         "  FROM s WHERE volume > 0 AND close > 0"
         "), p AS ("
-        "  SELECT symbol, sum(net) AS net, sum(amt) AS amt FROM d GROUP BY symbol"
+        "  SELECT symbol, sum(net) AS net, sum(amt) AS amt,"
+        "         max(mx) AS mx, max(nb) AS nb FROM d GROUP BY symbol"
         ") SELECT coalesce(sum(net),0), coalesce(sum(amt),0), count(*),"
         "        coalesce(sum(CASE WHEN net>0 THEN net ELSE 0 END),0),"
-        "        coalesce(sum(CASE WHEN net<0 THEN -net ELSE 0 END),0) "
+        "        coalesce(sum(CASE WHEN net<0 THEN -net ELSE 0 END),0),"
+        "        max(mx), max(nb) "
         " FROM p WHERE amt < 200000000000"
     )
     try:
         with _pool().connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(args))
-                net, amt, nsym, inflow, outflow = cur.fetchone()
+                net, amt, nsym, inflow, outflow, mx, nb = cur.fetchone()
     except Exception as e:
         logger.warning("[fund_flow_api] 1m 资金流失败(%s): %s", day, e)
         return None
@@ -1272,6 +1348,15 @@ def _flow_from_1m_day(day: str, code: Optional[str] = None,
     outflow = float(outflow or 0)
     pct = _pct(net, amt)
     direction = "inflow" if net > 0 else ("outflow" if net < 0 else "flat")
+    # 写入闸门：完整日 = 末日 bar 到 14:57 且覆盖达标（口径见文件头 LAST_BAR_MIN_HM 段）
+    last_bar = str(mx)[:16] if mx is not None else None
+    last_ok = bool(last_bar) and last_bar >= f"{day_s} {LAST_BAR_MIN_HM}"
+    if code:
+        complete = last_ok and int(nb or 0) >= MIN_STOCK_BARS_1M
+    else:
+        complete = last_ok and int(nsym or 0) >= MIN_SYMBOLS_PER_DAY_STORE
+    coverage = {"nsym": int(nsym or 0), "nbars": int(nb or 0),
+                "last_bar": last_bar, "complete": bool(complete)}
     out = {
         "trade_date": str(day)[:10],
         "main_net": round(net, 2),
@@ -1288,6 +1373,7 @@ def _flow_from_1m_day(day: str, code: Optional[str] = None,
         "source": "kline_1m",
         "approx": True,
         "until": (str(until)[:5] if until else None),
+        "coverage": coverage,
         "note": f"1m OHLCV 量价方向近似 nsym={nsym} (非主力单型)",
     }
     return out
@@ -1332,24 +1418,39 @@ def _recent_1m_days(code: Optional[str] = None, days: int = 30) -> List[str]:
 
 
 def _market_from_kline1m(days: int, as_of: Optional[str] = None) -> List[Dict[str, Any]]:
-    """最近 N 个交易日 (从 kline_1m)。"""
+    """最近 N 个交易日 (从 kline_1m)。**覆盖不全的日拒绝返回**（写入闸门）。"""
     dts = _recent_1m_days(days=days)
     if as_of:
         dts = [d for d in dts if d <= str(as_of)[:10]]
     rows = []
     for d in dts:
         r = _flow_from_1m_day(d)
-        if r:
-            rows.append(r)
+        if not r:
+            continue
+        cov = r.get("coverage") or {}
+        if cov.get("complete") is False:
+            # 2026-12-11 根因修复：1m 未回填完时算出的行不得以完整日身份落库
+            logger.warning(
+                "[fund_flow_api] %s 1m 覆盖不全(nsym=%s, last_bar=%s, turnover=%.2f亿)，"
+                "拒绝作为日线落库", d, cov.get("nsym"), cov.get("last_bar"),
+                float(r.get("turnover_yi") or 0))
+            continue
+        rows.append(r)
     return rows
 
 
 def _stock_from_kline1m(code: str, days: int) -> List[Dict[str, Any]]:
-    """个股最近 N 日 1m 资金流。"""
+    """个股最近 N 日 1m 资金流（覆盖不全的日同样拒绝，口径同大盘）。"""
     out = []
     for d in _recent_1m_days(code=code, days=days):
         r = _flow_from_1m_day(d, code=code)
         if not r:
+            continue
+        cov = r.get("coverage") or {}
+        if cov.get("complete") is False:
+            logger.warning(
+                "[fund_flow_api] %s %s 1m 覆盖不全(bars=%s, last_bar=%s)，拒绝落库",
+                code, d, cov.get("nbars"), cov.get("last_bar"))
             continue
         out.append({
             "trade_date": r["trade_date"], "code": code,

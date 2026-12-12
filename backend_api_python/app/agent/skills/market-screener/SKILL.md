@@ -4,7 +4,8 @@ description: 从A股全市场筛选短中线标的。用户问"今天买什么�
 metadata:
   version: 1.0.0
   tags: market, screener, short_term, mid_term, a_share
-  tools: run_skill, scan_eltdx_auction
+  tools: screen_pool, scan_eltdx_auction
+  # 管道工具化（2026-12-11）：选人层 universe 加载+KPI 过滤已迁 tools/finance/screen_pool（金融域通用，其他链可 search/直调）；本技能为薄壳（方法论+展示），_pools/_filter 仅 re-export 兼容面。
   entry_funcs: run, phase1, phase2, phase3, phase4, backfill
 ---
 

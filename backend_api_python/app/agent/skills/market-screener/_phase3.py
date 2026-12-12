@@ -368,7 +368,13 @@ def early_scan(day: str, ranked: Dict[str, Any],
             high_health.append(row_h)
 
         # ② 1进2/2进3：昨 1/2 连板，今涨幅>=起步阈 或 竞价承接比>=阈
-        if lb in (1, 2):
+        # 高位排除（2026-12-11 用户裁定）：10天7板（wave_zt=7）等高位票不是
+        # 新晋「1进2」——它已经是高位连板架构，标签进晋级候选是误导（用户实测
+        # 发现）。高位判定与输出规制③同口径：wave_zt>=3 或 ret5>=30%。
+        _wz = row.get("wave_zt")
+        if (lb in (1, 2)
+                and not ((_wz is not None and int(_wz) >= 3)
+                        or (ret5 is not None and ret5 >= 30.0))):
             a = auc.get(c) or {}
             a_amt = float(a.get("open_amount") or 0)
             yc_amt = float(a.get("close_amount") or 0)
