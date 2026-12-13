@@ -153,15 +153,17 @@ class GroundingMixin:
             return status, message
 
         corpus = self._observation_corpus()
-        check_numbers = bool(corpus.strip())
+        # P0-4c（2026-12-13）：取消 corpus 短路——空语料分支在 check_grounding 内
+        # 加严（零工具+≥2 数字⇒拦），此前 corpus 空直接跳过整门（编造数字根因）。
         t0 = _time.perf_counter()
-        guide = self._grounding_violation_timed(message, corpus) if check_numbers else None
+        guide = self._grounding_violation_timed(message, corpus)
         banned = self._banned_violation(message)
         retries = 0
         while (guide is not None or banned is not None) \
                 and retries < self.config.grounding_max_retries:
             retries += 1
-            self._steps_taken = 0
+            # P1-3（2026-12-13）：不归零 _steps_taken——重写轮保持累计预算
+            # （此前归零绕步数闸，畸形语料可无限重写）；重写次数由 grounding_max_retries 收敛。
             t1 = _time.perf_counter()
             self._g_mark("REWRITE#%d 前 messages=%d" % (
                 retries, len(getattr(self, "messages", []) or [])), t0)
@@ -183,7 +185,11 @@ class GroundingMixin:
                 )
             status, message = super().run(prompt)
             self._g_mark("REWRITE#%d 后" % retries, t1)
-            guide = self._grounding_violation_timed(message, corpus) if check_numbers else None
+            # P1-3（2026-12-13）：重写轮重取语料——重写过程可能新取数（合法数字
+            # 写进答复），旧语料判定会二次误伤；且 _steps_taken 不归零（原每轮
+            # 归零绕步数闸——重写给 ≤3 步独立小预算而非无限重写）。
+            corpus = self._observation_corpus()
+            guide = self._grounding_violation_timed(message, corpus)
             banned = self._banned_violation(message)
 
         if banned is not None:

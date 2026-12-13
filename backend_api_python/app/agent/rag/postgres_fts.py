@@ -78,16 +78,21 @@ class PostgresFTSRetriever:
                     END IF;
                 END $$;
             """)
-            # 填充 tsvector（只更新 NULL 的行）
+            # 填充 tsvector（只更新 NULL 的行）——P0-5：同查询侧 _tokenize_chinese
+            # 切 gram（此前 raw concat：查询查 gram、索引 raw ⇒ 中文检索恒空）。
+            # SQL 无 Python 分词：fetch 字段 + 逐行 UPDATE（幂等可重跑）。
             cur.execute(f"""
-                UPDATE {self.table}
-                SET fts_vector = to_tsvector('simple',
-                    COALESCE(symbol, '') || ' ' ||
-                    COALESCE(decision, '') || ' ' ||
-                    COALESCE(summary, '')
-                )
-                WHERE fts_vector IS NULL;
+                SELECT id, COALESCE(symbol, ''), COALESCE(decision, ''),
+                       COALESCE(summary, '')
+                FROM {self.table} WHERE fts_vector IS NULL LIMIT 5000
             """)
+            for _rid, _sym, _dec, _summ in cur.fetchall():
+                cur.execute(f"""
+                    UPDATE {self.table}
+                    SET fts_vector = to_tsvector('simple', %s)
+                    WHERE id = %s
+                """, (_tokenize_chinese(
+                    f"{_sym} {_dec} {_summ}"), _rid))
             # 创建 GIN 索引（如果不存在）
             cur.execute(f"""
                 CREATE INDEX IF NOT EXISTS idx_{self.table}_fts

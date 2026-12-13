@@ -20,7 +20,9 @@ logger = logging.getLogger(__name__)
 def _doc_key(doc: dict) -> str:
     """为去重生成稳定 key，优先使用元数据 ID，其次使用内容片段。"""
     metadata = doc.get("metadata") or {}
-    for key in ("id", "doc_id", "source_id", "url", "source"):
+    # P0-1 收口（2026-12-13）：候选表**删除 `source`**——source 是路由类型常量、
+    # 非唯一 id，留着会让"有 source 无 id"的 doc（如旧 chat_history 路）整路坍缩。
+    for key in ("id", "doc_id", "source_id", "url"):
         value = metadata.get(key)
         if value:
             return f"{key}:{value}"
@@ -260,6 +262,12 @@ class ChatHistoryRetriever:
             docs.append({
                 "content": r["content"],
                 "metadata": {
+                    # P0-1 收口（2026-12-13）：chat_history 路补稳定 id（此前无 id +
+                    # source 常量 ⇒ _doc_key 全折叠为 1 条）。
+                    "id": "chat:%s:%s:%s" % (
+                        r["session_id"], r["created_at"],
+                        __import__("hashlib").sha1(
+                            str(r["content"]).encode("utf-8")).hexdigest()[:8]),
                     "source": "chat_history",
                     "role": r["role"],
                     "session_id": r["session_id"],

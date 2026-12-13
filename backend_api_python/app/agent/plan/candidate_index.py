@@ -189,16 +189,43 @@ def build_tool_candidates(provider) -> List[Candidate]:
 
 # 硬约束过滤（§3.2）
 
+_LIFECYCLE_CACHE: Dict[str, str] = {}   # P1-1：上次成功查询的 lifecycle 快照（DB 抖动降级用）
+
+
 def _skill_states(names: Sequence[str]) -> Optional[Dict[str, str]]:
-    """批量生命周期查询（registry 单一真源；None = 不可用，fail-open 全量保留）。"""
-    return sr.get_lifecycle_states(list(names or []))
+    """批量生命周期查询（registry 单一真源）。
+
+    P1-1（2026-12-13）：DB 失败不再 fail-open 全量放行——**按禁用处理**（从未见过的
+    技能）或**本地缓存上次状态**（见过的技能保其终态）。此前 DB 抖动放行已 disabled
+    技能＝导出禁用技能的重激活面（演练事故通道）。
+    """
+    ids = [str(n) for n in (names or []) if str(n)]
+    if not ids:
+        return {}
+    try:
+        states = sr.get_lifecycle_states(ids)
+    except Exception:
+        states = None
+    if states is not None:
+        _LIFECYCLE_CACHE.update(states)
+        return states
+    # DB 失败：用本地缓存；从未见过的技能 ⇒ 按禁用（fail-closed，配合 skill_registry
+    # 幂等初始化 active 的部署约定：存量技能 init 后均在缓存里，新建技能首查失败=未知=禁用）。
+    out = {}
+    for n in ids:
+        if n in _LIFECYCLE_CACHE:
+            out[n] = _LIFECYCLE_CACHE[n]
+        else:
+            out[n] = "disabled"      # 从未见过 + DB 不可用 ⇒ 按禁用（不静默放行）
+    return out
 
 
 def filter_available(cands: Sequence[Candidate]) -> List[Candidate]:
     """硬约束过滤：非 active 技能/未注册工具不进候选。
 
-    fail-open 语义：registry 不可用（states=None）⇒ 技能全量保留——回到既有
-    技能匹配路径，**不静默返回空成功形状**（§3.2）。
+    fail-closed（P1-1，2026-12-13）：DB 不可用时 `_skill_states` 用本地缓存上次状态、
+    从未见过按 disabled，不再全量放行（此前 fail-open 会重激活已 disabled 技能）。
+    故 `states` 现**恒为 dict**（`if states is None` 仅留作防御式兜底）。
     """
     skills = [c for c in cands if c.kind == "skill"]
     tools = [c for c in cands if c.kind == "tool"]

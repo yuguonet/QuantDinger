@@ -15,7 +15,12 @@ from typing import Any, Dict, Optional
 def doc_item(*, decision: Optional[str], symbol: Optional[str],
              summary: Optional[str], created_at: Any, source: str,
              content_limit: int = 500, **extra: Any) -> Dict[str, Any]:
-    """组装一条 RAG 文档：content 截断 + metadata 信封 + extra 透传键。"""
+    """组装一条 RAG 文档：content 截断 + metadata 信封 + extra 透传键。
+
+    稳定唯一 id（P0-1，2026-12-13）：`metadata["id"]` = sha1 内容哈希——同文档
+    跨轮同 key、不同文档不同 key，供 _doc_key 去重与 RRF 融合对齐；缺 decision
+    的文档也唯一（content 含 symbol+summary+date）。
+    """
     content = f"{decision or ''} {symbol or ''} {summary or ''}"
     item: Dict[str, Any] = {
         "content": content[:content_limit],
@@ -26,5 +31,9 @@ def doc_item(*, decision: Optional[str], symbol: Optional[str],
             "date": str(created_at) if created_at else "",
         },
     }
+    import hashlib as _hl
+    item["metadata"]["id"] = "%s:%s:%s:%s" % (
+        source, symbol or "", item["metadata"]["date"],
+        _hl.sha1(content.encode("utf-8")).hexdigest()[:8])
     item.update(extra)
     return item

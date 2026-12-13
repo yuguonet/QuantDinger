@@ -156,12 +156,17 @@ class PostgresMemory(MemoryBase):
                         c.execute(sql.SQL("""
                             CREATE INDEX IF NOT EXISTS {} ON {} USING gin({})
                         """).format(fts_idx, tbl, fts_col))
-                        # 回填已有数据的 tsvector
-                        c.execute(sql.SQL("""
-                            UPDATE {} SET fts_vector =
-                                to_tsvector('simple', COALESCE(content, ''))
-                            WHERE fts_vector IS NULL
-                        """).format(tbl))
+                        # 回填已有数据的 tsvector（P0-5：同 INSERT 口径切 gram——
+                        # SQL 内无 Python 分词函数，fetch+UPDATE 幂等可重跑）
+                        c.execute(sql.SQL(
+                            "SELECT id, content FROM {} WHERE fts_vector IS NULL "
+                            "LIMIT 5000").format(tbl))
+                        _rows = c.fetchall()
+                        for _rid, _ct in _rows:
+                            c.execute(sql.SQL(
+                                "UPDATE {} SET fts_vector = to_tsvector('simple', %s) "
+                                "WHERE id = %s").format(tbl),
+                                (_tokenize_chinese(_ct or ""), _rid))
 
                         conn.commit()
                     finally:
@@ -191,10 +196,13 @@ class PostgresMemory(MemoryBase):
             with self._get_connection() as conn:
                 c = _raw_cursor(conn)
                 try:
+                    # P0-5（2026-12-13）：索引侧切 gram 对齐查询侧（_tokenize_chinese）——
+                    # 此前写 raw content：查询侧查 gram、索引侧无 gram ⇒ 中文检索恒空。
                     c.execute(sql.SQL(
                         "INSERT INTO {} (session_id, role, content, fts_vector) "
                         "VALUES (%s, %s, %s, to_tsvector('simple', %s))"
-                    ).format(tbl), (session_id, role, content, content))
+                    ).format(tbl), (session_id, role, content,
+                                _tokenize_chinese(content)))
                     c.execute(sql.SQL("""
                         DELETE FROM {}
                         WHERE session_id = %s

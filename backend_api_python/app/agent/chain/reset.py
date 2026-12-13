@@ -158,6 +158,9 @@ def reset_weights(dry_run: bool = True) -> Dict[str, Any]:
                 out["ok"] = True
                 out["note"] = "dry_run：未更新，确认后 dry_run=False"
                 return out
+            # P1-1（2026-12-13）：WHERE 限定迭代层——此前全表 UPDATE 把 brew_state
+            # 行（revision/low_streak 修订台账）也归零=技能修订状态丢失。brew_state
+            # 是技能迭代台账，不受权重复位面管辖（规划长期方案：brew_state 迁出本表）。
             cur.execute("""
                 UPDATE qd_agent_weights
                    SET weight = %s,
@@ -168,6 +171,7 @@ def reset_weights(dry_run: bool = True) -> Dict[str, Any]:
                        return_per_day = NULL,
                        decay_half_life = NULL,
                        last_updated = NOW()
+                WHERE layer IN ('skill', 'factor', 'tool', 'chain')
             """, (_WEIGHT_INITIAL, _SAMPLE_INITIAL))
             out["rows"] = int(cur.rowcount or 0)
             conn.commit()

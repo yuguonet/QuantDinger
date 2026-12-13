@@ -194,9 +194,18 @@ def extract_numbers(text: str) -> list:
 
 
 def numbers_match(a: float, b: float, *, tol_rel: float = _MATCH_TOL_REL,
-                  tol_abs: float = _MATCH_TOL_ABS) -> bool:
-    """两数是否匹配（含变体：±容差、正负号无关『复权同值不同号』、百分号 /100）。"""
-    for x, y in ((a, b), (abs(a), abs(b)), (a / 100.0, b), (a, b / 100.0)):
+                  tol_abs: float = _MATCH_TOL_ABS,
+                  allow_pct_scale: bool = True) -> bool:
+    """两数是否匹配（含变体：±容差、正负号无关『复权同值不同号』、百分号 /100）。
+
+    P0-4b（2026-12-13）：`/100` 变体仅在 `allow_pct_scale=True` 时试——此前
+    无条件允许，语料 320、结论编 3.2（无%）也"溯源"（编造 3.2 借语料 320 的根因）。
+    调用方按语料是否带 % 决定是否传 True。
+    """
+    pairs = ((a, b), (abs(a), abs(b)))
+    if allow_pct_scale:
+        pairs += ((a / 100.0, b), (a, b / 100.0))
+    for x, y in pairs:
         if abs(x - y) <= tol_abs + tol_rel * max(abs(x), abs(y)):
             return True
     return False
@@ -225,19 +234,25 @@ def value_in_corpus(value, corpus: str, *, corpus_text: str = None,
     except Exception:
         return True          # 非数值（文本字段）不在溯源范围
     vals = corpus_vals if corpus_vals is not None else _corpus_values(text)
-    return any(numbers_match(v, c) for c in vals)
+    allow_pct = "%" in (corpus or "") if corpus_text is None else ("%" in (corpus_text or ""))
+    return any(numbers_match(v, c, allow_pct_scale=allow_pct) for c in vals)
 
 
 def _grounded_count(nums: list, corpus: str) -> int:
-    """按变体归一计可溯源数（check_grounding 用；比原样子串宽松）。"""
+    """按变体归一计可溯源数（check_grounding 用；比原样子串宽松）。
+
+    P0-4b：`allow_pct_scale` 按语料是否带 % 决定——语料无 % 则禁 /100 变体，
+    防编造 3.2 借语料 320"溯源"。
+    """
     cvals = _corpus_values(corpus)
+    allow_pct = "%" in (corpus or "")
     n = 0
     for tok in nums:
         try:
             v = float(tok.replace(",", ""))
         except Exception:
             continue
-        if tok in corpus or any(numbers_match(v, c) for c in cvals):
+        if tok in corpus or any(numbers_match(v, c, allow_pct_scale=allow_pct) for c in cvals):
             n += 1
     return n
 
@@ -257,10 +272,21 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
     E2（2026-09-24）：可溯源计数改「变体归一」`_grounded_count`（千分位/百分号/亿·万/
     正负号无关/±容差），降低对**真数据**的误杀。
     """
-    if not text or not corpus:
-        return True, ""
     # 忽略 0/1/2 这类噪音数值（两位有效字符以下）
     nums = [n for n in _NUM_RE.findall(text) if len(n.lstrip("0.")) >= 2]
+    if not text:
+        return True, ""
+    # P0-4a（2026-12-13）：空语料加严分支——本轮零工具输出、答复却含 ≥2 个
+    # ≥2 位有效数字 ⇒ 无来源可溯源，拦下逼删/改"未获取"（此前 corpus 空直接
+    # return True 整门跳过，实测编造数字的根因之一）。
+    if not corpus:
+        if len(nums) >= 2:
+            guide = (
+                "数字溯源失败（本轮零工具输出，答复含 %d 个数值无任何来源——"
+                "疑似编造）。修复：删除这些数值只保留结论，或改为『该维度未获取』。"
+                "纯文字方法论回答里的举例数字标注'示例'即可。" % len(nums))
+            return False, guide
+        return True, ""
     if len(nums) < 4:
         return True, ""
 
@@ -292,9 +318,9 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
         guide = (
             f"数字溯源失败（{len(nums)} 个数值仅 {grounded} 个可溯源）。"
             f"以下数值在工具输出中找不到，疑似编造：{ungrounded}。"
-            "修复方法（三选一）：① 删除这些数值，只保留可溯源的数据；"
-            "② 在数值后标注来源或'估算'，如'约12.5元（估算）'；"
-            "③ 改为引用前面步骤的变量而非写死数字。"
+            "修复方法：① 删除这些数值，只保留可溯源的数据；"
+            "② 若为计算值，给出算式（如 12.5=前收11.8×(1+5.9%)），"
+            "算式中的输入值必须可溯源；③ 改为引用前面步骤的变量而非写死数字。"
             "重写 final_answer 时逐条核对每个数值。"
         )
         return False, guide

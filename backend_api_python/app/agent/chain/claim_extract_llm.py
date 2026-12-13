@@ -512,4 +512,10 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
 
     logger.info("[ClaimLLM] domain=%s 抽出=%d 丢弃=%d", ",".join(used), len(out), dropped)
     # 每条已 stamp 自身归属域（缺陷 3），不再事后 attribute_domains 重算。
+    # P1-6（2026-12-13）：校验循环全丢后回退规则通道——此前 return out 静默
+    # claims=0（LLM 抽到了但校验全拒=两通道都没走）。原文有方向语义 ⇒ return None
+    # 让 intake 走 _claims.extract_claims 规则抽取；规则仍空才记 claims=0。
+    if not out and _looks_directional(answer, prof):
+        logger.warning("[ClaimLLM] LLM 抽到的 claims 校验全丢(原文有方向语义)，降级规则抽取")
+        return None
     return out

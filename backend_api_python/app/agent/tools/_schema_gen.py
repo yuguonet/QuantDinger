@@ -210,6 +210,13 @@ def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
         if not in_args:
             desc_lines.append(line)
     description = "\n".join(desc_lines).strip()
+    # P1-4a（2026-12-13）：正文先截（上限 env 可调）、Returns 段后拼——此前
+    # 末尾 [:1024] 硬截会把 Returns 契约段切掉（模型不知返回形态）。
+    try:
+        _dmax = int(os.getenv("QD_SCHEMA_DESC_MAX", "1024"))
+    except ValueError:
+        _dmax = 1024
+    description = description[:_dmax]
     if returns_lines:
         _ret = "\n".join(returns_lines)
         if track != "nonstruct":
@@ -256,7 +263,7 @@ def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
         "type": "function",
         "function": {
             "name": func.__name__,
-            "description": description[:1024],
+            "description": description,
             "parameters": parameters,
         },
     }

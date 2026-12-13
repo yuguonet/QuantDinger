@@ -177,9 +177,15 @@ class PgVectorStore:
                     doc_vector = json.loads(embedding_json) if isinstance(embedding_json, str) else embedding_json
                     score = _cosine_similarity(query_vector, doc_vector)
                     if score >= self.score_threshold:
+                        # P0-1（2026-12-13）：稳定唯一 id——向量路径 doc 此前无 id，
+                        # 进 RRF 融合按 _doc_key 去重会同路由全并（doc_item 之外的漏网路径）。
+                        _meta = metadata if isinstance(metadata, dict) else (json.loads(metadata) if metadata else {})
+                        import hashlib as _hl
+                        _meta.setdefault("id", "vec:%s:%s" % (
+                            doc_id, _hl.sha1((content or "").encode("utf-8")).hexdigest()[:8]))
                         scored.append({
                             "content": content,
-                            "metadata": metadata if isinstance(metadata, dict) else json.loads(metadata) if metadata else {},
+                            "metadata": _meta,
                             "score": round(score, 4),
                         })
                 except Exception:

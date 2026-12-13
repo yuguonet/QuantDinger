@@ -545,16 +545,24 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
     m = re.search(r"from root_id=(\d+)", old_doc)
     since_id = int(m.group(1)) if m else None
 
+    # skill_name（拆行键）——P1-1：提前取，since 基准与修订状态复用同一次读取。
+    skill_name = Path(skill_dir).name
     # 护栏 1 真落地（审计 A4）：原料 = 旧文档 + origin root_id **之后**的增量轨迹。
-    # since_id 只用于增量取轨迹，避免全量历史反复喂给修订器导致重复强化/漂移。
-    digest = get_delta_digest(chain_name, since_root_id=since_id)
+    # P1-1（2026-12-13）：since 基准推进到「上次修订版本」——此前 revision>0 也只用
+    # origin root_id，第 2 次起把第 1 次修订已吃过的历史重复喂给修订器（重复强化/漂移）。
+    # 已修订技能改用 since_date（上次修订的 last_updated，brew_state 行）——读**上次修订
+    # 之后**的增量 delta，不再回 origin。
+    rev0 = get_skill_revision(skill_name)
+    since_date = rev0.get("revised_at") if (rev0.get("revision") or 0) > 0 else None
+    digest = get_delta_digest(chain_name, since_date=since_date,
+                            since_root_id=None if since_date else since_id)
     if not digest or (digest["n_correct"] + digest["n_falsified"]) == 0:
         return {"chain_name": chain_name, "status": "no_delta"}
 
     # 修订状态按 **skill_name** 键（拆行）：与 layer='skill' 权重行同键，
     # 评价层才能按修订时刻截新版本样本（护栏 2 的另一半在 evaluator.update_weights）。
-    skill_name = Path(skill_dir).name
-    rev = get_skill_revision(skill_name)
+    # P1-1：revision/since 基准在函数顶部已取（rev0），此处复用。
+    rev = rev0
 
     runs_txt = "\n".join(
         f"  - [{r['exec_date']}] {'✓正确' if r['correct'] is True else ('✗错误' if r['correct'] is False else '未验证')}"
@@ -626,7 +634,11 @@ def revise_skill(chain_name: str, skill_dir: str, pre_weight: float = None) -> d
     # 修订头注释：保留溯源，追加 revision 序号
     m_rev = re.search(r"from root_id=(\d+)", old_doc)
     origin = m_rev.group(1) if m_rev else "?"
-    header = (f"<!-- auto-brewed&revised {date.today().isoformat()} origin_root_id={origin} "
+    # P1-1（2026-12-13）：写读统一 `from root_id=`——此前写 `origin_root_id=`，
+    # 而读侧（本函数上方 m_rev 与 :545/:627）只认 `from root_id=` ⇒ 第 2 次修订
+    # since 基准落 None ⇒ 全量历史重喂（增量基准失效）。
+    header = (f"<!-- auto-brewed&revised {date.today().isoformat()} "
+              f"from root_id={origin} "
               f"chain={chain_name} | revision={rev['revision'] + 1} | "
               f"pre_weight={pre_weight if pre_weight is not None else 'NA'} | "
               f"{_HUMAN_EDITED_MARK} 后请去除 auto- 前缀接管 -->\n")
@@ -697,6 +709,10 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
             continue
         if w >= LOW_WEIGHT_THRESHOLD:
             continue
+        # P1-1（2026-12-13）：已 give_up 的技能短路——low_streak 已达 MAX（give_up 时
+        # 已写终值）不再进修订循环（淘汰闭环：registry lifecycle=disabled + 预选侧过滤）。
+        if (rev.get("low_streak") or 0) >= REVISE_MAX_STREAK:
+            continue
 
         skill_dir = _SKILLS_DIR / name
         if not skill_dir.exists():
@@ -728,6 +744,14 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
             if low_streak >= REVISE_MAX_STREAK:
                 logger.info("[Brewer] %s 连续 %d 轮修订后权重仍低于 %.2f → 转淘汰/人工接管",
                             name, low_streak, LOW_WEIGHT_THRESHOLD)
+                # P1-1（2026-12-13）：give_up 落终态——此前只 append 不落库，下轮
+                # low_streak（brew_state 停在旧值）重新进修订循环（淘汰闭环断）。
+                _ssl(name, REVISE_MAX_STREAK)   # 判定事件写终值
+                try:
+                    from .skill_registry import normalize_skill_id, set_lifecycle
+                    set_lifecycle(normalize_skill_id(name), "disabled")
+                except Exception as _e:
+                    logger.warning("[Brewer] give_up lifecycle 写入失败（fail-open）: %s", _e)
                 results.append({"chain_name": real_chain, "status": "give_up",
                                 "skill_dir": name, "weight": w})
                 continue

@@ -293,10 +293,21 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
         return "", {"kind": "memory", "injected": False, "chars": 0,
                     "reason": "memory 未构造"}, None
     try:
+        # P0-5（2026-12-13）：长期记忆独立检索——不依赖会话近史 hist（hist 空也召回）。
+        _lt_lines = []
+        try:
+            _lt = asyncio.run(memory.search(message, limit=3,
+                                           session_id="long_term_memory") or [])
+            for _r in _lt[:3]:
+                _c = str(_r.get("content", ""))
+                if _c and _relevance(message, _c) >= 2:
+                    _lt_lines.append("- " + _clip(_c, 200))
+        except Exception:
+            pass
         hist = asyncio.run(memory.get_history(session_id, limit=6))
-        if not hist:
+        if not hist and not _lt_lines:
             return "", {"kind": "memory", "injected": False, "chars": 0,
-                       "reason": "会话近史为空"}, None
+                       "reason": "会话近史与长期记忆均为空"}, None
         lines = []
         for m in hist:
             _role = getattr(m, "role", "user")
@@ -313,10 +324,17 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
                         "reason": f"相关度 {score} < 2 闸门丢弃"}, None
         cap = {"kind": "memory", "text": block, "chars": len(block),
                "source_ref": f"session:{session_id}"}
-        return "[会话记忆近史]\n" + block, {
-            "kind": "memory", "injected": True, "chars": len(block),
-            "reason": "相关度达标",
-        }, cap
+        out_text = "[会话记忆近史]\n" + block
+        blocks_info = [{"kind": "memory", "injected": True, "chars": len(block),
+                       "reason": "相关度达标"}]
+        # 长期记忆块（_lt_lines 已在函数顶部检索好，见 P0-5 注释）
+        if _lt_lines:
+            out_text += "\n[长期记忆·需本轮复核]\n" + "\n".join(_lt_lines)
+            blocks_info.append({"kind": "long_term_memory", "injected": True,
+                               "chars": len("\n".join(_lt_lines))})
+        return out_text, {"kind": "memory", "injected": True,
+                          "chars": sum(b["chars"] for b in blocks_info),
+                          "reason": "相关度达标"}, cap
     except Exception as e:
         return "", {"kind": "memory", "injected": False, "chars": 0,
                     "reason": f"召回异常（fail-open）: {e}"}, None
@@ -1022,6 +1040,9 @@ class QDAgentService:
         # setdefault —— 那会绕过上限，把 D-12 改回没做（有 AST 守卫盯着，见
         # tests/test_v6_skill_seen_lru.py::test_prefetch_does_not_use_bare_setdefault）。
         self._skill_seen: "OrderedDict[str, set]" = OrderedDict()
+        # P1-5（2026-12-13）：plan 状态位按 session 隔离（此前 self._qd_plan_g/_f
+        # 跨会话共享——两会话并发 G/S 混合互相污染）。
+        self._qd_plan_flags: Dict[str, dict] = {}
         self._lock = threading.Lock()
         # A-01（更正）：per-session 串行化锁，用 **threading.Lock** 且
         # 串行化点下沉到 `_run_sync`（to_thread 的 T2 工作线程）内。
@@ -1264,7 +1285,8 @@ class QDAgentService:
                 _finance_ctx = has_entity or bool(_FINANCE_GATE.search(msg_l))
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
                               and _finance_ctx)
-                _primary_ok = (not getattr(self, "_qd_plan_g", False)) and bool(best) and (hint_used or _bm25_auto or
+                _primary_ok = (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
+                              and bool(best) and (hint_used or _bm25_auto or
                                               (not _engine_used and best_score >= _SKILL_INJECT_MIN))
                 seen = self._skill_seen_for(session_id)
 
@@ -1301,7 +1323,8 @@ class QDAgentService:
                             _inject_list.append(_cn)
                     except re.error:
                         continue
-                if (not getattr(self, "_qd_plan_g", False)) and _bm25_used and _finance_ctx:
+                if (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
+                        and _bm25_used and _finance_ctx:
                     for m in _bm25:
                         _mn = str(m.get("name") or "")
                         if (not _mn or _mn in _inject_list
@@ -1627,13 +1650,19 @@ class QDAgentService:
             # F（2026-12-07）：plan 判无（skill=""）⇒ 本轮 prefetch 降级 rank-only，不再因
             #   BM25/关键词近似自动注入技能卡片；否则「模式G 动态 skill」与「近似技能卡片」
             #   双技能并存、架空 plan 的"唯一技能选择器"地位。
-            self._qd_plan_g = not str(
-                (getattr(agent, "last_plan_report", None) or {}).get("skill") or "").strip()
-            # 边①（模式F 三态）：G 不注 / F 注参考卡 / S 注选中（skill_hint 已覆盖 S）。
+            # P1-5（2026-12-13）：plan 状态位从 service self（跨会话共享）挪到
+            # **session 键控字典**——两会话并发跑 plan=G/S 混合时，此前 self._qd_plan_g
+            # 互相污染（会话 B 的 G 覆盖会话 A 的 S 门）。session_id 在场 ⇒ 按会话隔离。
+            self._qd_plan_flags = getattr(self, "_qd_plan_flags", None) or {}
             _lp_rep = getattr(agent, "last_plan_report", None) or {}
-            self._qd_plan_f = (str(_lp_rep.get("plan_mode") or "").strip() == "F")
+            self._qd_plan_flags[session_id] = {
+                "g": not str((_lp_rep or {}).get("skill") or "").strip(),
+                "f": (str(_lp_rep.get("plan_mode") or "").strip() == "F"),
+            }
+            _pf = self._qd_plan_flags[session_id]
+            # 边①（模式F 三态）：G 不注 / F 注参考卡 / S 注选中（skill_hint 已覆盖 S）。
             _forge_refs = ([str(x) for x in (_lp_rep.get("reference_skills") or []) if str(x).strip()]
-                           if self._qd_plan_f else [])
+                           if _pf["f"] else [])
             task, prefetch_report = self._prefetch(message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
                                                    forge_refs=_forge_refs,
@@ -1754,6 +1783,12 @@ class QDAgentService:
             status, text = agent.run(task)
             if status == "_ProbeInterrupt":
                 return ""  # 用户停止：安静收尾（与旧请求停止语义一致）
+            # P1-3（2026-12-13）：grounding_failed 服务层兜底——数字违规答复
+            # 原样下发（用户拿到编造数字无人拦），照 banned 路径替换成安全文案。
+            if status == "grounding_failed":
+                logger.warning("[run] 溯源门多次不合规，下发安全文案替原答复")
+                return ("本轮结论未通过数字溯源校验——多个数值无法溯源，"
+                        "疑似编造，不交付原始答复。请重新提问或稍后再试。")
             # 历史落记忆（best-effort）
             if self.memory is not None:
                 try:

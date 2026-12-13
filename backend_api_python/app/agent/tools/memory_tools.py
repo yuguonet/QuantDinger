@@ -50,13 +50,21 @@ def recall(query: str = "", count: int = 10) -> Union[Dict[str, Any], ToolResult
         {"count": N, "memories": [{role, content}, ...]}
     """
     try:
-        hist = asyncio.run(_get_memory().get_history(_MEMORY_NS, limit=max(count * 3, count)))
+        # P0-5（2026-12-13）：改走 search() 语义检索（tsvector + 相关度×时间衰减排序），
+        # 此前 get_history 子串过滤——中文子串命中率低、且 recency 排序非语义。
+        # query 空时退化为最近 N 条（search 无 query 时仍按 ts 排序取最近）。
+        if query:
+            rows = asyncio.run(_get_memory().search(
+                query, limit=max(count, 3), session_id=_MEMORY_NS))
+        else:
+            hist = asyncio.run(_get_memory().get_history(
+                _MEMORY_NS, limit=max(count * 3, count)))
+            rows = [{"role": getattr(m, "role", "user"),
+                     "content": str(getattr(m, "content", ""))}
+                    for m in (hist or [])][-count:]
     except Exception as e:
         return ToolResult(success=False, error=str(e))
-    items = [{"role": getattr(m, "role", "user"), "content": str(getattr(m, "content", ""))}
-             for m in (hist or [])]
-    if query:
-        keys = [k for k in query.lower().split() if k]
-        items = [it for it in items if any(k in it["content"].lower() for k in keys)]
-    items = items[-count:]
+    items = [{"role": str(r.get("role", "user")),
+              "content": str(r.get("content", ""))}
+             for r in (rows or [])[:count]]
     return {"count": len(items), "memories": items}

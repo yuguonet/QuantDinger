@@ -177,31 +177,51 @@ _SINGLE_STOCK_DOMAINS: Tuple[str, ...] = (
 )
 
 
+# 单股任务书十维 → 显式代表工具表（P0-3，2026-12-13）：此前 `_PREFERRED.get(dom)`
+# = 字典序首工具（无语义），单标的目录只给 1 个工具。工具名随注册表维护——
+# 改名/下架时同步本表；smoke 断言表内工具均在注册表（tests/）。
+_SINGLE_STOCK_DIM_TOOLS: Dict[str, str] = {
+    "quote": "get_realtime_quote",       # 行情
+    "kline": "get_kline",               # K线（原 agent_get_kline 已并入 get_kline）
+    "tech": "stock_daily_analysis",      # 技术面（原 technical_analysis 并入日线族六份）
+    "fund": "get_fund_flow",             # 资金流
+    "chip": "stock_daily_analysis",      # 筹码（日线族六份之一，与 tech 同工具、自动去重）
+    "val": "stock_profile",              # 估值/基本面（原 batch_valuation_compare 并入个股档案）
+    "lhb": "stock_rank",                 # 龙虎/榜单（view=dragon_tiger）
+    "intel": "search_intel",             # 情报
+    "capital": "get_lockup_expiry",      # 资本面（解禁；原表无此维，补足 8 个代表工具）
+}
+
+
 def single_target_default_tools(text: str, available_names: Iterable[str]) -> List[str]:
-    """单标的 + 无域词问法（「分析600519」）的默认代表集：每域首选工具。
+    """单标的 + 无域词问法（「分析600519」）的默认代表集：十维显式表。
 
-    纯确定性（复用 `single_target_anchor` 锚点判定 + DATA_DOMAINS），零 LLM。
+    纯确定性（复用 `single_target_anchor` 锚点判定），零 LLM。
     非单标的（0/多个锚点）返回 [] ⇒ 调用方走原路径（不缩或域全收）。
+    不在册维度（量能等无专属工具）跳过——显式表比字典序首工具有语义。
 
-    【为什么需要】「分析600519」是单股分析技能最标准的问法，但：
-      · detect_domains 无「分析」这个词 ⇒ 域词典不命中；
-      · 倒排索引 min_hits=3，短查询 token 太少 ⇒ 恒空；
-      · 快路由要求恰好单域 ⇒ 不过。
-    三个确定性信号全失效 ⇒ 预选目录 87 个全量。本函数补上第四条信号：
-    有唯一标的锚点就是"分析某一只"，其取数维度 = 单股任务书那十域的首选。
+    【为什么需要】「分析600519」是单股分析技能最标准的问法，但三个确定性
+    信号（域词典/倒排/快路由）全失效 ⇒ 目录全量。本函数补上第四条信号：
+    有唯一标的锚点就是"分析某一只"，其取数维度 = 单股任务书那十域的代表。
     """
     kind, _anchors, _names = single_target_anchor(text)
     if not kind:
         return []
     avail = set(available_names or ())
-    override = (os.getenv("QD_PRESELECT_SINGLE_DOMAINS") or "").strip()
-    doms = tuple(d.strip() for d in override.split(",") if d.strip()) if override \
-        else _SINGLE_STOCK_DOMAINS
     out: List[str] = []
-    for dom in doms:
-        pick = _PREFERRED.get(dom)
-        if pick and pick in avail and pick not in out:
-            out.append(pick)
+    for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
+        if _tool in avail and _tool not in out:
+            out.append(_tool)
+    # 覆盖 Env（回滚面）：QD_PRESELECT_SINGLE_DOMAINS 非空时退回旧每域首选口径
+    override = (os.getenv("QD_PRESELECT_SINGLE_DOMAINS") or "").strip()
+    if override:
+        doms = tuple(d.strip() for d in override.split(",") if d.strip())
+        extra = []
+        for dom in doms:
+            pick = _PREFERRED.get(dom)
+            if pick and pick in avail and pick not in extra:
+                extra.append(pick)
+        out = out + [t for t in extra if t not in out]
     return out
 
 #  五之三、预选补充域中文标签（自 qd_plan.py 迁入）
@@ -413,6 +433,8 @@ def lint_selection(
                 "索引兜底候选未在工具面内（低置信，仅告警不动）：%s"
                 % rep.index_candidates[:5])
     elif face:
+        # P0-2（2026-12-13）：parsed 现为 bool(goal)（goal = R4 语义基准；body 恒非空故不纳 plan_text）。
+        # 走到此 elif 即 R4 未执行（parsed=False，或 index/plan_text 空）→ 保守不裁，原样放行。
         rep.warnings.append(
             "无可靠语义基准（plan 未解析出 goal）→ 保守不裁，原样放行 %d 个" % len(face))
 

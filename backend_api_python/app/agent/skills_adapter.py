@@ -62,6 +62,9 @@ class SkillInfo:
     # P6依赖合同状态：frontmatter `tools:` 有缺名 ⇒ False + 原因。
     available: bool = True
     unavailable_reason: str = ""
+    # P1-4b（2026-12-13）：frontmatter metadata.aliases（逗号分隔）——此前
+    # _skill_aliases 恒传 None 硬编码，别名永不生效。
+    aliases: List[str] = field(default_factory=list)
     # （拔插化）frontmatter 显式声明的执行入口函数名列表。
     # 不声明则走约定俗成入口(run/main/start)启发式兜底。技能作者可显式声明
     # entry_funcs: [run, settle_picks] 来支持多入口——比维护裸名表更拔插。
@@ -429,6 +432,7 @@ class QDSkillAdapter:
                 body=body,
                 dir_path=str(skill_dir),
                 skill_type="markdown",
+                aliases=_as_str_list(_meta_field(meta, "aliases", [])),
             )
             self._skills[info.name] = info
             self._display_to_name[display_name] = info.name
@@ -1021,7 +1025,7 @@ def match_skills_bm25(skills: Dict[str, "SkillInfo"],
         info = skills[name]
         # ① 精确名/别名（高置信通道）
         matched_by = ""
-        aliases = _skill_aliases(name or "", None)
+        aliases = _skill_aliases(name or "", info.aliases)
         if info.display_name and info.display_name.lower() == q_lower:
             matched_by = "exact"
         elif any(a == q_lower for a in aliases):

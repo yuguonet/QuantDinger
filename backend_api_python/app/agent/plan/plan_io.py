@@ -289,7 +289,9 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     domains = []
     skill = ""
     task_mode = "数据"   # 默认数据（安全默认：保留既有执行面；方法论由规划器显式声明）
-    _meta = re.search(r'##\s*规划元信息\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    # P1-2（2026-12-13）：容错 `## 标题[:：]?[\\s\\n]*`——单行示例（`## 规划元信息：领域=X`）
+    # 与多行模板都能命中（此前严格 \\n 要求，单行仿写示例 ⇒ 段不捕获、domains/task_mode 全丢）。
+    _meta = re.search(r'##\s*规划元信息\s*[:：]?\s*\n?(.+?)(?:\n##|\Z)', body, re.S)
     if _meta:
         _meta_text = _meta.group(1)
         # 任务类型（2026-12-10 架构修复）：方法论问题（"如何评判/怎么分析"类）
@@ -298,7 +300,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         _tm = re.search(r'任务类型[：:]\s*\**\s*(方法论|数据)\s*\**', _meta_text)
         if _tm:
             task_mode = _tm.group(1)
-        _dm = re.search(r'领域[：:]\s*(\S+)', _meta_text)
+        _dm = re.search(r'领域\s*[：:=]\s*([A-Za-z0-9_\-]+)', _meta_text)
         if _dm and _dm.group(1) in _valid_doms:
             domains = [_dm.group(1)]
         _sm = re.search(r'引用技能[：:]\s*([A-Za-z0-9_-]+)', _meta_text)   # 只取技能名 token，遇全角/括注等非名符号即停（防「…（与上面一致）」括注污染）
@@ -307,9 +309,11 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         if valid_skills and skill not in valid_skills:
             skill = ""
 
-    # goal：从"## 使用场景"段提取
+    # goal：从"## 使用场景"段提取（P0-2/P1-2，2026-12-13：容错单行 `## 使用场景：…`
+    #   —— task_plan few-shot 示例即单行冒号式；旧正则强制 \n，模型照抄 ⇒ goal 空 ⇒
+    #   parsed=False ⇒ R4 仍死。现同时吃「单行冒号」与「标题独占行+正文」两种写法。）
     goal = ""
-    _sc = re.search(r'##\s*使用场景\s*\n(.+?)(?:\n##|\Z)', body, re.S)
+    _sc = re.search(r'##\s*使用场景[^\S\n]*[:：]?[^\S\n]*\n?(.+?)(?:\n##|\Z)', body, re.S)
     if _sc:
         goal = _sc.group(1).strip()[:600]
 
@@ -350,7 +354,10 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         "domains": domains,
         "tools": tools,
         "plan_text": body.strip(),
-        "parsed": False,          # 不再是 JSON 解析
+        # parsed（P0-2，2026-12-13）：语义从"JSON 解析成功"改为"结构解析出可用规划"——
+        # goal 非空即 True（goal = R4 零相关裁剪的语义基准；body 恒非空不可用），
+        # 下游 lint_selection(parsed=...) 的 R4/R4b/低置信告警链复活（此前恒 False 死代码）。
+        "parsed": bool(goal),
         "plan_mode": plan_mode,
         "reference_skills": reference_skills,
         "task_mode": task_mode,    # 方法论|数据（2026-12-10 架构修复：确定性路由字段）

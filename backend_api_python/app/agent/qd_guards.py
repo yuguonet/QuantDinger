@@ -58,7 +58,15 @@ class GuardMixin:
         try:
             tool = self.tool_registry.get(tool_name)
         except Exception:
-            return None
+            # P1-5（2026-12-13）：registry 异常 ⇒ **fail-closed** deny——此前放行
+            # （return None），registry 抖动时交易动作无确认直达。建立真实交易动作
+            # 竟因工具面故障被拦=正确地拦；registry 正常时此分支不可达。
+            return ToolOutput(
+                output=("requires_confirmation: 无法校验确认状态（工具面异常），"
+                        "请带 confirm=true 重试。"),
+                success=True,
+                metadata={"tool": tool_name, "requires_confirmation": True},
+            ).to_dict()
         if not isinstance(tool, FnToolAdapter) or not tool.requires_confirm:
             return None
         if (action.get("params") or {}).get("confirm") is True:
