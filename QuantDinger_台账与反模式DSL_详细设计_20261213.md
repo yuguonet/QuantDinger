@@ -64,6 +64,8 @@ class RunLedger:
 
 ## 1.3 写入点（3 处，全部机械/半机械，零主循环改动）
 
+> **[OpenClaw 定稿同步 2026-12-13]** 本节写入路径已按《Agent提智能力体系_统一实施文档》v1.4 §7.3 裁决修正：实施时**不新增"工具完成即写"路径**（`tools/_observe.py::_ledger_append` 已在写同粒度台账，照原样做会双记）——改为：成功数据调用**只读现役** tool_io（含本节 record_tool 的抽取逻辑：numbers/口径/summary 改为读时派生）；失败调用/非数据调用/规划播种/`ledger_note` 由 RunLedger 补记；不落 §1.2 的 `tmp/ledger_*.jsonl` 第三份文件，flush=合并视图。下方 3 处写入点的**行为语义保留**（登记什么、何时登记不变），仅实现载体从"自写文件"改为"读现役+补记"。原文保留备查。
+
 1. **工具完成即登记**（全自动）：`execute_action` 在 `super().execute_action(action)` 返回后（qd_agent.py 约 :695 `_trace_tool` 旁）加 3 行：
    ```python
    if getattr(self, "_qd_ledger", None) is not None:
@@ -230,6 +232,8 @@ self._qd_guard_state = StreakStore()   # 内含 streaks/banned/notified/…全�
 - **优先级互作**：多条同触发时的组合行为用组合测试固定（如 bash 螺旋 + 失败熔断同发 → 谁的文案在前）；
 - **性能**：纯 dict/正则运算，每步 <1ms，可忽略；
 - **YAML 加载失败**：fail-open 退回内置规则表（Python 兜底副本），不让护栏层整体失效。
+
+> **[OpenClaw 定稿同步 2026-12-13]** §2.5（diff=0 切换）与 §2.7（手写 Python 兜底副本）两处已按《Agent提智能力体系_通用与专用分层卡片化设计_20261213.md》§10 C1/C2 最终裁决更新为：①兜底副本=构建期由 YAML 生成+CI diff 锁定（手写副本禁入库）；②切换判据=diff 率<1% 且真差异=0（等价类不阻塞），每条 diff 反哺回归用例。原文保留备查。
 
 ---
 

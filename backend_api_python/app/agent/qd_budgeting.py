@@ -55,6 +55,11 @@ class BudgetMixin:
             pre = rough_token_count_estimation_for_messages(msgs)
             if pre < thr:
                 return 0
+            # Phase A：on_compact（ledger 等卡可在压缩时提供摘要；shadow 只观测）
+            try:
+                self._card_dispatch("on_compact", pre_tokens=int(pre), messages=len(msgs))
+            except Exception:
+                pass
             # F15b：经 upstream_compat 调用 —— `_do_compact` 缺失时显式告警（F12 静默失效 → 可见）
             invoke_compaction(self)
             return int(pre)

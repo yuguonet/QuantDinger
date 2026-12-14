@@ -1,0 +1,20 @@
+id: termination
+name: 终止判断
+layer: meta
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 步数将尽/边际信息增益低时主动提醒收尾，而不是硬截断
+purpose: 防螺旋烧预算、防截断丢证据
+impl: app/agent/cards/termination/module.py
+hooks: [post_action, post_deliver]
+depends: []
+metrics: [termination_advice_rate]
+switch: {env: QD_CARD_TERMINATION, default: shadow}
+budget: {token: 200, calls: 0}
+anti_pattern:
+  strongest_objection: 收尾提醒可能让模型过早停止取证；只在剩余≤2步触发
+  kill_criteria: 提前收尾导致缺口率上升 → 回退
+  review_anchor: 超步率、缺口感知准确率

@@ -1,0 +1,22 @@
+id: anti_pattern
+name: 反模式护栏 DSL
+layer: immunity
+generic: true
+version: 2
+kind: online
+fail_mode: fail-open
+status: active
+idea: 断路器从 if-else 改成声明式 {触发器→对策→遥测}
+purpose: 统一优先级/可测/可演进；为 failure_mining 产出结构化 incidents
+impl: app/agent/cards/anti_pattern/module.py
+hooks: [pre_action, post_action, post_deliver]
+depends: []
+metrics: [anti_pattern_shadow_fire, guard_shadow_diff, block_fire_count, false_block_rate]
+switch: {env: QD_CARD_ANTIPATTERN, default: active}
+budget: {token: 0, calls: 0}
+# 2026-12-14 切 active 上线观察：真实 sim + 确定性驱动已验证链路。
+# 30 天观察窗口；回退条件 false_block_rate > 5%（健康任务误拦）。
+anti_pattern:
+  strongest_objection: active 过早——影子双跑状态与现役 if-else 计数器可能漂移，必须先做 30 天对照
+  kill_criteria: false_block_rate > 5%（健康任务误拦）→ 回退 shadow
+  review_anchor: 30 天 block_fire_count / false_block_rate / blocking task share

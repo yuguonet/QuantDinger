@@ -1,0 +1,19 @@
+﻿id: self_check
+name: 交付前自检
+layer: immunity
+generic: true
+version: 1
+kind: prompt
+fail_mode: fail-open
+status: disabled     # 2026-12-13 接管裁决：A/B 实测（demo_marquee/continuation/plan_update 三回归）失败+token 增加，触发 kill_criteria，按准入纪律关闭；重启需走设计评审
+idea: 事后拦截前移为出稿前逐项自查
+purpose: 降 grounding 门重写成本，减少可避免的交付返工
+impl: app/agent/cards/self_check/module.py
+hooks: []
+depends: []
+metrics: [first_pass_rate]
+switch: {env: QD_CARD_SELFCHECK, default: off}
+anti_pattern:
+  strongest_objection: 自查清单是提示词，模型可能只走形式；必须用一次过门率验证
+  kill_criteria: 上线 2 周一次过门率不升且 prompt token 明显增加 → 关闭
+  review_anchor: grounding 重写轮次数、平均步数

@@ -1,0 +1,19 @@
+id: prediction
+name: 预测契约读数（A股 T+N）
+layer: eval
+generic: false
+version: 1
+kind: asset
+fail_mode: fail-open
+status: active
+idea: 统一读取 prediction_contract 版本/合法概率源/T+N 口径
+purpose: 让 prediction/calibration 的输出口径可审计
+impl: app/agent/cards/prediction/module.py
+hooks: []
+depends: []
+metrics: [prediction_contract_version]
+switch: {env: QD_CARD_PREDICTION, default: active}
+anti_pattern:
+  strongest_objection: 资产卡没有行为，容易变成摆设；必须被 calibration/evaluator 消费
+  kill_criteria: 连续两季无消费 → 降级为文档
+  review_anchor: contract_version / 概率源一致性

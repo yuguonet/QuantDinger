@@ -1,0 +1,20 @@
+id: num_linter
+name: 文内数字一致性
+layer: immunity
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 纯确定性检查散文数字与表格/JSON 数字是否互相矛盾
+purpose: 降"文字与表格对不上"的 10 倍错位类交付错误
+impl: app/agent/cards/num_linter/module.py
+hooks: [pre_deliver]
+depends: []
+metrics: [num_linter_mismatch_rate]
+switch: {env: QD_CARD_NUM_LINTER, default: shadow}
+budget: {token: 0, calls: 0}
+anti_pattern:
+  strongest_objection: 标签抽取是启发式，可能误报；先 shadow 统计命中/误报
+  kill_criteria: 误报率 >20% 且无标签词表可收敛 → 回退
+  review_anchor: 人工抽检 30 条交付

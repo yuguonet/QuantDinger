@@ -1,0 +1,20 @@
+id: ledger
+name: 分析台账（外置工作记忆）
+layer: cognition
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 执行中机械登记事实，压缩/回炉/溯源以台账为准而非 messages 考古
+purpose: 治压缩丢真值、语料不刷新、回炉丢细节三病灶
+impl: app/agent/cards/ledger/module.py
+hooks: [post_action, pre_deliver, post_deliver, on_compact, on_replan]
+depends: [numbers_extract]
+metrics: [ledger_coverage_data, tool_call_total]
+switch: {env: QD_CARD_LEDGER, default: shadow}
+budget: {token: 600, calls: 0}
+anti_pattern:
+  strongest_objection: fail-open 登记导致覆盖率未知，对账 100% 是幸存者样本
+  kill_criteria: 上线 2 周 ledger_coverage_data <80% 且无提升趋势 → 回退
+  review_anchor: 压缩后数字保真率、重写轮误杀率

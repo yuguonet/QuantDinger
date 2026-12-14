@@ -1,0 +1,126 @@
+# -*- coding: utf-8 -*-
+"""卡片注册表：扫描 cards/<id>/card.yaml，校验 manifest 并动态装载 module。
+
+Phase A 规则：
+- 卡片目录自包含：card.yaml + module.py + tests/；
+- manifest 缺必填字段 → 跳过该卡并 warning（不静默、不拖垮进程）；
+- module.register(rt, card) 注册 hook；prompt 卡只需 prompt_text()。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List
+import importlib
+
+import yaml
+
+from ..log import logger
+from .runtime import CardRuntime, CardSpec
+
+_CARD_DIR = Path(__file__).resolve().parent
+_LOADED = False
+_REQUIRED = ("id", "name", "layer", "generic", "version", "kind", "fail_mode",
+             "status", "impl", "hooks", "metrics", "switch")
+_KINDS = ("online", "prompt", "offline", "asset")
+_STATUS = ("draft", "shadow", "active", "disabled")
+_FAIL_MODES = ("fail-open", "fail-closed")
+
+
+def _validate(data: Dict[str, Any], path: Path) -> List[str]:
+    errs = []
+    for k in _REQUIRED:
+        if k not in data:
+            errs.append(f"缺字段 {k}")
+    if data.get("kind") not in _KINDS:
+        errs.append(f"kind 非法: {data.get('kind')}")
+    if data.get("status") not in _STATUS:
+        errs.append(f"status 非法: {data.get('status')}")
+    if data.get("fail_mode") not in _FAIL_MODES:
+        errs.append(f"fail_mode 非法: {data.get('fail_mode')}")
+    if not isinstance(data.get("hooks"), list):
+        errs.append("hooks 必须是 list")
+    if not isinstance(data.get("metrics"), list):
+        errs.append("metrics 必须是 list")
+    sw = data.get("switch")
+    if not isinstance(sw, dict) or not sw.get("env"):
+        errs.append("switch 必须是 {env, default}")
+    try:
+        int(data.get("version") or 0)
+    except Exception:
+        errs.append("version 必须是整数")
+    impl = str(data.get("impl") or "")
+    if impl:
+        # impl 形如 app/agent/cards/<id>/module.py；以包根为基准校验
+        rel = impl.split("/cards/", 1)[-1] if "/cards/" in impl else ""
+        if rel and not (_CARD_DIR / rel).exists():
+            # prompt 卡可只有 prompt.md，无 module.py
+            if not (_CARD_DIR / rel).with_suffix(".md").exists():
+                errs.append(f"impl 不存在: {impl}")
+    return errs
+
+
+def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
+    global _LOADED
+    if _LOADED and not force:
+        return rt.cards()
+    loaded: List[CardSpec] = []
+    for card_yaml in sorted(_CARD_DIR.glob("*/card.yaml")):
+        try:
+            data = yaml.safe_load(card_yaml.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            logger.warning("[card] %s 读取失败，跳过: %s", card_yaml, e)
+            continue
+        errs = _validate(data, card_yaml)
+        if errs:
+            logger.warning("[card] %s manifest 非法，拒绝加载: %s", card_yaml, "；".join(errs))
+            continue
+        card_id = str(data["id"]).strip()
+        if card_id != card_yaml.parent.name:
+            logger.warning("[card] %s id=%s 与目录名不一致，拒绝加载", card_yaml, card_id)
+            continue
+        sw = data.get("switch") or {}
+        card = CardSpec(
+            id=card_id,
+            name=str(data.get("name") or card_id),
+            layer=str(data.get("layer") or ""),
+            generic=data.get("generic"),
+            version=int(data.get("version") or 1),
+            kind=str(data.get("kind")),
+            fail_mode=str(data.get("fail_mode")),
+            status=str(data.get("status")),
+            impl=str(data.get("impl") or ""),
+            hooks=list(data.get("hooks") or []),
+            metrics=list(data.get("metrics") or []),
+            switch_env=str(sw.get("env") or ""),
+            switch_default=str(sw.get("default") or ""),
+            path=str(card_yaml.parent),
+        )
+        # 动态 import module（包内相对导入可用）
+        mod = None
+        try:
+            mod = importlib.import_module(f".{card_id}.module", package="app.agent.cards")
+        except Exception as e:
+            if card.kind in ("prompt", "asset"):
+                mod = None      # prompt 卡可无 module.py
+            else:
+                logger.warning("[card] %s module 导入失败，跳过: %s", card_id, e)
+                continue
+        card.module = mod
+        rt.add_card(card)
+        reg = getattr(mod, "register", None) if mod is not None else None
+        if callable(reg):
+            try:
+                reg(rt, card)
+            except Exception as e:
+                logger.warning("[card] %s register 失败，跳过: %s", card_id, e)
+                continue
+        loaded.append(card)
+        logger.info("[card] loaded %s (%s/%s)", card_id, card.kind, card.status)
+    _LOADED = True
+    return loaded
+
+
+def reset_for_tests() -> None:
+    """仅测试用：允许重新扫描（runtime 单例需另建）。"""
+    global _LOADED
+    _LOADED = False

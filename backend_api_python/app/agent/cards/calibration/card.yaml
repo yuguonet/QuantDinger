@@ -1,0 +1,19 @@
+id: calibration
+name: 语言校准报告
+layer: eval
+generic: true
+version: 1
+kind: offline
+fail_mode: fail-open
+status: active
+idea: 复用 chain/calib_feed.build_report，输出每格样本/独立簇/胜率/β₀/来源层
+purpose: 让"较大概率"的措辞偏差可审计，驱动校准更新
+impl: app/agent/cards/calibration/module.py
+hooks: []
+depends: []
+metrics: [calibration_brier, calibration_cell_coverage]
+switch: {env: QD_CARD_CALIBRATION, default: active}
+anti_pattern:
+  strongest_objection: 报告只统计不生效；必须把 β/覆盖反馈到 prediction 输出
+  kill_criteria: 连续季度无可更新格 → 降级为季度审计
+  review_anchor: Brier、措辞桶偏差

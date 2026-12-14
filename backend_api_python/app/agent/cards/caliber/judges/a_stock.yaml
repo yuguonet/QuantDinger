@@ -1,0 +1,29 @@
+# A股口径判据：只放词表/规则，不放算法
+keywords:
+  - 回测
+  - 复权
+  - 盘中
+  - 收盘
+  - 日线
+  - 分钟
+  - T+
+  - 日期
+  - 涨停
+  - 跌停
+rules:
+  - id: date_format
+    when: 回测/取数日期
+    text: 日期统一 YYYY-MM-DD；不要用 2026/12/13、12-13、今天收盘 等歧义写法
+  - id: adjustment
+    when: 复权
+    text: 前复权/后复权/不复权必须显式声明；不同复权口径不可直接比较
+  - id: session
+    when: 盘中/收盘
+    text: 盘中快照与收盘定稿分开；日线数据以盘后定稿为准，盘中数据要标时点
+  - id: horizon
+    when: T+N
+    text: 预测/兑现要写 horizon 与基准日；不要把不同 horizon 的结论混在一张表
+  - id: limit
+    when: 涨停/跌停
+    text: 涨跌停价按板块 limit_pct 计算，不自行乘 100；引用时标板块口径
+note: 本文件是领域数据；换市场只换 judges/<market>.yaml，不改 module.py。

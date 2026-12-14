@@ -241,6 +241,14 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
 
     def __init__(self, model, env, *, config_class: Callable = QDAgentConfig,
                  config=None, **kwargs):
+        # Phase A：能力卡在 super().__init__ 之前装载——system 组装
+        # （qd_config._load_system_template）要拿 prompt 卡的 active 文本。
+        try:
+            from .cards.runtime import load_cards
+            load_cards()
+        except Exception as _e:
+            logger.warning("[card] 启动装载失败(fail-open): %s", _e)
+        self._card_ctx: dict = {}
         super().__init__(model, env, config_class=config_class, **kwargs)
         # config 实例透传：上游只接受 config_class(**kwargs)，
         # 调用方拼好的实例无法直接传入 ⇒ 构造后
@@ -424,8 +432,113 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             action["params"] = params
         return None
 
-    # 事件钩子：审计轨迹（闭环②）
+    # ---- Phase A capability cards (host hook bus) ---------------------
+    def _card_emit(self, hook: str, **ctx):
+        """调用能力卡总线；异常 fail-open。返回 Emission 列表。"""
+        try:
+            from .cards.runtime import get_runtime
+            from .qd_hooks import current_run_id
+            rt = get_runtime()
+            rid = str(ctx.get("run_id") or current_run_id() or "")
+            if rid and getattr(self, "_card_turn_started", "") != rid:
+                rt.begin_turn(rid)
+                self._card_turn_started = rid
+            ctx.setdefault("run_id", rid)
+            ctx.setdefault("agent", self)
+            ctx.setdefault("trace", self.trace)
+            ctx.setdefault("step", getattr(self, "_steps_taken", 0))
+            ctx.setdefault("step_limit", int(getattr(self.config, "step_limit", 0) or 0))
+            return rt.emit(hook, ctx)
+        except Exception as e:
+            logger.debug("[card] emit %s 失败(fail-open): %s", hook, e)
+            return []
+
+    def _card_metric(self, payload: Any, card) -> None:
+        try:
+            data = dict(payload or {}) if isinstance(payload, dict) else {"value": payload}
+            data.setdefault("card_id", getattr(card, "id", ""))
+            data.setdefault("card_version", getattr(card, "version", 1))
+            data.setdefault("ts", _time.strftime("%Y-%m-%dT%H:%M:%S"))
+            if self.trace is not None:
+                try:
+                    self.trace.emit("card_metric", **data)
+                except Exception:
+                    pass
+            try:
+                from pathlib import Path
+                from .utils.jsonl_io import append_jsonl
+                p = Path(__file__).resolve().parent / "tmp" / "card_metrics.jsonl"
+                append_jsonl(p, [data])
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _card_apply(self, emissions, phase: str = ""):
+        """应用 active 卡的 Effect；shadow 只落 card_shadow 观测。"""
+        block = None
+        injects = []
+        for em in emissions or []:
+            card = getattr(em, "card", None)
+            status = getattr(em, "status", "")
+            effects = getattr(em, "effects", []) or []
+            if status != "active":
+                # shadow 也落指标（metrics JSONL 是 shadow 对照的原料），但不应用
+                for e in effects:
+                    if e.kind == "metric":
+                        self._card_metric(e.payload, card)
+                if effects and self.trace is not None:
+                    try:
+                        self.trace.emit(
+                            "card_shadow",
+                            card=getattr(card, "id", ""),
+                            version=getattr(card, "version", 1),
+                            kinds=[e.kind for e in effects],
+                            preview=str(effects[0].payload)[:160])
+                    except Exception:
+                        pass
+                continue
+            for e in effects:
+                if e.kind == "metric":
+                    self._card_metric(e.payload, card)
+                elif e.kind == "advise":
+                    try:
+                        self.add_message("user", str(e.payload))
+                    except Exception:
+                        pass
+                elif e.kind == "block" and e.terminal:
+                    msg = (e.payload.get("message") if isinstance(e.payload, dict)
+                           else str(e.payload)) or f"card {getattr(card, 'id', '')} blocked"
+                    block = {"output": msg, "success": False,
+                             "metadata": {"card": getattr(card, "id", "")}}
+                elif e.kind == "annotate":
+                    if self.trace is not None:
+                        try:
+                            self.trace.emit("card_annotate", card=getattr(card, "id", ""),
+                                            issue=str(e.payload)[:200])
+                        except Exception:
+                            pass
+                elif e.kind == "inject_context":
+                    injects.append(str(e.payload or ""))
+                elif e.kind == "rewrite":
+                    injects.append(str(e.payload or ""))
+        return block, ("\n\n".join(x for x in injects if x) if injects else "")
+
+    def _card_dispatch(self, hook: str, **ctx):
+        ems = self._card_emit(hook, **ctx)
+        return self._card_apply(ems, phase=hook)
+
     def execute_action(self, action: dict) -> dict:
+        # Phase A：pre_action 能力卡（shadow 只观测；active 可 block/advise）
+        _block, _ = self._card_dispatch("pre_action", action=action)
+        if _block:
+            return _block
+        result = self._execute_action_impl(action)
+        self._card_dispatch("post_action", action=action, result=result)
+        return result
+
+    # 事件钩子：审计轨迹（闭环②）
+    def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
         for probe in _hooks_now().get("probes") or ():
             try:
@@ -1010,6 +1123,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 except Exception:
                     _prior_text = ""
                 self._plan_prerun = False
+                self._card_dispatch("on_replan", round=_round, status=status,
+                                    uncovered=list(_uncovered or []))
                 if _uncovered:
                     self._replan_hint = (
                         f"第{_round}轮 Idle 但交付核对未覆盖："
@@ -1029,12 +1144,16 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                         self.trace.emit("plan_replan", round=_round, status=status)
                     except Exception:
                         pass
+            # Phase A：交付前/后能力卡（num_linter annotate、ledger flush/metric）
+            self._card_dispatch("pre_deliver", message=message, status=status)
             # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
             try:
                 self.trace.emit("tool_face_final", **tool_face_snapshot(self))
             except Exception:
                 pass
             self._spawn_tail(message, status, self.trace)
+            self._card_dispatch("post_deliver", message=message, status=status)
+            self._card_dispatch("on_trace", message=message, status=status)
             return status, message
         finally:
             try:
@@ -1043,6 +1162,14 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 pass
             if hooks and hooks.get("active_agent") is self:
                 hooks.pop("active_agent", None)
+            # Phase A：释放本 run 的卡片预算/状态（防 _turn_usage 跨会话累积）
+            try:
+                from .cards.runtime import get_runtime
+                from .qd_hooks import current_run_id
+                get_runtime().end_turn(str(current_run_id() or ""))
+                self._card_turn_started = ""
+            except Exception:
+                pass
 
     def _run_inner(self, task: str | dict, **kwargs) -> tuple[str, str]:
         # 修复（用户实测：带上下文的会话空结果静默退出）：
@@ -1050,6 +1177,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # _steps_taken 跨请求累积 → 轮次多了新消息一进来就 LimitsExceeded()
         # 且 str(e)=="" → 空结果退出。每轮 run 前归零，预算语义改为按请求。
         self._steps_taken = 0
+        # Phase A：pre_plan（每轮规划前；能力卡可注入/观测）
+        self._card_dispatch("pre_plan", task=task)
         # 跨轮防泄漏：先清掉**上一轮**残留的预算/步数/溯源/空回复
         # 控制消息，否则模型会把"已停止继续探索"当成对本轮的约束（002866 零调用根因）。
         # 必须在预选与 super().run 之前 —— 那时本轮的 task 还没进 messages。
@@ -1068,6 +1197,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置）
         self._qd_format_streak = {}     # 参数级失败连败计数（每 run 重置）
         self._qd_call_streak = {}       # 无进展断路器：同工具同参连发计数（每 run 重置）
+        # Step 0（2026-12-13）：技能偏离计数此前不在重置块里 → 跨轮累计，
+        # 第二次偏离即提前熔断（评审实测）。这里按 run 清零；declared_calls
+        # 在 qd_service._run_sync 预选前清零（它由 prefetch 注入，不能在此清）。
+        self._qd_deviation_count = {}
         self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
@@ -1098,6 +1231,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # plan_text 即本轮 skill 内容（有 skill 选 skill，无 skill 出动态 skill）。
         # 主 agent 只认 skill：skill 给什么就做什么，不考虑问题与答案的关系。
         _rep = self.last_plan_report or {}
+        # Phase A：plan_lint（规划产出后；卡片可观测/纠正，shadow 只记录）
+        self._card_dispatch("plan_lint", report=_rep)
         # R4（机器强制 S）：上一轮锻造出新技能 ⇒ 本轮**不重判模式**，直接按 S 用新技能交付
         #   （造→必然用，不依赖 LLM 是否愿再选；plan_text 不贴，避免手册冒充）。
         _force_s = getattr(self, "_qd_force_s_name", "")

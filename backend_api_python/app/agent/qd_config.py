@@ -156,7 +156,26 @@ def _load_system_template() -> str:
     here = Path(__file__).resolve().parent / "prompts"
     base = (here / "qd_core_base.txt").read_text(encoding="utf-8").strip()
     layer = (here / "qd_system.txt").read_text(encoding="utf-8").strip()
+    # Phase A：active 的 prompt 类能力卡（self_check）在 system 末尾追加。
+    # 惰性导入，避免 qd_config ↔ cards 循环；失败 fail-open 保持旧 prompt。
+    try:
+        from .cards.runtime import load_cards
+        card_prompt = load_cards().prompt_text()
+        if card_prompt:
+            layer = layer + "\n\n---\n\n" + card_prompt
+    except Exception:
+        pass
     return base + "\n\n---\n\n" + layer
+
+
+def _card_ctx_budget() -> int:
+    """单轮 inject_context 总 token 预算（Phase A 默认 4000）。"""
+    return _safe_env_int("QD_CARD_CTX_BUDGET", 4000)
+
+
+def _card_calls_budget() -> int:
+    """单轮能力卡 LLM 调用总预算（review/voi 等；Phase A 默认 4）。"""
+    return _safe_env_int("QD_CARD_CALLS_BUDGET", 4)
 
 
 # 压缩摘要金融化定制（提智点 D）：compact 默认摘要偏通用，金融细节易丢。

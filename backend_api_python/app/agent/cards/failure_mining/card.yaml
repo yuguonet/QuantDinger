@@ -1,0 +1,19 @@
+id: failure_mining
+name: 失败挖掘环
+layer: crystal
+generic: true
+version: 1
+kind: offline
+fail_mode: fail-open
+status: active
+idea: trace 筛失败→归一化签名→聚类计数→输出失败分布报告
+purpose: 让后续排期由失败分布裁决，而不是拍脑袋加卡
+impl: app/agent/cards/failure_mining/module.py
+hooks: []
+depends: []
+metrics: [failure_recurrence_rate]
+switch: {env: QD_CARD_FAILURE_MINING, default: active}
+anti_pattern:
+  strongest_objection: 只看事件计数会把噪声当病灶；必须结合 case_memory/人工归因
+  kill_criteria: 连续 2 周报告无可行动聚类 → 降级为离线月报
+  review_anchor: 失败复发率（月度）

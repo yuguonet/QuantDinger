@@ -113,6 +113,19 @@ class GroundingMixin:
                     continue
                 kept.append(ln)
             parts.append("\n".join(kept))
+        # Phase 2 读取点：ledger active 时把 tool_io 原件正文补进语料，
+        # 治"压缩后 messages 丢真值"；shadow/off 不改变现有行为。
+        try:
+            from .cards.runtime import get_runtime
+            from .qd_hooks import current_run_id
+            card = get_runtime().card("ledger")
+            if card is not None and card.effective_status() == "active":
+                from .cards.ledger.module import corpus as _ledger_corpus
+                _extra = _ledger_corpus(str(current_run_id() or ""))
+                if _extra:
+                    parts.append(_extra)
+        except Exception:
+            pass
         return "\n".join(parts)
 
     def _observation_out_files(self) -> list:

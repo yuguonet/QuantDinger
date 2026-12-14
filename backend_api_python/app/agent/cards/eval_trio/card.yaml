@@ -1,0 +1,19 @@
+id: eval_trio
+name: 评估三件套（包装）
+layer: eval
+generic: true
+version: 1
+kind: offline
+fail_mode: fail-open
+status: active
+idea: 统一 qd_bench / qd_prompt_eval / qd_smoke 的入口名，不重写评估器
+purpose: 给"变聪明"提供统一证明装置
+impl: app/agent/cards/eval_trio/module.py
+hooks: []
+depends: []
+metrics: [judge_consistency]
+switch: {env: QD_CARD_EVAL_TRIO, default: active}
+anti_pattern:
+  strongest_objection: 包装层若不改口径只是改名；必须有统一输出契约
+  kill_criteria: 与直接跑脚本结果不一致 → 回退
+  review_anchor: 三件套结果可复现

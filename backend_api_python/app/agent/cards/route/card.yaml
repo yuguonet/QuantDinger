@@ -1,0 +1,20 @@
+id: route
+name: 双过程路由（已知形状复用）
+layer: cognition
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 任务指纹命中已锻造技能形状时，提示复用而非重新规划
+purpose: 省算力、防简单任务被过度推理
+impl: app/agent/cards/route/module.py
+hooks: [pre_plan]
+depends: []
+metrics: [route_hit_rate]
+switch: {env: QD_CARD_ROUTE, default: shadow}
+budget: {token: 200, calls: 0}
+anti_pattern:
+  strongest_objection: 指纹命中不等于语义相同；错复用比慢更贵
+  kill_criteria: 命中后错误率上升 → 回退
+  review_anchor: 快路径命中率、快慢错误率差

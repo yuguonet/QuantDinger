@@ -1,0 +1,20 @@
+id: caliber
+name: A股口径显式化
+layer: immunity
+generic: false
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 时间/复权/盘中口径先于结论声明；回测日期统一 YYYY-MM-DD
+purpose: 降低"日期格式/盘中收盘/复权口径"类失败与不可比结论
+impl: app/agent/cards/caliber/module.py
+hooks: [pre_plan]
+depends: []
+metrics: [caliber_advice_rate]
+switch: {env: QD_CARD_CALIBER, default: shadow}
+budget: {token: 300, calls: 0}
+anti_pattern:
+  strongest_objection: 口径提醒可能被模型当教条；只在命中关键词时注入，先 shadow
+  kill_criteria: 注入后口径类失败不降 → 回退
+  review_anchor: 日期格式错误率、口径缺失率

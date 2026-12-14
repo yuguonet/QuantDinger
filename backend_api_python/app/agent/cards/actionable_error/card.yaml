@@ -1,0 +1,20 @@
+id: actionable_error
+name: 失败观测可行动化
+layer: cognition
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 工具失败时补正确参数/替代路径，而不是只回显错误
+purpose: 降低"同一错误原样重试"的螺旋
+impl: app/agent/cards/actionable_error/module.py
+hooks: [post_action]
+depends: []
+metrics: [actionable_error_hit]
+switch: {env: QD_CARD_ACTIONABLE_ERROR, default: shadow}
+budget: {token: 250, calls: 0}
+anti_pattern:
+  strongest_objection: 自动补参数可能误导（schema 只是形状）；只给形状与替代工具，不代填值
+  kill_criteria: 提示后同工具失败率上升 → 回退
+  review_anchor: 失败后重试成功率

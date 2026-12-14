@@ -308,6 +308,10 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
         if not hist and not _lt_lines:
             return "", {"kind": "memory", "injected": False, "chars": 0,
                        "reason": "会话近史与长期记忆均为空"}, None
+        # P0-5 修复（2026-12-13）：近史 block 与长期记忆**拆开过闸**。
+        # 旧实现把长期记忆挂在 hist 相关度闸门之后：hist 为空时 block="" →
+        # score=0 → 提前 return，_lt_lines 永远到不了注入段（新会话/首轮失效）。
+        # 现在：近史自己过 _relevance>=2；_lt_lines 已在顶部逐条过闸，独立放行。
         lines = []
         for m in hist:
             _role = getattr(m, "role", "user")
@@ -316,25 +320,35 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
                 lines.append(f"- {_role}: {_history_headline(_content)}")
             else:
                 lines.append(f"- {_role}: {_clip(_content, 200)}")
-        block = "\n".join(lines)
-        score = _relevance(message, block)
-        if score < 2:
-            return "", {"kind": "memory", "injected": False, "chars": len(block),
-                        "relevance": score,
-                        "reason": f"相关度 {score} < 2 闸门丢弃"}, None
-        cap = {"kind": "memory", "text": block, "chars": len(block),
-               "source_ref": f"session:{session_id}"}
-        out_text = "[会话记忆近史]\n" + block
-        blocks_info = [{"kind": "memory", "injected": True, "chars": len(block),
-                       "reason": "相关度达标"}]
-        # 长期记忆块（_lt_lines 已在函数顶部检索好，见 P0-5 注释）
+        hist_block = "\n".join(lines)
+        hist_score = _relevance(message, hist_block) if hist_block else 0
+        hist_ok = bool(hist_block) and hist_score >= 2
+        if not hist_ok and not _lt_lines:
+            return "", {"kind": "memory", "injected": False, "chars": len(hist_block),
+                        "relevance": hist_score,
+                        "reason": f"近史相关度 {hist_score} < 2 且无长期记忆命中"}, None
+        out_parts = []
+        blocks_info = []
+        if hist_ok:
+            out_parts.append("[会话记忆近史]\n" + hist_block)
+            blocks_info.append({"kind": "memory", "injected": True,
+                                "chars": len(hist_block), "reason": "近史相关度达标"})
         if _lt_lines:
-            out_text += "\n[长期记忆·需本轮复核]\n" + "\n".join(_lt_lines)
+            _lt_text = "\n".join(_lt_lines)
+            out_parts.append("[长期记忆·需本轮复核]\n" + _lt_text)
             blocks_info.append({"kind": "long_term_memory", "injected": True,
-                               "chars": len("\n".join(_lt_lines))})
+                                "chars": len(_lt_text),
+                                "reason": "长期记忆独立命中（已逐条过相关度闸）"})
+        out_text = "\n".join(out_parts)
+        cap = {"kind": "memory", "text": out_text, "chars": len(out_text),
+               "source_ref": (f"session:{session_id}" if hist_ok
+                              else "long_term_memory")}
         return out_text, {"kind": "memory", "injected": True,
                           "chars": sum(b["chars"] for b in blocks_info),
-                          "reason": "相关度达标"}, cap
+                          "relevance": hist_score,
+                          "reason": ("近史+长期记忆均命中" if hist_ok and _lt_lines
+                                     else ("近史相关度达标" if hist_ok
+                                           else "仅长期记忆命中（近史为空/不相关）"))}, cap
     except Exception as e:
         return "", {"kind": "memory", "injected": False, "chars": 0,
                     "reason": f"召回异常（fail-open）: {e}"}, None
@@ -1573,6 +1587,13 @@ class QDAgentService:
                         _cb = ""
                     return (str(resolve_info["clarify"]) + (("\n\n" + _cb) if _cb else ""))
             agent = self._get_agent(session_id)
+            # Step 0（2026-12-13）：declared_calls 由本轮 prefetch 技能注入产生，
+            # 必须在本轮预选/prefetch **之前**清空；放 _run_inner 会清掉刚注入的声明。
+            # 只增不清会让上一轮的技能声明永久参与偏离检测（评审实测）。
+            try:
+                agent._qd_declared_calls = {}
+            except Exception:
+                pass
             # ★ 把**用户原始问题**挂在 agent 上，供工具预选使用。
             #   预选绝不能用 prefetch 增强后的 task：那里面塞着记忆/RAG/技能块，
             #   实测把"今天北京天气"的预选 goal 带成了"个股综合分析"（历史记忆是
