@@ -149,12 +149,23 @@ def _market_today_facts_block() -> str:
     """
     try:
         from app.utils.trading_calendar import current_data_day, is_trading_day
-        from .tools.finance.stock_rank_tools import stock_rank
+        # 2026-12-14（约束 #4 修正）：走注册表标准执行面（ToolProvider.get +
+        # FnToolAdapter.execute，与 Agent/技能同管线），不再 from-import 绑模块路径
+        # ——后者绕注册表，工具原地改名/下架时炸此处。
+        from .tools._base import ToolProvider
+        from .tools._fn_adapter import FnToolAdapter
 
         date_eff = current_data_day()
         if not is_trading_day(date_eff):
             return ""
-        pool = stock_rank(view="limit", date=date_eff, pool_type="all")
+        _tool = ToolProvider.get_or_build().get("stock_rank")
+        if _tool is None:
+            return ""
+        out = FnToolAdapter(_tool, domain="finance").execute(
+            {"view": "limit", "date": date_eff})
+        pool = out.get("output") if isinstance(out, dict) else out
+        if not isinstance(pool, dict):
+            pool = {}
         zt = int((pool.get("zt") or {}).get("count") or 0)
         broken = int((pool.get("broken") or {}).get("count") or 0)
         if zt + broken == 0:
@@ -919,16 +930,33 @@ def _skill_block(name: str, body: str, skills) -> str:
 # 没有它会出现实测到的误伤：'写个跑马灯页面' 因"无标的 ⇒ 全市场筛选类 +2"
 # 拿到 2 分，被注入 3000 字的选股技能正文 —— 正是本系统最怕的"文不对题"回归
 # （此前跑马灯被记忆/行情带偏是同一类事故）。非金融问题只保留词典分。
-_FINANCE_GATE = re.compile(
-    r"股票|个股|A股|港股|美股|行情|板块|大盘|指数|涨跌|选股|买入|卖出|持仓|"
-    r"基金|ETF|标的|走势|技术面|基本面|资金面|筹码|财报|业绩|策略|信号")
+# 2026-12-14（约束 #2/#14 修复）：词表**硬编码正则移除**——改惰性读域卡片
+# `finance.domain_keywords`（单一域词真源，与路由/归属同源，防双真源漂移）；卡片
+# 词表已并入原闸门独有词（港股/美股/行情/涨跌/...）。首次构造后进程内缓存。
+_FINANCE_GATE_RE = None
+
+
+def _finance_gate_re() -> "re.Pattern[str]":
+    """金融域判定正则（惰性构造一次，进程内缓存）——词表来自 finance 域卡片。"""
+    global _FINANCE_GATE_RE
+    if _FINANCE_GATE_RE is None:
+        try:
+            from .domain_profiles import load_profile
+            prof = load_profile("finance")
+            words = list((getattr(prof, "domain_keywords") or ()))
+            if not words:
+                words = ["股票"]   # 卡片缺失兜底（fail-open 保持闸门行为）
+            _FINANCE_GATE_RE = re.compile("|".join(re.escape(w) for w in words))
+        except Exception:
+            _FINANCE_GATE_RE = re.compile("股票")
+    return _FINANCE_GATE_RE
 
 
 def _skill_score(desc_l: str, keys, msg_l: str, has_entity: bool) -> int:
     """技能匹配总分 = 词典分 + 范围信号 + 意图信号（全确定性，无 LLM）。"""
     base = sum(1 for k in keys if k in desc_l)
-    # 非金融语境 ⇒ 不加分（防"跑马灯"类误注入，见 _FINANCE_GATE 注释）
-    if not has_entity and not _FINANCE_GATE.search(msg_l):
+    # 非金融语境 ⇒ 不加分（防"跑马灯"类误注入，见上方闸门注释）
+    if not has_entity and not _finance_gate_re().search(msg_l):
         return base
     bonus = 0
     if has_entity:
@@ -1249,7 +1277,7 @@ class QDAgentService:
                 # 语义对齐 MiMo-Code：精确名/别名高置信 + BM25 相关性 + 三段置信
                 # （auto 自动加载 / rank 排序给 agent 评估 / drop 弃）。
                 # 金融闸门保留在本层：BM25 相关 ≠ 任务属于金融域——"跑马灯"
-                # 误注入事故靠它拦截（_FINANCE_GATE 注释），adapter 不掺和域判断。
+                # 误注入事故靠它拦截（域闸门注释），adapter 不掺和域判断。
                 ranked_pairs: list = []
                 tier_of_best = ""
                 _engine_used = False
@@ -1294,9 +1322,9 @@ class QDAgentService:
                 # 回落路径旧阈值（词典分 ≥2）。中置信（tier=rank）不自动注入，
                 # 记 blocks 留痕由报告层观察。
                 # 金融闸门（旧跑马灯抗性， 同步到 BM25 通道）：BM25
-                # 相关 ≠ 任务属于金融域——非金融语境（无标的且不匹配 _FINANCE_GATE）
+                # 相关 ≠ 任务属于金融域——非金融语境（无标的且不匹配域闸门）
                 # 只 rank 不 auto，与旧体系"非金融问题只保留词典分"同语义。
-                _finance_ctx = has_entity or bool(_FINANCE_GATE.search(msg_l))
+                _finance_ctx = has_entity or bool(_finance_gate_re().search(msg_l))
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
                               and _finance_ctx)
                 _primary_ok = (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \

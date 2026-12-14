@@ -10,8 +10,9 @@
     怎么用由调用方（Phase 3 的 chain / 人）决定，本模块不砍任何候选。
   · 目标交易日用 current_data_day()（非交易日回落上一交易日）；三池按该日取数，
     否则周末/节假日会把 zt_count=0 当成情绪冰点。
-  · 源失败显性化：涨跌停/炸板池降级为 0 计数但写入 source_errors —— 静默归零会把
-    「源故障」伪装成「情绪冰点」（空池同样留痕：数值上与「该日确无涨停」不可区分）。
+  · 源失败显性化（2026-12-14 修）：涨跌停/炸板池取数失败 => 计数置 **None(未获取)** 并写入
+    source_errors + pool_status，**不降级为 0**；炸板率在涨停池缺失（失败或 0）时分母不完整
+    => None(未知)，绝不用 max(1,…) 算出 100% 假值。空池（真无票）与失败已可区分。
   · 进程内 memo TTL 默认 60s（QD_SCR_MKT_TTL，0=关闭），键含目标交易日故跨日不复用。
 """
 
@@ -105,29 +106,51 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
     else:
         src_errors.append(f"大盘当日资金流: {d} 非当日，实时口径不适用（fund_flow=None）")
 
-    # 涨停/跌停/炸板三池计数（复用 phase1 的 zt/broken 取数，dt 本地补）
+    # 涨停/跌停/炸板三池计数（各自独立取数）
+    # ★2026-12-14 修：源失败 ≠ 确为 0。失败置 None(未获取) 并显式 source_errors，绝不降级成 0；
+    #   炸板率在涨停池缺失(失败或 0)时分母不完整 => None(未知)，不再用 max(1,…) 算出 100% 假值。
     import importlib as _il
     _pools = _il.import_module("app.agent.tools.finance.screen_pool")
     zt_pool: Dict[str, Any] = {}
     dt_pool: Dict[str, Any] = {}
     broken: Dict[str, Any] = {}
+    zt_ok = dt_ok = broken_ok = True
     try:
         zt_pool = _pools._load_zt(d)
+    except Exception as e:
+        zt_ok = False
+        src_errors.append(f"涨停池取数失败: {type(e).__name__}: {e}")
+        logger.warning("[SCR] 涨停池取数失败: %s", e)
+    try:
         broken = _pools._load_broken(d)
     except Exception as e:
-        src_errors.append(f"涨停/炸板池源失败: {type(e).__name__}: {e}")
+        broken_ok = False
+        src_errors.append(f"炸板池取数失败: {type(e).__name__}: {e}")
+        logger.warning("[SCR] 炸板池取数失败: %s", e)
     try:
         dt_pool = _load_dt(d)
     except Exception as e:
-        src_errors.append(f"跌停池源失败: {type(e).__name__}: {e}")
-    zt_count = len(zt_pool)
-    dt_count = len(dt_pool)
-    broken_count = len(broken)
-    broken_rate = round(broken_count / max(1, zt_count + broken_count) * 100, 1)
-    if not zt_pool:
+        dt_ok = False
+        src_errors.append(f"跌停池取数失败: {type(e).__name__}: {e}")
+        logger.warning("[SCR] 跌停池取数失败: %s", e)
+    zt_count = len(zt_pool) if zt_ok else None
+    dt_count = len(dt_pool) if dt_ok else None
+    broken_count = len(broken) if broken_ok else None
+    # 炸板率 = 炸板 / (涨停 + 炸板)：涨停缺失时（失败 or 0）分母不完整 => None，绝不产 100% 假值
+    if zt_ok and broken_ok and zt_count:
+        broken_rate = round(broken_count / (zt_count + broken_count) * 100, 1)
+    else:
+        broken_rate = None
+        if zt_ok and zt_count == 0 and broken_ok and broken_count:
+            src_errors.append(
+                f"炸板率未计算：{d} 涨停池为 0（疑似源未产出，非真实零涨停），分母不完整")
+    if zt_ok and not zt_pool:
         src_errors.append(f"涨停池 {d} 为空：源未产出或该日确无涨停")
-    if not dt_pool:
+    if dt_ok and not dt_pool:
         src_errors.append(f"跌停池 {d} 为空：源未产出或该日确无跌停")
+    pool_status = {"zt": ("ok" if zt_ok else "fail"),
+                   "dt": ("ok" if dt_ok else "fail"),
+                   "broken": ("ok" if broken_ok else "fail")}
 
     # 板块强弱（行业资金流行自带 change_pct，按涨跌分桶；行序=主力净流入降序）
     strong_sectors: List[Dict] = []
@@ -227,15 +250,15 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
             mood_score += min(20.0, net_inflow / 1e7)
         else:
             mood_score += max(-20.0, net_inflow / 1e7)
-    if zt_count > _env_int("QD_SCR_MKT_ZT_STRONG", 30):
+    if zt_count is not None and zt_count > _env_int("QD_SCR_MKT_ZT_STRONG", 30):
         mood_score += 10
-    elif zt_count < _env_int("QD_SCR_MKT_ZT_WEAK", 15):
+    elif zt_count is not None and zt_count < _env_int("QD_SCR_MKT_ZT_WEAK", 15):
         mood_score -= 10
-    if dt_count > _env_int("QD_SCR_MKT_DT_BAD", 20):
+    if dt_count is not None and dt_count > _env_int("QD_SCR_MKT_DT_BAD", 20):
         mood_score -= 15
-    if broken_rate > _env_float("QD_SCR_MKT_BROKEN_HI", 40):
+    if broken_rate is not None and broken_rate > _env_float("QD_SCR_MKT_BROKEN_HI", 40):
         mood_score -= 10
-    elif broken_rate < _env_float("QD_SCR_MKT_BROKEN_LO", 20):
+    elif broken_rate is not None and broken_rate < _env_float("QD_SCR_MKT_BROKEN_LO", 20):
         mood_score += 5
     mood_score = max(0, min(100, mood_score))
     mood = ("偏强" if mood_score >= 70 else
@@ -255,6 +278,7 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
             "dt_count": dt_count,
             "broken_count": broken_count,
             "broken_rate": broken_rate,
+            "pool_status": pool_status,
             "index_intraday": index_rows,
             "intraday_bias": bias,
             "cautious": cautious,

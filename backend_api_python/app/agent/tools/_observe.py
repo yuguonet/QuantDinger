@@ -2,12 +2,16 @@
 """观测层 —— 全系统唯一裁切点 + 唯一落盘点（规格《观测层落盘与分页开窗》§4.2/§4.3）。
 
 【职责】工具如实返回全量后，由本模块统一：
-  ① 全量落盘（原始数据 = 唯一真源，窗口 ⊆ 落盘内容，sha256 可验证）；
-  ② 按字节/行数预算开窗，产出「指针行 + 窗口 + footer」观测文本喂 LLM；
+  ① 全量落盘（原始数据 = 唯一真源，sha256 可验证）。窗口走两条路：
+     · jsonl/txt → 落盘文本的**字节/行切片子集**（行=记录，read 可按 offset 续读）；
+     · json(dict) → 由同一 payload **等价再渲染**（统一 list[dict]→TOON 表，其余→紧凑 JSON）；
+       数据零丢失（每个 key 都在、表逐行全给），磁盘紧凑 JSON 仍是权威真源（2026-12-14）。
+  ② 按预算开窗，产出「指针行 + 窗口 + footer」观测文本喂 LLM；
   ③ footer 精确声明边界 + 续读地址（说真话，禁止谎称完整）；
   ④ 台账（traces/tool_io/<run_id>.jsonl）逐调用追加，只由本模块写。
 
-【不变式】I1 唯一裁切点（其它任何地方不得再裁长度/条数）；I2 原始完整落盘；
+【不变式】I1 唯一裁切点（其它任何地方不得再裁长度/条数）；I2 原始完整落盘且 sha 可验，
+窗口对 jsonl/txt 为落盘切片子集、对 json(dict) 为 payload 等价视图（TOON/JSON，非字节子集）；
 I3 footer 与实际裁切一致；I4 框架层 max_observation_length=0（不与本模块叠加）。
 
 【纯函数】零 LLM、零领域词、零注册表依赖（除 run_id 解析），便于单测。
@@ -120,7 +124,11 @@ def _dump_text(payload: Any, form: str) -> str:
             json.dumps(r, ensure_ascii=False, default=_safe_default, allow_nan=False)
             for r in list(payload)) + "\n"
     if form == "json":
-        return json.dumps(payload, ensure_ascii=False, indent=2,
+        # 紧凑 JSON（indent=None）：仅去除缩进/空格空白，信息与语义完全不变；jq 照常可读；
+        # 落盘与窗口同为这段紧凑文本 ⇒ 窗口仍为其前缀，I2「窗口 ⊆ 落盘」保持。
+        # 实测 indent=2 使大 dict 体积约翻倍（get_fund_flow 落盘 98KB→紧凑 27KB），
+        # 纯空白、无损，故改紧凑（2026-12-14）。
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                           default=_safe_default, allow_nan=False)
     if form == "scalar":
         return json.dumps({"value": payload}, ensure_ascii=False,
@@ -165,6 +173,85 @@ def _count_records(form: str, full: str) -> int:
     if form == "jsonl":
         return len([ln for ln in full.splitlines() if ln.strip()])
     return 1
+
+
+def _cell(v) -> str:
+    """TOON 单元格：null→空，bool→true/false，其余 str；含逗号/引号/首尾空白则加引号，
+    换行转义为字面 \\n（保持单行一行记录）。"""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    s = str(v).replace("\r", "").replace("\n", "\\n")
+    if any(c in s for c in (",", '"')) or s != s.strip():
+        return '"' + s.replace('"', '\\"') + '"'
+    return s
+
+
+def _uniform_table(v):
+    """若 v 是『统一字段的 list[dict]』返回其列名(按首元素序)，否则 None（尺寸不大才表化）。"""
+    if not isinstance(v, list) or not v:
+        return None
+    if not all(isinstance(x, dict) for x in v):
+        return None
+    keys = list(v[0].keys())
+    if not keys:
+        return None
+    ks = set(keys)
+    for x in v[1:]:
+        if set(x.keys()) != ks:
+            return None
+    return keys
+
+
+def _cap_to_budget(text: str, budget: int):
+    """按 UTF-8 字节预算裁到行边界（单行超预算则字节边界截断）。返回 (文本, capped)。"""
+    if len(text.encode("utf-8")) <= budget:
+        return text, False
+    out, used = [], 0
+    for ln in text.splitlines(True):
+        b = len(ln.encode("utf-8"))
+        if used + b > budget:
+            break
+        out.append(ln)
+        used += b
+    if not out:
+        s = text.encode("utf-8")[:max(budget, 1)].decode("utf-8", "ignore")
+        return s + "\n…(window truncated to fit budget; full in file)", True
+    return ("".join(out).rstrip("\n")
+            + "\n…(window truncated to fit budget; full in file)"), True
+
+
+def _toon_window(payload, budget: int):
+    """dict 结果 → 『TOON 表(统一 list[dict]) + 紧凑JSON(其余字段)』窗口。
+    返回 (窗口文本, capped, 是否有表)。无表则退化为紧凑 JSON（与落盘同形）。
+    信息零丢失：每个 key 都在；表格逐行全给（裁到预算为止，footer 指回原件）。"""
+    if not isinstance(payload, dict):
+        s = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        t, c = _cap_to_budget(s, budget)
+        return t, c, False
+    blocks, any_table = [], False
+    for k, v in payload.items():
+        keys = _uniform_table(v)
+        if keys is not None:
+            any_table = True
+            head = "%s[%d]{%s}:" % (k, len(v), ",".join(keys))
+            rows = "\n".join(
+                "  " + ",".join(_cell(r.get(kk)) for kk in keys) for r in v)
+            blocks.append(head + "\n" + rows)
+        else:
+            blocks.append("%s: %s" % (
+                k, json.dumps(v, ensure_ascii=False, separators=(",", ":"))))
+    if not any_table:
+        s = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        t, c = _cap_to_budget(s, budget)
+        return t, c, False
+    legend = ("（TOON表格：名字[N]{列,...} 为列定义，之后每行一条记录、逗号分隔、"
+              "顺序对应列；其它字段为紧凑JSON）\n")
+    t, c = _cap_to_budget(legend + "\n".join(blocks), budget)
+    return t, c, True
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -419,13 +506,22 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     total_bytes = len(full.encode("utf-8"))
     records = _count_records(form, full)
 
-    # 观测窗口 = 落盘文本的切片（单一序列化；不变式 I2：窗口 ⊆ 落盘内容，sha256 可验）
-    # 字段级截断只在窗口展示层做且必须在切片之后；此处采用「放弃」——read 翻页本来就会截断，两边一致。
-    window, shown, capped = _window_text(full, form, MAX_BYTES, MAX_LINES)
+    # 观测窗口：
+    #  · json(dict) → 对「统一字段 list[dict]」渲染 TOON 表、其余紧凑 JSON。窗口是**同一 payload
+    #    的等价视图**（数据零丢失），磁盘紧凑 JSON 仍为权威真源。I2 由此放宽：json 路径不再要求
+    #    「窗口是落盘字节前缀」，因 TOON 与 JSON 是等价再编码；jsonl/txt 仍维持字节切片子集。
+    #  · jsonl/txt/scalar → 维持「落盘文本切片」（list=行=记录，read 可按 offset 寻址）。
+    if form == "json":
+        window, capped, _has_table = _toon_window(payload, MAX_BYTES)
+        shown = 1
+        window_encoding = "toon" if _has_table else "json"
+    else:
+        window, shown, capped = _window_text(full, form, MAX_BYTES, MAX_LINES)
+        window_encoding = form
 
     # 是否落盘：默认每次都落（盘上无原件）；SPILL_ALWAYS=0 时仅在截断时落（对照实验），
-    # 但窗口无论如何都按预算裁——绝不让全量原文裸进上下文。
-    should_spill = SPILL_ALWAYS or capped
+    # 但窗口无论如何都按预算裁。json+TOON 窗口是等价视图(非 full 前缀) ⇒ 始终落盘保真源/续读。
+    should_spill = SPILL_ALWAYS or capped or (form == "json" and window_encoding == "toon")
     if should_spill:
         rng = f"records 1-{shown} of {records}"
         if total_bytes > SPILL_BYTES:
@@ -463,6 +559,7 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     meta = {
         "out_file": abs_path or None, "bytes": total_bytes, "records": records,
         "window": (0, shown), "capped": capped, "sha256": sha, "success": True,
+        "window_encoding": window_encoding,
     }
     _ledger_append(led_dir, run_id, {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "run_id": run_id, "tool": tool_name,

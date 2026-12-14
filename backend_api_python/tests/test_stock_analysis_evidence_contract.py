@@ -54,7 +54,7 @@ def test_dragon_detail_requires_matching_record_date(monkeypatch):
         },
     )
 
-    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
+    result = stock_rank_tools._dragon_tiger(codes="000915", detail=True)
     stock = result["data"]["000915"]
 
     assert "institution" not in stock
@@ -74,7 +74,7 @@ def test_dragon_detail_is_attached_when_record_date_matches(monkeypatch):
         },
     )
 
-    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
+    result = stock_rank_tools._dragon_tiger(codes="000915", detail=True)
     stock = result["data"]["000915"]
 
     assert stock["detail_date"] == "2026-11-03"
@@ -90,7 +90,7 @@ def test_dragon_detail_skips_when_no_record_date(monkeypatch):
         lambda *_args, **_kwargs: detail_calls.append(True),
     )
 
-    result = stock_rank_tools.stock_rank(view="dragon_tiger", codes="000915", detail=True)
+    result = stock_rank_tools._dragon_tiger(codes="000915", detail=True)
 
     assert not detail_calls
     assert result["data"]["000915"]["detail_error"] == "无可核验的上榜日期，已跳过席位明细"

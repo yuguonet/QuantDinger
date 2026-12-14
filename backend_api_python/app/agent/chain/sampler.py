@@ -125,23 +125,31 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
     _fn_sector_board = _tool("sector_board")
     _fn_sector_members = _tool("sector_members")
 
+    # 2026-12-14（约束 #4）：三处从-import 私有函数改走注册表 stock_rank 工具
+    # （与 _fn_sector_board/_fn_sector_members 同标准面）——tools 拔插、框架
+    # 只耦合工具名字串，不绑模块路径。
+    _fn_stock_rank = _tool("stock_rank")
+
     def _limit(d: str, t: str) -> Optional[dict]:
         try:
-            return _fn_stock_rank(view="limit", date=d, pool_type=t)
+            out = _fn_stock_rank(view="limit", date=d, pool_type=t)
+            return out if isinstance(out, dict) else None
         except Exception as e:
             logger.debug("[sampler] 涨停/炸板池失败(%s): %s", t, e)
             return None
 
     def _dragon(d: str) -> Optional[dict]:
         try:
-            return _fn_stock_rank(view="dragon_tiger", date=d, days=1)
+            out = _fn_stock_rank(view="dragon_tiger", date=d)
+            return out if isinstance(out, dict) else None
         except Exception as e:
             logger.debug("[sampler] 龙虎榜失败: %s", e)
             return None
 
     def _hot(n: int) -> Optional[dict]:
         try:
-            return _fn_stock_rank(view="hot", top_n=n)
+            out = _fn_stock_rank(view="hot")
+            return out if isinstance(out, dict) else None
         except Exception as e:
             logger.debug("[sampler] 热榜失败: %s", e)
             return None

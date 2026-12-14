@@ -157,14 +157,19 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
         return {"bars": bars} if bars else None
 
     def _limit(d: str) -> Optional[dict]:
+        # 2026-12-14（约束 #4）：from-import 私有函数改注册表 stock_rank 标准面
+        # （工具拔插，框架只耦合工具名字串）。
         try:
-            r = _fn_stock_rank(view="limit", date=d, pool_type="zt")
+            _fn_sr = _tool("stock_rank")
+            if _fn_sr is None:
+                return None
+            r = _fn_sr(view="limit", date=d)
         except Exception as e:
             logger.debug("[context_frame] 涨停池失败: %s", e)
             return None
         if not isinstance(r, dict):
             return None
-        zt = r.get("zt") or {}
+        zt = (r.get("zt") or {})
         if zt.get("count") is None:
             return None               # 拿不到家数 ⇒ None，绝不当 0
         return {"zt": {"count": zt.get("count")}}

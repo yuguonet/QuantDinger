@@ -1648,8 +1648,8 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
         return get_lockup_expiry(code, forward_days=60)
 
     def _t_dragon():
-        from ...tools.finance.stock_rank_tools import stock_rank
-        return stock_rank(view="dragon_tiger", codes=code, detail=True)
+        from ...tools.finance.stock_rank_tools import _dragon_tiger
+        return _dragon_tiger(codes=code, detail=True)
 
     def _t_chip():
         from ._extra_facts import build_chip

@@ -185,48 +185,25 @@ def _limit_pool(date: str = "", pool_type: Literal["zt", "dt", "broken", "all"] 
 
 
 def stock_rank(view: Literal["hot", "limit", "dragon_tiger"] = "hot",
-               top_n: int = 0,
-               date: str = "",
-               pool_type: Literal["zt", "dt", "broken", "all"] = "zt",
-               min_continuous_days: int = 0,
-               codes: str = "",
-               days: int = 30,
-               detail: bool = False) -> Union[dict, ToolResult]:
-    """当日个股榜单：view=hot 人气榜（关注度排名+热度分）；limit 涨停/跌停/炸板池（封板时间+连板天数）；
-    dragon_tiger 龙虎榜（买卖额/上榜原因，detail=true 展开席位/机构明细）。
-    只给当日榜单事实，不做个股技术面/资金面分析。
+               date: str = "") -> Union[dict, ToolResult]:
+    """当日个股榜单（**全量口径**，只给事实）：
+    view=hot 人气榜；limit 涨停/跌停/炸板池（**三池全部返回，各带数量统计 count**）；
+    dragon_tiger 当日全市场龙虎榜。不做个股技术面/资金面分析。
 
     Args:
-        view: hot=人气榜 | limit=涨跌停池 | dragon_tiger=龙虎榜
-        top_n: hot 用：前 N 名；0（默认）=全量
-        date: limit/dragon_tiger 用：交易日 YYYY-MM-DD，默认今天（全市场龙虎榜默认最近交易日）
-        pool_type: limit 用：zt=涨停 | dt=跌停 | broken=炸板 | all=全部
-        min_continuous_days: limit 用：仅 zt 有效，最少连板天数，0=全部
-        codes: dragon_tiger 用：逗号分隔股票代码；空=当日全市场
-        days: dragon_tiger 单股用：回溯天数，默认 30
-        detail: dragon_tiger 单股用：是否展开席位/机构明细（全市场模式忽略）
+        view: hot=人气榜 | limit=涨跌停池(zt/dt/broken 全量) | dragon_tiger=龙虎榜(当日全市场)
+        date: 交易日 YYYY-MM-DD，默认今天
     """
     if view == "hot":
-        return _hot_rank(top_n=top_n)
+        return _hot_rank()                                   # 全量
     if view == "limit":
-        out = _limit_pool(date=date, pool_type=pool_type,
-                          min_continuous_days=min_continuous_days)
-        # 涨停/跌停/炸板池是「当日全量」语义（盘后常 100~200 条），大池直接进模型
-        # 会占满窗口；top_n>0 时逐池按条数截断（count_all 留原量，可回溯）。
+        out = _limit_pool(date=date, pool_type="all", min_continuous_days=0)  # 三池全量
         if isinstance(out, dict):
-            n = int(top_n or 0)
-            if n > 0:
-                for k in ("zt", "dt", "broken"):
-                    blk = out.get(k)
-                    if isinstance(blk, dict) and isinstance(blk.get("stocks"), list):
-                        blk["count_all"] = blk.get("count")
-                        blk["stocks"] = blk["stocks"][:n]
-                        blk["count"] = len(blk["stocks"])
             out.setdefault("as_of", out.get("date"))
-            out.setdefault("note", "涨停/跌停/炸板为当日全量口径；凌晨或非交易日源可能为空（count=0 即未产出，不是无涨停）")
+            out.setdefault("note", "涨停/跌停/炸板三池全量口径，各带 count；凌晨/非交易日源可能为空（count=0 即未产出）")
         return out
     if view == "dragon_tiger":
-        return _dragon_tiger(codes=codes, date=date, days=days, detail=detail)
+        return _dragon_tiger(codes="", date=date)            # 当日全市场
     return ToolResult(success=False,
                       error=f"view 必须是 hot|limit|dragon_tiger: {view!r}",
                       metadata={"retriable": False})
