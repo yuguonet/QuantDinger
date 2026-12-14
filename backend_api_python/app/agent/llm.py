@@ -69,6 +69,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import threading
 import time as _time
 from time import perf_counter as _perf_counter
@@ -366,6 +367,7 @@ def clear_model_cache() -> None:
 # 原方法原样委托（tenacity/流式/token 记账全在 mimo 内部不动），外层做观测。
 # 主循环（mimo BaseAgent.step）与 complete() 都走 model.query ⇒ 单点覆盖。
 _LLM_CALL_SEQ = 0
+_SEQ_LOCK = threading.Lock()   # P1-9（2026-12-14）：_LLM_CALL_SEQ += 1 多 worker 并发必漂移；加锁
 
 
 def _snap_tokens(model: Any) -> tuple[int, int, Optional[int]]:
@@ -435,7 +437,11 @@ def _instrument_create_counter(model: Any) -> dict:
     的 create 上计数，就能区分「1 次 query = 1 次 HTTP」还是「1 次 query
     盖住 N 次全量重发」——这是查「超时重复」的唯一无侵入观测点。
     """
-    state = {"n": 0, "errors": 0}
+    # P1-9（2026-12-14）：state 改 threading.local——多 worker 并发下 dict["n"]
+    # 是共享计数（per-model 一次装），跨线程污染；threading.local per-thread 隔离。
+    state = threading.local()
+    state.n = 0
+    state.errors = 0
     client = getattr(model, "client", None)
     comp = getattr(getattr(client, "chat", None), "completions", None)
     if comp is None or getattr(comp, "_qd_attempt_counted", False):
@@ -443,11 +449,11 @@ def _instrument_create_counter(model: Any) -> dict:
     original_create = comp.create
 
     def create_counted(*a, **kw):
-        state["n"] += 1
+        state.n = getattr(state, "n", 0) + 1
         try:
             return original_create(*a, **kw)
         except Exception:
-            state["errors"] += 1
+            state.errors = getattr(state, "errors", 0) + 1
             raise
 
     comp.create = create_counted
@@ -467,12 +473,13 @@ def _wrap_query_logging(model: Any) -> Any:
 
     def query_with_log(messages, **kwargs):
         global _LLM_CALL_SEQ
-        _LLM_CALL_SEQ += 1
-        seq = _LLM_CALL_SEQ
+        with _SEQ_LOCK:
+            _LLM_CALL_SEQ += 1
+            seq = _LLM_CALL_SEQ
         t0 = _perf_counter()
         before = _snap_tokens(model)
-        attempt_state["n"] = 0
-        attempt_state["errors"] = 0
+        attempt_state.n = 0
+        attempt_state.errors = 0
         try:
             in_chars = sum(len(str(m.get("content") or ""))
                            for m in (messages or []) if isinstance(m, dict))
@@ -493,24 +500,25 @@ def _wrap_query_logging(model: Any) -> Any:
                 tool_names = ", ".join(names)
             except Exception:
                 pass
-            # 调试：LLM 正文 ——  用户要求保留
-            # seq=1（plan 层）全文一字不截断；seq>=2 截断 1200（workflow JSON 较长）。
+            # P0-1（2026-12-14）：原 print 直写 stdout 击穿"stdout=结果通道"契约
+            # （被 SSE/前端误当答答正文）；改 env 开关 + stderr 折中，保留可开调试能力。
             try:
-                if seq == 1:
-                    _full_in = "\n".join(
-                        f"--- msg[{i}] role={_m.get('role')} ---\n{str(_m.get('content') or '')}"
-                        for i, _m in enumerate(messages or []) if isinstance(_m, dict))
-                    _full_out = str((payload or {}).get("content") or "")
-                    print(f"[LLM-FULL] seq=1 INPUT:\n{_full_in}", flush=True)
-                    print(f"[LLM-FULL] seq=1 OUTPUT:\n{_full_out}", flush=True)
-                else:
-                    _in_head = ""
-                    for _m in reversed(messages or []):
-                        if isinstance(_m, dict) and _m.get("role") in ("user", "system"):
-                            _in_head = str(_m.get("content") or "")[:300].replace("\n", " ")
-                            break
-                    _out_head = str((payload or {}).get("content") or "")[:1200].replace("\n", " ")
-                    print(f"[LLM] seq={seq} IN={_in_head} | OUT={_out_head}", flush=True)
+                if os.getenv("QD_LLM_DEBUG", "").strip() not in ("", "0", "false"):
+                    if seq == 1:
+                        _full_in = "\n".join(
+                            f"--- msg[{i}] role={_m.get('role')} ---\n{str(_m.get('content') or '')}"
+                            for i, _m in enumerate(messages or []) if isinstance(_m, dict))
+                        _full_out = str((payload or {}).get("content") or "")
+                        sys.stderr.write(f"[LLM-FULL] seq=1 INPUT:\n{_full_in}\n")
+                        sys.stderr.write(f"[LLM-FULL] seq=1 OUTPUT:\n{_full_out}\n")
+                    else:
+                        _in_head = ""
+                        for _m in reversed(messages or []):
+                            if isinstance(_m, dict) and _m.get("role") in ("user", "system"):
+                                _in_head = str(_m.get("content") or "")[:300].replace("\n", " ")
+                                break
+                        _out_head = str((payload or {}).get("content") or "")[:1200].replace("\n", " ")
+                        sys.stderr.write(f"[LLM] seq={seq} IN={_in_head} | OUT={_out_head}\n")
             except Exception:
                 pass
             return payload
@@ -521,7 +529,7 @@ def _wrap_query_logging(model: Any) -> Any:
             try:
                 _log_llm_call(model, seq, messages, in_chars, out_chars,
                               before, _perf_counter() - t0, err,
-                              attempts=attempt_state["n"],
+                              attempts=attempt_state.n,
                               tool_names=tool_names)
             except Exception:
                 pass

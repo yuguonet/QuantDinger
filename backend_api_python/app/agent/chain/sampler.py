@@ -39,16 +39,17 @@ import random
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ..log import logger
+from ..qd_config import _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
 
 # 配额（env 可覆盖；这里的数字是"没配时的起点"，不是业务常量）
-RATIO_HOT = float(os.getenv("QD_SAMPLE_HOT", "0.60"))
-RATIO_WARM = float(os.getenv("QD_SAMPLE_WARM", "0.25"))
+RATIO_HOT = _safe_env_float("QD_SAMPLE_HOT", 0.60)
+RATIO_WARM = _safe_env_float("QD_SAMPLE_WARM", 0.25)
 # cold = 1 - hot - warm（吃余额，避免取整丢样本）
 
 # 热榜：前 N 名算 hot，**其后的名次算 warm —— 热度分层本来就是连续的**，
 # 与其再引入一个不稳定接口，不如用同一个已验证的源切两段。
-HOT_RANK_N = int(os.getenv("QD_SAMPLE_HOT_RANK_N", "300"))
-HOT_RANK_HOT_N = int(os.getenv("QD_SAMPLE_HOT_RANK_HOT_N", "100"))
+HOT_RANK_N = _safe_env_int("QD_SAMPLE_HOT_RANK_N", 300)
+HOT_RANK_HOT_N = _safe_env_int("QD_SAMPLE_HOT_RANK_HOT_N", 100)
 
 LAYERS = ("hot", "warm", "cold")
 _SCHEMA_VER = "smp1"

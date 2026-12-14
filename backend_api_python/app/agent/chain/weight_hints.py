@@ -38,13 +38,12 @@ _cache_bad = {"ts": 0.0}   # 上次回源失败时间（避免故障时每轮都
 
 def _threshold() -> float:
     """低权重阈值（单一事实源 = chain.skill_brewer.LOW_WEIGHT_THRESHOLD）。"""
+    # P0-4（2026-12-14）：三层 try/try/try 删——外层 except 走内层 try（同一模块导两次，
+    # 死代码），保留单层导 + 失败回默认 0.7（与 skill_brewer 不可用时一致）。
     try:
         from .skill_brewer import LOW_WEIGHT_THRESHOLD
     except ImportError:
-        try:
-            from .skill_brewer import LOW_WEIGHT_THRESHOLD
-        except ImportError:
-            return 0.7
+        return 0.7
     return float(LOW_WEIGHT_THRESHOLD)
 
 

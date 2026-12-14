@@ -32,6 +32,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..log import logger
+from .schema import COUNTED_VERDICTS
 from .prediction_contract import (
     CONTRACT_VERSION as _CONTRACT_VERSION,
     SNAPSHOT_VERSION,
@@ -795,7 +796,7 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                     adapter_data = EXCLUDED.adapter_data,
                     outcome_available_at = COALESCE(EXCLUDED.outcome_available_at, qd_agent_evaluation_outcomes.outcome_available_at)
                 WHERE COALESCE(qd_agent_evaluation_outcomes.verdict, '') = ''
-                  AND EXCLUDED.verdict IN ('hit', 'miss', 'partial')
+                  AND EXCLUDED.verdict = ANY(%s)
                 RETURNING outcome_id
             """, (oid, pid, decision_id, claim_id, resolution_id,
                   _s(outcome_policy_version, 32), _s(label_rule_version, 32),
@@ -815,7 +816,7 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                   _s(predicted_direction, 16), _s(verdict, 24), verdict_score,
                   brier_score, _s(execution_status, 24), _s(data_quality, 24),
                   _j(actual_windows or {}), _j(deviation_windows or {}),
-                  _j(ext), bool(canonical)))
+                  _j(ext), bool(canonical), tuple(COUNTED_VERDICTS)))
             conn.commit()
             cur.close()
         return oid
@@ -978,9 +979,14 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                     snap = candidate
                     break
         from . import domain_adapter as _da
+        # P1-4（2026-12-14）：缺配置文件（FileNotFoundError）单独分发 config_missing，
+        # 不冒充 adapter_unavailable——adapter 提供能力但无配置 = 能力缺失，配置缺失是另一回事。
         try:
             adapt = _da.validate(str(r.get("domain") or "finance"),
                                  resolver_ver, _da.load_config(), snapshot=snap)
+        except FileNotFoundError as e:
+            adapt = {"ok": False, "reason": "config_missing:%s" % type(e).__name__,
+                     "coverage_gap": ["config_missing"]}
         except Exception as e:
             adapt = {"ok": False, "reason": "adapter_unavailable:%s" % type(e).__name__,
                      "coverage_gap": ["adapter_unavailable"]}

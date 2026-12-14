@@ -32,6 +32,11 @@ from typing import Optional
 from mimoagent.agents.base import TerminatingException
 
 
+class _UserInterruptError(RuntimeError):
+    """用户协作中断（Ctrl+C / request_stop），P4-3（2026-12-14）从 message_queue
+    局部类提模块级——qd_agent 探针 except 用 isinstance 而非字符串匹配契约。"""
+
+
 class _ProbeInterrupt(TerminatingException):
     """探针命中（用户停止）→ 终止 run，状态名即类名。
 

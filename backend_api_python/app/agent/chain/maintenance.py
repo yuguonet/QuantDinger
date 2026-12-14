@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..log import logger
+from ..qd_config import _safe_env_int as _safe_env_int
 
 # 周幂等状态（app/agent/traces/ 下，与 _observe 台账 / trace_adapter / final_answers
 # 同域）。根锚 **app/agent**（parents[1]），不随 cwd、也不用 backend 根 —— 与 agent
@@ -99,7 +100,7 @@ def _job_plan_cooc(run_date: date, state: dict) -> Any:
     if (os.getenv("QD_PLAN_COOC_SCHED", "1") or "1").strip() != "1":
         return {"skipped": "sched_off"}
     try:
-        dow = int(os.getenv("QD_PLAN_COOC_DOW", "4") or 4)
+        dow = _safe_env_int("QD_PLAN_COOC_DOW", 4)
     except ValueError:
         dow = 4
     if run_date.weekday() < dow:                 # 本周尚未到执行日（0=周一…4=周五）

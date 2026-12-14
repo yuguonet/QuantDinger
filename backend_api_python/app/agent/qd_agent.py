@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import logging
 import os
 import re
@@ -62,8 +63,10 @@ from .trace_collector import tool_face_snapshot
 # 职责模块（详见文件头拆分表）
 from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
                         _compaction_threshold, compute_run_step_cap,
-                        is_transient_control, is_budget_wrapup)
-from .qd_hooks import _ProbeInterrupt, _hooks_now, bind_run_session, register_run_hooks, unregister_run_hooks
+                        is_transient_control, is_budget_wrapup,
+                        _safe_env_int, _safe_env_float)
+from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, register_run_hooks, unregister_run_hooks
+from .chain.run_status import RunStatus as _RunStatus  # P1-2 状态字面量单源
 from .qd_tool_face import warmup_tool_face, ToolFaceMixin
 from .qd_plan import PlanMixin
 from .qd_guards import GuardMixin
@@ -544,7 +547,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             try:
                 probe()
             except Exception as e:
-                if type(e).__name__ == "_UserInterruptError":
+                # P4-3（2026-12-14）：字符串匹配契约脆性改 isinstance——_UserInterruptError
+                # 提模块级（qd_hooks），改任何类名/重命名不再静默破坏中断契约。
+                if isinstance(e, _UserInterruptError):
                     raise _ProbeInterrupt(str(e) or "user interrupted") from e
                 raise
         # 分层 fail-open：模型可能直接点名了"已注册但本轮未激活"的按需
@@ -803,10 +808,12 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                         f"（工具连败提示）工具 {name} 已连续失败 3 次。"
                         "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
                         "同一失败反复重试不会得到不同结果。")
-        # 每步调试输出：工具名+参数+观测正文，print 直出 stdout（不受日志级别过滤）。
-        #    用户要求保留：还有很多问题待排查，暂不删。
+        # 每步调试输出：P0-1（2026-12-14）从 stdout 改 stderr+env 开关，
+        #    防击穿"stdout=答答正文"契约；用户保留调试观察能力（QD_STEP_DEBUG=1 开启）。
         _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
-        print(f"[STEP] tool={name} | args={json.dumps(action.get('params', {}), ensure_ascii=False, default=str)[:200]} | obs={_obs[:500]}", flush=True)
+        if os.getenv("QD_STEP_DEBUG", "").strip() not in ("", "0", "false"):
+            sys.stderr.write(
+                f"[STEP] tool={name} | args={json.dumps(action.get('params', {}), ensure_ascii=False, default=str)[:200]} | obs={_obs[:500]}\n")
         return result
 
     # 参数级失败熔断（write 螺旋病灶）
@@ -973,7 +980,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
 
     def step(self) -> dict | None:
         # 协作取消检查（旧 _cancel_check 语义）：每步开头跑 step_checks，
-        # 命中即抛错中止——异常类名 _UserInterruptError 由 message_queue 名字匹配收口。
+        # 命中即抛错中止——P4-3 改 isinstance(e, _UserInterruptError)（qd_hooks 模块级）。
         for check in _hooks_now().get("step_checks") or ():
             check(None)
         try:
@@ -1107,7 +1114,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # 非 Idle（失败/截断）本就回炉。二者同受 QD_PLAN_ROUNDS 同一上限管。
                 # 方法论轮（2026-12-10）：未覆盖交付项不回炉——方法论答案是合成散文，
                 # 词面核对脆弱，补交付已覆盖仍被外层回炉（1.log seq21 六维漂五维）。
-                _failed = (status not in ("Idle",)
+                # P1-2（2026-12-14）：状态字面量收敛 RunStatus 单源
+                _failed = (status not in (_RunStatus.IDLE.value,)
                           or (bool(_uncovered)
                               and getattr(self, "_qd_task_mode", "数据") != "方法论"))
                 if not _failed:
@@ -1315,7 +1323,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # 此前漏接：回测框架级规划 3k+ 字每轮重复注入，挤执行器上下文、抬
                 # 压缩水位。存盘 tmp/plan_body_*.md + 场景段内联 + 小节清单外列，
                 # 执行到对应节时 read 全文。小规划零成本（逐字不变）。
-                _cap = int(os.getenv("QD_PLAN_BODY_CAP", "2200"))
+                _cap = _safe_env_int("QD_PLAN_BODY_CAP", 2200)
                 if len(_plan_text) > _cap:
                     import time as _t
                     _p = os.path.join(
@@ -1360,8 +1368,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # 上限放宽（2026-12-11）：24 → 48（env 可调）——大规划 3k 字
                 # 场景（回测框架级）按旧上限 3×步骤+2 会被腰斩；倍数同步 3→4。
                 self.config.step_limit = min(
-                    int(os.getenv("QD_PLAN_STEP_CAP", "64")),
-                    int(os.getenv("QD_PLAN_STEP_MULT", "5")) * _step_count + 4)
+                    _safe_env_int("QD_PLAN_STEP_CAP", 64),
+                    _safe_env_int("QD_PLAN_STEP_MULT", 5) * _step_count + 4)
             # 派遣纪律只在模式 G（手工取数）下下发；模式 S 由技能内部处理，勿再催手工 runner。
             # 方法论轮同样不下发（2026-12-10）：不取证、无批量取数，发了就是催模型去取数。
             if (not _skill and not getattr(self, "_qd_forge_mode", False)
@@ -1502,7 +1510,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # grounding 通过后追加一次轻量反问(不重写 message,只用问答段追加到末尾;
         # 异常状态(truncated/empty/budget_wrapped/grounding_failed)不做——那些
         # 已经在主链处理过,再加自审无意义)。env QD_EVIDENCE_REVIEW=1 才开。
-        if status not in ("truncated", "empty", "budget_wrapped", "grounding_failed"):
+        # P1-2：状态字面量收敛 RunStatus 单源
+        if status not in (_RunStatus.TRUNCATED.value, _RunStatus.EMPTY.value,
+                         _RunStatus.BUDGET_WRAPPED.value, _RunStatus.GROUNDING_FAILED.value):
             _corpus = self._observation_corpus()
             _review_text = self._run_evidence_review_call(message, _corpus)
             if _review_text:

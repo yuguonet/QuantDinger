@@ -405,10 +405,18 @@ class ZzsharePoolProvider:
     name = "zzshare"
     priority = 30          # 位于 sina(10)/eastmoney_search(20) 之后、akshare(50) 之前
     markets = {"CNStock"}
+    # 2026-12-14 摘除 limit_up_pool / dragon_tiger（换乘 akshare 供数）：
+    #   · zzshare.uplimit_stocks 是「涨停复盘」数据集（581 条，原始字段无 price/
+    #     change_percent/seal_amount/turnover_rate，只有 fd_close/fd_max/up_limit_desc 等），
+    #     经 fetch_limit_up_pool 映射后 580 行全 0 —— 假涨停池；
+    #   · zzshare.lhb_list 对目标日期返回空 {"rows":[]}；
+    #   二者又都通过 is_rows 校验 ⇒ 被 dispatch 判「成功」，把 true 值源 akshare
+    #   （limit_up_pool=50 行 @+10%、dragon_tiger=75 条）永久挡在身后（priority 30<50）。
+    #   摘除后这两个 kind 由 akshare 供数；zzshare 只保留它真正擅长的 hot_rank /
+    #   uplimit_reason / uplimit_hot。fetch_limit_up_pool/fetch_dragon_tiger 保留作参考实现，
+    #   不再接线（若要重启，须先按真实 payload 重写字段映射）。
     capabilities = {
         "hot_rank": fetch_hot_rank,
-        "limit_up_pool": fetch_limit_up_pool,
-        "dragon_tiger": fetch_dragon_tiger,
         "uplimit_reason": fetch_uplimit_reason,
         "uplimit_hot": fetch_uplimit_hot,
     }

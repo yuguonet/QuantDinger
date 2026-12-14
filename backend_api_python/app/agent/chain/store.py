@@ -189,6 +189,8 @@ def load_tree(root_id: int) -> Optional[EvalNode]:
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
+            # BUG-2（2026-12-14）：原 SELECT 漏 plan/session_id/user_query/model/total_tokens
+            # 五列——EvalNode 有字段但 load_tree 取不到（对账/复盘/成本审计链断）。
             cur.execute("""
                 SELECT id, parent_id, root_id, layer, name, step_order,
                        exec_date, stock_code, stock_name,
@@ -197,7 +199,8 @@ def load_tree(root_id: int) -> Optional[EvalNode]:
                        input_params, tools_called, missing_data, data_source,
                        status, error, elapsed_ms,
                        exit_date, exit_reason, pnl_pct, hold_days,
-                       correct, calibration
+                       correct, calibration,
+                       plan, session_id, user_query, model, total_tokens
                 FROM qd_agent_traces
                 WHERE root_id = %s
                 ORDER BY step_order ASC
@@ -264,6 +267,11 @@ def _row_to_node(row) -> EvalNode:
     hold_days = row["hold_days"]
     correct = row["correct"]
     calibration = row["calibration"]
+    plan = row.get("plan") or ""
+    session_id = row.get("session_id") or ""
+    user_query = row.get("user_query") or ""
+    model = row.get("model") or ""
+    total_tokens = row.get("total_tokens")
 
     def _parse_json(val, default=None):
         if val is None:
@@ -297,6 +305,9 @@ def _row_to_node(row) -> EvalNode:
         exit_date=exit_date, exit_reason=exit_reason or "",
         pnl_pct=pnl_pct, hold_days=hold_days,
         correct=correct, calibration=calibration or 1.0,
+        plan=plan or "", session_id=session_id or "",
+        user_query=user_query or "", model=model or "",
+        total_tokens=total_tokens,
     )
 # 查询
 

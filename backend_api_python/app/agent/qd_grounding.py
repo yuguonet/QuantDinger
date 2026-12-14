@@ -246,11 +246,10 @@ class GroundingMixin:
             resp = _complete(messages, max_tokens=400, timeout=60.0)
             content = getattr(resp, "content", "") or ""
             if not content.strip():
-                # 兜底:complete 走 model_kwargs thinking 兜底若 .env 缺省未注入,
-                # reasoning 把 max_tokens 吃光正文为空 ⇒ 显式 forcing disabled 再调
-                # 一次(只一次,避免无限递归)
+                # P0-4（2026-12-14）：thinking 顶层键被 llm._with_thinking_default 忽略，
+                # 走 model_kwargs 才生效——显式 forcing disabled 再调一次（只一次，避免无限递归）
                 resp2 = _complete(messages, max_tokens=400, timeout=60.0,
-                                  thinking={"type": "disabled"})
+                                  model_kwargs={"thinking": {"type": "disabled"}})
                 content = getattr(resp2, "content", "") or ""
             return str(content).strip()
         except Exception as e:
@@ -283,13 +282,12 @@ class GroundingMixin:
         比例——弥补 check_grounding 比例式判定对单点污染数字的漏放
         （实测 trace 10691「186/200（来源：会话记忆）」过门）。
         """
+        # P0-4（2026-12-14）：删冗余双 try/except（两分支导同一模块名，except
+        # 是死代码——单一维护路径已足够；删后保留 ImportError 兜底护栏）
         try:
             from .utils.grounding import check_grounding, check_illegal_sources
         except ImportError:
-            try:
-                from .utils.grounding import check_grounding, check_illegal_sources
-            except ImportError:
-                return None
+            return None
         try:
             illegal = check_illegal_sources(text)
             if illegal:

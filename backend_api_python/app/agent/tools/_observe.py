@@ -401,7 +401,12 @@ def _sweep_once() -> None:
                 _trc.replace(_arc)
         except Exception:
             pass
-        marker.write_text(today, encoding="utf-8")
+        # P1-9（2026-12-14）：marker 写改原子——并发 sweep（多 worker 同时 lazy
+        # 触发）写半截会被另一进程读到空 marker → 当天再扫一次（重删 OK 但
+        # marker 损坏 → 永久不扫）。os.replace 原子替换避撕裂。
+        _tmp = marker.with_suffix(".json.tmp")
+        _tmp.write_text(today, encoding="utf-8")
+        _tmp.replace(marker)
     except Exception:
         pass
 

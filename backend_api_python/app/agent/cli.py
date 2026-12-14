@@ -157,7 +157,8 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
     # 原先 300s 是硬编码，多阶段任务跑到一半就被掐断
     # （实测 phase #1 单阶段就 188s，4 阶段必然超时，日志里只看到 TimeoutError，
     #   极易被误判成 agent 崩溃）。改为可配置，默认不变。
-    _timeout = int(os.getenv("CLI_RUN_TIMEOUT", "900"))  # 300→900（用户定调，多阶段任务完整跑完）
+    from app.agent.qd_config import _safe_env_int as _safe_env_int
+    _timeout = _safe_env_int("CLI_RUN_TIMEOUT", 900)  # 300→900（用户定调，多阶段任务完整跑完）
     future = submit(message, session_id=session_id, timeout=_timeout)
     if _future_sink is not None:
         _future_sink.append(future)
@@ -192,8 +193,15 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
                 content = "[run_error] 用户中断"
             break
         if time.time() > deadline:
-            future.cancel()
-            content = f"[run_error] 超过 {_timeout}s 未完成"
+            # P1-3（2026-12-14）：future.cancel() 是坏开关——对运行中任务恒 False 且
+            # 不置位（concurrent.futures 语义），超时后 run 仍烧 token。改为 request_stop
+            # 置停止位：孤儿 run 在下一个步/工具边界协作自停（与 Ctrl+C 同链路）。
+            _req_stop(session_id)
+            print("\n⚠ 超时，已请求停止，等 worker 在当前工具/步边界停下…")
+            try:
+                content = future.result(timeout=30)
+            except BaseException:
+                content = f"[run_error] 超过 {_timeout}s 未完成"
             break
     # ★ flush=True 必需（实测根因）：stdout 走管道/重定向时为**块缓冲**
     # ⇒ 不 flush 的话答案要等**进程退出**才可见，用户会误判成"被收尾（C3P）阻塞"。

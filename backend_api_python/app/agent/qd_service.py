@@ -29,13 +29,27 @@ try:
     from .qd_agent import QDAgent, QDAgentConfig, bind_run_session, register_run_hooks, unregister_run_hooks, _hooks_now
 except ImportError:
     from .qd_agent import QDAgent, QDAgentConfig, bind_run_session, register_run_hooks, unregister_run_hooks, _hooks_now
-from .qd_config import is_transient_control
+from .qd_config import is_transient_control, _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
 from .prompts import load_prompt as _load_prompt
 from .session_names import normalize_session_id
 from .utils.env_helpers import _warn_once
 
 logger = logging.getLogger(__name__)
 _MEM_FAILS = {"n": 0}  # M6：记忆写入失败计数（配合周期性重告警，防 DB 长故障期静默丢历史）
+_MEM_READ_FAILS = {"n": 0}  # P1-5（2026-12-14）：记忆读侧失败计数（与写侧对称，防读侧静默丢历史）
+
+
+def _mem_read(name: str, coro, default=None):
+    """P1-5（2026-12-14）：读侧 asyncio.run 包装——失败计 _MEM_READ_FAILS、
+    周期重告警，对称 _MEM_FAILS 写侧；返回 default 保 fail-open 语义。"""
+    try:
+        return asyncio.run(coro)
+    except Exception as e:
+        _MEM_READ_FAILS["n"] += 1
+        if _MEM_READ_FAILS["n"] % 50 == 0:   # 每 50 次重告警（防长故障期静默）
+            logger.warning("[mem-read] %s 读侧已连续失败 %d 次（最近: %s）",
+                          name, _MEM_READ_FAILS["n"], e)
+        return default
 
 
 _STOCK_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")  # A股代码（前后非数字防前缀碰瓷）
@@ -71,7 +85,7 @@ def _mask_excerpt(text: str) -> str:
     """前端经验捕获：正文脱敏 + 定长截断（不落全文，避免复制技能/会话原文）。"""
     from .utils.mask import mask_text
     try:
-        limit = max(40, int(os.getenv("QD_CAPTURE_EXCERPT_CHARS", "240") or 240))
+        limit = max(40, _safe_env_int("QD_CAPTURE_EXCERPT_CHARS", 240))
     except (TypeError, ValueError):
         limit = 240
     return mask_text(str(text or ""))[:limit]
@@ -307,15 +321,16 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
         # P0-5（2026-12-13）：长期记忆独立检索——不依赖会话近史 hist（hist 空也召回）。
         _lt_lines = []
         try:
-            _lt = asyncio.run(memory.search(message, limit=3,
-                                           session_id="long_term_memory") or [])
+            _lt = _mem_read("lt_search",
+                          memory.search(message, limit=3,
+                                       session_id="long_term_memory"), [])
             for _r in _lt[:3]:
                 _c = str(_r.get("content", ""))
                 if _c and _relevance(message, _c) >= 2:
                     _lt_lines.append("- " + _clip(_c, 200))
         except Exception:
             pass
-        hist = asyncio.run(memory.get_history(session_id, limit=6))
+        hist = _mem_read("hist", memory.get_history(session_id, limit=6))
         if not hist and not _lt_lines:
             return "", {"kind": "memory", "injected": False, "chars": 0,
                        "reason": "会话近史与长期记忆均为空"}, None
@@ -385,7 +400,7 @@ def _rag_block(retriever, message: str, session_id: str = "") -> tuple[str, dict
         return "", {"kind": "rag", "injected": False, "chars": 0,
                     "reason": "retriever 未构造"}, None
     try:
-        docs = asyncio.run(retriever.retrieve(message, top_k=3, intent=""))
+        docs = _mem_read("rag", retriever.retrieve(message, top_k=3, intent=""), [])
         if not docs:
             return "", {"kind": "rag", "injected": False, "chars": 0,
                         "reason": "召回为空"}, None
@@ -1038,8 +1053,8 @@ def _build_default_model():
         model=os.getenv("OPENAI_MODEL", "qwen-plus"),
         timeout=timeout,
         model_kwargs={
-            "temperature": float(os.getenv("AGENT_LLM_TEMPERATURE", "0.1")),
-            "max_tokens": int(os.getenv("OPENAI_MAX_TOKENS", "16384")),
+            "temperature": _safe_env_float("AGENT_LLM_TEMPERATURE", 0.1),
+            "max_tokens": _safe_env_int("OPENAI_MAX_TOKENS", 16384),
             "stream": stream,
         },
     )
@@ -1376,7 +1391,7 @@ class QDAgentService:
                             continue
                         _inject_list.append(_mn)
                 try:
-                    _max_autoload = max(1, int(os.getenv("QD_SKILL_MAX_AUTOLOAD") or 3))
+                    _max_autoload = max(1, _safe_env_int("QD_SKILL_MAX_AUTOLOAD", 3))
                 except (TypeError, ValueError):
                     _max_autoload = 3
                 _overflow = _inject_list[_max_autoload:]
@@ -1572,7 +1587,7 @@ class QDAgentService:
         # H1：加超时，防"孤儿 run"永久持锁把同会话后续 run 挂死（白占一个 worker）。
         # 孤儿 run 自身由 step 探针读本 run 停止位协作自停；此处兜住"锁永不释放"的极端。
         try:
-            _lock_to = float(os.getenv("QD_SESSION_LOCK_TIMEOUT", "600"))
+            _lock_to = _safe_env_float("QD_SESSION_LOCK_TIMEOUT", 600)
         except Exception:
             _lock_to = 600.0
         if _lock_to > 0:
@@ -1585,6 +1600,26 @@ class QDAgentService:
             return ("[会话繁忙] 该会话上一个任务仍在执行（可能已卡死）；本次未执行。"
                     "请稍后重试，或先发送停止指令。")
         agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
+        # P4-3b（2026-12-14）：service 路径（chat() 直调/测试/脚本）补中断探针——
+        # 原仅 message_queue worker 路径注册 step_checks，service 路径 request_stop_run
+        # 置位后无人查（实跑探针实测：chat() 跑完全程不停）。与 worker 路径同款注册，
+        # 两条入口中断机制对称。
+        try:
+            from .qd_hooks import _UserInterruptError
+            from .message_queue import is_stop_requested_run
+
+            def _service_cancel_check(_step_data=None):
+                from .qd_hooks import current_run_id
+                _rid = str(current_run_id() or "")
+                if _rid and is_stop_requested_run(_rid):
+                    raise _UserInterruptError("user interrupted")
+        except Exception:
+            _service_cancel_check = None
+        try:
+            if _service_cancel_check is not None:
+                register_run_hooks(session_id, step_checks=[_service_cancel_check])
+        except Exception:
+            pass
         try:
             # 实体解析（接线）：chat 阶段等价物，取数之前
             # 澄清优先（base.ResolveResult 契约）：拿不到准确信息就**反问**，绝不猜着执行。

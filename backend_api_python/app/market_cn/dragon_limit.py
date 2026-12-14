@@ -7,9 +7,12 @@
   - get_dt_pool(trade_date)                 跌停池
   - get_broken_board(trade_date)            炸板池
 
-数据源: 一律经 app/data_sources/coord_pool（五族协调器），本文件不再直连远端。
+数据源: 一律经 app/data_sources 层，本文件不再直连远端。
+  - 涨停/跌停/炸板池：cn_stock_ext.limit_pool(<kind>, trade_date=) —— 本地库(cnd_limit_pool_list)
+    优先、命中即零外网；未命中回退 coord_pool 并收盘后回填。**与 market-screener / stock_rank
+    同一单一真源**（2026-12-14 根治：旧实现直连 coord_pool，被 provider_pool/zzshare 的
+    limit_up_pool 坏源污染成 581 行 change_percent=0）。
   - 龙虎榜：coord_pool("dragon_tiger")           → provider_pool/akshare（+ 东财搜索补位，待补 provider）
-  - 涨停/跌停/炸板池：coord_pool(<kind>, trade_date=)  → provider_pool/akshare
   - 热榜：coord_pool("hot_rank")                  → provider_pool/sina + akshare
   本文件只剩内存缓存与对外只读接口；取数/选源/熔断全在 data_sources 层。
 """
@@ -151,60 +154,69 @@ def _fetch_dragon_tiger() -> List[Dict[str, Any]]:
 
 
 def _fetch_zt_pool() -> List[Dict[str, Any]]:
-    """拉取涨停池数据（Phase C: 改走 coord_pool）"""
-    from app.data_sources.coord_pool import coordinate
-    out = coordinate("limit_up_pool")
-    if out.get("ok") and out.get("data", {}).get("rows"):
-        rows = out["data"]["rows"]
-        logger.info("[coord_pool] limit_up_pool: %d stocks (source=%s)", len(rows), out.get("source", ""))
-        return rows
-    logger.info("[coord_pool] limit_up_pool: 无结果 (%s)", out.get("error", ""))
-    return []
+    """拉取涨停池（走 cn_stock_ext.limit_pool，本地库优先，与 stock_rank/market-screener 同源）。
+
+    旧实现直连 coord_pool，被 provider_pool/zzshare 的 limit_up_pool 坏源污染（581 行
+    change_percent=0，行集远超真实涨停）。cn_stock_ext.limit_pool 本地库命中即零外网，
+    未命中回退 coord 并收盘回填；失败抛错则本处 fail-soft 记警告返回 []（不静默当无票）。
+    """
+    from app.data_sources.cn_stock_ext import limit_pool
+    try:
+        rows = limit_pool("limit_up_pool")
+    except Exception as e:
+        logger.warning("[cn_stock_ext] limit_up_pool 取数失败: %s", e)
+        return []
+    logger.info("[cn_stock_ext] limit_up_pool: %d stocks", len(rows))
+    return rows
 
 
 def _fetch_dt_pool() -> List[Dict[str, Any]]:
-    """拉取跌停池数据（Phase C: 改走 coord_pool）"""
-    from app.data_sources.coord_pool import coordinate
-    out = coordinate("limit_down_pool")
-    if out.get("ok") and out.get("data", {}).get("rows"):
-        rows = out["data"]["rows"]
-        logger.info("[coord_pool] limit_down_pool: %d stocks (source=%s)", len(rows), out.get("source", ""))
-        return rows
-    logger.info("[coord_pool] limit_down_pool: 无结果 (%s)", out.get("error", ""))
-    return []
+    """拉取跌停池（走 cn_stock_ext.limit_pool，本地库优先）"""
+    from app.data_sources.cn_stock_ext import limit_pool
+    try:
+        rows = limit_pool("limit_down_pool")
+    except Exception as e:
+        logger.warning("[cn_stock_ext] limit_down_pool 取数失败: %s", e)
+        return []
+    logger.info("[cn_stock_ext] limit_down_pool: %d stocks", len(rows))
+    return rows
 
 
 def _fetch_broken_board() -> List[Dict[str, Any]]:
-    """拉取炸板池数据（Phase C: 改走 coord_pool）"""
-    from app.data_sources.coord_pool import coordinate
-    out = coordinate("broken_board_pool")
-    if out.get("ok") and out.get("data", {}).get("rows"):
-        rows = out["data"]["rows"]
-        logger.info("[coord_pool] broken_board_pool: %d stocks (source=%s)", len(rows), out.get("source", ""))
-        return rows
-    logger.info("[coord_pool] broken_board_pool: 无结果 (%s)", out.get("error", ""))
-    return []
+    """拉取炸板池（走 cn_stock_ext.limit_pool，本地库优先）"""
+    from app.data_sources.cn_stock_ext import limit_pool
+    try:
+        rows = limit_pool("broken_board_pool")
+    except Exception as e:
+        logger.warning("[cn_stock_ext] broken_board_pool 取数失败: %s", e)
+        return []
+    logger.info("[cn_stock_ext] broken_board_pool: %d stocks", len(rows))
+    return rows
 
 
 def _fetch_pool_by_date(kind: str, trade_date: str) -> List[Dict[str, Any]]:
-    """按日拉取历史榜单池 —— 走 coord_pool 多源调度。
+    """按日拉取三条池 —— 走 cn_stock_ext.limit_pool（本地库优先，单一真源）。
 
-    2026-10-28 Phase 1 收敛：原实现各 `get_*_pool` 的历史分支直连 `_ak_zt_pool` 等
-    （外围自拉 akshare），改为与当日缓存**同一条取数链**（coord_pool）。
-    选源/排序/超时/熔断/空信封判定全在 data_sources 层，外围不再持有远端调用。
+    2026-12-14 根治：旧实现直连 coord_pool，limit_up_pool 被 zzshare 坏源污染成
+    581 行 change_percent=0。cn_stock_ext.limit_pool 本地库(cnd_limit_pool_list)命中
+    即零外网；未命中回退远端并（day<=收盘锚点时）回填。失败抛错则本处 fail-soft
+    记警告返回 []，保持本模块对外 list[dict] 契约（不静默当无票）。
 
     Returns:
-        list[dict]: 行契约与 provider_pool 的 `_normalize_*_pool` 一致（stock_code/
-        stock_name/trade_date/price/change_percent/... 同键）；无数据 []。
+        list[dict]: 池行（stock_code/stock_name/trade_date/price/change_percent/
+        continuous_zt_days/zt_time/break_time/seal_amount/turnover_rate/volume/
+        amount/sector/reason/open_count）；该日确实无票 []。
     """
-    from app.data_sources.coord_pool import coordinate
-    out = coordinate(kind, trade_date=trade_date)
-    rows = ((out.get("data") or {}).get("rows") or []) if out.get("ok") else []
+    from app.data_sources.cn_stock_ext import limit_pool
+    try:
+        rows = limit_pool(kind, trade_date=trade_date)
+    except Exception as e:
+        logger.warning("[cn_stock_ext] %s %s 取数失败: %s", kind, trade_date, e)
+        return []
     if rows:
-        logger.info("[coord_pool] %s %s: %d stocks (source=%s)",
-                    kind, trade_date, len(rows), out.get("source", ""))
+        logger.info("[cn_stock_ext] %s %s: %d stocks", kind, trade_date, len(rows))
     else:
-        logger.info("[coord_pool] %s %s: 无结果 (%s)", kind, trade_date, out.get("error", ""))
+        logger.info("[cn_stock_ext] %s %s: 无票", kind, trade_date)
     return rows
 
 

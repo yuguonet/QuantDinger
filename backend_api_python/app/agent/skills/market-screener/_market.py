@@ -41,18 +41,8 @@ def _env_str_list(name: str, default: str) -> List[str]:
     return [x.strip() for x in (raw or default).split(",") if x.strip()]
 
 
-def _load_dt(day: str) -> Dict[str, Dict[str, Any]]:
-    """跌停池：与 _pools._load_zt 同纪律（fail-fast 由调用方捕获后降级留痕）。"""
-    import importlib
-    from app.data_sources.cn_stock_ext import limit_pool
-    _pools = importlib.import_module("app.agent.tools.finance.screen_pool")
-    rows = limit_pool("limit_down_pool", trade_date=day)
-    out: Dict[str, Dict[str, Any]] = {}
-    for r in rows:
-        code = _pools._norm_code(r.get("stock_code"))
-        if code:
-            out[code] = {"stock_name": str(r.get("stock_name") or "")}
-    return out
+# _load_dt 退役（2026-12-14）：跌停池计数已由工具 `stock_rank(view=limit)`/`_limit_pool`
+# 统一提供（同一 cn_stock_ext.limit_pool 源），技能不再各自取，避免第二处口径。
 
 
 def market_state(day: Optional[str] = None) -> Dict[str, Any]:
@@ -106,51 +96,30 @@ def market_state(day: Optional[str] = None) -> Dict[str, Any]:
     else:
         src_errors.append(f"大盘当日资金流: {d} 非当日，实时口径不适用（fund_flow=None）")
 
-    # 涨停/跌停/炸板三池计数（各自独立取数）
-    # ★2026-12-14 修：源失败 ≠ 确为 0。失败置 None(未获取) 并显式 source_errors，绝不降级成 0；
-    #   炸板率在涨停池缺失(失败或 0)时分母不完整 => None(未知)，不再用 max(1,…) 算出 100% 假值。
-    import importlib as _il
-    _pools = _il.import_module("app.agent.tools.finance.screen_pool")
-    zt_pool: Dict[str, Any] = {}
-    dt_pool: Dict[str, Any] = {}
-    broken: Dict[str, Any] = {}
-    zt_ok = dt_ok = broken_ok = True
+    # 涨停/跌停/炸板三池计数 + 炸板率：直接消费【工具算好的】(单一真源)，本技能不再自算。
+    # 工具 `stock_rank(view=limit)`→`_limit_pool` 已返回 counts{zt,dt,broken}+broken_rate
+    # （失败→counts=None(未获取)+notes；炸板率在涨停缺失时为 None，绝不产假 100%）。
     try:
-        zt_pool = _pools._load_zt(d)
+        from app.agent.tools.finance.stock_rank_tools import _limit_pool as _lp_tool
+        _lp = _lp_tool(date=d, pool_type="all", min_continuous_days=0) or {}
     except Exception as e:
-        zt_ok = False
-        src_errors.append(f"涨停池取数失败: {type(e).__name__}: {e}")
-        logger.warning("[SCR] 涨停池取数失败: %s", e)
-    try:
-        broken = _pools._load_broken(d)
-    except Exception as e:
-        broken_ok = False
-        src_errors.append(f"炸板池取数失败: {type(e).__name__}: {e}")
-        logger.warning("[SCR] 炸板池取数失败: %s", e)
-    try:
-        dt_pool = _load_dt(d)
-    except Exception as e:
-        dt_ok = False
-        src_errors.append(f"跌停池取数失败: {type(e).__name__}: {e}")
-        logger.warning("[SCR] 跌停池取数失败: %s", e)
-    zt_count = len(zt_pool) if zt_ok else None
-    dt_count = len(dt_pool) if dt_ok else None
-    broken_count = len(broken) if broken_ok else None
-    # 炸板率 = 炸板 / (涨停 + 炸板)：涨停缺失时（失败 or 0）分母不完整 => None，绝不产 100% 假值
-    if zt_ok and broken_ok and zt_count:
-        broken_rate = round(broken_count / (zt_count + broken_count) * 100, 1)
-    else:
-        broken_rate = None
-        if zt_ok and zt_count == 0 and broken_ok and broken_count:
-            src_errors.append(
-                f"炸板率未计算：{d} 涨停池为 0（疑似源未产出，非真实零涨停），分母不完整")
-    if zt_ok and not zt_pool:
-        src_errors.append(f"涨停池 {d} 为空：源未产出或该日确无涨停")
-    if dt_ok and not dt_pool:
-        src_errors.append(f"跌停池 {d} 为空：源未产出或该日确无跌停")
-    pool_status = {"zt": ("ok" if zt_ok else "fail"),
-                   "dt": ("ok" if dt_ok else "fail"),
-                   "broken": ("ok" if broken_ok else "fail")}
+        _lp = {}
+        src_errors.append(f"涨跌停/炸板池工具取数失败: {type(e).__name__}: {e}")
+        logger.warning("[SCR] 涨跌停/炸板池工具取数失败: %s", e)
+    _counts = _lp.get("counts") or {}
+    zt_count = _counts.get("zt")
+    dt_count = _counts.get("dt")
+    broken_count = _counts.get("broken")
+    broken_rate = _lp.get("broken_rate")     # 工具算好的（失败/缺涨停→None）
+    for _n in (_lp.get("notes") or []):
+        src_errors.append(str(_n))
+    if zt_count == 0:
+        src_errors.append(f"涨停池 {d} 为 0（工具口径：该日确无或源未产出）")
+    if dt_count == 0:
+        src_errors.append(f"跌停池 {d} 为 0（该日确无或源未产出）")
+    pool_status = {"zt": ("ok" if zt_count is not None else "fail"),
+                   "dt": ("ok" if dt_count is not None else "fail"),
+                   "broken": ("ok" if broken_count is not None else "fail")}
 
     # 板块强弱（行业资金流行自带 change_pct，按涨跌分桶；行序=主力净流入降序）
     strong_sectors: List[Dict] = []

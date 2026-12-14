@@ -136,7 +136,8 @@ def test_memory_block_uses_downgrade_for_assistant_only() -> None:
 def test_injection_block_shape_unchanged() -> None:
     """注入块形态不变（用户裁定：只做降级，不加警示头尾）。"""
     src = QD_SERVICE.read_text(encoding="utf-8")
-    assert '"[会话记忆近史]\\n" + block' in src, (
+    # P0-5 改名（2026-12-13）：block → hist_block 子串断言同步（Loomy 改名漏同步）
+    assert '"[会话记忆近史]\\n" + hist_block' in src, (
         "注入块标签/形态被改动（用户裁定：只做降级）")
     # 不应出现新增的警示头（本次明确不做）
     for forbidden in ["【会话记忆近史——仅作参考", "会话记忆近史——仅作参考"]:

@@ -137,6 +137,13 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
         if _time.monotonic() - _t0 > _hard_limit:
             logger.error("[SSE] 硬超时触发: session=%s 已等待 %.0fs 仍未完成，判定 worker 卡死",
                          session_id, _time.monotonic() - _t0)
+            # P1-3（2026-12-14）：SSE 收尾后仍留孤儿 run 烧 token——置停止位让
+            # worker 在下一个步/工具边界协作自停（与 cli/message_queue 同链路）。
+            try:
+                from app.agent.message_queue import request_stop
+                request_stop(session_id)
+            except Exception:
+                pass
             yield f"data: {json.dumps({'type': 'error', 'message': '处理超时：任务长时间无响应，已停止等待。请重试；若连续出现请重启后端服务。'}, ensure_ascii=False)}\n\n"
             return
         ticks += 1

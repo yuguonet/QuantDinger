@@ -93,6 +93,13 @@ Phase B 其余待办：`eval_trio` 包装、prediction 输出读数、route 卡�
 - 拦截文案与 `rules/common.yaml` 逐字一致（"该工具本轮已失败，不再调用…"）。
 结论：active 态 block 链路（emit → _card_apply → execute_action 前置拦截）全通。
 
+## T1 思考脚手架 prompt 改动失败回退（2026-12-14，署名：Claude Code）
+方案 §T1 主张在 qd_system.txt 加四条正向脚手架（假设驱动/多空对照/基率先行/口径先行），动代码加段后跑 `qd_prompt_eval`：
+- 回归 6 项；token 爆炸：`demo_marquee +229%`、`plan_update +2366%`、`plan_no_residue +148%`、`plan_acceptance +39%`；
+- 与 self_check A/B 失败同型——prompt 层加"推理性脚手架"会把**所有**任务推入过度推理，因为 prompt 是**无条件注入**的，遇到不需要深度思考的任务（demo_marquee/continuation）也强塞"假设驱动+多空对照"；
+- 按纪律回退到原稿（MD5 b645338f…一致）。
+**根因判断**：四条脚手架的正确载体是**按任务类型条件触发的 cognition 卡**（dialectic / base_rate / caliber 已在 §3/§4，列 shadow 未切 active），不是无条件 prompt 注入。prompt 层只能放"红线/格式"——红线管"别犯错"，脚手架管"想得对"，后者必须按任务特征触发才不烧预算。**这是方案 §3/§4 卡片架构的设计意义所在，自验证有效**。
+
 ## 切 active 上线（2026-12-14，署名：Claude Code）
 - 决策：用户批准切 active；`card.yaml` 改 `status: active` / `version: 2` / `switch.default: active`；
 - 装载链验证：无 env 时 active、env 覆盖 shadow/active 均生效；卡片单测 26 passed 无破坏；

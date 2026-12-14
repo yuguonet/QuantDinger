@@ -158,14 +158,20 @@ def _env_snapshot() -> dict:
     return snap
 
 
+_INSTALLED_PATH: Optional[str] = None   # P1-7（2026-12-14）：进程级幂等标记——二次 maybe_install 直接跳过
+
+
 def install_hooks(out_path: str, level: str = "12") -> bool:
     """装两级观测补丁。
 
     ★ 必须赶在**首次 LLM 调用之前**；patch 的是类方法，对后续所有实例生效。
     返回 True 表示至少装上了一级。失败不静默：抛错由调用方决定处置
     （cli.py 侧会告警后继续——观测失败不该阻断主任务）。
+    P1-7：同 out_path 已装过直接返回 True（进程级幂等，对齐 llm._wrap_query_logging 的 _qd_query_logged 先例）。
     """
-    global _CALL_SEQ
+    global _CALL_SEQ, _INSTALLED_PATH
+    if _INSTALLED_PATH == str(out_path):
+        return True
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
 
     installed = []
@@ -293,6 +299,7 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
 
     if installed:
         logger.info("[llm_capture] hooks %s -> %s", "+".join(installed), out_path)
+        _INSTALLED_PATH = str(out_path)
     return bool(installed)
 
 

@@ -30,7 +30,7 @@ _TIMEOUT = (10, 300)
 
 _MODEL_MAP: dict[str, str] = {
     "claude-sonnet-4-5": os.environ.get("QD_MAP_SONNET", "Xing4.1-Preview"),
-    "claude-opus-4-1": os.environ.get("QD_MAP_OPUS", "TeleChat3-438B-A24B"),
+    "claude-opus-4-1": os.environ.get("QD_MAP_OPUS", "Xing4.0-29B-A4B"),
     "claude-haiku-4-5": os.environ.get("QD_MAP_HAIKU", "Xing4.0-29B-A4B"),
 }
 _FALLBACK_MODEL = os.environ.get("QD_MAP_FALLBACK", "Xing4.1-Preview")

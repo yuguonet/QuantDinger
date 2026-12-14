@@ -169,9 +169,19 @@ class Tool(ABC):
     description: str = ""
     # ★ 必须用 field(default_factory=dict)，不能写 {}——类属性 {} 是可变对象，
     #   所有未覆盖 parameters 的子类会共享同一个 dict 实例（一个子类修改会污染其他）。
-    #   旧写法 `field(default_factory=dict) if False else {}` 是错的：if False 分支
-    #   永远不执行，实际值就是 {}，等于没修。
+    #   但 Tool 本身不是 @dataclass（无 __init__ 消费 field），field() 在运行期
+    #   退化为 Field 占位对象——子类未覆盖 parameters 时 cls.parameters 是 Field，
+    #   用 field.parameters.get("schema")? 拿不到。__init_subclass__ 把 Field 占位
+    #   替换为 {}；子类显式定义 parameters 时保留其显式值（防被覆盖）。
     parameters: dict = field(default_factory=dict)
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        # P0-2 修复（2026-12-14）：无 @dataclass 时 field(default_factory=dict) 是
+        # Field 占位对象；子类未覆盖 parameters 时 cls.parameters 是 Field 而非 dict
+        from dataclasses import Field as _Field
+        if isinstance(cls.parameters, _Field):
+            cls.parameters = {}
 
     @abstractmethod
     async def execute(self, **kwargs) -> ToolResult:

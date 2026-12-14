@@ -35,6 +35,7 @@ from typing import List, Optional
 from .qd_hooks import current_session_id
 from .utils.jsonl_io import append_jsonl
 from .upstream_compat import read_cache_tokens, read_token_stats
+from .qd_config import _safe_env_float as _safe_env_float
 import os
 from concurrent.futures import ThreadPoolExecutor
 
@@ -99,7 +100,7 @@ def _skill_dispatch_name(action: dict) -> str:
 # 移入后台后答案立刻返回；每 agent 一个**单线程** executor ⇒ 同会话收尾串行、
 # 不重叠，但**不阻塞** run() 返回。`QD_TAIL_ASYNC=0` 可回退同步。
 _TAIL_ASYNC_ON = (os.getenv("QD_TAIL_ASYNC") or "1").strip() not in ("0", "false", "False")
-_TAIL_WAIT_S = float(os.getenv("QD_TAIL_WAIT_S", "300") or 300)
+_TAIL_WAIT_S = _safe_env_float("QD_TAIL_WAIT_S", 300)
 
 
 def _tail_executor(agent):
@@ -218,8 +219,11 @@ def wait_tail_grace(grace_s: float = None) -> bool:
                            "C3P 证据提取属增益层，未完成不影响主数据", g)
             return False
         _time.sleep(0.05)
-_ABNORMAL_RUN_STATUS = ("truncated", "LimitsExceeded", "grounding_failed",
-                        "empty", "budget_wrapped")
+# P1-2（2026-12-14）：状态字面量收敛 RunStatus 单源
+from .chain.run_status import RunStatus as _RunStatus
+_ABNORMAL_RUN_STATUS = tuple(s.value for s in (
+    _RunStatus.TRUNCATED, _RunStatus.LIMITS_EXCEEDED,
+    _RunStatus.GROUNDING_FAILED, _RunStatus.EMPTY, _RunStatus.BUDGET_WRAPPED))
 
 
 class AftercareMixin:
@@ -485,7 +489,7 @@ class AftercareMixin:
             failures: List[str] = []
             if status == "grounding_failed":
                 failures.append("数字溯源未通过（结论含不可溯源数字）")
-            if status in ("truncated", "LimitsExceeded", "empty", "budget_wrapped"):
+            if status in _ABNORMAL_RUN_STATUS:
                 failures.append("run 未正常收尾（status=%s）" % status)
             try:
                 #  收尾（评审切片，署名：Loomy agent）：模型没用过

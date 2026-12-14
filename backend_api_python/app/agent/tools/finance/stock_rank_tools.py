@@ -156,30 +156,51 @@ def _limit_pool(date: str = "", pool_type: Literal["zt", "dt", "broken", "all"] 
             "valid_values": list(_VALID_POOL_TYPES),
         }
 
-    from datetime import datetime
-    from app.market_cn.dragon_limit import (
-        get_zt_pool as _zt, get_dt_pool as _dt, get_broken_board as _broken,
-    )
+    from app.data_sources.cn_stock_ext import limit_pool as _lpool  # 与 market-screener 同一涨跌停源（单一真源；dragon_limit 的 zt 实测 581 行 change=0 是坏源）
 
     if not date:
         from ._analysis_utils import default_data_day
         date = default_data_day()
 
-    result: Dict[str, Any] = {"date": date, "source": "market_cn.dragon_limit"}
+    result: Dict[str, Any] = {"date": date, "source": "cn_stock_ext.limit_pool"}
+    notes = result.setdefault("notes", [])
+
+    def _pool(kind: str, label: str):
+        # 源纪律：limit_pool 失败抛错、[] = 该日确无票。失败置 None(未获取)+notes，绝不静默当 0。
+        try:
+            return _lpool(kind, trade_date=date)
+        except Exception as e:
+            notes.append(f"{label}取数失败: {type(e).__name__}: {e}")
+            return None
 
     if pool_type in ("zt", "all"):
-        zt = _zt(date)
-        if min_continuous_days > 0:
+        zt = _pool("limit_up_pool", "涨停池")
+        if zt is not None and min_continuous_days > 0:
             zt = [r for r in zt if int(r.get("continuous_zt_days", 0) or 0) >= min_continuous_days]
-        result["zt"] = {"count": len(zt), "stocks": zt}
+        result["zt"] = {"count": (len(zt) if zt is not None else None), "stocks": zt or []}
 
     if pool_type in ("dt", "all"):
-        dt = _dt(date)
-        result["dt"] = {"count": len(dt), "stocks": dt}
+        dt = _pool("limit_down_pool", "跌停池")
+        result["dt"] = {"count": (len(dt) if dt is not None else None), "stocks": dt or []}
 
     if pool_type in ("broken", "all"):
-        broken = _broken(date)
-        result["broken"] = {"count": len(broken), "stocks": broken}
+        broken = _pool("broken_board_pool", "炸板池")
+        result["broken"] = {"count": (len(broken) if broken is not None else None), "stocks": broken or []}
+
+    # 炸板率由工具一次算好（2026-12-14）：broken/(zt+broken)*100，供上层/报告直接引用，
+    # 不让模型/下游各自重算（各自算口径必漂）。涨停缺失或为 0 时分母不完整 ⇒ None(未知)，
+    # 绝不用 max(1,…) 出 100% 假值（对齐 market-screener 口径）。
+    _ztn = (result.get("zt") or {}).get("count")
+    _dtn = (result.get("dt") or {}).get("count")
+    _bn = (result.get("broken") or {}).get("count")
+    result["counts"] = {"zt": _ztn, "dt": _dtn, "broken": _bn}
+    if _ztn is not None and _bn is not None and _ztn > 0:
+        result["broken_rate"] = round(_bn / (_ztn + _bn) * 100, 1)
+    else:
+        result["broken_rate"] = None
+        if _ztn == 0 and (_bn or 0) > 0:
+            result.setdefault("notes", []).append(
+                "炸板率未计算：涨停池为 0（疑似源未产出，非真实零涨停），分母不完整")
 
     return result
 

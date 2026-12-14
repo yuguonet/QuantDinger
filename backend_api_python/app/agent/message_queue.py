@@ -22,6 +22,7 @@ from concurrent.futures import Future, InvalidStateError
 from typing import Optional
 
 from .session_names import normalize_session_id
+from .qd_hooks import _UserInterruptError  # P4-3：从局部类提模块级（qd_agent isinstance 契约）
 
 logger = logging.getLogger(__name__)
 
@@ -153,17 +154,22 @@ def _clear_active(run_id: str) -> None:
 
 
 def init_workers(n: int = 4):
-    """启动 worker 线程池（幂等，只启动一次）。"""
+    """启动 worker 线程池（幂等，只启动一次）。
+
+    P1-9（2026-12-14）：check-then-set 加 _stop_lock 双检——并发 init_workers
+    （CLI + Flask 同进程多入口）会起多份 worker 池；锁内二次确认保证只起一次。
+    """
     global _workers_started, _worker_count
-    if _workers_started:
-        return
-    _workers_started = True
-    _worker_count = n
-    for i in range(n):
-        t = threading.Thread(target=_worker_loop_guarded, daemon=True,
-                             name=f"mq-worker-{i}")
-        t.start()
-    logger.info("[MQ] 已启动 %d 个 worker 线程", n)
+    with _stop_lock:
+        if _workers_started:
+            return
+        _workers_started = True
+        _worker_count = n
+        for i in range(n):
+            t = threading.Thread(target=_worker_loop_guarded, daemon=True,
+                                 name=f"mq-worker-{i}")
+            t.start()
+        logger.info("[MQ] 已启动 %d 个 worker 线程", n)
 
 
 def submit(
@@ -268,9 +274,6 @@ def _worker_loop():
                 # 主线程只能置 future 取消位；agent.run 的 step callback 是天然检查点——
                 # 每个 step 边界看一眼 future.cancelled()，命中即中止 run，
                 # 每个 step 边界检查取消位，避免已中断任务继续烧 token。
-                class _UserInterruptError(RuntimeError):
-                    pass
-
                 def _cancel_check(_step_data):
                     # 触发源：本 run 的停止位（任意终端 request_stop；CLI Ctrl+C 也归一到此）。
                     # 不再查 future.cancelled()——Future.cancel 对运行中任务返回 False
@@ -361,7 +364,7 @@ def _worker_loop():
                 _settle(future, result=(
                     f"（本轮执行超过墙钟上限 {task.get('timeout')}s，已中止；"
                     "已取到的数据可继续追问或用于下一步。）"))
-            elif type(e).__name__ == "_UserInterruptError":
+            elif isinstance(e, _UserInterruptError):  # P4-3：字符串匹配契约脆性改 isinstance
                 # 用户停止（CLI Ctrl+C / Web request_stop）：安静收尾。
                 # set_result('') 让仍阻塞在 result() 的调用方立刻解除（不抛给无人等的场景）。
                 logger.warning("[MQ] Worker 任务被用户停止，已中止 agent.run")

@@ -207,9 +207,19 @@ def parse_tool_names(text: str, valid_names: Sequence[str], max_tools: int) -> L
     out: List[str] = []
     seen: Set[str] = set()
     for item in raw_items:
-        name = item if isinstance(item, str) else str((item or {}).get("name", ""))
+        # P1-8（2026-12-14）：异形 item 容错——isinstance 非 str 的 dict/int/None 是
+        # LLM 解析畸形；原 `str((item or {}).get("name", ""))` 在 item 为 int 时
+        # AttributeError（int 无 .get）⇒ 全函数崩。显式 dict 走 .get，其余转 str。
+        if isinstance(item, dict):
+            name = str(item.get("name", "") or "")
+        elif isinstance(item, str):
+            name = item
+        else:
+            name = str(item or "")
         name = name.strip().strip("\"'")
         if not name or name in seen or name not in valid:
+            logger.debug("[plan_io] parse_tool_names 丢弃: %r (seen=%s valid=%s)",
+                        name, name in seen, name not in valid)
             continue                     # ★ 幻觉名/已下线工具：丢弃
         seen.add(name)
         out.append(name)

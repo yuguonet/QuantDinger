@@ -23,12 +23,11 @@ import asyncio
 import inspect
 from typing import Any, Callable
 
-try:  # 生产运行时（backend_api_python 为根）
-    from ._base import ToolResult, func_to_openai_schema
-    from ._observe import observe, save_artifact
-except ImportError:  # app/agent 直接在 sys.path 时（cli/测试路径）
-    from ._base import ToolResult, func_to_openai_schema
-    from ._observe import observe, save_artifact
+# P0-4（2026-12-14）：双 try/except 删——两分支导同一相对路径（._base/._observe），
+# 异常时 except 死代码；tool 子目录 relative import 在生产/测试两种 sys.path 下
+# 都成立（无路径差异），保留单一导入路径即可。
+from ._base import ToolResult, func_to_openai_schema
+from ._observe import observe, save_artifact
 
 from mimoagent.tools.base import BaseTool, ToolOutput
 

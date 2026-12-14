@@ -121,8 +121,9 @@ skills = QDSkillAdapter()
 
 # RAG 检索器
 # 三路召回：向量(llama.cpp本地) + PostgreSQL FTS + 关键词 + Reranker精排
-RAG_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
-RAG_SCORE_THRESHOLD = float(os.getenv("RAG_SCORE_THRESHOLD", "0.5"))
+from .qd_config import _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
+RAG_TOP_K = _safe_env_int("RAG_TOP_K", 5)
+RAG_SCORE_THRESHOLD = _safe_env_float("RAG_SCORE_THRESHOLD", 0.5)
 EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "")  # llamacpp / dashscope / openai
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "")
 EMBEDDING_BASE_URL = os.getenv("EMBEDDING_BASE_URL", "")
@@ -133,7 +134,7 @@ RERANKER_PROVIDER = os.getenv("RERANKER_PROVIDER", "")  # local / api
 RERANKER_MODEL = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
 RERANKER_API_URL = os.getenv("RERANKER_API_URL", "")
 RERANKER_API_KEY = os.getenv("RERANKER_API_KEY", "")
-RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "20"))  # RRF 后送入 reranker 的数量
+RERANK_TOP_K = _safe_env_int("RERANK_TOP_K", 20)  # RRF 后送入 reranker 的数量
 
 # 聊天历史检索开关（.env 中设置 CHAT_HISTORY_SEARCH_ENABLED=true 启用）
 CHAT_HISTORY_SEARCH_ENABLED = os.getenv("CHAT_HISTORY_SEARCH_ENABLED", "").lower() in ("true", "1", "yes")
@@ -376,7 +377,15 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
     try:
         coro = agent.chat(message, session_id=session_id)
         if timeout > 0:
-            resp = loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
+            try:
+                resp = loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
+            except asyncio.TimeoutError:
+                # P1-3（2026-12-14）：wait_for 超时只取消等待侧协程——to_thread 的
+                # worker 线程仍跑完整轮（继续烧 token）。置停止位让 run 在下一个
+                # 步边界协作自停（与 message_queue 同链路）。
+                from app.agent.message_queue import request_stop
+                request_stop(session_id)
+                return "[run_error] 超过 %ss 未完成" % timeout
         else:
             resp = loop.run_until_complete(coro)
         return resp.content or ""

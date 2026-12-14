@@ -102,7 +102,6 @@ def _get_actual_return(
     stock_code: str,
     from_date: date,
     hold_days: int,
-    market: str = "CNStock",
     with_extremes: bool = False,
     extra_holds: Optional[List[int]] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -112,7 +111,7 @@ def _get_actual_return(
         stock_code: 股票代码
         from_date: 决策日期
         hold_days: 持有天数（**主窗口**）
-        market: 市场类型
+        # BUG-1（2026-12-14）：market 参数删（函数体硬 CNStockDataSource 直连，接口撒谎违反约束#9）
         with_extremes: 是否附带持有窗口内的最高/最低价（2026-10-01 追责系统 v1.1 加）。
             旧链路（T+N 收益验证）不需要极值，默认 False ⇒ **返回值与行为完全不变**；
             新链路的 `level` 型 claim（"触及目标价 / 不跌破支撑"）必须看窗口极值才能判，
@@ -164,24 +163,15 @@ def _get_actual_return(
             _need = _cap
         raw = CNStockDataSource().get_kline(stock_code, "1D", _need)
 
-        def _ts_to_date(ts):
-            # ★ 必须带年份（%Y-%m-%d）。cn_stock 的 1D 行只有 time（无 date 字段），
-            #   此前回退成 "%m-%d" → 下游 date.fromisoformat("09-28") 恒 ValueError
-            #   → base_idx 永远 None → 本函数恒返回 None → 每条待验证记录都记一次
-            #   失败，5 次后被 query_pending_verify 的毒丸机制置 'unverifiable' 永久
-            #   出队。实测库里 874 条 root 已是 unverifiable、root 的 pnl_pct 与
-            #   skill/tool 层的 correct **一条都没写进去**、qd_agent_weights 只有
-            #   tool 层 58 行且 sample_count 全 0 —— 整条 T+N 闭环就是死在这里。
-            try:
-                return _dt.fromtimestamp(int(ts)).strftime("%Y-%m-%d")
-            except Exception:
-                return str(ts)
+        # BUG-8（2026-12-14）：_ts_to_date 内嵌函数删——与 kline_feed._to_date_str
+        # 重复实现（时间戳→YYYY-MM-DD 单源）；统一走 kline_feed 避免口径漂移。
+        from .kline_feed import _to_date_str as _to_date_str
 
         # 规整成 evaluator 下游依赖的 {t,o,h,l,c,v} 形态。
         # 注：键名与 get_kline 一致，但 t **必须**是完整日期——工具侧 "%m-%d"
         # 只用于给模型展示，本函数的 t 要被 date.fromisoformat 回解析。
         klines = [{
-            "t": (k.get("date") or _ts_to_date(k.get("time", 0)))[:10],
+            "t": (k.get("date") or _to_date_str(k.get("time", 0)) or "")[:10],
             "o": round(k.get("open", 0), 2),
             "h": round(k.get("high", 0), 2),
             "l": round(k.get("low", 0), 2),
@@ -367,7 +357,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
                 stats["not_mature"] += 1
                 continue
 
-            actual = _get_actual_return(stock_code, exec_date, hold_days, market)
+            actual = _get_actual_return(stock_code, exec_date, hold_days)
             if not actual:
                 # 失败计数累计到 error 列（'eval_failed:N' 前缀），供
                 # store.query_pending_verify 在 >=5 次后将记录置 unverifiable 出队。
