@@ -74,13 +74,37 @@ def _pup_inject_block(entity_code: str) -> str:
     except Exception:
         src = "calibrated"
     p_txt = "%.3f" % float(p)
-    return (
+    _base = (
         "[标定概率参考]\n"
         "- %s 的 predict_nextday 次日上涨标定概率 P(T+1涨)=%s。\n"
         "- 若对该标的给出 T+1 方向结论且为看多，在结论段原样写一次「P(T+1涨)=%s」；"
         "口径=%s，基准=决策当日。看空/中性不写此值（p_up 是涨概率，不等价于看空把握）。"
         % (code, p_txt, p_txt, src)
     )
+    # P1-6 A档（2026-12-15 同条件历史命中率）：该标的同 T+1 历史兑现率——direction
+    # claim 落 outcome 后 hit/miss 统计（概率配同条件基准）；fail-open 无数据不占位。
+    _hit_rate = ""
+    try:
+        from app.utils.db import get_db_connection
+        with get_db_connection() as _conn:
+            _cur = _conn.cursor()
+            _cur.execute("""
+                SELECT count(*) FILTER (WHERE o.verdict = 'hit') AS hits,
+                       count(*) FILTER (WHERE o.verdict IN ('miss','partial')) AS misses
+                  FROM qd_agent_claims c
+                  JOIN qd_agent_evaluation_outcomes o ON o.claim_id = c.id
+                 WHERE c.subject = %s AND c.claim_type = 'direction'
+            """, (code,))
+            _r = _cur.fetchone()
+            _h = int((_r or {}).get("hits") or 0)
+            _m = int((_r or {}).get("misses") or 0)
+            if _h + _m >= 3:
+                _hit_rate = ("同条件历史兑现率（T+1 看多结论）：命中 %d/%d（%.0f%%）——"
+                             "历史兑现参考，与标定概率同口径。"
+                             % (_h, _h + _m, 100.0 * _h / (_h + _m)))
+    except Exception:
+        pass
+    return _base + ("\n" + _hit_rate if _hit_rate else "")
 
 
 def _market_today_facts_block() -> str:

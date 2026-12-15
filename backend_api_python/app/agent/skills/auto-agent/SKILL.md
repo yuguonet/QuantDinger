@@ -4,9 +4,9 @@ description: 判断目标股票在指定价位附近是否适合短线建仓，�
 metadata:
   version: 0.2.0
   tags: 短线建仓评估,K线分析,筹码分布,资金流向,技术面综合,持有期胜率
-  tools: get_realtime_quote, get_kline, stock_daily_analysis, get_fund_flow
+  tools: get_realtime_quote, get_kline, stock_daily_analysis, stock_flow_daily
 ---
-<!-- auto-brewed 2026-12-10 from root_id=6488 chain=agent | 2026-12-12 契约同步至现役工具面（get_kline / stock_daily_analysis / get_fund_flow mode=daily） -->
+<!-- auto-brewed 2026-12-10 from root_id=6488 chain=agent | 2026-12-12 契约同步至现役工具面（get_kline / stock_daily_analysis / stock_flow_daily）——2026-12-16 工具改名同步 -->
 # 股票短线建仓时机评估
 
 ## 使用场景

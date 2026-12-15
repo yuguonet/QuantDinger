@@ -115,7 +115,7 @@ def low_weight(layer: str, names: Optional[List[str]] = None,
 
 def hint_text(available_tools: Optional[List[str]] = None,
               query: str = "") -> str:
-    """给预选 LLM 看的「历史表现提示」段（没有异常就返回空串，不占位）。
+    """给**外部规划器**看的「历史表现提示」段（确定性候选管线消费的排序信号，0-0 口径）（没有异常就返回空串，不占位）。
 
     只做**提示**不做**过滤**：低权重工具仍可被点名——历史胜率低不等于这次不需要，
     硬过滤会让模型在确实需要该工具时拿不到它（fail-open 一致性）。
@@ -162,6 +162,20 @@ def hint_text(available_tools: Optional[List[str]] = None,
             parts.append("以下领域的预测概率校准偏差偏大，置信度请放宽并多给不确定性说明："
                          + "、".join(low_calib))
     return "；".join(parts)
+    # 4① 教训反哺（2026-12-15，路线图）：case_memory failure_modes → 规划提示 ≤2 条（fail-open）
+    try:
+        from ..utils.case_memory import retrieve_cases
+        cases = retrieve_cases(query or "", top_k=3) or []
+        lessons = []
+        for c in cases:
+            for fm in [str(f) for f in (c.get("failure_modes") or []) if str(f)][:1]:
+                if len(lessons) >= 2: break
+                lessons.append(str(fm)[:120])
+            if len(lessons) >= 2: break
+        if lessons:
+            parts.append("历史失败教训（可行动）：" + "；".join(lessons))
+    except Exception:
+        pass
 
 
 def _query_domains(query: str) -> set:

@@ -256,7 +256,12 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
         activated = list(res.get("activated", []))
 
     import inspect
-    lines = [f"命中 {len(names)} 个，展示 {len(names)} 个，已激活 {len(activated)} 个："]
+    # P1-5①（2026-12-15 数据诚实性）：超容淘汰如实记——names 超出激活上限的名额
+    # 被预算淘汰（展示但未激活），显式告知（模型据此不再重试调用已淘汰工具）。
+    _evicted = names[_AUTO_ACTIVATE_MAX:] if len(names) > _AUTO_ACTIVATE_MAX else []
+    lines = [f"命中 {len(names)} 个"
+             + (f"（超容淘汰 {len(_evicted)} 个：{'、'.join(_evicted[:5])}——预算只激活前 {_AUTO_ACTIVATE_MAX} 个）" if _evicted else "")
+             + f"，展示 {len(names)} 个，已激活 {len(activated)} 个："]
     for n in names:
         # （T1·）provider 没有的工具走注册表取描述（mimo 原生的
         #  read/write/edit/glob/grep/task/bash/compact 等）。原先只遍历 provider

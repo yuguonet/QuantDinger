@@ -195,7 +195,7 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
                     "reason": f"召回异常（fail-open）: {e}"}, None
 
 
-def _rag_block(retriever, message: str, session_id: str = "") -> tuple[str, dict, dict]:
+def _rag_block(retriever, message: str, session_id: str = "", memory=None) -> tuple[str, dict, dict]:
     """RAG 命中块（intent 信号沿用 RAG 层过滤决策，不替 RAG 做判断）。
 
     检索器宽松路由（如聊天历史 FTS）会捞回无关文档，逐条相关度<2 丢弃。
@@ -214,8 +214,21 @@ def _rag_block(retriever, message: str, session_id: str = "") -> tuple[str, dict
     if retriever is None:
         return "", {"kind": "rag", "injected": False, "chars": 0,
                     "reason": "retriever 未构造"}, None
+    # T3①（2026-12-15 指代追问检索改写）：message 无 6 位标的码且像指代追问
+    # （"那只股票"/"再分析"）→ 补会话历史最近标的码进查询（否则指代问句检索
+    # 模糊、"那只股票"匹配不到该标的案例）。
+    _rag_query = message
+    if memory is not None and not re.search(r"(?<!\d)\d{6}(?!\d)", message or ""):
+        try:
+            _hist = _mem_read("hist", memory.get_history(session_id, limit=6)) or []
+            _codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", " ".join(
+                str(getattr(m, "content", "") or "") for m in _hist))
+            if _codes:
+                _rag_query = message + "（标的 " + _codes[-1] + "）"
+        except Exception:
+            pass
     try:
-        docs = _mem_read("rag", retriever.retrieve(message, top_k=3, intent=""), [])
+        docs = _mem_read("rag", retriever.retrieve(_rag_query, top_k=3, intent=""), [])
         if not docs:
             return "", {"kind": "rag", "injected": False, "chars": 0,
                         "reason": "召回为空"}, None
@@ -346,7 +359,7 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
         parts.append("[PLANNER_ONLY]\n" + _mem_txt)
     kinds["memory"] = {"text": _mem_txt, "block": _mem_blk, "cap": _mem_cap}
 
-    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id)
+    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id, memory)
     if _rag_txt:
         parts.append("[PLANNER_ONLY]\n" + _rag_txt)
     kinds["rag"] = {"text": _rag_txt, "block": _rag_blk, "cap": _rag_cap}
@@ -1075,7 +1088,16 @@ class QDAgentService:
                 parts.append(_pc)
                 blocks.append(_pc_blk)
             _ec = str((resolve_info or {}).get("entity_code") or "").strip()
-            _pb = _pup_inject_block(_ec)
+            # P1-6②（2026-12-15 多标的循环）：query 多标的（比较/多码）→ 逐标的注入
+            # （resolve 单 entity 字段不够——按码循环；单标的零回归）。
+            import re as _re2
+            _ec_codes = _re2.findall(r"(?<!\d)(\d{6})(?!\d)", message or "")
+            if not _ec_codes:
+                _ec_codes = [_ec] if _ec else []
+            _pbs = []
+            for _c in dict.fromkeys(_ec_codes):
+                _pbs.append(_pup_inject_block(_c))
+            _pb = "\n".join(x for x in _pbs if x)
             if _pb:
                 parts.append(_pb)
                 blocks.append({"kind": "p_up_ref", "injected": True, "chars": len(_pb),
@@ -1329,7 +1351,7 @@ class QDAgentService:
                                "hint_used": hint_used, "tier": tier_of_best or "",
                                "rank_hint": list(_rank_names),
                                "reason":
-                                   (f"预选指定技能 {best}（LLM 语义选择，绕过关键词阈值）"
+                                   (f"候选管线指定技能 {best}（外部规划器选择，绕过关键词阈值）"
                                     if (hit and hint_used and len(_injected_names) <= 1)
                                     else (f"多技能注入 {len(_injected_names)} 个："
                                           f"{'、'.join(_injected_names)}（编排提醒已附）"
@@ -1612,16 +1634,14 @@ class QDAgentService:
                         _k = str(_b.get("kind") or "")
                         if _b.get("injected") and _k and _k not in _reason:
                             _reason[_k] = str(_b.get("reason") or "")[:120]
-                    _cap_kinds = [str(c.get("kind") or "")
-                                  for c in (prefetch_report.get("capture_items") or [])
-                                  if isinstance(c, dict)
-                                  and str(c.get("kind") or "") in
-                                  ("skill", "memory", "rag", "case")]
+                    # P1-5②（2026-12-15 曝光 kind 索引修正）：原 _k=_cap_kinds[_i] 用
+                    # capture_items 的 kind 按 _caps 的下标取——两份清单顺序/长度不同即错位；
+                    # 改为按 _caps 自身 source_kind 查 reason（清单内自洽，不跨清单索引）。
                     _items = []
                     for _i, c in enumerate(_caps):
-                        _k = _cap_kinds[_i] if _i < len(_cap_kinds) else ""
+                        _it_kind = str(c.get("source_kind") or "")
                         _items.append({
-                            "kind": str(c.get("source_kind") or ""),
+                            "kind": _it_kind,
                             "injected": True,
                             "chars": int((c.get("normalized_content") or {}).get(
                                 "chars") or 0),
@@ -1629,7 +1649,7 @@ class QDAgentService:
                             "experience_id": str(c.get("experience_id") or ""),
                             "content_sha": str(c.get("content_sha") or ""),
                             "source_ref": str(c.get("source_ref") or ""),
-                            "reason": _reason.get(_k, "")})
+                            "reason": _reason.get(_it_kind, "")})
                     _bundle_id = _uuid.uuid4().hex
                     _bundle_sha = _evs.fingerprint("|".join(sorted(
                         str(c.get("content_sha") or "") for c in _caps)))
@@ -1702,9 +1722,8 @@ class QDAgentService:
                                        _MEM_FAILS["n"], e)
             return text or ""
         finally:
-            # 最终清理：先释放同会话锁（让同会话后续 run 可进），再删全局 _HOOKS[session_id]。
-            # 顺序重要：锁释放后同会话后续 run 的 `_run_with_events` 才 register，不会被本次
-            # unregister 误删（A-02 方向2 已知边缘局限：若后续 run 已提前 register，本次
+            # 最终清理（P1-1 run_id 键后）：先释放同会话锁，再按 run_id 删本 run 钩子——
+            # unregister 只删本 run 键，不再误删邻居 run（旧 session 键误覆盖语义已消除）。
             # unregister 按 run_id 键删本 run 钩子（P1-1 后不再误删邻居 run——旧"session 键误覆盖"
 # 语义已随 run_id 键消除）
             # 误读才会「误停止」，故此处无脑清理优于泄漏）。

@@ -1340,6 +1340,24 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             if _review_text:
                 message = (message or "") + (
                     "\n\n【证据强度自审·P1-6】\n" + _review_text)
+            # P1-8（2026-12-15 自评置信注入）：按本轮域查 domain_calib——结论段
+            # 自评历史预测兑现率（校准参考）；无数据 fail-open 不注入（未积累不冒充精度）。
+            _calib = ""
+            try:
+                from .chain.weight_hints import snapshot as _ws
+                _dc = (_ws() or {}).get("domain_calib") or {}
+                _dm = _dc.get(str((getattr(self, "_qd_task_spec", None) or {}).get("domain")
+                            or "finance") or {})
+                if _dm:
+                    _v = float(_dm.get("weight") or 0)
+                    if 0 <= _v <= 1:
+                        _calib = ("【自评置信参考】你对%s历史预测的自评兑现率约 %.0f%%——"
+                                 "结论置信度据此校准（兑现率与当日判断无关，历史参考）。"
+                                 % (_dm.get("name") or "本域", _v * 100))
+            except Exception:
+                pass
+            if _calib:
+                message = (message or "") + ("\n" + _calib)
 
         # ① 结果先出：收尾链转后台（C3P 实测 80~155s，原先用户干等）；细节见
         #   `qd_aftercare._spawn_tail`，QD_TAIL_ASYNC=0 回退同步。

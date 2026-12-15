@@ -211,9 +211,46 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
         return []
     avail = set(available_names or ())
     out: List[str] = []
-    for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
-        if _tool in avail and _tool not in out:
-            out.append(_tool)
+    # P2-10 装配层（2026-12-15 工具维度自述接线）：维度信息由工具 docstring 自述
+    # （`dimension:` 标记，见 _schema_gen.tool_dimensions）——按维度确定性聚合（同义词组
+    # 由自述归同维度），主表退为回退；docstring 覆盖十维的精确组装规则仍由主表保
+    # （工具无自述=表驱动，装配层 fallback 逐字等价）。
+    _dims: Dict[str, List[str]] = {}
+    try:
+        from ..tools._schema_gen import tool_dimensions
+        import inspect
+        from .. import tools as _tools_pkg
+        _reg = getattr(_tools_pkg, "_TOOL_REGISTRY", None) or {}
+        for _tname in avail:
+            try:
+                _fn = _reg.get(_tname) or getattr(_tools_pkg, _tname, None)
+            except Exception:
+                _fn = None
+            try:
+                _ds = tool_dimensions(inspect.getdoc(_fn) if _fn else "")
+            except Exception:
+                    _ds = []
+            for _d in _ds:
+                _dims.setdefault(_d, []).append(_tname)
+    except Exception:
+        pass
+    if _dims:
+        for _d, _tools in _dims.items():
+            _t = _tools[0] if _tools else ""
+            if _t and _t in avail and _t not in out:
+                out.append(_t)
+        # 工具自述不全（装配未全量）⇒ 表补齐缺维度
+        for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
+            if _tool in avail and _t not in out and _tool not in out:
+                for _tdim, _ttools in _dims.items():
+                    if _tool in _ttools:
+                        break
+                else:
+                    out.append(_tool)
+    else:
+        for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
+            if _tool in avail and _tool not in out:
+                out.append(_tool)
     # 覆盖 Env（回滚面）：QD_PRESELECT_SINGLE_DOMAINS 非空时退回旧每域首选口径
     override = (os.getenv("QD_PRESELECT_SINGLE_DOMAINS") or "").strip()
     if override:

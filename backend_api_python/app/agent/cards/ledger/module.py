@@ -142,7 +142,13 @@ def _on_post_action(ctx: dict) -> List[Effect]:
 
 
 def corpus(run_id: str, cap: int = 20000) -> str:
-    """Phase 2 读取点：把本轮 tool_io 原件正文拼成 grounding 语料（封顶）。"""
+    """Phase 2 读取点：把本轮 tool_io 原件正文分工具段拼成语料（封顶）。
+
+    P0-2 前置 A（2026-12-15）：每段加 `== tool=工具名 ==` 标注头——
+    out_file 首段即工具名（`_build_name` 语义）；L2b"标注工具的输出含该数字"
+    按段切片查（扁平拼接无归因时跨工具数字归属模糊）。
+    """
+    import os as _os
     rows = _toolio_rows(run_id)
     parts: List[str] = []
     total = 0
@@ -156,10 +162,12 @@ def corpus(run_id: str, cap: int = 20000) -> str:
             continue
         if not text:
             continue
-        take = text[:max(0, min(3000, cap - total))]
-        if take:
-            parts.append(take)
-            total += len(take)
+        # 分工具段：工具名 = out_file 基名去哈希/时间戳后缀（get_kline_<hash>_<ts>_<uuid> → get_kline）
+        import re as _re
+        _m = _re.match(r"^(.+?)_[0-9a-f]{8}_[0-9]{8}-[0-9]{6}_[0-9a-f]{4,}", _os.path.basename(p))
+        _tool = _m.group(1) if _m else _os.path.basename(p).split("_")[0]
+        parts.append("== tool=%s ==\n%s" % (_tool, text))
+        total += len(_tool) + len(text)
         if total >= cap:
             break
     return "\n".join(parts)[:cap]

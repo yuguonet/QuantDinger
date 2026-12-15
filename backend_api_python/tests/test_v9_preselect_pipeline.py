@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._p9_preselect_baseline import collect, diff, load_baseline  # noqa: E402
+from tests._p9_planner_baseline import collect, diff, load_baseline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PRESELECT_DIR = ROOT / "app" / "agent" / "plan"
@@ -96,6 +96,12 @@ EXPECTED_CHANGES = {
     #   存活消费方。管线其余采集面零变化（闸门在纯函数层之外，见 domain_state
     #   四的退役登记）。
     "has_hint",
+    # ⑩ 【2026-12-15 P0-1】task_plan.yaml bash 规则重复段合并（一遍替代两遍）
+    #    preselect system 模板随之简化；语义不变（bash 必须列入工具清单仍一字保留）。
+    "messages_with_skills[0].content",
+    # ⑪ 工具改名滞后项：agent_backtest → agent_backtest_strategy（同 ④
+    #    check_domain_dict 口径，finance 域内工具合并的基线未同步项）。
+    "preferred.finance",
 }
 
 # 前缀豁免（见 ⑥）：preselect system 变更波及的所有消息场景键。
@@ -295,3 +301,53 @@ def test_lint_never_raises(query, expected):
     rep = lint_selection(query, [], available_names=["get_realtime_quote"],
                          index={}, plan_text="", parsed=False)
     assert apply_lint([], rep) == expected
+
+
+# ═══════════════════════════════════════════════════════════════
+# P0-1 语义基线（路线图，2026-12-15）——逐字对拍之外的关键面断言。
+# 基线 = 模式 S/F/G 判定 / 任务类型声明 / 工具名合法性（selected ⊆ 候选目录）。
+# 不锁文案（测试锁行为不锁文案——路线图验证与回滚§），锁**决策面**。
+# ═══════════════════════════════════════════════════════════════
+
+def test_semantic_baseline_mode_sfg():
+    """语义基线①：模式判定 S/F/G —— 使用场景/交付物/工具清单签名完整。"""
+    from app.agent.plan import parse_plan
+
+    # 模式 G：有使用场景 + 交付物 + 工具清单（动态 skill 生成）
+    raw = ("## 使用场景\n单只 A 股诊断\n## 工具清单\n`get_realtime_quote`\n"
+           "## 执行流程\n### 1. 取价\n- 调用：`get_realtime_quote(codes=...)`")
+    out = parse_plan(raw, ["get_realtime_quote"], 5)
+    assert out["plan_mode"] == "G", out
+    assert out["tools"] == ["get_realtime_quote"], out["tools"]
+
+    # 模式 S：只有技能 + 交付物（无工具清单/执行流程）
+    raw_s = ("## 使用场景\n选股类任务\n## 交付物\n- 入选名单\n"
+             "## 规划元信息\n- 领域：finance\n- 引用技能：market-screener")
+    out_s = parse_plan(raw_s, ["get_realtime_quote"], 5)
+    assert out_s["plan_mode"] == "S", out_s
+
+
+def test_semantic_baseline_task_type_declaration():
+    """语义基线②：任务类型声明（方法论/数据）——机器判读门控。"""
+    from app.agent.plan import parse_plan
+
+    raw_m = ("## 规划元信息\n- 任务类型：方法论\n"
+             "## 使用场景\n方法论问答\n## 交付物\n- 分析框架")
+    out = parse_plan(raw_m, [], 5)
+    assert out.get("task_mode") == "方法论", out
+
+    raw_d = ("## 规划元信息\n- 任务类型：数据\n"
+             "## 使用场景\n个股诊断\n## 交付物\n- 价格序列")
+    out_d = parse_plan(raw_d, [], 5)
+    assert out_d.get("task_mode") == "数据", out_d
+
+
+def test_semantic_baseline_tool_name_legality():
+    """语义基线③：工具名合法性——selected ⊆ 候选目录（幻觉名丢弃的红线）。"""
+    from app.agent.plan import parse_tool_names
+
+    valid = ["get_realtime_quote", "get_kline", "get_fund_flow"]
+    raw = '["get_realtime_quote", "ghost_tool_xyz", "get_kline", 123, null]'
+    names = parse_tool_names(raw, valid, 5)
+    assert set(names) <= set(valid), f"幻觉工具名泄漏: {names}"
+    assert names == ["get_realtime_quote", "get_kline"], names

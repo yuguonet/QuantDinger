@@ -35,6 +35,9 @@ worker.py — 多形态任务调度执行机（自 app/agent/cron/cron_worker.py
   · L3 已知残余风险（有意保留）：claim TTL = timeout + 300s margin；卡死超过
     TTL 后他进程可 re-claim 同一任务，与未死旧线程短暂双跑。靠 300s margin +
     动作幂等（契约 G/C 的 qd_action_idem）兜底；注释如实描述，不过度承诺。
+  · 游标行形态：app.utils.db 的游标固定 RealDictCursor ⇒ fetchone() 返回 dict，
+    必须按列名取值（row[0] 会 KeyError: 0）；裸 psycopg2 游标才是 tuple 行，两类
+    游标不可混用同一套取值代码（本模块的 runs 落账按列名取 id）。
   · 依赖铁律：本模块不 import app.agent / app.services——agent_prompt/告警推送/
     trace 走 components.py 启动期注入；function 任务按 DB 里存的函数路径**动态
     加载**（热插拔，契约 A 口径）。
@@ -435,7 +438,9 @@ def _record_run(*, job_id, job_name, status: str, trigger_source: str = "cron",
                   _CLAIMED_BY, claim_token or None))
             row = cur.fetchone()
             conn.commit()
-            return int(row[0]) if row else None
+            # 游标行是 dict（app.utils.db 固定 RealDictCursor）→ 按列名取 id；
+            # 勿用 row[0]（KeyError: 0 ⇒ run_id 丢失 ⇒ 动作层「缺 run_id」硬失败）
+            return int(row["id"] if isinstance(row, dict) else row[0]) if row else None
     except Exception as e:                                  # noqa: BLE001
         logger.error("[TaskWorker] runs 落账失败 job=%s: %s", job_id, e)
         return None

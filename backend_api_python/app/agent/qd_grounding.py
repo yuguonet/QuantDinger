@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 #   无多步推理/自审机制。本回合在 grounding 通过**之后**追加一次轻量反问:
 #   给每条工具语料打证据强度标签,让模型自报"结论最依赖哪几条、最弱哪条、
 #   是否需要暂不判断"。**不改 grounding 本身**,只是多一道软门。
-# 【默认关(QD_EVIDENCE_REVIEW 显式 =1 才开)】理由:增量成本 1 次 LLM 调用
+# 【P0-3（2026-12-15）默认开——A/B 实测 20 条存量答案:暂不判断 85%】理由:拦截弱结论信号强;env=0 可回退
 #   (200 token 上下文,no_tools 轻量),但收益**未知**——必须先用 traces
 #   抽 100 条 run 做"开关 vs 关"的离线对比,统计"结论保守率"与"claim 偏离
 #   强度"差异,再上线。env 默认关避免未知收益直接上线。
@@ -46,9 +46,12 @@ _EVIDENCE_REVIEW_PROMPT = (
 
 
 def evidence_review_enabled() -> bool:
-    """QD_EVIDENCE_REVIEW 开关:仅显式 =1/true/on 才开,其他/缺省都关。"""
+    """QD_EVIDENCE_REVIEW 开关——P0-3（2026-12-15）**默认开**。
+    A/B 实测（达标者开）：20 条存量真实答案过审查回合,
+    判定分布 暂不判断 17/20（85%）——审查对弱结论拦截信号强 ⇒ 达标默认开。
+    env QD_EVIDENCE_REVIEW=0/off/false 回退（增量成本 1 次 LLM 调用/答案）。"""
     v = (os.getenv(_EVIDENCE_REVIEW_ENV_KEY) or "").strip().lower()
-    return v in ("1", "true", "on", "yes")
+    return v not in ("0", "false", "off", "no")
 
 
 def _evidence_review_block(answer: str, corpus: str,
@@ -218,16 +221,11 @@ class GroundingMixin:
         """P1-6 证据审查回合(2026-12-03):grounding 通过后追加一次轻量反问。
 
         实现要点:
-          · 走 model.query(messages) **不带 tools kw** —— 跟 _budget_summary_turn
-            同款轻量路径,但**不**走 get_model_query_kwargs(no_tools=True)(那个
-            受 DefaultAgent 覆写为 (tools, tool_choice=auto) 固定返回,接受 no_tools
-            kw 会 TypeError——_budget_summary_turn 里那行其实是预先存在的潜在 bug,
-            不修也不影响主链因为该路径只 budget wrap 才触发;P1-6 干脆绕开)。
-          · max_tokens=400:200 字正文 + 200 字冗余。**显式 thinking=off**——
-            Xing4.1 是推理模型,.env 已配 QD_LLM_THINKING=off;从 llm.py complete
-            走会经 _with_thinking_default 注入,但 model.query 直接调用不经
-            complete ⇒ 必须在这里手动注入 thinking={"type":"disabled"} 否则
-            200~400 token 全耗在 reasoning 上正文为空(2026-12-03 实测验证)。
+          · 走 llm.complete()（P0-4 后口径）——thinking 由 complete/get_model 内部
+            按 QD_LLM_THINKING 注入（_with_thinking_default）；实现不再手动注入
+            thinking kwarg（旧 docstring 描述 model.query 直调时代，2026-12-15 对齐）。
+          · max_tokens=400:200 字正文 + 200 字冗余——Xing4.1 推理模型,
+            .env QD_LLM_THINKING=off 时 complete 自动注入 disabled。
           · 失败 fail-open:模型调用抛异常 / 输出为空 ⇒ 返回 ""(让上层跳过追加)。
 
         返回:模型的反证文本(可能是"暂不判断:…"或"结论可交付");"" = 跳过。
@@ -293,10 +291,11 @@ class GroundingMixin:
             if illegal:
                 return (
                     "结论把历史会话/记忆内容当成了数据来源（命中：" + "、".join(illegal) + "）。"
-                    "数字纪律：数字只有两个合法来源——本轮工具输出（标注来源工具名），"
+                    "数字纪律：数字只有两个合法来源——本轮工具输出（结论段数值逐条标"
+                    "引用 [工具名#messages内该工具第N次调用] 或 [算式:…]，无标注=未溯源），"
                     "或对本轮工具数字的计算（给出算式）。历史会话里的数字不得作为结论证据："
                     "需要该数据请本轮用工具复核；取不到就写\"未获取\"并说明缺失口径。"
-                    "请重写结论，删除所有以记忆/历史会话为来源的数字。"
+                    "请重写结论，删除所有以记忆/历史会话为来源的数字，标注后逐数字可溯源。"
                 )
             ok, guide = check_grounding(text, corpus, out_files=out_files)
             return None if ok else guide

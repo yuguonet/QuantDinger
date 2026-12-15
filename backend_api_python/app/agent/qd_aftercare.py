@@ -364,6 +364,13 @@ class AftercareMixin:
                     trace.run_finish(_sa, message or "", status)
                 except Exception:
                     pass
+            # 0-2 度量骨架（fail-open：每 run 一行日更 JSONL，五指标由读数脚本聚合）
+            try:
+                from .chain.metrics import capture_run_metrics
+                capture_run_metrics(getattr(trace, "run_id", "") or "",
+                                   status, _snap.get("steps"))
+            except Exception:
+                pass
             try:
                 _db_ev.set()
             except Exception:
@@ -380,6 +387,12 @@ class AftercareMixin:
                     trace.run_finish(self, message, status)
                 except Exception:
                     pass
+            try:
+                from .chain.metrics import capture_run_metrics
+                capture_run_metrics(getattr(trace, "run_id", "") or "", status,
+                                   getattr(self, "_steps_taken", 0))
+            except Exception:
+                pass
             return
 
         def _job():

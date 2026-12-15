@@ -465,6 +465,17 @@ def call_capability(name: str, arguments: dict = None) -> Dict[str, Any]:
         fn = getattr(import_module(mod_path), fn_name)
     except Exception as e:
         return {"error": f"能力导入失败: {e}"}
+    # P2-fix（2026-12-16 能力空参 fail-fast）：get_strategy 等的必填参（id/user_id）——
+    # 空值/缺参直接拦截——否则穿透到 services 层（agent 目录外）炸 SQL（? 占位符+空塞 integer
+    # 列，用户 CLI 日志实测 InvalidTextRepresentation）。
+    if name == "get_strategy":
+        _a = arguments or {}
+        _sid = str(_a.get("id") or _a.get("strategy_id") or "")
+        _uid = str(_a.get("user_id") or "")
+        if not _sid or not _uid or _sid == "0":
+            return {"error": "能力 get_strategy 缺必填参（id 非空正整数 / user_id 非空）——"
+                          "请传 id 与 user_id（查策略详情需要实例归属）"}
+
     wrapped = loader._wrap_guards(fn, timeout_s, max_chars, fn_name)
     try:
         result = wrapped(**(arguments or {}))

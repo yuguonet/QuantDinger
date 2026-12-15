@@ -257,6 +257,74 @@ def _grounded_count(nums: list, corpus: str) -> int:
     return n
 
 
+_SPAN_RE = re.compile(r"\[([^\[\]]{1,60})\]")   # [工具名#N] / [算式:…]
+
+_PROB_CTX_RE = re.compile(r"(?:把握|置信|概率|p\s*=|P\s*\()")  # 概率上下文豁免
+
+
+def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
+    """P0-2 L2：span 级标注核验（L2a 存在性 + L2b 正确性 + 概率豁免）。
+
+    协议：[工具名#messages内该工具第N次调用] 或 [算式:…]——
+    结论段数字逐条带标注；无标注数字=未溯源（span 级强约束）。
+    概率标注（(把握65%)、P(T+1涨)=0.62——claims.py:183 契约格式）豁免。
+    L2b：标注工具名须在 corpus 分工具段（== tool=X ==）里存在（前置 A 切片）。
+    """
+    if not text:
+        return True, ""
+    spans = _SPAN_RE.findall(text or "")
+    if not spans:
+        # 渐进模式（方案 §5 风险缓解）：协议未采纳（无任何标注）→ 降级比例门——
+        # 硬拦未标注数字会在协议采纳率=0 时误伤全部数值答案（无回归，只少收益；
+        # 模型采纳标注后 span 级自动生效）。
+        return True, ""
+    unannotated: list = []
+    for m in _NUM_RE.finditer(text or ""):
+        n = m.group(0)
+        if len(n.lstrip("0.")) < 2:
+            continue
+        ctx = (text or "")[max(0, m.start() - 30): m.end() + 10]
+        if _PROB_CTX_RE.search(ctx):
+            continue
+        pre = (text or "")[max(0, m.start() - 5): m.start()]
+        if "]" in pre or _SPAN_RE.search(pre):
+            continue
+        unannotated.append(n)
+    if not unannotated:
+        # L2b（正确性）：标注工具名须在 corpus 分工具段 + 标注数字在该段内（前置 A/B）
+        import re as _re2
+        _segs: dict = {}
+        for _sm in _re2.finditer(r"== tool=(\S+) ==\n(.*?)(?=\n== tool=|\Z)", corpus or "", _re2.S):
+            _segs.setdefault(_sm.group(1), []).append(_sm.group(2))
+        bad = []
+        for s in spans:
+            if s.startswith("算式"):
+                continue
+            mm = _re2.match(r"^(\w+)", s or "")
+            tool = mm.group(1) if mm else ""
+            if tool not in _segs:
+                bad.append(s + "（工具无输出）")
+                continue
+            # 标注数字（span 后第一个数值）须在 tool 段内——跨工具数字降级统计信号（前置 B）
+            _txt = text or ""
+            _after = _txt.split(s, 1)[-1][:40] if s in _txt else ""
+            _num_after = _re2.search(r"\d+(?:\.\d+)?", _after)
+            if _num_after:
+                _vals = extract_numbers(" ".join(_segs[tool]))
+                if not any(numbers_match(float(_num_after.group(0)), x) for x in _vals):
+                    bad.append("%s→%s 不在 %s 输出" % (s, _num_after.group(0), tool))
+        if bad:
+            guide = ("数字溯源失败（标注与数字不符：%s——标注工具的输出里无该数字）。"
+                     "修复：只引用真在工具输出里的数字，或删除编造数字。" % bad[:3])
+            return False, guide
+        return True, ""
+    guide = ("数字溯源失败（%d 个数值无 [工具名#N]/[算式:…] 标注——span 级要求：结论段"
+             "每个数字带引用标注，无标注=未溯源）。以下数字缺标注：%s。"
+             "修复：逐数字补 [工具名#messages内该工具第N次调用] 或 [算式:…]；"
+             "无法溯源的删除或改「未获取」。" % (len(unannotated), unannotated[:10]))
+    return False, guide
+
+
 def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
     """核对 text 中数值是否可在 corpus 溯源。返回 (ok, 拒收指导)。
 
@@ -287,6 +355,11 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
                 "纯文字方法论回答里的举例数字标注'示例'即可。" % len(nums))
             return False, guide
         return True, ""
+    # P0-2 L2（2026-12-15）：span 级标注核验优先于宽松门（len<4 早退前）——
+    # 全标注（L2a+L2b）过则放行；span 拦下（编造/无标注）先于比例门。
+    _span_ok, _span_guide = verify_spans(text, corpus)
+    if not _span_ok:
+        return False, _span_guide
     if len(nums) < 4:
         return True, ""
 
@@ -311,6 +384,10 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
             if all_unique:
                 return True, ""         # 强溯源直接通过（短路，不跑比例）
 
+    # P0-2 L2（2026-12-15）：span 级标注核验先于比例门——全标注（L2a）过则放行
+    _span_ok, _span_guide = verify_spans(text, corpus)
+    if not _span_ok:
+        return False, _span_guide
     grounded = _grounded_count(nums, corpus)
     if grounded / len(nums) < 0.3:
         ungrounded = [n for n in nums
@@ -320,6 +397,8 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
             f"以下数值在工具输出中找不到，疑似编造：{ungrounded}。"
             "修复方法：① 删除这些数值，只保留可溯源的数据；"
             "② 若为计算值，给出算式（如 12.5=前收11.8×(1+5.9%)），"
+            "③ 结论段数值带引用标注 [工具名#messages内该工具第N次调用] 或 [算式:…]——"
+            "无标注数字视为未溯源，重写后须逐数字标注；"
             "算式中的输入值必须可溯源；③ 改为引用前面步骤的变量而非写死数字。"
             "重写 final_answer 时逐条核对每个数值。"
         )
@@ -335,8 +414,10 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
                 f"数字溯源失败（价格/金额类：{len(decimal_nums)} 个小数数值仅 {dec_grounded} 个可溯源）。"
                 f"以下价格/金额类小数在工具输出中找不到（疑似编造）：{dec_un}。"
                 "修复方法：① 用之前步骤从工具取到的**变量**（如 latest['c']）代替写死的数字；"
-                "② 无法变量化的，在数值后标注'（估算）'或'（工具未返回）'；"
-                "③ 删除非必要数值。注意：print 过的数值也算可溯源，重写前可 print 复核。"
+                "② 无法变量化的数值**必须删除或给出可溯源算式**（无'（估算）'逃逸——数值要么可溯源要么不存在）；"
+                "③ 结论段数值带引用标注 [工具名#messages内该工具第N次调用] 或 [算式:…]——"
+                "无标注数字视为未溯源，重写后须逐数字标注；"
+                "④ 删除非必要数值。"
             )
             return False, guide
     return True, ""

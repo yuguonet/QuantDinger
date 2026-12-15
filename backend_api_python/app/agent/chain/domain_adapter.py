@@ -33,8 +33,11 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(cfg, dict) or cfg.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("schema_mismatch")
     adapters = cfg.get("adapters")
-    if not isinstance(adapters, dict) or not adapters:
-        raise ValueError("adapters must be a non-empty object")
+    # P1-7（2026-12-15）：空 adapters 是合法态——配置为可选能力声明，
+    # 缺失=fiannce 用代码内建默认 adapter（validate 回退 adapter_default）；
+    # 此前 raise 使空模板阻断整个 outcome/Brier 链（实测 brier 0/2901 根因）。
+    if not isinstance(adapters, dict):
+        raise ValueError("adapters must be a JSON object")
     for name, spec in adapters.items():
         if not isinstance(spec, dict) or not spec.get("schema_versions"):
             raise ValueError("invalid adapter: %s" % name)
@@ -52,6 +55,17 @@ def validate(domain: str, schema_version: Any, cfg: Dict[str, Any], *,
         return {"ok": False, "reason": "schema_mismatch", "coverage_gap": ["config_schema_mismatch"]}
     spec = (cfg.get("adapters") or {}).get(str(domain or ""))
     if not isinstance(spec, dict):
+        # P1-7 根因修（2026-12-15）：finance adapter 代码内建（domain_profiles +
+        # chain 取数/判定 Friedman 已接线）——配置文件是**可选能力声明**，缺失/空
+        # ≠适配器不可用。空 adapters 回退"默认 finance adapter"（ok=True +
+        # coverage 显式 adapter_default——可审计），否则 Brier/learning 数据面被
+        # P1-4 空模板静默阻断（实测 brier_score 0/2901）。
+        if str(domain or "") == "finance":
+            return {"ok": True, "reason": "adapter_default",
+                    "domain": "finance",
+                    "domain_schema_version": str(schema_version or ""),
+                    "retrieval_policy": {}, "capabilities": [],
+                    "coverage_gap": ["adapter_default"]}
         return {"ok": False, "reason": UNSUPPORTED, "coverage_gap": [UNSUPPORTED]}
     versions = spec.get("schema_versions") or []
     if str(schema_version or "") not in versions:

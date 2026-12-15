@@ -511,6 +511,18 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
             dropped += 1
 
     logger.info("[ClaimLLM] domain=%s 抽出=%d 丢弃=%d", ",".join(used), len(out), dropped)
+    # P1-5③（2026-12-15 claim 丢弃率落盘）：抽取丢弃率进 metrics——与 cards runtime
+    # card_metric 同格式 JSONL（metrics_readout claim_drop_rate 原料）；fail-open。
+    try:
+        import time as _t
+        from pathlib import Path as _P
+        from ..utils.jsonl_io import append_jsonl as _app
+        _app(_P(__file__).resolve().parents[1] / "tmp" / "card_metrics.jsonl", [{
+            "ts": _t.strftime("%Y-%m-%dT%H:%M:%S"),
+            "card_id": "claim_extract", "card_version": 1,
+            "metric": "claim_dropped", "value": dropped, "window": "run"}])
+    except Exception:
+        pass
     # 每条已 stamp 自身归属域（缺陷 3），不再事后 attribute_domains 重算。
     # P1-6（2026-12-13）：校验循环全丢后回退规则通道——此前 return out 静默
     # claims=0（LLM 抽到了但校验全拒=两通道都没走）。原文有方向语义 ⇒ return None

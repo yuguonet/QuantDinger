@@ -6,7 +6,7 @@ metadata:
   tags: market, prediction, timing, a_share, index
   # tools: = LLM 面向依赖合同（P6 2026-11-28）。本技能经 run_skill 派活执行；
   # 本地 market_cn 数据源（含情绪指标）由 Python import 自文档化，不进本字段。
-  tools: run_skill
+  tools: run_skill, market_flow_realtime, strategy, watchlist
 ---
 
 # A股大盘择时预测 (market-prediction)
