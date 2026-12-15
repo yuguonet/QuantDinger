@@ -96,22 +96,23 @@ def test_kind_five_values_and_invalid_fail_fast(monkeypatch):
 # ── ② 级联顺序：只 tool 命中的 query 落到第二层 ─────────────────
 
 def test_search_cascade_lands_on_tool_layer(monkeypatch):
-    # skill 层给出一条与 query 不相关的技能；capability 层给空 ⇒ "fund" 只可能命中
+    # skill 层给出一条与 query 不相关的技能；capability 层给空 ⇒ "flow" 只可能命中
+    # （工具名 fund 系已改名 *_flow_*——前提同步 2026-12-15）
     # 真实工具层（provider 里 fund 系工具名）。结果必须来自 tool 层 ⇒ 级联顺序成立。
     _patch_layers(monkeypatch, skills=[dict(_FAKE_SKILL)], caps=[])
     provider = _tool_provider()
-    hit = [n for n in provider.get_tool_names() if "fund" in n]
-    assert hit, "前提失效：provider 里应有 fund 系工具"
-    out = search_resources("fund")
+    hit = [n for n in provider.get_tool_names() if "flow" in n]
+    assert hit, "前提失效：provider 里应有 flow 系工具"
+    out = search_resources("flow")
     assert _entries(out, "tool"), f"级联应落到 tool 层:\n{out[:300]}"
     assert not _entries(out, "skill") and not _entries(out, "capability")
     # 显式 kind="skill" 时只查该层，不逐级下探（单层语义）
-    out2 = search_resources("fund", kind="skill")
+    out2 = search_resources("flow", kind="skill")
     assert not _entries(out2, "tool"), "显式 kind=skill 不得下探到 tool 层"
     # skill 层先命中时级联停在第一层
     monkeypatch.setattr(_rc, "_list_skills",
                         lambda: {"count": 1, "skills": [dict(_FAKE_SKILL, name="fund-scan")]})
-    out3 = search_resources("fund")
+    out3 = search_resources("flow")
     assert _entries(out3, "skill") and not _entries(out3, "tool"), \
         "skill 层命中时应在第一层返回，不下探"
 
@@ -163,12 +164,12 @@ class _FakeAgent:
 def test_auto_activation_discipline_and_idempotent(monkeypatch):
     _patch_layers(monkeypatch, skills=[dict(_FAKE_SKILL)], caps=[])
     provider = _tool_provider()
-    matched = [n for n, _ in provider.search("fund")][:8]
+    matched = [n for n, _ in provider.search("flow")][:8]
     assert matched, "前提失效：query=fund 应命中工具"
     agent = _FakeAgent(matched)
     ctx = {"agent": agent}
 
-    out = search_resources("fund", _context=ctx)
+    out = search_resources("flow", _context=ctx)
     assert agent.calls and agent.calls[0][1] == "auto", f"激活来源应为 auto: {agent.calls}"
     assert set(matched[:_rc._AUTO_ACTIVATE_MAX]) == set(agent.calls[0][0]), \
         f"激活名单应与命中前 N 一致: {agent.calls[0][0]} vs {matched}"
@@ -177,8 +178,8 @@ def test_auto_activation_discipline_and_idempotent(monkeypatch):
     first_snapshot = list(agent._activated)
 
     # P1-5：重复 search 不产生重复激活（activate_tools 幂等，上下文不膨胀）
-    search_resources("fund", _context=ctx)
-    search_resources("fund", _context=ctx)
+    search_resources("flow", _context=ctx)
+    search_resources("flow", _context=ctx)
     assert agent._activated == first_snapshot, \
         f"重复 search 产生了重复激活/上下文膨胀: {agent._activated}"
     assert all(c[0] == agent.calls[0][0] for c in agent.calls), "重复 search 激活名单应一致"
@@ -186,11 +187,11 @@ def test_auto_activation_discipline_and_idempotent(monkeypatch):
     # _AUTO_ACTIVATE_MAX 生效：上限调到 1 ⇒ 只激活 1 个
     monkeypatch.setattr(_rc, "_AUTO_ACTIVATE_MAX", 1)
     agent2 = _FakeAgent(matched)
-    search_resources("fund", _context={"agent": agent2})
+    search_resources("flow", _context={"agent": agent2})
     assert len(agent2.calls[0][0]) == 1, f"上限未生效: {agent2.calls[0][0]}"
 
     # 无 _context：退化为只列不激活（与 search_tools 行为一致）
-    out3 = search_resources("fund")
+    out3 = search_resources("flow")
     assert _entries(out3, "tool"), out3[:200]
 
 
@@ -200,7 +201,7 @@ def test_layer_order_not_rewritten(monkeypatch):
     _patch_layers(monkeypatch, skills=[dict(_FAKE_SKILL)], caps=[])
     provider = _tool_provider()
     # tool 层：provider.search 原序（截 count）逐一对拍
-    expected = [n for n, _ in provider.search("fund")]
+    expected = [n for n, _ in provider.search("flow")]
     out = search_resources("fund", count=8)
     assert _entries(out, "tool") == expected[:8], \
         f"tool 层序被改写:\n{[_entries(out, 'tool')]}\nvs\n{expected[:8]}"
@@ -226,7 +227,7 @@ def test_output_has_kind_and_next_action(monkeypatch):
     assert "[capability] fake-cap-unique-xyz" in out and \
         "next_action: call_capability" in out, out[:400]
     # 搜索路径同样带标识
-    out2 = search_resources("fund")
+    out2 = search_resources("flow")
     assert "[tool]" in out2 and "next_action" in out2, out2[:300]
     out3 = search_resources("fake-cap-unique", kind="capability")
     assert "[capability]" in out3 and "next_action: call_capability" in out3, out3[:200]

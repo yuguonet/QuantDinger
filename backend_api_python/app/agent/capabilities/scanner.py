@@ -117,9 +117,28 @@ def _admission_keys():
         return set()
 
 
+def _pack_scan_targets() -> list:
+    """P2-2（2026-12-15）：**finance 域居住点**——18 个 A 股模块清单是域判据，
+    外置 `domain_packs/finance/capability_scan.json`（pack 声明）。scanner 优先读 pack，
+    缺失/损坏回退框架默认 `SCAN_TARGETS`（行为冻结——pack 内容与默认一致）。
+    换域 = 新 pack 声明，框架 scanner 零改动。
+    """
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        p = _P(__file__).resolve().parents[1] / "domain_packs" / "finance" / "capability_scan.json"
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        tg = data.get("scan_targets") or []
+        if tg:
+            return list(tg)
+    except Exception:
+        pass
+    return list(SCAN_TARGETS)
+
+
 def scan(targets=None):
     """盘点目标模块公开函数。返回 manifest dict（不落盘）。"""
-    targets = list(targets or SCAN_TARGETS)
+    targets = list(targets) if targets is not None else _pack_scan_targets()
     admitted = _admission_keys()
     functions = []
     for mod_path in targets:
