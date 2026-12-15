@@ -441,8 +441,11 @@ def _resolve_board_code(name_or_code: str) -> str:
     for mapping in cache.values():
         if name_or_code in mapping:
             return mapping[name_or_code]
-    logger.warning("_resolve_board_code: 未找到 '%s' 对应 BK 代码", name_or_code)
-    return name_or_code
+    logger.warning("_resolve_board_code: 未找到 '%s' 对应 BK 代码",
+                    name_or_code)
+    # P1-fix（2026-12-16）：名→码缓存未命中（API 限流/概念未入缓存）时返空串而非返原名——
+    # 原名传给只认 BK 码的 coordinate 层会取 0 行（ok=True rows=0 告警）。
+    return ""
 #批量板块上限（防一次调用把数据源打满；超出截断并回报 truncated_from）
 _BATCH_MAX = 8
 #板块分隔符：逗号（中英）/顿号/分号（中英）/空白
@@ -485,6 +488,11 @@ def _sector_stocks(board_code: str = "", board_name: str = "", limit: int = 0,
         # —— 原单板块路径：逐字保持旧行为（裸列表）——
         try:
             resolved = board_code or _resolve_board_code(board_name)
+            if not resolved:
+                # P1-fix（2026-12-16）：名→码未命中（API 限流/缓存空）→显式错误不传空码
+                return ToolResult(success=False,
+                    error=f"板块 '{board_name}' 名→码解析失败（数据源 API 限流/缓存空）——"
+                          f"请稍后重试或直接用 BK 代码（如 BK0475）")
             from app.market_cn.china_market import get_sector_stocks as _get
             result = _get(board_code=resolved, limit=limit)
             if isinstance(result, dict) and result.get("code") == 1:
@@ -504,6 +512,10 @@ def _sector_stocks(board_code: str = "", board_name: str = "", limit: int = 0,
     for b in used:
         try:
             code = b if b.isalnum() else _resolve_board_code(b)
+            if not code:
+                results[b] = []
+                failed.append(b)
+                continue
             result = _get(board_code=code, limit=limit)
             if isinstance(result, dict) and result.get("code") == 1:
                 results[b] = result.get("data", [])
