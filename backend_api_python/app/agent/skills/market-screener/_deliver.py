@@ -63,6 +63,9 @@ _REPORT_GUIDE: Dict[str, str] = {
         "② 候选表：10 点后台**前 5**（排序越靠前越是加分项，越靠后相对越差，"
         "全表机会递减——10 点后只显示前 5）；竞价时段（10 点前）前置 top10；"
         "列：排名/代码/名称/分数/ret5/角色(龙头/跟风)/最强板块；"
+        "★ 判定/回避结论只对 top/assessments 里**实际评估过的票**（默认前 5）下——"
+        "禁止把 top 的『高位追涨区/深亏高发区/偏空区』结论推广成全池 count 只；"
+        "count 只是**通过过滤的票数**、不等于都已验证；全池其余票只进 rest 清单不写判定；"
         "③ 风险一句：高位判断(wave_zt>=3 或 ret5>=30%=高位降档；wave_density<0.5"
         "=散板不算高度；lianban 只作辅助)；cautious=True 降档；"
         "④ 重点票（只显示可行动的）：T+1/T+3 看**多**或带明确买点的才显示——"
@@ -107,7 +110,7 @@ _REPORT_GUIDE: Dict[str, str] = {
         "direction_seq=近5日方向序列、direction=末日方向——禁止把末日单日值写成5日累计；"
         "realtime.fund_flow_yi=盘中快照(亿)，与 daily 口径不同，不得并列当成同一口径。"
         "若用户明确问高低切换/资金性质，"
-        "按系统纪律另调一次 market_flow(view=\"state\")（≤1 轮），不要逐只取数。"
+        "按系统纪律另调一次 market_flow_realtime()（≤1 轮，state 已并入），不要逐只取数。"
     ),
     "CHIPS": (
         "筹码近似字段：profit_pct=获利盘比例%(近N日日线量价均匀分布近似，非精确CYQ)；"
@@ -343,8 +346,40 @@ def build(p1: Dict[str, Any], p2: Dict[str, Any], *,
     missing = list(p2.get("missing") or [])
     if kline_stale:
         missing.append({"code": "*", "reason":
-                        f"K线最新bar={kline_as_of} < 目标日{day}：排序因子按{kline_as_of}收盘计算"
-                        f"（当日bar未落库/未更新），当日价格判定同期降级未判"})
+                        f"K线最新bar={kline_as_of} < 目标日{day}：排序因子(ret5/多头排列/斜率)"
+                        f"按{kline_as_of}收盘计算(当日bar未落库、非当日定稿)；价格闸状态见下条"})
+    # ── 口径披露（2026-12-15）：把管线里会静默改变候选池/闸门强度的条件显式说清，
+    #    避免 agent 把「通过过滤」误读成「三道闸都过了」或把早盘低估当成真实缩池。
+    stages_in = p1.get("stages") or {}
+    fmeta = stages_in.get("filter") or {}
+    if fmeta.get("turnover_snapshot_used"):
+        _n = fmeta.get("turnover_snapshot_count")
+        missing.append({"code": "*", "reason":
+                        f"换手率含盘中快照({_n}只)"
+                        + ("，早盘(<10:00)换手未累积、候选池被系统性低估，勿据此断言『池就这么多』"
+                           if _is_early_session() else "，盘中快照随交易日累积")})
+    gmeta = stages_in.get("gates") or {}
+    if gmeta.get("price_gate_judged") is False:
+        missing.append({"code": "*", "reason":
+                        "价格闸(4.2高开低走/4.3破线+动量衰竭)本次未判、全部放行；"
+                        "实际生效仅：均线多头排列 + 换手≥阈 + 4.1封单(限涨停来源票)"})
+    elif gmeta.get("gap_gate_judged") is False:
+        missing.append({"code": "*", "reason":
+                        "价格闸：4.3破线/动量已用盘中快照**末价**(未收盘近似)判，"
+                        "结论随分时不稳；4.2高开腿因快照无开盘价不判、放行"})
+    lmeta = stages_in.get("leader") or {}
+    if (lmeta.get("solo_board_dropped") or 0) > 0:
+        missing.append({"code": "*", "reason":
+                        f"{lmeta['solo_board_dropped']}只因所属板块不足2只(无法做龙头对比)"
+                        f"未进入候选池(隐性过滤，非掉出涨停池)"})
+    pmeta = stages_in.get("pools") or {}
+    _by_pool = pmeta.get("by_pool") or {}
+    _empty = [k for k in ("lhb", "hot") if _by_pool.get(k) == 0]
+    if _empty:
+        missing.append({"code": "*", "reason":
+                        f"六池中 {'/'.join(_empty)} 池本次为空(盘中未发布或源空)，"
+                        f"universe 主要来自历史池({_by_pool.get('history', 0)}只)"
+                        f"+当日涨停/炸板/连板"})
     out = {
         "report_guide": dict(_REPORT_GUIDE),
         "day": caliber["day"],
@@ -381,6 +416,24 @@ def _latest_data_day() -> str:
         return str(current_data_day())[:10]
     except Exception:
         return ""
+
+
+def _is_early_session() -> bool:
+    """是否早盘（<10:00 北京时间）。仅用于换手快照低估的口径披露。
+
+    优先按 Asia/Shanghai；Windows 无 tzdata 时 ZoneInfo 会抛错，回落固定 UTC+8，
+    不依赖 tzdata 也能算对北京时间；两者都失败才返回 False(fail-soft)。
+    """
+    try:
+        from datetime import datetime, timedelta, timezone
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        except Exception:
+            now = datetime.now(timezone(timedelta(hours=8)))
+        return now.strftime("%H:%M") < "10:00"
+    except Exception:
+        return False
 
 
 def _auc_slim(row: Dict[str, Any]) -> Dict[str, Any]:

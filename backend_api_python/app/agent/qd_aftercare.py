@@ -41,7 +41,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
-_DUMPED_FINAL = set()
+_DUMPED_FINAL: "set" = set()   # P5-2（2026-12-14）：键 (run_id, hash(answer)) 无界增长——长跑进程泄漏；
+# run 收尾时按 run_id 前缀批量清（见 _dump_final_answer 调用方 run 结束时）
 _FINAL_ANSWERS = os.getenv("QD_FINAL_ANSWERS", "")
 
 

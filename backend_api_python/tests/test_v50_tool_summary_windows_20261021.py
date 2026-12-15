@@ -160,7 +160,7 @@ def test_default_windows_are_30_30_60() -> None:
     """三个工具的默认窗口（权威落工具层，不依赖会被覆盖的 SKILL.md）。"""
     from app.agent.tools.finance.chip_distribution import _get_chip_distribution
     from app.agent.tools.finance.kline_tools import get_kline as agent_get_kline
-    from app.agent.tools.finance.fund_flow_tools import get_fund_flow as get_fund_flow_daily
+    from app.agent.tools.finance.fund_flow_tools import stock_flow_daily as get_fund_flow_daily
 
     assert inspect.signature(agent_get_kline).parameters["days"].default == 30
     assert inspect.signature(get_fund_flow_daily).parameters["days"].default == 30
@@ -227,7 +227,7 @@ def test_docstring_keeps_contract_only_no_long_rationale() -> None:
     import inspect
     from app.agent.tools.finance.chip_distribution import _get_chip_distribution
     from app.agent.tools.finance.kline_tools import get_kline as agent_get_kline
-    from app.agent.tools.finance.fund_flow_tools import get_fund_flow as get_fund_flow_daily
+    from app.agent.tools.finance.fund_flow_tools import stock_flow_daily as get_fund_flow_daily
 
     for fn, limit in ((agent_get_kline, 800), (get_fund_flow_daily, 700),
                       (_get_chip_distribution, 600)):
@@ -250,7 +250,7 @@ def test_rationale_moved_into_body_comments() -> None:
     """
     import io
     for path, tool in ((KLINE_TOOLS, "get_kline"),
-                       (FUND_TOOLS, "get_fund_flow"),
+                       (FUND_TOOLS, "_stock_fund_flow_daily"),
                        (CHIP_TOOLS, "_get_chip_distribution")):
         src = path.read_text(encoding="utf-8")
         lines = src.split("\n")

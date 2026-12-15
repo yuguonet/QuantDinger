@@ -134,18 +134,14 @@ def _get_actual_return(
           本函数只认天数，不认标签，避免把标签语义渗进通用取数层。
     """
     try:
-        from app.data_sources.cn_stock import CNStockDataSource
         from datetime import datetime as _dt
 
-        # 直接走底层数据源 cn_stock（get_kline 工具即其封装 + 归一）。
-        # 不再 import 工具包装层，避免破坏拔插式单一真相源。
         # 取数窗口必须覆盖 from_date
         # 原实现固定取 max(hold_days + 10, 1) 根（T+3 ⇒ 仅 13 根），且是「截至当前」取的。
         # 当 from_date 早于这 13 根时，下面「第一个 k_date >= from_date」**恒为第 0 根**
         # ⇒ base_idx = 0 ⇒ exit_date 变成「窗口内第 hold_days 根」，与 from_date 完全脱钩。
         # 又因「当前」每天都在变，同一历史日期在不同日子调用会得到不同收益 ——
         # 这是「稳定地算错 + 随调用时刻漂移」，不报错，只安静污染每一个 T+N 标签。
-        # 实测：from_date= / hold_days=3 ⇒ 期望 exit=，实际 。
         # 修法：按交易日历算出 from_date 距今的真实交易日跨度，据此取足够长的窗口。
         _need = max(hold_days + 10, 1)
         try:
@@ -161,7 +157,10 @@ def _get_actual_return(
         _cap = int(os.getenv("QD_EVAL_KLINE_MAX", "500"))
         if _need > _cap:
             _need = _cap
-        raw = CNStockDataSource().get_kline(stock_code, "1D", _need)
+        # P2-5a（2026-12-15）：CNStockDataSource 直连收口进 FinanceAdapter
+        # （行为冻结：同一数据源同一 window 口径）
+        from .adapter import finance_adapter
+        raw = finance_adapter().get_daily_bars(stock_code, _need)
 
         # BUG-8（2026-12-14）：_ts_to_date 内嵌函数删——与 kline_feed._to_date_str
         # 重复实现（时间戳→YYYY-MM-DD 单源）；统一走 kline_feed 避免口径漂移。
@@ -584,7 +583,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                         info = adapter.get(name)
                         # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
                         default_w = 1.0
-                        cur.execute("""
+                        store.upsert_weight("""
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('skill', %s, NULL, %s, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
@@ -618,7 +617,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'tool'")
                     existing_tools = {row["name"] for row in cur.fetchall()}
                     for name in sorted(live_tools - existing_tools):
-                        cur.execute("""
+                        store.upsert_weight("""
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('tool', %s, NULL, 1.0, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
@@ -731,7 +730,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 # ③ UPSERT skill 权重
                 for skill_name, trades in skill_trades.items():
                     result = _calc_skill_weight_from_trades(trades)
-                    cur.execute("""
+                    store.upsert_weight("""
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate,
                              avg_pnl_pct, avg_hold_days, return_per_day,
@@ -746,7 +745,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                             return_per_day = EXCLUDED.return_per_day,
                             sample_count = EXCLUDED.sample_count,
                             last_updated = NOW()
-                        -- qd_agent_weights 无 id 列：必须自带 RETURNING，否则游标兼容层
                         -- （app.utils.db_postgres.PostgresCursor.execute 对"简单 INSERT…VALUES"
                         --   自动追加 RETURNING id）会让本语句变 UndefinedColumn、整段回滚
                         RETURNING name
@@ -768,7 +766,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     accuracy = round(s["weighted_correct"] / total, 4)
                     weight = max(0.5, min(2.0, accuracy * 2))
     
-                    cur.execute("""
+                    store.upsert_weight("""
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate,
                              sample_count, decay_half_life, last_updated)
@@ -780,7 +778,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                             sample_count = EXCLUDED.sample_count,
                             decay_half_life = EXCLUDED.decay_half_life,
                             last_updated = NOW()
-                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
                         RETURNING name
                     """, (fname, skill_name, weight, accuracy,
                           int(s["raw_total"]), s["half_life"]))
@@ -820,7 +817,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     tname, n, wr = row["tool_name"], int(row["n"]), float(row["win_rate"])
                     # 权重：0.5~2.0 夹紧（与 factor 层同幅度）；低样本不改权重
                     weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                    cur.execute("""
+                    store.upsert_weight("""
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
                         VALUES ('tool', %s, NULL, %s, %s, %s, NOW())
@@ -830,7 +827,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                             win_rate = EXCLUDED.win_rate,
                             sample_count = EXCLUDED.sample_count,
                             last_updated = NOW()
-                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
                         RETURNING name
                     """, (tname, weight, wr, n))
                     stats["tool_updated"] += 1
@@ -859,7 +855,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 for row in cur.fetchall():
                     cname, n, wr = row["chain_name"], int(row["n"]), float(row["win_rate"])
                     weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                    cur.execute("""
+                    store.upsert_weight("""
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
                         VALUES ('chain', %s, NULL, %s, %s, %s, NOW())
@@ -869,7 +865,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                             win_rate = EXCLUDED.win_rate,
                             sample_count = EXCLUDED.sample_count,
                             last_updated = NOW()
-                        -- 同 skill 层：无 id 列，必须自带 RETURNING 抑制兼容层自动追加
                         RETURNING name
                     """, (cname, weight, wr, n))
                     stats["chain_updated"] = stats.get("chain_updated", 0) + 1
@@ -1119,6 +1114,10 @@ def get_worker_health() -> Dict[str, Any]:
 # 盘后批次触发时刻 —— 与 scheduler.TASKS 的 post_market_batch(15:30) **同口径**；
 # 改时刻必须两处同改（本常量是 EvalWorker 侧的自愈判据，不是新事实源）。
 _POST_MARKET_TRIGGER = (15, 30)
+# P2-5b（2026-12-15）：盘后批次事件名（A 股判据）收敛——与 scheduler.TASKS 的
+# 任务名同口径，env `QD_POST_MARKET_BATCH_EVENT` 可覆盖（pack 化后 pack 声明）。
+_POST_MARKET_BATCH_EVENT = os.getenv(
+    "QD_POST_MARKET_BATCH_EVENT", "post_market_batch")
 
 
 def _wait_post_market_secs() -> float:
@@ -1210,7 +1209,7 @@ def _post_market_catchup_plan(now: Optional[datetime] = None) -> Dict[str, Any]:
     if not is_trading_day(today):
         return {"mode": "none", "reason": "非交易日"}
     from app.market_cn.scheduler import scheduler_task_done
-    if not scheduler_task_done("post_market_batch", today):
+    if not scheduler_task_done(_POST_MARKET_BATCH_EVENT, today):
         return {"mode": "wait",
                 "reason": f"今日({today})盘后批次未完成 ⇒ 等 scheduler 主循环补跑后 set 的事件"}
     last = _read_last_health_line()

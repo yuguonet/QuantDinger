@@ -291,6 +291,9 @@ def _worker_loop():
                     from . import qd_agent as _ta_mod
                     _sid = str(task["session_id"])
                     _ta_mod.bind_run_session(_sid)
+                    # P1-1（2026-12-15）：worker 绑本轮 run_id（uuid4，submit 时生成）——
+                    # register/unregister 按 run_id 键，run B 注销不伤同会话 run A（B1 根治）。
+                    _ta_mod.bind_run_id(str(task.get("run_id") or ""))
 
                     # 立即停止：工具级中断探针，触发源——会话停止位
                     # （任意终端 request_stop，CLI Ctrl+C 归一到此）。工具守卫每次工具调用进入前执行探针 → step 内即停。

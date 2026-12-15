@@ -44,6 +44,7 @@ import os
 from typing import Dict, List
 
 from . import label_spec
+from .store import upsert_weight
 from .schema import COUNTED_VERDICTS as _COUNTED_VERDICTS   # 真源在 schema.py
 from .schema import VERDICT_SCORE as _VERDICT_SCORE         # 真源在 schema.py
 
@@ -238,8 +239,7 @@ def feed(dry_run: bool = False) -> dict:
                                            "reason": f"样本 < {MIN_SAMPLES}，只记账"})
                     continue
                 new = round(old * (1 - _alpha(n)) + wr * _alpha(n), 4)
-                # ★ 无 id 列 ⇒ 游标兼容层会擅自补 RETURNING id，必须自带 RETURNING
-                cur.execute(
+                upsert_weight(
                     """
                     INSERT INTO qd_agent_weights
                         (layer, name, skill_name, weight, win_rate, sample_count,

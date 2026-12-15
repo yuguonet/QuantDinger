@@ -45,8 +45,13 @@ def _pool():
 
 
 def _years_tables(d0: date, d1: date) -> list:
-    """两个日期涉及的年度表（跨年窗口 UNION，2026-12-02）。"""
-    return ["kline_1D_%d" % y for y in sorted({d0.year, d1.year})]
+    """两个日期涉及的年度表（跨年窗口 UNION，2026-12-02）。
+
+    P2-5a（2026-12-15）：表名收口进 FinanceAdapter.kline_1d_tables
+    （kline_1D_%d 是 A 股表名判据；pack 化时表名声明随 finance pack）。
+    """
+    from .adapter import finance_adapter
+    return finance_adapter().kline_1d_tables(d0.year, d1.year)
 
 
 def _sel(years: list) -> str:

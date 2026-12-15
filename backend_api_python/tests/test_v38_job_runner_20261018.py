@@ -81,7 +81,7 @@ def _touch(path: Path, age_s: float = 0.0):
 
 def test_bridge_kill_tree_delegates_to_shared(monkeypatch):
     """bridge 的 `_kill_tree` 只剩委托 seam（测试 monkeypatch B._kill_tree 的接须不变）。"""
-    import app.agent.chain.backtest_bridge as B
+    import app.agent.domain_packs.finance.backtest_bridge as B
     calls = []
     monkeypatch.setattr(B, "kill_tree", lambda proc: calls.append(proc.pid))
     B._kill_tree(_FakeProc())
@@ -90,7 +90,7 @@ def test_bridge_kill_tree_delegates_to_shared(monkeypatch):
 
 def test_bridge_no_longer_implements_kill_tree():
     """AST 级：bridge `_kill_tree` 函数体不得再含 taskkill/killpg 实现（已移交）。"""
-    src = (AGENT / "chain" / "backtest_bridge.py").read_text(encoding="utf-8")
+    src = (AGENT / "domain_packs" / "finance" / "backtest_bridge.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn = next((n for n in ast.walk(tree)
                if isinstance(n, ast.FunctionDef) and n.name == "_kill_tree"), None)
@@ -182,8 +182,8 @@ def test_no_progress_signal_falls_back_to_wall_clock_explicitly(monkeypatch, tmp
 
 def test_bridge_job_structure_untouched():
     import inspect
-    import app.agent.chain.backtest_bridge as B
-    src = (AGENT / "chain" / "backtest_bridge.py").read_text(encoding="utf-8")
+    import app.agent.domain_packs.finance.backtest_bridge as B
+    src = (AGENT / "domain_packs" / "finance" / "backtest_bridge.py").read_text(encoding="utf-8")
     for token in ("manifest.json", "overlay", "_manifest_is_stale", "gc_jobs",
                   "_assert_guards", "_running_jobs"):
         assert token in src, f"bridge 结构件被误动: {token}"

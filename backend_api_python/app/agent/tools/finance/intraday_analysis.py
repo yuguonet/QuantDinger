@@ -14,8 +14,10 @@ from typing import Any, Dict, Union
 
 from .._base import ToolResult
 from ...log import logger
+from ._analysis_utils import _truncated_codes
 
 
+@_truncated_codes(limit=12)
 def stock_intraday_analysis(codes: str, date: str = "", or_minutes: int = 15,
                             ma_windows: str = "5,20,60") -> Union[dict, ToolResult]:
     """个股分时族一次性分析：分时结构（VWAP/区间/均线）+ 多周期方向，两份同给。

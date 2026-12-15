@@ -177,9 +177,11 @@ _SINGLE_STOCK_DOMAINS: Tuple[str, ...] = (
 )
 
 
-# 单股任务书十维 → 显式代表工具表（P0-3，2026-12-13）：此前 `_PREFERRED.get(dom)`
-# = 字典序首工具（无语义），单标的目录只给 1 个工具。工具名随注册表维护——
-# 改名/下架时同步本表；smoke 断言表内工具均在注册表（tests/）。
+# 单股任务书十维 → 显式代表工具表（P0-3，2026-12-13）——**finance 域居住点**
+# （方案 P2-4，2026-12-14）：十维→代表工具的聚合规则是领域知识，框架本表为
+# 回退路径。渐进基建：工具 docstring 自述 `dimension:`（见 _schema_gen.tool_dimensions），
+# pack 化时装配层读自述、删本表。工具改名后自述仍绑定（不断链），本表需人工同步。
+# smoke 断言表内工具均在注册表（tests/）。
 _SINGLE_STOCK_DIM_TOOLS: Dict[str, str] = {
     "quote": "get_realtime_quote",       # 行情
     "kline": "get_kline",               # K线（原 agent_get_kline 已并入 get_kline）

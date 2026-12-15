@@ -26,6 +26,7 @@
   - 超时线程不可杀: 放弃等待后线程自然结束（只读函数, 可接受）。
 """
 from __future__ import annotations
+from typing import FrozenSet
 
 import functools
 import os
@@ -60,10 +61,26 @@ _DUP_SUFFIXES = (
     "_daily", "_live", "_history", "_from_ticks", "_realtime",
     "_detail", "_all", "_snapshot",
 )
-_GENERIC_NAMES = frozenset({
-    "daily", "quote", "lhb", "index", "minute", "snapshot",
+# P2-3（2026-12-15）：**finance 域居住点**——lhb（龙虎榜）是金融业务代码，
+# 从框架通用名词表迁 pack 声明（domain_packs/finance/vocab.py）；框架通用名只留
+# 域中性词。行为冻结：无 pack（老进程/测试回退）保 lhb 让位。
+_FRAME_GENERIC_NAMES = frozenset({
+    "daily", "quote", "index", "minute", "snapshot",
     "close", "open", "high", "low", "volume", "kline",
 })
+
+
+def _domain_generic_names() -> FrozenSet[str]:
+    """pack 声明的域让位判定词表（读不到回退现状含 lhb——行为冻结）。"""
+    try:
+        from ..domain_packs.finance.vocab import finance_generic_names
+        return _FRAME_GENERIC_NAMES | finance_generic_names
+    except Exception:
+        return frozenset({"daily", "quote", "lhb", "index", "minute", "snapshot",
+                          "close", "open", "high", "low", "volume", "kline"})
+
+
+_GENERIC_NAMES = _domain_generic_names()
 
 
 def _tool_stem(name: str) -> str:

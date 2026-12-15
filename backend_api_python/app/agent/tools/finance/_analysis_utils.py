@@ -20,12 +20,15 @@
 from __future__ import annotations
 from typing import Union
 from .._base import ToolResult
+from ...log import logger
 
 import contextvars
+import functools
+import inspect
 import math
 import re
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Callable
 
 
 # 数据源
@@ -461,18 +464,22 @@ def _fetch_realtime_volume_ratio(codes: List[str], timeout: int = 5) -> Dict[str
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8", errors="ignore")
-    except Exception:
+    except Exception as e:
+        # 网络失败记日志：调用方按空 dict 降级，但失败必须可追溯（区别于「盘中确无量比」）
+        logger.warning("[vol_ratio] 搜狐量比请求失败(%s): %s", code_str, e)
         return {}
 
     # 解析 JSONP: _vr_cb({...})
     m = re.search(r"\{.*\}", text)
     if not m:
+        logger.warning("[vol_ratio] 搜狐返回非 JSONP 格式(%s): %s", code_str, text[:80])
         return {}
 
     try:
         import json
         data = json.loads(m.group())
-    except Exception:
+    except Exception as e:
+        logger.warning("[vol_ratio] 搜狐 JSONP 解析失败(%s): %s", code_str, e)
         return {}
 
     result: Dict[str, float] = {}
@@ -488,3 +495,61 @@ def _fetch_realtime_volume_ratio(codes: List[str], timeout: int = 5) -> Dict[str
             continue
 
     return result
+
+
+# ── codes 超限截断告知（2026-12-15）──────────────────────────────────
+# 背景：多数批量工具在入口把 codes 截到 [:20]/[:12]，超限部分静默丢弃 ⇒
+#       AI 以为 N 只都分析了，实际只处理 M 只。现统一在**公开工具层**注入
+#       `_truncated` 字段，让超限可见。内部 helper 的 [:N] 防御性截断保留不动
+#       （只改一处出口，不碰 30+ 内部函数）。
+# 用法：@_truncated_codes(limit=20) 装饰接受 codes 的公开工具；装饰器只读入参、
+#       不改调用行为，对非 dict 返回（ToolResult/错误）原样透传。
+
+_CODE_SPLIT_RE = re.compile(r"[,，、;；\s]+")
+
+
+def _count_codes(codes: Any) -> int:
+    """数入参 codes 里的代码个数（去重保序，口径同 technical_analysis._parse_codes）。"""
+    if isinstance(codes, (list, tuple)):
+        raw = [str(c) for c in codes]
+    else:
+        raw = _CODE_SPLIT_RE.split(str(codes or ""))
+    seen: set = set()
+    for c in raw:
+        c = str(c).strip()
+        if c:
+            seen.add(c)
+    return len(seen)
+
+
+def _truncated_codes(limit: int):
+    """公开工具装饰器：codes 超限时给 dict 返回注入 `_truncated` 告知字段。
+
+    - 只读取名为 `codes` 的入参（位置/关键字均可，靠 signature.bind），不改传给函数的实参；
+    - 仅当返回是 dict 且超限才加字段；ToolResult / 非 dict / 未超限原样返回；
+    - 与内部 helper 的防御性 [:N] 独立：本字段按入参 real count 计算，不依赖内部实现。
+    """
+    def deco(fn: Callable) -> Callable:
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                bound = sig.bind(*args, **kwargs)
+                codes = bound.arguments.get("codes")
+            except TypeError:
+                codes = None  # 入参绑不上（调用方自己会报错），这里不 interfering
+            result = fn(*args, **kwargs)
+            requested = _count_codes(codes) if codes is not None else 0
+            if requested > limit and isinstance(result, dict):
+                result = {
+                    **result,
+                    "_truncated": {
+                        "requested": requested,
+                        "kept": limit,
+                        "note": f"codes 超过 {limit} 只上限，仅处理前 {limit} 只；余下 {requested - limit} 只未处理",
+                    },
+                }
+            return result
+        return wrapper
+    return deco

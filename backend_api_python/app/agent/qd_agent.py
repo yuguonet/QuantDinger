@@ -65,7 +65,20 @@ from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
                         _compaction_threshold, compute_run_step_cap,
                         is_transient_control, is_budget_wrapup,
                         _safe_env_int, _safe_env_float)
-from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, register_run_hooks, unregister_run_hooks
+from .run_context import RunContext
+from .breakers import breaker_env as _breaker_env
+from .breakers.no_progress import check as _no_progress_check
+from .breakers.tool_fail import precheck as _tf_precheck
+from .breakers.tool_fail import on_failure as _tf_on_failure
+from .breakers.bash_spiral import check as _bash_spiral_check
+from .breakers.swap_spiral import check as _swap_spiral_check
+from .breakers.fabricated_entity import check as _fe_check
+from .breakers.fabricated_entity import user_codes_of as _fe_user_codes
+from .breakers.format_error import build_correction as _fe_build_correction
+from .breakers.format_error import should_ban as _fe_should_ban
+from .breakers.methodology_gate import check as _mg_check
+from .breakers.skill_deviation import check as _sd_check
+from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, bind_run_id, register_run_hooks, unregister_run_hooks
 from .chain.run_status import RunStatus as _RunStatus  # P1-2 状态字面量单源
 from .qd_tool_face import warmup_tool_face, ToolFaceMixin
 from .qd_plan import PlanMixin
@@ -142,18 +155,6 @@ def _future_mmdd_in(text: str, today) -> list:
             if cell not in out:
                 out.append(cell)
     return out
-def _breaker_env(key: str, default: int) -> int:
-    """断路器策略参数（env 参数化，2026-12-11）：阈值调优不动代码。
-
-    断路器阈值是运营级明细节（模型变弱/变强、场景变化都要跟着调），
-    硬编码=每次调值都改代码。默认值 = 2026-12-11 事故修复时的实测口径。
-    env 留空/非法/非正 ⇒ 回默认（fail-safe，取值口径同其它介入型 env）。
-    """
-    try:
-        v = int(str(os.getenv(key, "")).strip() or 0)
-        return v if v > 0 else default
-    except ValueError:
-        return default
 
 
 def _last_assistant_text(messages: list) -> str:
@@ -541,6 +542,15 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         return result
 
     # 事件钩子：审计轨迹（闭环②）
+    def _emit(self, event: str, **fields) -> None:
+        """trace emit 单一守卫（fail-open 幂等）——P4-1 收敛去重 8 处样板。"""
+        if self.trace is None:
+            return
+        try:
+            self.trace.emit(event, **fields)
+        except Exception:
+            pass
+
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
         for probe in _hooks_now().get("probes") or ():
@@ -556,225 +566,59 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
-        # P2（2026-12-10 事故）：虚构标的护栏——方法论问题被派发诊断技能后，
-        # 模型照抄**技能报错 hint 里的示例代码 002197**执行，对虚构标的跑完真实
-        # 管线并落决策树/追责链（污染审计）。
-        # 机械判据：run_skill 参数里的 6 位代码若**整会话用户消息从未出现过**
-        # ⇒ 注入「先向用户确认标的」不执行（可救：用户消息补上代码后仍放行；
-        # 只拦"凭空出现"的代码，无误伤风险极低）。
-        if name == "run_skill":
-            _arg_raw = json.dumps(action.get("params") or {}, ensure_ascii=False)
-            _arg_codes = set(re.findall(r"(?<!\d)(\d{6})(?!\d)", _arg_raw))
-            if _arg_codes:
-                _user_codes: set = set()
-                for _m in (getattr(self, "messages", None) or []):
-                    if _m.get("role") == "user":
-                        _user_codes |= set(re.findall(r"(?<!\d)(\d{6})(?!\d)",
-                                                      str(_m.get("content") or "")))
-                _fabricated = _arg_codes - _user_codes
-                if _fabricated:
-                    _fc = sorted(_fabricated)[:3]
-                    if self.trace is not None:
-                        try:
-                            self.trace.emit("fabricated_entity",
-                                            tool="run_skill", codes=_fc,
-                                            step=self._steps_taken)
-                        except Exception:
-                            pass
-                    return {"output": (f"[虚构标的拦截] run_skill 参数里的代码 "
-                                   f"{', '.join(_fc)} 在用户消息里从未出现过——"
-                                   "疑似编造。用户没给标的时**先向用户要代码**，"
-                                   "拿到真实代码再重派。"),
-                            "success": False,
-                            "metadata": {"tool": "run_skill",
-                                         "fabricated_entity": True, "codes": _fc}}
-        # 任务类型门控（2026-12-10 架构修复）：方法论轮禁数据取证——规划器已声明
-        # 任务类型=方法论（用户问方法、非取证任务）时，域内数据工具直调被拦，
-        # 逼模型基于注入的技能框架/检索结果直接合成方法论答案。根除 1.log
-        # seq2-16「方法论问题被跑成 15 次取数管线」的病灶。只拦 FnToolAdapter 域内
-        # 工具（finance/knowledge/schedule…），common/meta（检索、元工具）与 mimo
-        # 原生工具（read/grep/glob/bash…）不动——方法论合成仍可读技能/检索。
-        if getattr(self, "_qd_task_mode", "数据") == "方法论":
-            _dom = ""
-            try:
-                _tool = self.tool_registry.get(name) if name else None
-                _dom = str(getattr(_tool, "domain", "") or "")
-            except Exception:
-                _dom = ""
-            if _dom and _dom not in ("common", "meta"):
-                if self.trace is not None:
-                    try:
-                        self.trace.emit("methodology_gate", tool=name,
-                                        domain=_dom, step=self._steps_taken)
-                    except Exception:
-                        pass
-                return {"output": (f"[方法论轮门控] 本轮是方法论问答"
-                                   f"（任务类型=方法论），工具 {name}（域 {_dom}）"
-                                   "属数据取证——本轮不执行。请基于已注入的技能框架与"
-                                   "检索结果直接合成方法论交付；确需示例数据演示时，"
-                                   "用 search_resources 检索知识库，或如实标注"
-                                   "「该维度以示例数据演示」并说明数据缺口。"),
-                        "success": False,
-                        "metadata": {"tool": name, "methodology_gate": True,
-                                     "domain": _dom}}
-        # P1（2026-12-10 审计）：技能调用语句逐字执行偏离检测。qd_system 行为红线
-        # 「调用语句逐字照抄、即兴改值是实测事故源」此前只有 prompt 纪律、代码零
-        # 强制（scope=stock 改成别的全放行）。此处对账：技能声明的非数字字面量
-        # 参数被改值 ⇒ 首偏给纠正指令（可修正），二偏熔断（镜像 format-error 哲学）。
-        # 数字开头值按示例代码对待不判（用户任务里的真实代码必然变化）。
-        _devs: list = []
-        _declared = getattr(self, "_qd_declared_calls", None) or {}
-        _decl = _declared.get(name) if isinstance(_declared, dict) else None
-        _params = action.get("params") if isinstance(action, dict) else None
-        if isinstance(_decl, dict) and isinstance(_params, dict):
-            for _k, _v in _decl.items():
-                if not isinstance(_v, str) or not _v or _v[:1].isdigit():
-                    continue
-                _got = _params.get(_k)
-                if _got is not None and str(_got) != _v:
-                    _devs.append(f"{_k}={_v} 却被传成 {str(_got)[:40]}")
-        if _devs:
-            _cnt = getattr(self, "_qd_deviation_count", None) or {}
-            _n = int(_cnt.get(name, 0)) + 1
-            _cnt[name] = _n
-            self._qd_deviation_count = _cnt
-            if self.trace is not None:
-                try:
-                    self.trace.emit("skill_call_deviation", tool=name,
-                                    step=self._steps_taken, deviations=_devs[:6],
-                                    occurrence=_n)
-                except Exception:
-                    pass
-            if _n >= _breaker_env("QD_DEV_BAN_OCCURRENCE", 2):
-                return {"output": (f"[技能调用语句熔断] 工具 {name} 的调用语句"
-                                   f"被偏离 {_n} 次：{'；'.join(_devs[:4])}。"
-                                   "请按技能声明的字面量原样调用；如确需替换参数值，"
-                                   "先说明理由再改。"),
-                        "success": False,
-                        "metadata": {"tool": name, "skill_deviation": True,
-                                    "occurrence": _n}}
-            self.add_message("user",
-                f"（技能调用语句核对）工具 {name} 有偏离：{'；'.join(_devs[:4])}。"
-                f"若不是有意替换，请按技能声明的字面量原样重调。")
-        # 无进展断路器（67 步病灶）
-        # mimo 循环只有步数/成本两个终止面；模型确定性重复（同工具同参连发，
-        # 无论成败）不在任何断路器内（实测 search_stocks 同查询 18 次全成功、
-        # bash 熔断后仍连发 13 次）。按参数指纹计数：连续 3 次同参 ⇒ 短路——不
-        # 执行、返回固定观测，把控制权从模型手里拿走。K=3 给足「换参 refine」
-        # 前奏（实测前 2 次在换参，第 3 次起纯重复）。
-        try:
-            _sha = hashlib.sha1(json.dumps(action.get("params", {}),
-                                         sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
-        except Exception:
-            _sha = ""
-        _streak = getattr(self, "_qd_call_streak", None) or {}
-        _prev = _streak.get(name)
-        _n = (_prev[1] + 1) if (_prev and _prev[0] == _sha) else 1
-        _streak[name] = (_sha, _n)
-        self._qd_call_streak = _streak
-        _no_prog = _breaker_env("QD_NO_PROGRESS_STREAK", 3)
-        if _n >= _no_prog:
-            return {"output": (f"[无进展断路] 工具 {name} 已连续 {_n} 次以完全相同参数"
-                               f"（阈值 {_no_prog}）且未产生新信息——停止重复。"
-                               "若需不同结果请改变参数/策略，或直接基于已有数据交付。"),
-                    "success": False,
-                    "metadata": {"tool": name, "no_progress": True, "streak": _n}}
-        # 工具失败熔断（严格，1 次失败即本轮禁用）
-        # 任一工具本轮报错 ⇒ 之后本轮不再执行它，观测如实回显"该维度未获取"，
-        # 模型被要求如实上报或改用其他工具。QD_TOOL_FAIL_BAN=0 回退旧"连败提示"。
-        # 为什么不做偶发重试：Run K 实测同一失败空转重试可烧穿整轮预算。
-        if _tool_fail_ban_enabled() and name in self._qd_banned_tools:
-            _err = self._qd_banned_tools[name]
-            if self.trace is not None:
-                try:
-                    self.trace.emit("tool_banned", tool=name, error=_err,
-                                    step=self._steps_taken, rehit=True)
-                except Exception:
-                    pass
-            return {"output": (f"[工具已熔断] {name} 本轮已失败（{_err}），不再调用。"
-                               "请如实上报该维度未获取，或改用其他工具完成剩余工作。"),
-                    "success": False,
-                    "metadata": {"tool": name, "banned": True, "error": _err}}
+        # ① 假造实体断路器——判据/文案已迁 breakers/fabricated_entity.py
+        _fe = _fe_check(action, _fe_user_codes(getattr(self, "messages", None)))
+        if _fe is not None:
+            self._emit("fabricated_entity", tool="run_skill",
+                        codes=_fe["metadata"]["codes"], step=self._steps_taken)
+            return _fe
+        # 任务类型门控（2026-12-10 架构修复）——已迁 breakers/methodology_gate.py
+        _mg = _mg_check(action, getattr(self, "_qd_task_mode", "数据"), self.tool_registry)
+        if _mg is not None:
+            self._emit("methodology_gate", tool=name,
+                        domain=_mg["metadata"]["domain"], step=self._steps_taken)
+            return _mg
+        # P1（2026-12-10 审计）技能调用语句偏离检测——已迁 breakers/skill_deviation.py
+        _sd = _sd_check(action, getattr(self, "_qd_declared_calls", None),
+                        getattr(self, "_qd_deviation_count", {}))
+        if _sd["block"] is not None:
+            self._emit("skill_call_deviation", tool=name,
+                        step=self._steps_taken,
+                        deviations=[],
+                        occurrence=_sd["block"]["metadata"]["occurrence"])
+            return _sd["block"]
+        if _sd["advise"]:
+            self.add_message("user", _sd["advise"])
+        # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
+        _np = _no_progress_check(action, self._run_ctx)
+        if _np is not None:
+            return _np
+        # 工具失败熔断（严格，1 次失败即本轮禁用）——判据已迁 breakers/tool_fail.py
+        _tf = _tf_precheck(action, self._qd_banned_tools)
+        if _tf is not None:
+            self._emit("tool_banned", tool=name, error=_tf["metadata"]["error"],
+                       step=self._steps_taken, rehit=True)
+            return _tf
         #  收尾（评审切片，署名：Loomy agent）：update_plan 触达
-        # 标记——案例记忆的「计划未清账」只在模型**真的维护过计划**时才记。
-        # 播种的 pending 清单在模型未触达时不构成失败信号（否则每个带工作流的
-        # run 都会背一个假坑，污染案例记忆的失败标签）。标记在 _run_inner 每轮重置。
         if name == "update_plan":
             self._qd_plan_touched = True
         if (self.config.tool_tier_mode == "tiered" and name in self._defs_by_name
                 and name not in self._core_names and name not in self._activated):
             self.activate_tools([name])
-        # bash 螺旋断路器（2026-12-10 升级·真短路）：劝告式断路对弱模型无效——
-        # 实测转录 LLM #15-#22 劝告注入后 bash 连发 8+ 次、上下文逐轮膨胀
-        # （13,314→13,832 字符/轮）。升级为递进强制阶梯（阈值 4 给足合法前奏：
-        #   write batch.json + runner 批调用 + 读摘要；非 bash 工具调用即清零）：
-        #   三阈值由 env 参数化（QD_BASH_ADVISE/BLOCK/DISABLE_STREAK，默认
-        #   4/7/10）：≥advise 劝告一次；≥block **不执行 bash**（镜像无进展
-        #   断路，返回固定观测，不调 super、不花成本）；≥kill 把 bash 摘出
-        #   `_disabled_names`，`_active_tool_definitions` 实时过滤 ⇒ 下轮 schema
-        #   消失；fail-open 直调仍可救，§8.3 回退语义不变）。
-        if name == "bash":
-            streak = (getattr(self, "_qd_bash_streak", 0) + 1)
-            self._qd_bash_streak = streak
-            _kill = _breaker_env("QD_BASH_DISABLE_STREAK", 10)
-            _block = _breaker_env("QD_BASH_BLOCK_STREAK", 7)
-            _advise = _breaker_env("QD_BASH_ADVISE_STREAK", 4)
-            if streak >= _kill:
-                _dn = getattr(self, "_disabled_names", None)
-                if isinstance(_dn, list) and "bash" not in _dn:
-                    _dn.append("bash")
-                if self.trace is not None:
-                    try:
-                        self.trace.emit("bash_spiral_disable",
-                                        step=self._steps_taken, streak=streak)
-                    except Exception:
-                        pass
-                return {"output": (f"[bash 已熔断] 连续 {streak} 次 bash 调用（阈值 "
-                                   f"{_kill}）且无收敛——bash 已从本轮工具面摘除。"
-                                   "用**已取到的数据**直接给出结论交付；缺的维度如实标注"
-                                   "「该维度未获取」。"),
-                        "success": False,
-                        "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
-            if streak >= _block:
-                return {"output": (f"[bash 已熔断] 连续 {_block} 次 bash 调用且无收敛——"
-                                   "本轮停止执行 bash。用**已取到的数据**直接给出"
-                                   "结论交付；数据不够就在结论里如实标注"
-                                   "「该维度未获取」，不要再开新的探索。"),
-                        "success": False,
-                        "metadata": {"tool": "bash", "bash_spiral_blocked": True}}
-            if (streak >= _advise
-                    and not getattr(self, "_qd_bash_spiral_notified", False)):
-                self._qd_bash_spiral_notified = True
-                # 不清零：streak 连续计数直达 block/kill（清零会把硬短路推迟）
-                self.add_message("user",
-                    f"（bash 螺旋断路）已连续 {streak} 次 bash 调用（阈值 "
-                    f"{_advise}）——停止读源码、翻目录、cat 全文"
-                    "（那会把上下文滚到上限）。用**已取到的数据**直接给出"
-                    "结论交付；数据不够就在结论里如实标注「该维度未获取」，"
-                    "不要再开新的探索。")
-        else:
-            self._qd_bash_streak = 0
-        # 换参螺旋断路（补盲区）：同参短路只拦「完全相同参数」、bash 断路只认 bash——
-        # search_stocks 之类「换着关键词/条件反复调」（参数在变）两边都漏，实测 1.log
-        # 换题材 search 10+ 次不收敛。这里按「连续同名工具（不分参数）」计数：非 bash
-        # 工具连续 ≥5 次 ⇒ 注入一次「停止换参穷举」提示（不硬短路、每工具本轮至多一次）。
-        _lt = getattr(self, "_qd_last_tool", "")
-        _ls = (getattr(self, "_qd_last_tool_streak", 0) + 1) if name == _lt else 1
-        self._qd_last_tool = name
-        self._qd_last_tool_streak = _ls
-        if name != "bash" and _ls >= 5:
-            _noti = getattr(self, "_qd_spiral_notified", None)
-            if _noti is None:
-                _noti = set()
-                self._qd_spiral_notified = _noti
-            if name not in _noti:
-                _noti.add(name)
-                self.add_message(
-                    "user",
-                    f"（换参螺旋断路）你已连续 {_ls} 次调用 {name}（换着参数反复试）却未见收敛——"
-                    "停止换关键词/换条件穷举。改用一次批量（runner/多 codes 一次传完）、"
-                    "或从已有结果直接交付；缺的维度在结论里如实标注「该维度未获取」，"
-                    "不要再开新一轮相同工具的换参试探。")
+        # bash 螺旋断路器（2026-12-10 升级·真短路）——递进阶梯已迁 breakers/bash_spiral.py
+        _bs = _bash_spiral_check(action, self._run_ctx,
+                                 getattr(self, "_disabled_names", None))
+        if _bs["block"] is not None:
+            if _bs["kill"]:
+                self._emit("bash_spiral_disable",
+                           step=self._steps_taken, streak=self._run_ctx.bash_streak)
+            return _bs["block"]
+        if _bs["advise"]:
+            self.add_message("user", _bs["advise"])
+        # 换参螺旋断路（补盲区）——判据/文案已迁 breakers/swap_spiral.py
+        _sp_msg = _swap_spiral_check(action, self._run_ctx)
+        if _sp_msg:
+            self.add_message("user", _sp_msg)
         t0 = _time.perf_counter()
         try:
             result = super().execute_action(action)
@@ -782,34 +626,17 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
             raise
         self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
-        # 工具失败判定（修正判据）：mimo `ToolOutput.to_dict()` 只有
-        # output/success/metadata/media —— **没有 "error" 键**（旧实现判
-        # result.get("error") 实际永不命中，连败提示从未触发过）。
-        # 现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
-        _failed = isinstance(result, dict) and result.get("success", True) is False
-        if _failed:
-            _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
-            if _tool_fail_ban_enabled():
-                self._qd_banned_tools[name] = _err or "执行失败"
-                if self.trace is not None:
-                    try:
-                        self.trace.emit("tool_banned", tool=name, error=_err or "执行失败",
-                                        step=self._steps_taken, rehit=False)
-                    except Exception:
-                        pass
-            else:
-                # 旧行为（env 回退）：同工具连败 ≥3 ⇒ 注入一次"换策略"提示
-                streak = (self._qd_tool_fail_streak.get(name, 0) + 1)
-                self._qd_tool_fail_streak[name] = streak
-                if streak >= 3 and not self._qd_tool_fail_notified.get(name, False):
-                    self._qd_tool_fail_notified[name] = True
-                    self._qd_tool_fail_streak[name] = 0
-                    self.add_message("user",
-                        f"（工具连败提示）工具 {name} 已连续失败 3 次。"
-                        "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
-                        "同一失败反复重试不会得到不同结果。")
+        # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
+        _tf_banned, _tf_msg = _tf_on_failure(action, result, self._run_ctx,
+                                            self._qd_banned_tools,
+                                            _tool_fail_ban_enabled())
+        if _tf_banned:
+            self._emit("tool_banned", tool=name,
+                       error=self._qd_banned_tools.get(name) or "执行失败",
+                       step=self._steps_taken, rehit=False)
+        if _tf_msg:
+            self.add_message("user", _tf_msg)
         # 每步调试输出：P0-1（2026-12-14）从 stdout 改 stderr+env 开关，
-        #    防击穿"stdout=答答正文"契约；用户保留调试观察能力（QD_STEP_DEBUG=1 开启）。
         _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
         if os.getenv("QD_STEP_DEBUG", "").strip() not in ("", "0", "false"):
             sys.stderr.write(
@@ -849,22 +676,16 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         n = int(streak.get(name, 0)) + 1
         streak[name] = n
         self._qd_format_streak = streak
-        head = f"（参数熔断）工具 {name} 参数非法（第 {n} 次）：{exc}"
-        # 首败即给正确 schema（根因修复：按需层模型看不到 schema，只能凭先验编造）
-        schema_bits = self._qd_render_params(name)
-        if schema_bits:
-            head += f"——正确参数：{schema_bits}。"
-        if n >= 2 and _tool_fail_ban_enabled():
+        # ⑦ 文案收敛已迁 breakers/format_error.py（方案 P4-1 步 5：首败给
+        # 正确 schema、二偏熔断——台账登记/trace emit 留本方法薄接线）
+        _ban_on = _fe_should_ban(n, _tool_fail_ban_enabled())
+        head = _fe_build_correction(name, exc, n,
+                                    self._qd_render_params(name),
+                                    _tool_fail_ban_enabled())
+        if _ban_on:
             self._qd_banned_tools[name] = str(exc)[:200]
-            head += "该工具本轮已熔断，不要再重试。"
-            if self.trace is not None:
-                try:
-                    self.trace.emit("tool_banned", tool=name, error=str(exc),
-                                    step=self._steps_taken, rehit=False)
-                except Exception:
-                    pass
-        else:
-            head += "请按正确参数重试一次；仍失败将熔断。"
+            self._emit("tool_banned", tool=name, error=str(exc),
+                       step=self._steps_taken, rehit=False)
         self.add_message("user", head)
 
     def _qd_render_params(self, name: str) -> str:
@@ -1202,9 +1023,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_run_tokens = 0
         self._qd_run_steps_total = 0
         self._qd_run_tool_calls = 0
-        self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置）
+        self._run_ctx = RunContext()   # P4-1 步0：轮内断路器状态容器（每 run 新建，
+        # 回炉重置=对象生命周期；替代 _qd_* 手工清零）
+        self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置，run 级留 agent）
         self._qd_format_streak = {}     # 参数级失败连败计数（每 run 重置）
-        self._qd_call_streak = {}       # 无进展断路器：同工具同参连发计数（每 run 重置）
         # Step 0（2026-12-13）：技能偏离计数此前不在重置块里 → 跨轮累计，
         # 第二次偏离即提前熔断（评审实测）。这里按 run 清零；declared_calls
         # 在 qd_service._run_sync 预选前清零（它由 prefetch 注入，不能在此清）。
@@ -1219,13 +1041,13 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
-        self._qd_tool_fail_streak: dict = {}     # 同工具连续失败计数（每轮重置）
-        self._qd_tool_fail_notified: dict = {}    # 本轮已提示过的工具（防反复骚扰）
-        self._qd_bash_streak = 0                  # bash 螺旋断路器（每轮重置）
-        self._qd_bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
-        self._qd_last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
-        self._qd_last_tool_streak = 0
-        self._qd_spiral_notified = set()          # 已注入换参螺旋提示的工具（每轮重置）
+        self._run_ctx.tool_fail_streak = {}     # 同工具连续失败计数（每轮重置）
+        self._run_ctx.tool_fail_notified = {}    # 本轮已提示过的工具（防反复骚扰）
+        self._run_ctx.bash_streak = 0                  # bash 螺旋断路器（每轮重置）
+        self._run_ctx.bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
+        self._run_ctx.last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
+        self._run_ctx.last_tool_streak = 0
+        self._run_ctx.spiral_notified = set()        # 每轮重置（容器字段）
         self._qd_forge_mode = False               # 模式 F 锻造轮（每轮重置；plan_mode==F 才置真）
         self._qd_forge_key = ""                    # R5 去重键（本 run 的 F 锻造请求指纹）
         self._qd_forge_gap = ""                    # 本 run 缺口文本（供 record_forge digest）

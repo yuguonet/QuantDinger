@@ -548,6 +548,18 @@ def _sql_chain_norm(col: str) -> str:
             "'\\+?\\d{4,6}', '', 'g'), '\\++', '+', 'g'))")
 
 
+def upsert_weight(cur, sql: str, params: tuple) -> Optional[dict]:
+    """DAO：qd_agent_weights 表 INSERT——**idless 表必须自带 RETURNING**
+    （方案 P4-6 收口约定；游标兼容层 app.utils.db_postgres 对"简单 INSERT…VALUES"
+    自动追加 RETURNING id，而本表无 id 列 ⇒ 不自带即 UndefinedColumn 整段回滚）。
+    调用方只传 SQL（含 RETURNING）+ params，fetch 由 DAO 持有——约定不再散落 6 处注释。
+    返回 RETURNING 行（dict）或 None。
+    """
+    cur.execute(sql, params)
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+
 def get_skill_weights() -> Dict[str, float]:
     """从 qd_agent_weights 获取 Skill 权重。"""
     from app.utils.db import get_db_connection
@@ -691,26 +703,27 @@ def query_cached_tools(domain: str, verb: str, noun: str, stock_code: str = None
         return None
 
 def get_brew_states() -> list:
-    """读取全部酿造状态（重设计 §2.5；layer='brew_state' 行）。
+    """读取全部酿造状态（重设计 §2.5）——P4-4 第一步：读 `qd_brew_state`
+    新表（键=name：酿造节拍行 <chain> 与修订行 revise:<skill> 同表承载）。
 
     返回 [{chain_name, last_brew_date(date), fail_streak(int)}]。
-    weight 列复用为 fail_streak 存储（整数语义，无需新表）。
+    fail_streak 专列（weight 列复用 fail_streak 的旧语义污染已拆出）。
     """
     from app.utils.db import get_db_connection
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                SELECT name, last_updated, weight
-                FROM qd_agent_weights
-                WHERE layer = 'brew_state'
+                SELECT key, last_brew_date, fail_streak
+                FROM qd_brew_state
+                WHERE key NOT LIKE 'revise:%%'
             """)
             rows = []
             for r in cur.fetchall():
                 rows.append({
-                    "chain_name": r["name"],
-                    "last_brew_date": r["last_updated"].date() if r["last_updated"] else None,
-                    "fail_streak": int(r["weight"] or 0),
+                    "chain_name": r["key"],
+                    "last_brew_date": r["last_brew_date"].date() if r["last_brew_date"] else None,
+                    "fail_streak": int(r["fail_streak"] or 0),
                 })
             cur.close()
             return rows
@@ -720,20 +733,20 @@ def get_brew_states() -> list:
 
 
 def set_brew_state(chain_name: str, last_brew_date=None, fail_streak: int = 0) -> None:
-    """写/更新一条酿造状态（幂等 upsert）。"""
+    """写/更新一条酿造状态（幂等 upsert）——P4-4 第一步：写 `qd_brew_state` 新表。"""
     from app.utils.db import get_db_connection
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                INSERT INTO qd_agent_weights
-                    (layer, name, skill_name, weight, sample_count, last_updated)
-                VALUES ('brew_state', %s, NULL, %s, 0, %s)
-                ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                DO UPDATE SET
-                    weight = EXCLUDED.weight,
-                    last_updated = EXCLUDED.last_updated
-            """, (chain_name, fail_streak, last_brew_date))
+                INSERT INTO qd_brew_state
+                    (key, last_brew_date, fail_streak, updated_at)
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET
+                    fail_streak = EXCLUDED.fail_streak,
+                    last_brew_date = EXCLUDED.last_brew_date,
+                    updated_at = NOW()
+            """, (chain_name, last_brew_date, fail_streak))
             conn.commit()
             cur.close()
     except Exception as e:
@@ -1096,17 +1109,18 @@ def get_skill_revisions() -> Dict[str, dict]:
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
+            # P4-4 第一步：修订行读 `qd_brew_state` 新表（revise:<skill> 行同表承载）
             cur.execute("""
-                SELECT name, weight, sample_count, last_updated
-                FROM qd_agent_weights
-                WHERE layer = 'brew_state' AND name LIKE %s
+                SELECT key, revision, fail_streak, last_brew_date
+                FROM qd_brew_state
+                WHERE key LIKE %s
             """, (_REVISE_PREFIX + "%",))
             out = {}
             for r in cur.fetchall():
-                out[r["name"][len(_REVISE_PREFIX):]] = {
-                    "revision": int(r["sample_count"] or 0),
-                    "low_streak": int(r["weight"] or 0),
-                    "revised_at": r["last_updated"].date() if r["last_updated"] else None,
+                out[r["key"][len(_REVISE_PREFIX):]] = {
+                    "revision": int(r["revision"] or 0),
+                    "low_streak": int(r["fail_streak"] or 0),
+                    "revised_at": r["last_brew_date"].date() if r["last_brew_date"] else None,
                 }
             cur.close()
             return out
@@ -1126,16 +1140,17 @@ def set_skill_revision(skill_name: str, revision: int, low_streak: int) -> None:
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
+            # P4-4 第一步：修订行写 `qd_brew_state` 新表（fail_streak/revision 专列）
             cur.execute("""
-                INSERT INTO qd_agent_weights
-                    (layer, name, skill_name, weight, sample_count, last_updated)
-                VALUES ('brew_state', %s, NULL, %s, %s, %s)
-                ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                DO UPDATE SET
-                    weight = EXCLUDED.weight,
-                    sample_count = EXCLUDED.sample_count,
-                    last_updated = EXCLUDED.last_updated
-            """, (_REVISE_PREFIX + skill_name, low_streak, revision, _d.today()))
+                INSERT INTO qd_brew_state
+                    (key, last_brew_date, fail_streak, revision, updated_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (key) DO UPDATE SET
+                    fail_streak = EXCLUDED.fail_streak,
+                    revision = EXCLUDED.revision,
+                    last_brew_date = EXCLUDED.last_brew_date,
+                    updated_at = EXCLUDED.updated_at
+            """, (_REVISE_PREFIX + skill_name, _d.today(), low_streak, revision, _d.today()))
             conn.commit()
             cur.close()
     except Exception as e:
@@ -1148,12 +1163,13 @@ def set_skill_low_streak(skill_name: str, low_streak: int) -> None:
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
+            # P4-4 第一步：修订行写 `qd_brew_state` 新表（fail_streak 专列）
             cur.execute("""
-                INSERT INTO qd_agent_weights
-                    (layer, name, skill_name, weight, sample_count)
-                VALUES ('brew_state', %s, NULL, %s, 0)
-                ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                DO UPDATE SET weight = EXCLUDED.weight
+                INSERT INTO qd_brew_state
+                    (key, fail_streak, revision)
+                VALUES (%s, %s, 0)
+                ON CONFLICT (key) DO UPDATE SET
+                    fail_streak = EXCLUDED.fail_streak
             """, (_REVISE_PREFIX + skill_name, low_streak))
             conn.commit()
             cur.close()
@@ -1199,21 +1215,23 @@ def get_skill_weight_rows() -> Dict[str, dict]:
 # eval worker 与手动入口（python -m ...skill_brewer）是两个进程，可能同时酿/修同一
 # SKILL.md 与状态行。租约行（layer='run_lock'）原子抢占，TTL 过期自愈（进程崩溃不留死锁）。
 def acquire_run_lock(lock_name: str, ttl_seconds: int = 1800) -> bool:
-    """抢占式租约锁：成功返回 True；他人持有且未过期返回 False。"""
+    """抢占式租约锁：成功返回 True；他人持有且未过期返回 False。
+    P4-4 第一步：写 `qd_run_locks` 新表（TTL 运行时算：locked_at + lease_seconds）。"""
     from app.utils.db import get_db_connection
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                INSERT INTO qd_agent_weights
-                    (layer, name, skill_name, weight, sample_count, last_updated)
-                VALUES ('run_lock', %s, NULL, 0, 0, NOW())
-                ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                DO UPDATE SET last_updated = NOW()
-                  WHERE qd_agent_weights.last_updated
+                INSERT INTO qd_run_locks
+                    (lock_name, locked_at, lease_seconds)
+                VALUES (%s, NOW(), %s)
+                ON CONFLICT (lock_name) DO UPDATE SET
+                    locked_at = NOW(),
+                    lease_seconds = EXCLUDED.lease_seconds
+                  WHERE qd_run_locks.locked_at
                         < NOW() - (%s || ' seconds')::interval
-                RETURNING name
-            """, (lock_name, str(int(ttl_seconds))))
+                RETURNING lock_name
+            """, (lock_name, int(ttl_seconds), str(int(ttl_seconds))))
             got = cur.fetchone() is not None
             conn.commit()
             cur.close()
@@ -1224,12 +1242,12 @@ def acquire_run_lock(lock_name: str, ttl_seconds: int = 1800) -> bool:
 
 
 def release_run_lock(lock_name: str) -> None:
-    """释放租约锁（删行；幂等）。"""
+    """释放租约锁（删行；幂等）——P4-4：删 `qd_run_locks` 新表行。"""
     from app.utils.db import get_db_connection
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
-            cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'run_lock' AND name = %s",
+            cur.execute("DELETE FROM qd_run_locks WHERE lock_name = %s",
                         (lock_name,))
             conn.commit()
             cur.close()

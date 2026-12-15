@@ -11,7 +11,10 @@ TOTAL=43
 | run_skill | 执行执行型技能流水线，返回结论预览。 |
 
 ### finance/auto_bt_tools.py
-| agent_backtest | 回测 agent 策略（两条独立泳道，均零写共享表、删作业目录即回滚；全盘量级回测不在本工具， |
+| agent_backtest_strategy | auto 泳道：对 auto 折叠策略跑回测（独立桥只读、零写共享表、删作业目录即回滚；全盘量级回测走 auto-backtest 技能）。 |
+| agent_backtest_svc | svc 泳道：指标/脚本策略回测（子进程纯计算、零写共享表；code 载体或 DB strategy_id 对照组）。 |
+
+<!-- 旧合并入口 agent_backtest(lane=auto|svc) 已于 2026-12-15 拆回上述两个独立工具（22 参数 → 6/15 参数） -->
 
 ### finance/backtest_tools.py
 | backtest | 回测（指标/脚本策略链，BacktestService → qd_backtest_runs）：mode=run 对指定策略在某股 |

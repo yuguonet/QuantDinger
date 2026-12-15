@@ -138,8 +138,12 @@ def test_doc_item_contract():
     item = doc_item(decision="买入", symbol="600519", summary="摘要",
                     created_at=d, source="analysis_memory")
     assert item["content"] == "买入 600519 摘要"
+    # P0-1：doc_item 带稳定唯一 id 键（内容哈希）——期望同步
+    import hashlib as _hl
+    _exp_id = "analysis_memory:600519:2026-10-22 08:00:00:" + _hl.sha1("买入 600519 摘要".encode("utf-8")).hexdigest()[:8]
     assert item["metadata"] == {"source": "analysis_memory", "symbol": "600519",
-                                "decision": "买入", "date": "2026-10-22 08:00:00"}
+                                "decision": "买入", "date": "2026-10-22 08:00:00",
+                                "id": _exp_id}
     # extra 透传（fts 的 score/retrieval_route）
     item2 = doc_item(decision=None, symbol=None, summary=None, created_at=None,
                      source="postgres_fts", score=3, retrieval_route="postgres_fts")

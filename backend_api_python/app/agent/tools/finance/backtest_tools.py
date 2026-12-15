@@ -192,7 +192,8 @@ def backtest(
         mode: run=跑一次回测 | history=查历史记录
         strategy_id: 策略 ID（两模式必填）
         stock_code: 回测标的（run 必填；如 600519 或 BTC/USDT）
-        start_date / end_date: 回测区间 YYYY-MM-DD（run 必填）
+        start_date: 回测起始日 YYYY-MM-DD（run 必填）
+        end_date: 回测结束日 YYYY-MM-DD（run 必填）
         timeframe: K 线周期（run 用），默认 1D
         user_id: 用户 ID，默认 1
         limit: history 返回条数；0（默认）=全量，正数上限 50

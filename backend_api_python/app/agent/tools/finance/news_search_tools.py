@@ -14,6 +14,7 @@ from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
 from .._base import ToolResult
+from ._analysis_utils import _truncated_codes
 # 工具层短时缓存: 同一 symbol 60s 内直接返回
 _search_cache: Dict[str, tuple] = {}  # key → (timestamp, result)
 _CACHE_TTL = 60
@@ -181,9 +182,11 @@ def _search_comprehensive_intel(codes: str, name: str = "") -> Union[dict, ToolR
 
     return _batch_execute(_one, code_list)
 
+@_truncated_codes(limit=20)
 def search_intel(scope: Literal["stock", "sector", "policy", "all"] = "stock", codes: str = "", name: str = "",
                  market: str = "CNStock") -> Union[dict, ToolResult]:
     """情报检索统一入口：按 scope 返回个股/板块/政策的新闻情报。
+    dimension: intel
 
     Args:
         scope: 检索范围，stock | sector | policy | all

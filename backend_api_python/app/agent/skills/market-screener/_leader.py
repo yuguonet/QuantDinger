@@ -122,19 +122,26 @@ def _price_flags(codes: List[str], day: str) -> Dict[str, Dict[str, Any]]:
     """4.2/4.3 判定字段：高开 = (今开-昨收)/昨收；收盘 = (今收-昨收)/昨收；
     vol_up = 当日量 > 前一日量；close_px = 当日收盘价（4.3 破线判定用）；
     ret5 = 今收/5个交易日前收盘−1（×100，4.3 动量腿用；前第5日缺失 ⇒ None，该腿不判）。
-    当日/昨日 K 线缺失或取数失败 ⇒ price_judge=False（不判，放行）。
-    默认取 QD_SCR_GATE_PRICE_BARS=10 根：ret5 需要 i>=5，bars 少于 6 根时 ret5 为 None。
 
-    Returns: {code: {gap_pct, close_pct, vol_up, close_px, ret5, price_judge}}
+    盘中当日 bar 未落库时（2026-12-15 方案 B）：kline_batch(fill_intraday=True) 用
+    realtime_snapshot 末拍补一根**未收盘** bar（open/high/low=None、close=末价、
+    volume=当日累计、partial=True）。据此：
+      · 4.3 破线/动量腿 **可判**（盘中末价 vs 昨收 MA 与 5 日前收，属盘中近似）；
+      · 4.2 高开腿 **不判**（快照无开盘价 ⇒ gap_pct=None，gates 视作不触发、放行）。
+    历史回放（day≠今天）不补，维持「当日 bar 缺失 ⇒ price_judge=False 全放行」。
+
+    Returns: {code: {gap_pct, close_pct, vol_up, close_px, ret5, price_judge, price_partial}}
     """
+    from datetime import datetime as _dt
     from app.data_sources.screen_query import kline_batch
 
     out: Dict[str, Dict[str, Any]] = {}
     if not codes:
         return out
+    _fill = (str(day)[:10] == _dt.now().strftime("%Y-%m-%d"))
     try:
         kd = kline_batch(sorted(codes), days=_env_int("QD_SCR_GATE_PRICE_BARS", 10),
-                         as_of=day)
+                         as_of=day, fill_intraday=_fill)
         bars_map = kd["codes"]
     except Exception as e:
         logger.warning("[SCR] 4.2 价格参照取数失败 day=%s: %s", day, e)
@@ -152,15 +159,20 @@ def _price_flags(codes: List[str], day: str) -> Dict[str, Dict[str, Any]]:
         if i < 1:
             continue
         pc = _bar_f(m[ds[i - 1]], "close")
-        op = _bar_f(m[day], "open")
         cl = _bar_f(m[day], "close")
-        if pc <= 0 or cl <= 0 or op <= 0:
+        op = _bar_f(m[day], "open")
+        if pc <= 0 or cl <= 0:
             continue
         vt = _bar_f(m[day], "volume")
         vp = _bar_f(m[ds[i - 1]], "volume")
-        flags.update({"gap_pct": (op - pc) / pc * 100.0,
-                      "close_pct": (cl - pc) / pc * 100.0,
-                      "vol_up": vt > vp > 0, "close_px": cl, "price_judge": True})
+        flags.update({
+            # open 缺失（snapshot 补的未收盘 bar）⇒ 4.2 高开腿不判；close 有即可判 4.3
+            "gap_pct": ((op - pc) / pc * 100.0) if op > 0 else None,
+            "close_pct": (cl - pc) / pc * 100.0,
+            "vol_up": vt > vp > 0, "close_px": cl,
+            "price_judge": True,
+            "price_partial": bool((m[day] or {}).get("partial")),
+        })
         if i >= 5:
             c5 = _bar_f(m[ds[i - 5]], "close")
             if c5 > 0:
@@ -254,8 +266,18 @@ def classify(kept: Dict[str, Dict[str, Any]], day: str) -> Dict[str, Any]:
                 "is_selected": True,
             })
 
+    # 孤立板块披露（2026-12-15）：下面按板块分组时 `len(members) < 2` 的板块不做龙头
+    # 对比、其成员票被跳过；若某票所属所有板块都不足 2 只，它会完全进不了 rows。
+    # 这里把「一票都没进任何合格板块」的数量显式统计出来供交付层披露（不静默缩池）。
+    qualified_codes: set = set()
+    for (_k, _b), _members in board_to_codes.items():
+        if len(_members) >= 2:
+            qualified_codes.update(_members)
+    solo_dropped = len(set(codes) - qualified_codes)
+
     return {"rows": rows, "boards": boards_meta,
-            "meta": {"day": day, "groups": len(board_to_codes), "rows": len(rows)}}
+            "meta": {"day": day, "groups": len(board_to_codes), "rows": len(rows),
+                     "solo_board_dropped": solo_dropped}}
 
 
 def gates(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -315,6 +337,15 @@ def gates(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         else:
             kept.extend(group)
 
+    # 价格闸披露（2026-12-15）：4.2/4.3 依赖「当日bar」的 price_judge；盘中当日 K 线
+    # 未落库时 _price_flags 用 snapshot 末拍补一根未收盘 bar（方案 B）：4.3 用末价可判、
+    # 4.2 因无开盘价(gap_pct=None)不判。这里分别统计 4.3 与 4.2 是否真的判过。
+    price_judged_n = sum(1 for group in by_code.values()
+                         if any(r.get("price_judge") is True for r in group))
+    gap_judged_n = sum(1 for group in by_code.values()
+                       if any(r.get("price_judge") is True and r.get("gap_pct") is not None
+                              for r in group))
+
     return {
         "kept_rows": kept,
         "kept_codes": sorted({r["stock_code"] for r in kept}),
@@ -322,7 +353,11 @@ def gates(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "meta": {"seal_min": seal_min, "gap_min": gap_min,
                  "gap_close_th": gap_close_th, "vol_mode": vol_mode,
                  "ma20_buf": ma20_buf, "ret5_th": ret5_th, "ret5_mode": ret5_mode,
-                 "input_codes": len(by_code)},
+                 "input_codes": len(by_code),
+                 "price_gate_judged": price_judged_n > 0,
+                 "price_gate_skipped_n": len(by_code) - price_judged_n,
+                 "gap_gate_judged": gap_judged_n > 0,
+                 "gap_gate_skipped_n": price_judged_n - gap_judged_n},
     }
 
 

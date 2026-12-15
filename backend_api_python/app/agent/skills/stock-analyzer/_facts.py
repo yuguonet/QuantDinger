@@ -43,6 +43,10 @@ from .common import (
 # 实测结论：只有 1m 有数据。写死在这里防止后人再踩 15m 空表的坑。
 _MINUTE_SOURCE = "1m"
 
+# P2-10d（2026-12-14）：指数代码收敛模块级常量（插件内可接受的居住点；A股指数段是
+# 领域判据，将来 pack 化时迁 finance pack）。三指数 = 上证/深证成指/创业板指。
+_INDEX_CODES = ("000001", "399001", "399006")
+
 
 def intraday_bars(code: str, days: int = 5) -> List[Dict]:
     """取该股最近若干个自然日的 1 分钟 K 线（升序）。
@@ -194,11 +198,11 @@ def market_state() -> Dict[str, Any]:
 
     # 三对账修正（2026-09-30）：旧实现拿平安银行（000001）个券资金流冒充“上证净流入”，
     # 且读 net_inflow（真实键 total_main_net）恒 0 → 情绪分恒基线。改走大盘口径
-    # （market_flow(view="data")，键 main_net，单位元），失败如实记 0。
+    # （market_flow_realtime()，键 main_net，单位元），失败如实记 0。
     net_inflow = 0
     try:
-        from ...tools.finance.market_flow import market_flow
-        ff = market_flow(view="data")
+        from ...tools.finance.market_flow import market_flow_realtime
+        ff = market_flow_realtime()
         if isinstance(ff, dict) and not ff.get("error"):
             net_inflow = float(ff.get("main_net") or ff.get("total_main_net") or 0)
     except Exception as e:
@@ -257,7 +261,7 @@ def market_state() -> Dict[str, Any]:
     index_rows: List[Dict] = []
     try:
         from app.market_cn.index import get_index_realtime
-        for r in (get_index_realtime(["000001", "399001", "399006"]) or []):
+        for r in (get_index_realtime(list(_INDEX_CODES)) or []):
             try:
                 price = float(r.get("price") or 0)
                 opn = float(r.get("open") or 0)

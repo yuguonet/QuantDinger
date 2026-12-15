@@ -253,8 +253,7 @@ def feed(dry_run: bool = False) -> Dict[str, Any]:
                                            "reason": f"样本 < {th}，只记账不写"})
                     continue
                 reliability = round(max(0.0, min(1.0, 1.0 - brier)), 4)
-                # ★ 无 id 列 ⇒ 游标兼容层会擅自补 RETURNING id，必须自带 RETURNING
-                cur.execute(
+                upsert_weight(
                     """
                     INSERT INTO qd_agent_weights
                         (layer, name, skill_name, weight, win_rate, sample_count,

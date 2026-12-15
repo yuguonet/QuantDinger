@@ -1,0 +1,58 @@
+# -*- coding: utf-8 -*-
+"""③⑥ 工具失败熔断（两半归一，方案 P4-1 步 2，2026-12-15）。
+
+**平移契约**：qd_agent._execute_action_impl 的两段（预检 ban :655-670 + 失败登记
+:757-782）原地迁来——判据/文案一字不改，只挪居住点。两半是同一机制：
+同读 `_qd_banned_tools`（run 级台账，agent 属性——C11.1 分层）、同 env
+`QD_TOOL_FAIL_BAN`、同 trace 事件 `tool_banned`（rehit=True 预检 / rehit=False 登记）。
+
+**为什么不做偶发重试**（原注释随迁）：Run K 实测同一失败空转重试可烧穿整轮预算。
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+from ..run_context import RunContext
+
+
+def precheck(action: dict, banned_tools: Dict[str, str]) -> Optional[dict]:
+    """③ 预检 ban：名字在熔断台账 ⇒ 返回短路观测体（调用方 emit trace rehit=True）。"""
+    name = str(action.get("tool") or "")
+    if name in banned_tools:
+        _err = banned_tools[name]
+        return {"output": (f"[工具已熔断] {name} 本轮已失败（{_err}），不再调用。"
+                          "请如实上报该维度未获取，或改用其他工具完成剩余工作。"),
+                "success": False,
+                "metadata": {"tool": name, "banned": True, "error": _err}}
+    return None
+
+
+def on_failure(action: dict, result: Any, ctx: RunContext,
+               banned_tools: Dict[str, str], ban_enabled: bool) -> Tuple[bool, Optional[str]]:
+    """⑥ 失败登记（super 之后调用）：success is False ⇒
+    ban 路径登记台账（返回 True，调用方 emit trace rehit=False）；
+    env 回退路径同工具连败 ≥3 ⇒ 返回一次性提示文案（调用方 add_message）。
+
+    **修正判据**（原注释随迁）：mimo `ToolOutput.to_dict()` 只有
+    output/success/metadata/media —— **没有 "error" 键**（旧实现判
+    result.get("error") 实际永不命中，连败提示从未触发过）。
+    现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
+    """
+    name = str(action.get("tool") or "")
+    if not (isinstance(result, dict) and result.get("success", True) is False):
+        return (False, None)
+    _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
+    if ban_enabled:
+        banned_tools[name] = _err or "执行失败"
+        return (True, None)
+    # 旧行为（env 回退）：同工具连败 ≥3 ⇒ 注入一次"换策略"提示
+    streak = (ctx.tool_fail_streak.get(name, 0) + 1)
+    ctx.tool_fail_streak[name] = streak
+    if streak >= 3 and not ctx.tool_fail_notified.get(name, False):
+        ctx.tool_fail_notified[name] = True
+        ctx.tool_fail_streak[name] = 0
+        msg = (f"（工具连败提示）工具 {name} 已连续失败 3 次。"
+               "请停止原样重试：换用其他工具、简化参数，或改用结构化参数形式。"
+               "同一失败反复重试不会得到不同结果。")
+        return (False, msg)
+    return (False, None)

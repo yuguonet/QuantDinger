@@ -1685,8 +1685,8 @@ def _gather(code: str, deep: bool) -> Tuple[Dict[str, Any], List[str]]:
         return build_flow_daily(code)
 
     def _t_sector_flow():
-        from ...tools.finance.fund_flow_tools import get_sector_fund_flow
-        return get_sector_fund_flow(indicator="今日")
+        from ...tools.finance.fund_flow_tools import sector_flow_realtime
+        return sector_flow_realtime(board_type="industry")
 
     tasks = {"deep": _t_deep, "sector": _t_sector, "market": _t_market, "lockup": _t_lockup,
              "chip": _t_chip, "flow_rhythm": _t_flow_rhythm,

@@ -28,6 +28,10 @@ from typing import Any, Dict, List, Optional
 
 from .common import clamp, percentile_rank
 
+# P2-10d（2026-12-14）：指数代码收敛模块级常量（插件内可接受的居住点；A股指数段
+# 是领域判据，将来 pack 化时迁 finance pack；两处引用统一走此常量）。
+_INDEX_CODE_SH = "000001"   # 上证指数
+
 logger = logging.getLogger(__name__)
 
 # 估值接口为网络请求，同一进程内缓存 30 分钟，避免一次预测重复拉取
@@ -56,7 +60,7 @@ def compute_technical_factors() -> Dict[str, Any]:
     try:
         from app.market_cn.index import get_index_daily_kline
 
-        klines = get_index_daily_kline("000001", 120) or []
+        klines = get_index_daily_kline(_INDEX_CODE_SH, 120) or []
         if len(klines) < 60:
             return {"score": 50, "details": {"error": "数据不足"}}
 
@@ -271,7 +275,7 @@ def compute_fund_flow_factors() -> Dict[str, Any]:
         from app.market_cn.index import get_index_daily_kline
 
         flow = market_flow_summary(days=20) or {}
-        klines = get_index_daily_kline("000001", 60) or []
+        klines = get_index_daily_kline(_INDEX_CODE_SH, 60) or []
         volumes = [float(k.get("volume", 0)) for k in klines if k.get("volume")]
 
         net_score = _score_net_flow(flow)

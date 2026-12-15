@@ -1,0 +1,44 @@
+# -*- coding: utf-8 -*-
+"""RunContext —— run 级状态容器（方案 P4-1 步 0，2026-12-15；约束 C11.1）。
+
+run 级状态随本容器走（禁止挂动态属性靠人肉清零，C11.1）——**轮内态**
+（每轮回炉清零的 6 个断路器状态）住这里：run() 每轮构造新实例，回炉重置
+天然成立（对象生命周期即重置语义，替代 _run_inner 重置块 4 行手工清零）。
+
+**生命周期分层**（C11.1 要求显式归属）：
+  · 轮内态（本容器，每轮新建）：call_streak（同参指纹）/ bash_streak /
+    bash_spiral_notified / last_tool / last_tool_streak / spiral_notified；
+  · run 级（跨轮存活）：`_qd_banned_tools`（工具失败熔断台账，run() 每 run
+    清零一次——**run 级状态进 agent 属性不进轮容器**，分层归属）；
+  · 轮间跨消息态（`_qd_uncovered` 等）：留 P4-2 专项（不在断路器面）。
+
+断路器判据（P4-1 步 1-6）收 `ctx: RunContext` 参数，读 ctx.x 不再 getattr(self)。
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Set, Tuple
+
+
+class RunContext:
+    """run 轮内状态容器（每轮构造，销毁即重置）。"""
+
+    __slots__ = (
+        "call_streak",            # {tool: (sha, n)} 同参指纹计数（无进展断路器）
+        "bash_streak",            # int bash 连续调用计数（螺旋断路器）
+        "bash_spiral_notified",   # bool 本轮已断路提示（每轮至多一次）
+        "last_tool",              # str 上一次工具名（换参螺旋断路器）
+        "last_tool_streak",       # int 同名工具连续计数（换参螺旋断路器）
+        "spiral_notified",        # set 已注入换参提示的工具（每工具本轮至多一次）
+        "tool_fail_streak",       # {tool: n} 工具连败计数（env 回退路径提示）
+        "tool_fail_notified",     # {tool: bool} 已注入连败提示的工具
+    )
+
+    def __init__(self) -> None:
+        self.call_streak: Dict[str, Tuple[str, int]] = {}
+        self.bash_streak: int = 0
+        self.bash_spiral_notified: bool = False
+        self.last_tool: str = ""
+        self.last_tool_streak: int = 0
+        self.spiral_notified: Set[str] = set()
+        self.tool_fail_streak: Dict[str, int] = {}
+        self.tool_fail_notified: Dict[str, bool] = {}

@@ -11,7 +11,7 @@ import os
 from ...log import logger
 from typing import Any, Dict, List, Optional
 
-from ._analysis_utils import _get_ds
+from ._analysis_utils import _get_ds, _truncated_codes
 from ...utils.md_format import _batch_execute, _to_md
 from .._base import ToolResult
 from datetime import datetime
@@ -396,8 +396,16 @@ def _tencent_quote_raw(codes: list) -> dict:
         if len(vals) < 53:
             continue
         code = key[2:]
+        # 行情时点：vals[30]=YYYYMMDDHHMMSS（同 provider_index/tencent 的 v[30]）。
+        # 此前本函数未解析 → ETF 通道无 time → 上层 as_of/stale 无从生成（解析丢失，非源缺失）。
+        _ts = str(vals[30] or "").strip() if len(vals) > 30 else ""
+        time_s = None
+        if len(_ts) == 14 and _ts.isdigit():
+            time_s = "%s-%s-%s %s:%s:%s" % (_ts[0:4], _ts[4:6], _ts[6:8],
+                                            _ts[8:10], _ts[10:12], _ts[12:14])
         result[code] = {
             "name":           vals[1],
+            "time":           time_s,
             "price":          float(vals[3]) if vals[3] else 0,
             "last_close":     float(vals[4]) if vals[4] else 0,
             "open":           float(vals[5]) if vals[5] else 0,
@@ -501,6 +509,8 @@ def _get_index_etf_quote(codes: str) -> Union[dict, ToolResult]:
                     "amount_wan": q["amount_wan"],
                     "open": q["open"],
                     "last_close": q["last_close"],
+                    # 行情时点（_tencent_quote_raw 解析 vals[30]），供 index_tools 盖章 as_of/stale
+                    "time": q.get("time"),
                 })
             else:
                 results.append({"code": code, "error": "未获取到数据"})
@@ -827,8 +837,10 @@ def _node_of(raw, code: str) -> Dict[str, Any]:
     return raw
 
 
+@_truncated_codes(limit=20)
 def stock_profile(codes: str, detail: bool = True) -> Union[Dict[str, Any], ToolResult]:
     """个股档案：基本信息（名称/行业/价格/PE/PB/市值/ROE/EPS/股本，detail=true 含 50+ 字段）
+    dimension: val
     + 中长线基本面摘要（营收利润增速/融资融券/大宗交易/股东户数/分红/财报三表），一次给全。
     只读事实，不做估值判断、不给买卖建议。
 

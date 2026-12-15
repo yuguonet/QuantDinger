@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
 
 from ...log import logger
-from .fund_flow_tools import _market_fund_flow, get_sector_fund_flow
+from .fund_flow_tools import _market_fund_flow
 from ...utils.env_helpers import _env_float as _env_float_impl
 
 _SLOPE_POINTS: deque = deque(maxlen=200)
@@ -207,12 +207,19 @@ def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日",
                         "，不得据此论证流出占比")
 
     board_rows: Dict[str, Any] = {}
+    from .fund_flow_tools import sector_flow_realtime
     for label, bt in (("industry", "industry"), ("concept", "concept")):
         try:
-            r = get_sector_fund_flow(indicator=indicator, board_type=bt)
-            board_rows[label] = (r.get("boards") if isinstance(r, dict) else None)
-            if isinstance(r, dict) and r.get("error"):
-                warnings.append(f"{label} 板块源失败: {r['error']}")
+            r = sector_flow_realtime(board_type=bt)  # 并入实时后固定今日口径
+            if isinstance(r, dict):
+                today = r.get("today") or {}
+                srcs = today.get("sources") or []
+                prim = today.get("primary")
+                prim_src = next((s for s in srcs if s.get("source") == prim),
+                                srcs[0] if srcs else None)
+                board_rows[label] = (prim_src or {}).get("boards")
+            else:
+                board_rows[label] = None
         except Exception as e:
             board_rows[label] = None
             warnings.append(f"{label} 板块源异常: {type(e).__name__}: {e}")
@@ -360,35 +367,46 @@ def _main_net_options() -> List[Dict[str, Any]]:
     return out
 
 
-def market_flow(view: Literal["overview", "data", "state"] = "data",
-                days: int = 0,
-                include_all_intraday: bool = False,
-                indicator: Literal["今日", "5日", "10日"] = "今日",
-                window_days: int = 30) -> dict:
-    """大盘资金/市场概览：view=overview 市场概览（恐惧贪婪指数+大盘主力净额+上证/深成涨跌抽样）；
-    view=data 当日分时净额曲线/指数汇总（days>0 给逐日序列+分位，带 as_of/stale）；
-    view=state 结构化判定（板块轮动/守恒比/本地分位，缺维度显式标注）。只读，不预测点位。
-    ⚠ 两套主力净额口径均已并列在 main_net_options（含 caliber/source/as_of），供自行判断；
-    单个视图的 main_net_yi / main_net 仍是各自口径，
-    方向可不一致，不得互相印证；overview 的 up_count/down_count 仅为上证/深成抽样，非全市场宽度。
+def market_flow_realtime() -> dict:
+    """市场·实时资金流：当日分时【累计】净额曲线 intraday.series（EM fflow 1分钟、每分钟一点，
+    判「加速/减速/转正」须对该累计序列做差分看每分钟增量）+ 各指数最新汇总 + 市场概览 overview
+    （恐惧贪婪/涨跌抽样/main_net_options）+ 结构化判定 state（板块轮动/守恒比/本地分位）。
+    只读，不预测点位；overview 的 up_count/down_count 仅上证/深成抽样，非全市场宽度。
+    """
+    res = _market_fund_flow(days=0)
+    out = dict(res) if isinstance(res, dict) else {
+        "error": str(getattr(res, "error", "资金源不可用"))}
+    try:
+        from .data_tools import _market_overview
+        out["overview"] = _market_overview()
+    except Exception as e:
+        out["overview"] = {"error": f"{type(e).__name__}: {e}"}
+    try:
+        out["main_net_options"] = _main_net_options()
+    except Exception as e:
+        out["main_net_options"] = {"error": f"{type(e).__name__}: {e}"}
+    try:
+        out["state"] = _market_flow_state()
+    except Exception as e:
+        out["state"] = {"error": f"{type(e).__name__}: {e}"}
+    # 首屏统计平铺（2026-12-15 B）：把 agent 最需要的派生量前置到返回体最前，
+    # 免它翻到 state 深层再 bash 自算；state/intraday 等原始块仍全量保留在后（不截数据）。
+    st = out.get("state") or {}
+    mk = st.get("market") or {}
+    summary = {
+        "main_net_yi": out.get("sh_sz_main_net_yi"),
+        "direction": mk.get("direction"),
+        "slope": st.get("slope"),        # 流出斜率：window_minutes/delta_yi/per_min_yi
+        "breadth": st.get("breadth"),    # 行业/概念净流入宽度 pct
+        "rotation": st.get("rotation"),  # 守恒比/阈值/可否判切换
+    }
+    return {"summary": summary, **out}
+
+
+def market_flow_daily(days: int = 30) -> dict:
+    """市场·日线资金流：近 N 日「沪深指数成分合计」逐日净额序列 + 方向序列 + 分位（≤60 日）。
 
     Args:
-        view: overview=市场概览 | data=资金取数与序列 | state=结构化判定
-        days: data 用：0（默认）=当日实时，正数=逐日历史序列（上限 60）
-        include_all_intraday: data 用：是否额外给全部指数分时（默认只给沪深合计）
-        indicator: state 用：板块时间维度 今日|5日|10日
-        window_days: state 用：本地全天历史参照窗口（交易日行上限），默认 30
+        days: 回溯交易日数（1~60，默认 30）
     """
-    if view == "overview":
-        from .data_tools import _market_overview
-        res = _market_overview()
-        res["main_net_options"] = _main_net_options()
-        return res
-    if view == "state":
-        return _market_flow_state(indicator=indicator, days=window_days)
-    if view != "data":
-        return {"error": f"view 必须是 overview|data|state: {view!r}"}
-    res = _market_fund_flow(days=days, include_all_intraday=include_all_intraday)
-    if isinstance(res, dict):
-        res["main_net_options"] = _main_net_options()
-    return res
+    return _market_fund_flow(days=int(days or 30))

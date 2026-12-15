@@ -42,7 +42,7 @@ metadata:
 
 ### 步骤 4：获取资金流向
 
-调用 `get_fund_flow(codes="<目标代码>", mode="daily", days=20)`，从 `data.<目标代码>` 取：
+调用 `stock_flow_daily(codes="<目标代码>", days=20)`，从 `data.<目标代码>` 取：
 
 - `recent_5d_main_net` / `recent_20d_main_net`（近5/20日净额）、`recent_5d_net_ratio` / `recent_20d_net_ratio`（区间净额÷成交额，跨票可比）、`main_net_streak` / `main_net_streak_dir`（连续净流入/流出天数与方向）；当日值取 `data.<目标代码>.data` 最后一行的 `main_net`。
 - **口径**：返回带 `approx=true` 与 `main_net_semantics`——这是**价格方向近似值**（按涨跌方向分配成交额），不代表主力/机构账户净流入；结论中必须标注此局限。
@@ -60,7 +60,7 @@ metadata:
 
 ## 注意事项
 
-- **资金流向数据局限**：`get_fund_flow(mode="daily")` 的 `approx=true`，主力净额由涨跌方向分配成交额近似得出，非真实主力分类；small/mid/large/super 分级虽在逐日行里，但同属近似口径，不可表述为确定性事实。
+- **资金流向数据局限**：`stock_flow_daily()` 的 `approx=true`，主力净额由涨跌方向分配成交额近似得出，非真实主力分类；small/mid/large/super 分级虽在逐日行里，但同属近似口径，不可表述为确定性事实。
 - **技术评分非确定性**：`technical.score` 是多因子加权模型输出，50 分为中性区间；`confidence=high` 不代表方向确定。`calibrated=false` 表示未经校准，评分仅供参考。
 - **筹码分布滞后性**：`chip` 基于近期成交分布计算，反映历史持仓成本结构，不代表未来筹码变动；大幅涨跌后筹码结构会快速变化。
 - **K线为前复权**：`get_kline` 默认 `adj="qfq"`（前复权），与实时行情可能存在除权差异，对比时注意口径一致。

@@ -69,7 +69,8 @@
     参数与字段保留为 reserved（禁止降智，不删）；将来若要会话归因，设计路径
     仍是覆写 get_tool_context() 补 session_id（与旧 M4 同族，按裁定搁置）。
     svc 的 user_id 仅对照组 resolver 的策略归属过滤用：默认 1 = 单用户部署
-    假设，LLM 可经工具显式传（auto_bt_tools.agent_backtest(lane="svc") 已暴露）。
+    假设，LLM 可经工具显式传（auto_bt_tools.agent_backtest_svc 已暴露；2026-12-15
+    从合并入口 agent_backtest(lane="svc") 拆回独立工具）。
   - GC 二段回收（2026-10-15 P2-⑭）：jobs/ 超龄移 _del/（JOB_TTL_DAYS，只搬不删）
     → _del/ 归档按 DEL_TTL_DAYS 真删、runs/ 审计行按 RUNS_TTL_DAYS 真删；
     _del 条目 move 时打 mtime=now ⇒ TTL 从归档时刻起算（沿用作业创建时的旧
@@ -96,15 +97,19 @@ from typing import Optional
 
 import yaml
 
-from ..exec.job_runner import kill_tree
-from ..log import logger
-from ..utils.env_helpers import _env_int
+from ...exec.job_runner import kill_tree
+from ...log import logger
+from ...utils.env_helpers import _env_int
 
 #backend 根（backtest_cli 要求 cwd=backend_api_python）；用向上搜索定位，与 agent 嵌套深度无关
-from ..paths import backend_root
+from ...paths import backend_root
 _BACKEND_ROOT = backend_root()
 
 ENV_OVERLAY_DIR = "QD_STRATEGY_YAML_OVERLAY_DIR"
+# P2-5b（2026-12-15）**finance 域桥居住点**：本模块整体是 agent × 双回测链的
+# 域桥（CLI_MODULE/STRATEGY_DIR/子进程均为 A 股回测链判据）——pack 化（domain_packs/
+# finance）整体迁 finance/backtest_bridge.py，消费方零改动。渐进基建：先声明居住点，
+# 行为冻结。
 CLI_MODULE = "app.market_cn.auto.backtest_cli"
 
 #模块级别名（测试 monkeypatch B.Popen 的接缝；直接调 subprocess.Popen 会绕过替身）
@@ -443,7 +448,7 @@ def _bridge_lock():
 
     锁文件 = `<bridge_root>/bridge.lock`。复用 `utils.jsonl_io.file_lock`（fcntl/msvcrt）。
     """
-    from ..utils.jsonl_io import file_lock
+    from ...utils.jsonl_io import file_lock
     root = _bridge_root()
     root.mkdir(parents=True, exist_ok=True)
     return file_lock(root / "bridge")

@@ -13,6 +13,7 @@ from ...log import logger
 import re
 from typing import Any, Dict, List, Literal
 from ...utils.md_format import _batch_execute, _to_md
+from ._analysis_utils import _truncated_codes
 
 def _to_float(val, default=0.0) -> float:
     """安全转 float，处理 '-' 等异常值。"""
@@ -522,39 +523,25 @@ def _sector_stocks(board_code: str = "", board_name: str = "", limit: int = 0,
     return out
 
 
-def sector_board(view: Literal["hot", "ranking", "history", "trend"] = "hot",
-                 board_type: Literal["industry", "concept"] = "industry",
-                 days: int = 20,
+def sector_board(view: Literal["hot", "ranking"] = "hot",
                  limit: int = 0) -> Union[dict, ToolResult]:
-    """板块看板：hot=实时热门板块（行业+概念，含涨跌幅/涨停家数/领涨股）；ranking=行业涨跌排名；
-    history=近 N 日**日线资金流**（qd_fund_flow_sector/kline_1m，已合并趋势摘要）；
-    trend=同一日线资金流的趋势聚合（近 5/20 日累计净额第一）。只给板块层面事实，不含成分股。
+    """板块看板：hot=实时热门板块（行业+概念，含涨跌幅/涨停家数/领涨股）；ranking=行业涨跌排名。
+    只给板块层面事实，不含成分股。板块日线资金流已拆到 sector_flow_daily。
 
     Args:
-        view: hot=热门 | ranking=涨跌排名 | history=日线资金流（含 trend） | trend=趋势聚合
-        board_type: history/trend 用：industry=行业 | concept=概念
-        days: history 用：回溯交易日数，允许 1~20，默认 20
-        limit: hot 行业/概念各自条数上限、ranking 条数上限、history 每日条数上限；0=全量
+        view: hot=热门 | ranking=涨跌排名
+        limit: hot 行业/概念各自条数、ranking 条数上限；0=全量
     """
     n = int(limit or 0)
     if view == "hot":
         return _hot_sectors(industry_limit=n, concept_limit=n)
     if view == "ranking":
         return _sector_ranking(top_n=n)
-    if view == "history":
-        res = _sector_history(board_type=board_type, days=days, limit=n)
-        # 合并：history 直接带趋势摘要（与 trend 同源同字段，2026-12-12 裁定）
-        if isinstance(res, dict):
-            tr = _sector_trend(board_type=board_type)
-            if isinstance(tr, dict):
-                res["trend"] = tr.get("trend") or {}
-        return res
-    if view == "trend":
-        return _sector_trend(board_type=board_type)
-    return ToolResult(success=False, error=f"view 必须是 hot|ranking|history|trend: {view!r}",
+    return ToolResult(success=False, error=f"view 必须是 hot|ranking: {view!r}",
                       metadata={"retriable": False})
 
 
+@_truncated_codes(limit=20)
 def sector_members(mode: Literal["board_stocks", "stock_boards"] = "board_stocks",
                    boards: str = "",
                    board_code: str = "",

@@ -21,7 +21,7 @@ from typing import Any, Dict, Union
 from .._base import ToolResult
 from ...log import logger
 
-from ._analysis_utils import kline_scope
+from ._analysis_utils import kline_scope, _truncated_codes
 
 
 def _norm(v):
@@ -39,8 +39,10 @@ def _one(fn, code, *args, **kwargs):
         return {"error": f"{type(e).__name__}: {e}"}
 
 
+@_truncated_codes(limit=12)
 def stock_daily_analysis(codes: str, days: int = 120) -> Union[dict, ToolResult]:
     """日线族一次性分析：一次取数输出技术面/多空/形态/图形/统计/筹码六份结果。
+    dimension: tech,chip
 
     个股专用（指数日 K 用 get_kline(kind="index")）。无 mode：六份全给，调用方自行取用；
     结果全量落盘、上下文只读窗口，需要明细时回读 full_path。

@@ -180,6 +180,9 @@ def _card_calls_budget() -> int:
 
 # 压缩摘要金融化定制（提智点 D）：compact 默认摘要偏通用，金融细节易丢。
 # 要求摘要必保：数字+来源、标的代码、已有结论、未完事项、用户偏好。
+# P2-8（2026-12-15）：**finance 域居住点**——(1)(2)(7) 的"数字/股票代码/标的"必保
+# 字段是 A 股判据；pack 化后 pack 声明 compact_keep（方案 P2-8），框架默认只保
+# 通用字段（数字+来源/结论/未完事项/用户偏好）。现状内容一字不动（行为冻结）。
 _QD_COMPACT_NOTES = (
     "Compressed summary must preserve, in Chinese where natural: "
     "(1) every number cited so far with its source tool name; "

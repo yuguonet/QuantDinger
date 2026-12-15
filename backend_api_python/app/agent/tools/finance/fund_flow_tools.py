@@ -21,6 +21,7 @@ from datetime import datetime, time as _dtime
 from ...log import logger
 from typing import Any, Dict, List, Literal
 from ...utils.md_format import _batch_execute, _to_md
+from ._analysis_utils import _truncated_codes
 
 _STOCK_FLOW_CALIBER = "价格方向净额近似（按涨跌方向分配成交额；非真实主力/机构资金分类）"
 
@@ -51,10 +52,7 @@ _TYPE_TICK_NOTE = ("逐笔主动买卖统计（真实方向），仅交易时段
                    "与量价近似口径不同，不可混算或互相印证")
 
 
-# 行业资金流合法时间维度（与 app.market_cn.index.get_sector_fund_flow 支持集对齐）。
-# 在本层显式校验：index 层对非法值只 WARNING 回落「今日」、且回包仍顶着原参数名，
-# 会让下游把「今日」数据当成别的时间维度 → 口径错配。这里提前拒绝，返回明确错误。
-_SECTOR_FLOW_INDICATORS = ("今日", "3日", "5日", "10日")
+# 板块资金流合法时间维度已随 get_sector_fund_flow 退役由 sector_flow_realtime/daily 承担。
 
 
 def _f(v) -> float:
@@ -197,7 +195,7 @@ def _fund_flow_stock_realtime(codes: str, with_ticks: bool = False,
     中间数据不再为省 token 丢弃；include_minutes=False 可退回只给摘要。
     逐笔真实主动买卖需 with_ticks=True（仅交易时段）。
     口径见日频模式（mode=daily）：比较强度用 main_pct / net_ratio，不用绝对金额。
-    私有函数不注册（_ 前缀），仅供 get_fund_flow 分发。
+    私有函数不注册（_ 前缀），仅供 stock_flow_realtime / stock_flow_daily 分发。
     """
     if not codes or not codes.strip():
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
@@ -403,28 +401,36 @@ def _fund_flow_boards_view(src: dict) -> dict:
     return out
 
 
-# tushare 名: moneyflow
-# 个股资金流（盘中实时快照分钟级，盘后切当日 kline_1m 定稿）
-def get_fund_flow(codes: str = "", mode: Literal["minute", "daily"] = "minute",
-                  days: int = 30, with_ticks: bool = False,
-                  include_minutes: bool = True) -> Union[dict, ToolResult]:
-    """个股资金流：mode=minute（盘中实时快照分钟级，盘后切当日 kline_1m 定稿）；
-    mode=daily（近 N 日逐日序列）。mode=minute 时每只票带 source/trade_date/as_of/stale，
-    stale=true 不得当实时引用；分钟序列默认输出。逐笔真实主动买卖需 with_ticks=True。
+# 个股资金流·实时（盘中 snapshot 分钟级；盘后当日 kline_1m 定稿）
+@_truncated_codes(limit=20)
+def stock_flow_realtime(codes: str = "", with_ticks: bool = False,
+                        include_minutes: bool = True) -> Union[dict, ToolResult]:
+    """个股实时资金流：盘中=实时快照分钟级曲线（amount/series 原始序列 + 统计），
+    盘后切当日 kline_1m 定稿。每票带 source/trade_date/as_of/stale，stale=true 不得当实时引用。
 
     Args:
-        codes: 股票代码，多股逗号分隔
-        mode: minute=盘中分钟级 | daily=日频历史序列（默认 minute）
-        days: mode=daily 时回溯天数（默认 30）
-        with_ticks: mode=minute 时附带逐笔主动买卖统计（仅交易时段有数）
-        include_minutes: mode=minute 时默认给分钟序列（false 只给摘要）
+        codes: 股票代码，多股逗号分隔（≤20）
+        with_ticks: 附带逐笔主动买卖统计（仅交易时段有数）
+        include_minutes: 默认给分钟序列（false 只给摘要）
     """
     if not codes or not codes.strip():
         return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
-    if mode == "daily":
-        return _stock_fund_flow_daily(codes, days)
     return _fund_flow_stock_realtime(codes, with_ticks=with_ticks,
                                      include_minutes=include_minutes)
+
+
+# 个股资金流·日线（近 N 日逐日净额序列 + 统计）
+@_truncated_codes(limit=20)
+def stock_flow_daily(codes: str = "", days: int = 30) -> Union[dict, ToolResult]:
+    """个股日线资金流：近 N 日「价格方向净额」逐日序列 + 区间摘要，带 as_of/stale。
+
+    Args:
+        codes: 股票代码，多股逗号分隔（≤20）
+        days: 回溯天数（默认 30）
+    """
+    if not codes or not codes.strip():
+        return ToolResult(success=False, error="codes 不能为空", metadata={"retriable": False})
+    return _stock_fund_flow_daily(codes, days)
 
 
 def _stock_fund_flow_daily(codes: str, days: int = 30) -> Union[dict, ToolResult]:
@@ -487,82 +493,174 @@ def _market_fund_flow(days: int = 0,
     return _get_market_flow_layered(include_all_intraday=include_all_intraday)
 
 
-# tushare 名: moneyflow_ind_dc / moneyflow_ind_ths
-# 板块资金流（board_type=industry 行业 | concept 概念）
-def get_sector_fund_flow(indicator: str = "今日",
-                         board_type: Literal["industry", "concept"] = "industry") -> Union[dict, ToolResult]:
-    """板块资金流（**双源并列**，供盘中对比验证）：
-    ① sina —— 新浪「行业板块」当日累计（仅 industry + 今日，真实成交口径）；
-    ② realtime_snapshot —— 本地快照成分聚合（行业/概念 × 今日/3/5/10日，近似；
-       盘后由 kline_1m 定稿覆盖并落 qd_fund_flow_sector）。
-    两源分类体系/口径不同，同名板块数值不可直接比较；`primary` 标主用源。
+# ── 板块行统计/截断 helper（_ 前缀私有，不注册）─────────────────────────
+def _board_stats_full(rows: List[Dict[str, Any]], source_label: str,
+                      top_n: int = 5) -> Dict[str, Any]:
+    """基于全量板块行算标量统计（main_net 元口径）：宽度/守恒比/净额/流入流出 top。
+    只产出标量+top，不返全量明细，故体积恒定小，可安全进 observe 窗口首屏。"""
+    if not rows:
+        return {"source": source_label, "available": False, "count": 0}
+    vals: List[tuple] = []
+    for r in rows:
+        if isinstance(r, dict):
+            vals.append((_f(r.get("main_net")), r))
+    if not vals:
+        return {"source": source_label, "available": False, "count": len(rows)}
+    ins = [v for v, _ in vals if v > 0]
+    outs = [-v for v, _ in vals if v < 0]
+    in_sum, out_sum = sum(ins), sum(outs)
+    ordered = sorted(vals, key=lambda x: x[0], reverse=True)
+
+    def _row(v: float, r: Dict[str, Any]) -> Dict[str, Any]:
+        return {"name": r.get("name"), "net_yi": round(v / 1e8, 2),
+                "main_pct": r.get("main_pct"), "change_pct": r.get("change_pct")}
+
+    return {
+        "source": source_label, "available": True, "count": len(vals),
+        "in_count": len(ins), "out_count": len(outs),
+        "flat_count": len(vals) - len(ins) - len(outs),
+        "in_sum_yi": round(in_sum / 1e8, 2), "out_sum_yi": round(out_sum / 1e8, 2),
+        "net_sum_yi": round((in_sum - out_sum) / 1e8, 2),
+        "conservation_ratio": round(in_sum / out_sum, 4) if out_sum > 0 else None,
+        "breadth_in_pct": round(len(ins) / len(vals) * 100, 2),
+        "top_inflow": [_row(v, r) for v, r in ordered[:top_n] if v > 0],
+        "top_outflow": [_row(v, r) for v, r in ordered[::-1][:top_n] if v < 0],
+    }
+
+
+def _top_boards(rows: List[Dict[str, Any]], n: int = 15) -> List[Dict[str, Any]]:
+    """按 main_net 降序取前 n（明细进窗口；全量见 count）。"""
+    rr = [r for r in (rows or []) if isinstance(r, dict)]
+    return sorted(rr, key=lambda r: _f(r.get("main_net")), reverse=True)[:n]
+
+
+# 板块·实时资金流（当日累计多源 + 5m 窗口净额曲线；统计标量前置、明细 top15 压体积）
+def sector_flow_realtime(board_type: Literal["industry", "concept"] = "concept",
+                         windows: int = 1) -> Union[dict, ToolResult]:
+    """板块/概念实时资金流：当日累计（新浪真实成交 + 快照近似，双源并列）
+    + 5m 窗口净额曲线（board_window 逐窗聚合，净额降序 top15）。首屏 stats 给全量口径的
+    净流入宽度/守恒比/净额/流入流出 top（标量，基于全量板块算）；today/curve 明细仅列 top15，
+    全量板块数见 count——避免 404 板块撑爆返回体导致曲线/统计被裁。
 
     Args:
-        indicator: 今日 | 3日 | 5日 | 10日
-        board_type: industry=行业板块 | concept=概念板块
+        board_type: industry=行业 | concept=概念
+        windows: 5m 曲线回溯窗口数（默认 1=最新窗；要当日分时多传几窗）
     """
-    indicator = (indicator or "今日").strip()
-    if indicator not in _SECTOR_FLOW_INDICATORS:
-        return ToolResult(success=False,
-                          error=f"indicator 非法: {indicator!r}，可选 {'|'.join(_SECTOR_FLOW_INDICATORS)}",
-                          metadata={"retriable": True})
-    bt = (board_type or "industry").lower()
+    bt = (board_type or "concept").lower()
+    if bt not in ("industry", "concept"):
+        bt = "concept"
     try:
         from app.utils.trading_calendar import current_data_day
         data_day = current_data_day()
     except Exception:
         data_day = None
+    day = str(data_day or "")[:10]
 
-    sources: List[Dict[str, Any]] = []
-
-    # ① 新浪（真实成交口径，仅 行业+今日）
+    sina_rows: List[Dict[str, Any]] = []
     try:
         from app.market_cn.index import get_sector_fund_flow as _get_sina
-        sina_rows = _get_sina(indicator=indicator, board_type=bt) or []
+        sina_rows = _get_sina(indicator="今日", board_type=bt) or []
     except Exception as e:
-        logger.warning("get_sector_fund_flow 新浪源失败(%s/%s): %s", bt, indicator, e)
-        sina_rows = []
-    if sina_rows:
-        sources.append({"source": "sina", "caliber": "新浪旧行业分类（48 板块）",
-                        "as_of": data_day, "count": len(sina_rows), "boards": sina_rows})
-
-    # ② realtime_snapshot 快照成分聚合（qd_fund_flow_sector 的实时口径，非远端）
+        logger.warning("sector_flow_realtime 新浪源失败(%s): %s", bt, e)
     snap_rows: List[Dict[str, Any]] = []
     try:
         from app.market_cn.fund_flow_api import sector_fund_flow_realtime as _get_snap
-        snap_rows = _get_snap(board_type=bt, indicator=indicator) or []
+        snap_rows = _get_snap(board_type=bt, indicator="今日") or []
     except Exception as e:
-        logger.warning("get_sector_fund_flow 快照源失败(%s/%s): %s", bt, indicator, e)
-        snap_rows = []
+        logger.warning("sector_flow_realtime 快照源失败(%s): %s", bt, e)
+
+    # 统计用**全量**算（标量），明细随后截 top15
+    sina_stats = _board_stats_full(sina_rows, "sina")
+    snap_stats = _board_stats_full(snap_rows, "realtime_snapshot")
+    primary = "sina" if (bt == "industry" and sina_rows) else "realtime_snapshot"
+
+    sources: List[Dict[str, Any]] = []
+    if sina_rows:
+        sources.append({"source": "sina", "caliber": "新浪旧行业分类（48 板块）",
+                        "as_of": day, "count": len(sina_rows),
+                        "boards": _top_boards(sina_rows, 15)})
     if snap_rows:
         sources.append({"source": "realtime_snapshot",
-                        "caliber": "本地快照成分聚合（近似；盘后由 kline_1m 定稿覆盖）",
-                        "as_of": data_day, "count": len(snap_rows), "boards": snap_rows})
+                        "caliber": "本地快照成分聚合（近似；盘后 1m 定稿覆盖）",
+                        "as_of": day, "count": len(snap_rows),
+                        "boards": _top_boards(snap_rows, 15)})
 
-    if not sources:
-        return ToolResult(
-            success=False,
-            error=(f"板块资金流两源均不可用（sina 仅行业+今日；realtime_snapshot 依赖本地快照库）；"
-                   f"当前 board_type={bt}, indicator={indicator}"),
-            metadata={"retriable": True})
+    # 5m 窗口净额曲线（board_window 逐窗聚合；每窗 top15；午休窗落空 fail-soft）
+    field = "concepts" if bt == "concept" else "industry"
+    curve: List[Dict[str, Any]] = []
+    try:
+        from app.data_sources.screen_query import board_window
+        for t1, t2 in _recent_5m_windows(day, windows):
+            try:
+                w = board_window(day=day, t1=t1, t2=t2, field=field)
+                curve.append({"t1": t1, "t2": t2,
+                              "boards": (w.get("boards") or [])[:15],
+                              "net_min_amt": (w.get("meta") or {}).get("min_amt")})
+            except Exception as e:
+                curve.append({"t1": t1, "t2": t2, "boards": [], "error": str(e)})
+    except Exception as e:
+        logger.warning("sector_flow_realtime board_window 失败: %s", e)
 
-    # 主用源：行业+今日优先新浪（真实成交）；其余用快照聚合
-    primary = "sina" if (sina_rows and bt == "industry" and indicator == "今日") else "realtime_snapshot"
-    prim = next((x for x in sources if x["source"] == primary), sources[0])
+    if not sources and not curve:
+        return ToolResult(success=False,
+                          error=(f"板块实时资金流不可用（sina/snapshot/board_window 均失败）；"
+                                 f"board_type={bt}"),
+                          metadata={"retriable": True})
     return {
-        "indicator": indicator, "board_type": bt,
-        "granularity": ("当日累计快照（盘中实时刷新，非 5m 序列）"
-                        if indicator == "今日" else f"{indicator}累计净额（非逐日序列）"),
-        "primary": prim["source"],
-        "count": prim["count"],
-        "boards": prim["boards"],
-        "sources": sources,
-        "caliber_note": ("双源并列：sina=新浪行业当日真实成交口径（仅行业+今日）；"
-                         "realtime_snapshot=本地快照聚合近似（盘后 1m 定稿覆盖）。"
-                         "两源分类体系/口径不同，同名板块不可直接比数值，仅作盘中交叉验证。"),
-        "as_of": data_day,
+        # 首屏统计（全量口径的标量，进窗口）
+        "stats": {"board_type": bt, "primary": primary,
+                  "sina": sina_stats, "snapshot": snap_stats,
+                  "note": ("宽度/守恒比/净额/流入流出top 基于**全量**板块算（标量）；"
+                           "today.boards/curve 仅列 top15 明细，全量板块数见各源 count；"
+                           "sina=行业真实成交、snapshot=快照近似，两源口径不同不可直接比数值")},
+        "board_type": bt, "as_of": day,
+        "granularity": "今日累计（双源）+ 5m 窗口净额曲线（board_window，净额降序 top15）",
+        "today": {"sources": sources, "primary": primary,
+                  "caliber_note": ("今日累计：sina=新浪行业真实成交（仅行业）；"
+                                   "realtime_snapshot=本地快照聚合近似；两源口径不同不可直接比数值")},
+        "curve_5m": curve,
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _recent_5m_windows(day: str, windows: int) -> List[tuple]:
+    """最近 windows 个 5 分钟窗口 (t1,t2)，夹在交易时段 [09:31,15:00]；午休窗会落空。"""
+    from datetime import datetime as _dt
+    try:
+        today = _dt.now().strftime("%Y-%m-%d")
+    except Exception:
+        today = day
+    if str(day)[:10] != today:
+        total = 15 * 60
+    else:
+        now = _dt.now()
+        total = now.hour * 60 + now.minute
+    total = max(9 * 60 + 31, min(total, 15 * 60))
+    n = max(1, int(windows))
+    out: List[tuple] = []
+    for i in range(n):
+        t2 = total - 5 * i
+        t1 = t2 - 5
+        out.append(("%02d:%02d" % (t1 // 60, t1 % 60), "%02d:%02d" % (t2 // 60, t2 % 60)))
+    out.reverse()
+    return out
+
+
+# 板块·日线资金流（qd_fund_flow_sector / kline_1m 定稿；唯一 owner）
+def sector_flow_daily(board_type: Literal["industry", "concept"] = "industry",
+                      days: int = 20) -> Union[dict, ToolResult]:
+    """板块/概念日线资金流：近 N 日逐日净额曲线 + 3/5/10/20 日累计与连续净流入天数
+    （qd_fund_flow_sector / kline_1m 盘后定稿）。
+
+    Args:
+        board_type: industry=行业 | concept=概念
+        days: 回溯交易日数（1~20，默认 20）
+    """
+    bt = (board_type or "industry").lower()
+    if bt not in ("industry", "concept"):
+        bt = "industry"
+    from .sector_analysis_tools import _sector_history
+    return _sector_history(board_type=bt, days=days)
 
 
 def _index_flow_rows(days: int = 1) -> Dict[str, List[Dict[str, Any]]]:

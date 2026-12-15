@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.utils.logger import get_logger
 from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
@@ -385,19 +385,6 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
 # —— KPI 过滤（均线向上排列 + 换手率，_filter 搬迁）——
 
 
-import os
-from typing import Any, Dict, List, Optional, Set, Tuple
-
-from app.utils.logger import get_logger
-def _env_int(name, default):
-    return _env_int_impl(name, default, min_value=None, log=True)
-
-def _env_float(name, default):
-    return _env_float_impl(name, default, min_value=None, log=True)
-
-logger = get_logger(__name__)
-
-
 def _ma(vals: List[float], period: int) -> Optional[float]:
     if len(vals) < period:
         return None
@@ -487,7 +474,11 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
         "rejected": rejected,
         "meta": {"caliber": caliber, "input": len(universe),
                  "kept": len(kept), "fast": fast, "slow": slow,
-                 "turnover_min": min_turn, "day": day},
+                 "turnover_min": min_turn, "day": day,
+                 # 换手口径披露（2026-12-15）：turnover_rate 为 0 的票走了盘中快照补，
+                 # 早盘（<10:00）快照换手未累积、会系统性低估候选池；下游交付层据此披露。
+                 "turnover_snapshot_used": caliber.endswith("+snapshot_turnover"),
+                 "turnover_snapshot_count": len(turnover_snapshot_needed)},
     }
 
 
@@ -502,10 +493,6 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     Args:
         day: 目标交易日 YYYY-MM-DD
         with_lhb: False 跳过龙虎榜（盘中当日榜未发布时用）
-
-    Returns:
-        {"day", "counts", "top5"（仪器锚点完整行）, "path"（全量文件路径）,
-         "filtered_meta", "missing"}；落盘失败时 universe/filtered 全量兜底。
     """
     import json as _json
     import time as _t

@@ -208,6 +208,7 @@ def _limit_pool(date: str = "", pool_type: Literal["zt", "dt", "broken", "all"] 
 def stock_rank(view: Literal["hot", "limit", "dragon_tiger"] = "hot",
                date: str = "") -> Union[dict, ToolResult]:
     """当日个股榜单（**全量口径**，只给事实）：
+    dimension: lhb
     view=hot 人气榜；limit 涨停/跌停/炸板池（**三池全部返回，各带数量统计 count**）；
     dragon_tiger 当日全市场龙虎榜。不做个股技术面/资金面分析。
 

@@ -1610,7 +1610,7 @@ def flow_summary(code: str) -> Dict[str, Any]:
     2026-10-30 扩展（用户缺陷①②：只看当天看不出资金「总体」，也防不住开盘几千万
     拉升后抛盘）—— 两个既有工具各取所需，不做重复聚合：
       · 当日块 + `intraday`（开盘/其后分段）
-      · `get_fund_flow(mode="daily", days=30)` 日线聚合 → `recent`（5/20日累计、
+      · `stock_flow_daily(days=30)` 日线聚合 → `recent`（5/20日累计、
         连续方向、逐日符号、剔除最大单日、上一完整交易日、资金趋势判定）
     失败返回 ok=False + 原因，不静默；recent / intraday 各自带 ok，单块失败不拖垮另一块。
 
@@ -1704,8 +1704,8 @@ def flow_summary(code: str) -> Dict[str, Any]:
     fp_day = ""
     fp_last_net_wan = None
     try:
-        from ...tools.finance.fund_flow_tools import get_fund_flow
-        df = get_fund_flow(codes=code, mode="daily", days=30) or {}
+        from ...tools.finance.fund_flow_tools import stock_flow_daily
+        df = stock_flow_daily(codes=code, days=30) or {}
         one = (df.get("data") or {}).get(code) or {}
         if isinstance(one, dict) and not one.get("error") and one.get("data"):
             rows = one.get("data") or []

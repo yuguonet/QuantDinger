@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.chain import backtest_bridge as B
+from app.agent.domain_packs.finance import backtest_bridge as B
 from tests._ast_guard import _ast_violations
 
 

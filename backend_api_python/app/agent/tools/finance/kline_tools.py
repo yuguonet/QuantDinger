@@ -17,7 +17,7 @@ from typing import Any, Dict
 from ...log import logger
 from datetime import datetime
 
-from ._analysis_utils import _get_ds
+from ._analysis_utils import _get_ds, _truncated_codes
 from .data_tools import _strip_prefix, _tencent_quote_raw
 
 
@@ -65,9 +65,11 @@ def _split_quote_kinds(raw_list):
 
 
 # tushare 名: realtime_quote
+@_truncated_codes(limit=20)
 def get_realtime_quote(codes: str,
                        include_order_book: bool = False) -> Union[Dict[str, Any], ToolResult]:
     """实时行情：最新价、涨跌幅、成交量、开高低收、名称、行情时间 + 涨跌停价；
+    dimension: quote
     include_order_book=True 时每只个股附带五档盘口（买卖各 5 档价格/挂单量）。
 
     Args:
@@ -232,9 +234,11 @@ def get_realtime_quote(codes: str,
 
 
 # tushare 名: daily
+@_truncated_codes(limit=20)
 def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
               kind: Literal["stock", "index"] = "stock") -> Union[Dict[str, Any], ToolResult]:
     """K线数据：返回统一结构的 OHLCV 序列（kind=stock 个股，kind=index 指数）；1D/1W 走本地库直连。
+    dimension: kline,tech,chip
     ⚠ 仅在需要原始数据或自定义计算时调用（趋势/指标/形态/量价/筹码分析已内置取数）。
     ⚠ 盘中结构/多周期方向不要从本工具原始序列自己算，用现成结论：
       · VWAP/开盘区间/分时均线 → `_get_intraday_structure`

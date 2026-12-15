@@ -50,22 +50,27 @@ class Retriever:
         context = retriever.format_context(docs)
     """
 
+    # P2-7（2026-12-14）：非金融意图集合外置——框架不硬编码语料域词表，由装配层
+    # （qd_service）按语料域注入；默认值保金融库现状（code/general/explain 与
+    # 金融语料域不匹配）。换域 = 换构造参数，RAG 框架零改动。
+    DEFAULT_NON_FINANCE_INTENTS = frozenset({"code", "general", "explain"})
+
     def __init__(
         self,
         vector_store: VectorStoreBase,
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         embedding=None,
+        non_finance_intents: frozenset = frozenset(),
     ):
         self.vector_store = vector_store
         self.top_k = top_k
         self.score_threshold = score_threshold
         self.embedding = embedding
-
-    # 非金融意图集合（ 下沉自 nodes：意图×语料域不匹配的判断属于 RAG 层——
-    # 它拥有语料域知识；node 只传意图信号，不替 RAG 做过滤决策）。
-    # 命中即跳过检索（省一次向量查询），返回空列表由调用方按「无参考资料」处理。
-    NON_FINANCE_INTENTS = frozenset({"code", "general", "explain"})
+        # 空集合 = 不过滤（域中性默认）；装配层显式传金融意图集即保原行为
+        self.NON_FINANCE_INTENTS = (
+            non_finance_intents if non_finance_intents
+            else self.DEFAULT_NON_FINANCE_INTENTS)
 
     async def retrieve(
         self,
@@ -442,10 +447,9 @@ class MultiRouteRetriever:
         self.query_variants = query_variants or []
         self.reranker = reranker
         self.rerank_top_k = rerank_top_k  # RRF 后送入 reranker 的数量
-
-    # 非金融意图集合：与 Retriever.NON_FINANCE_INTENTS 同一清单（意图×语料域
-    # 不匹配的判断属于 RAG 层；MultiRouteRetriever 作为组合器同步下沉，）。
-    NON_FINANCE_INTENTS = Retriever.NON_FINANCE_INTENTS
+        # P2-7（2026-12-14）：组合器同步非金融意图集合（与 Retriever 默认同清单；
+        # Retriever 改实例属性后此处构造期同步，保意图×语料域过滤口径一致）。）
+        self.NON_FINANCE_INTENTS = Retriever.DEFAULT_NON_FINANCE_INTENTS
 
     async def retrieve(
         self,

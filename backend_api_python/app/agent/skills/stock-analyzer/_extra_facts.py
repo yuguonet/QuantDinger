@@ -97,9 +97,9 @@ def build_chip(code: str) -> Dict[str, Any]:
 
 
 def build_flow_rhythm(code: str) -> Dict[str, Any]:
-    from ...tools.finance.fund_flow_tools import get_fund_flow
+    from ...tools.finance.fund_flow_tools import stock_flow_realtime
 
-    one = _unwrap(get_fund_flow(codes=code), code)
+    one = _unwrap(stock_flow_realtime(codes=code), code)
     if one is None:
         return {"ok": False, "reason": "资金流未返回该股数据"}
     tail_n = max(1, _env_int("QD_STOCK_ANALYZER_TAIL_MINUTES", 10))
@@ -274,9 +274,9 @@ def build_flow_daily(code: str) -> Dict[str, Any]:
     ② 与 deep 层 flow_summary（stock_daily days=30）同 scope 同窗口各查一次，属装配层
        已知双查（彻底去重需动共享层 market-screener/_helpers，超出本技能目录，记录在案）。
     """
-    from ...tools.finance.fund_flow_tools import get_fund_flow
+    from ...tools.finance.fund_flow_tools import stock_flow_daily
 
-    one = _unwrap(get_fund_flow(codes=code, mode="daily", days=30), code)
+    one = _unwrap(stock_flow_daily(codes=code, days=30), code)
     if one is None:
         return {"ok": False, "reason": "日频资金流未返回该股数据"}
     return {
@@ -316,11 +316,11 @@ def build_flow_driver(code: str, bars: List[Dict[str, Any]],
 
     `bars` 由调用方复用 deep 同一份日线，避免重复取数；按 date 对齐逐日净额与日涨幅。
     """
-    from ...tools.finance.fund_flow_tools import get_fund_flow
+    from ...tools.finance.fund_flow_tools import stock_flow_daily
 
     n = max(1, days if days is not None
             else _env_int("QD_STOCK_ANALYZER_FLOW_DRIVER_DAYS", 20))
-    one = _unwrap(get_fund_flow(code, mode="daily", days=n), code)
+    one = _unwrap(stock_flow_daily(code, days=n), code)
     if one is None:
         return {"ok": False, "reason": "日频资金流未返回该股数据"}
     rows = [r for r in (one.get("data") or []) if isinstance(r, dict) and r.get("date")]

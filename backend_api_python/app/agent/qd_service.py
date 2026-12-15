@@ -92,219 +92,34 @@ def _mask_excerpt(text: str) -> str:
 
 
 def _pup_inject_block(entity_code: str) -> str:
-    """冻结基线当日 P(T+1涨) 注入块；env 关或取不到均返回空串。
-
-    概率源固定 `app.watchlist.predict`（C3P `p_base_of`），与任何 skill 解耦。
-    只认单标的（多标的会触发抽取器的 P() 全文唯一约束），且只补 T+1 标定档。
-    """
-    if (os.getenv("QD_INJECT_P_UP") or "").strip() not in ("1", "true", "True"):
-        return ""
-    code = str(entity_code or "").strip()
-    if not re.fullmatch(r"\d{6}", code):
-        return ""
-    try:
-        from .chain.c3p import p_base_of
-        p = p_base_of(code)
-    except Exception as e:
-        logger.debug("[p_up注入] 冻结基线取数失败(fail-open): %s", type(e).__name__)
-        return ""
-    if p is None or not (0.0 <= float(p) <= 1.0):
-        return ""
-    try:
-        from .chain.prediction_contract import CALIBRATED
-        src = CALIBRATED
-    except Exception:
-        src = "calibrated"
-    p_txt = "%.3f" % float(p)
-    return (
-        "[标定概率参考]\n"
-        "- %s 的 predict_nextday 次日上涨标定概率 P(T+1涨)=%s。\n"
-        "- 若对该标的给出 T+1 方向结论且为看多，在结论段原样写一次「P(T+1涨)=%s」；"
-        "口径=%s，基准=决策当日。看空/中性不写此值（p_up 是涨概率，不等价于看空把握）。"
-        % (code, p_txt, p_txt, src)
-    )
-
-
-# ---- R4: A股硬约束板块注入块 ----
-# 制度必背"宪法"层,与  第2条"经验教训"(时效性判例法)在 prefetch 中并列,语义不同。
-# （拔插化(用户 )）宪法层由系统提供,与 skills/tools 解耦:
-#   内容外置到 prompts/market_rules.md(系统级市场常量,不依赖任何具体技能目录);
-#   内容修改只动 prompts 文件,代码不动;技能增删不影响宪法层。
-#     与 _pup_inject_block 完全同构:Python 算指标→若触发注一段文本,
-# fail-open 任何异常返回空串。本函数目前纯静态(制度层);后续通过 QD_MARKET_RULES_INJECT
-# 扩为"今日事实"层(调用 trading_calendar + stock_rank(view="limit") 触发涨跌停事件)。
-
-from pathlib import Path as _Path  # noqa: E402
-
-
-def _load_market_rules_text() -> str:
-    """拔插化宪法层:读 prompts/market_rules.md,缺失/失败 fail-open 回空串并 warn。"""
-    try:
-        here = _Path(__file__).resolve().parent / "prompts" / "market_rules.md"
-        txt = here.read_text(encoding="utf-8").strip()
-        if not txt:
-            logger.warning("[market_rules] prompts/market_rules.md 为空,宪法层未注入")
-            return ""
-        return txt
-    except Exception as e:
-        logger.warning("[market_rules] 宪法层加载失败(fail-open): %s", e)
-        return ""
-
-
-_MARKET_RULES_TEXT = _load_market_rules_text()
+    """P(T+1涨) 注入块 wrapper（实现已迁 domain_packs/finance/context_blocks.py，
+    P2-8 pack 化落地 2026-12-15，行为冻结）。"""
+    from .domain_packs.finance.context_blocks import _pup_inject_block as _impl
+    return _impl(entity_code)
 
 
 def _market_today_facts_block() -> str:
-    """R4 完整版:今日市场事实段(制度必背宪法层的"今日层")。
-
-    调用 trading_calendar 拿日期/星期 + market_flow 区的 stock_rank(view="limit") 拿涨停池/炸板池计数,
-    触发条件(涨停 > 50 或炸板率 > 0.3)追加"事实段"——失败 fail-open 返回空串,
-    不影响静态层。炸板率分母口径定死为 zt + broken(避免除以零)。
-    """
-    try:
-        from app.utils.trading_calendar import current_data_day, is_trading_day
-        # 2026-12-14（约束 #4 修正）：走注册表标准执行面（ToolProvider.get +
-        # FnToolAdapter.execute，与 Agent/技能同管线），不再 from-import 绑模块路径
-        # ——后者绕注册表，工具原地改名/下架时炸此处。
-        from .tools._base import ToolProvider
-        from .tools._fn_adapter import FnToolAdapter
-
-        date_eff = current_data_day()
-        if not is_trading_day(date_eff):
-            return ""
-        _tool = ToolProvider.get_or_build().get("stock_rank")
-        if _tool is None:
-            return ""
-        out = FnToolAdapter(_tool, domain="finance").execute(
-            {"view": "limit", "date": date_eff})
-        pool = out.get("output") if isinstance(out, dict) else out
-        if not isinstance(pool, dict):
-            pool = {}
-        zt = int((pool.get("zt") or {}).get("count") or 0)
-        broken = int((pool.get("broken") or {}).get("count") or 0)
-        if zt + broken == 0:
-            return ""
-        broken_rate = round(broken / (zt + broken), 4) if (zt + broken) else None
-        # 触发门控:涨停 > 50 或炸板率 > 0.3 才追加事实段(不触发即保持纯静态)
-        if zt <= 50 and (broken_rate is None or broken_rate <= 0.3):
-            return ""
-        weekday_zh = "一二三四五六日"[__import__("datetime").datetime.strptime(date_eff, "%Y-%m-%d").weekday()]
-        return (
-            "\n[今日市场事实]\n"
-            f"- 交易日 {date_eff}(周{weekday_zh});涨停 {zt} 家、炸板 {broken} 家、"
-            f"炸板率 {broken_rate}。"
-            "- 该段为原生数据,非推算;结论引用时按数字纪律标注来源。"
-        )
-    except Exception as e:
-        logger.debug("[market_rules.facts] 今日事实层失败(fail-open): %s", type(e).__name__)
-        return ""
+    """今日市场事实 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
+    from .domain_packs.finance.context_blocks import _market_today_facts_block as _impl
+    return _impl()
 
 
 def _market_rules_block(domain: str = "", date: str = "") -> str:
-    """R4: A股硬约束板块注入块(制度必背宪法层)。
-
-    与 _pup_inject_block 完全同构:Python 算指标→若触发注一段文本,
-    fail-open 任何异常返回空串。
-
-    env 语义(P2-11 升级为"层选择"):
-      - 缺省/ static : 仅静态制度层(默认)
-      - full         : 静态 + 今日事实(涨停池/炸板率触发)
-      - off / 0/false: 整块关(热回滚)
-
-    触发:domain=="finance"。date 入参保留(向后兼容)但实际以 current_data_day 为准。
-    """
-    _flag = (os.getenv("QD_MARKET_RULES_INJECT") or "").strip().lower()
-    if _flag in ("0", "false", "off"):
-        return ""
-    dom = str(domain or "").strip().lower()
-    if dom != "finance":
-        return ""
-    try:
-        out = [_MARKET_RULES_TEXT]
-        if _flag in ("full", "facts", "1", "true"):
-            _facts = _market_today_facts_block()
-            if _facts:
-                out.append(_facts)
-        return "\n".join(out)
-    except Exception as e:
-        logger.debug("[market_rules] 注入失败(fail-open): %s", type(e).__name__)
-        return ""
-
-
-_PROB_CONTRACT_TEXT = (
-    "[预测概率契约]\n"
-    "- 个股/指数的涨跌判断按 T+1 / T+3 / T+5 三档分别给方向，写成"
-    "「T+1看多(把握65%)」：周期在前、方向词居中、把握度括注在后；\n"
-    "- 某档无方向写中性/证据不足/未知，不附把握度。\n"
-    "- 把握度是你对该档结论的概率估计（0~100 整数），不是行情数字。\n"
-    "- 工具返回过 T+1 上涨概率时，在结论段原样写一次「P(T+1涨)=0.62」；"
-    "- 没给就不写，禁止自拟标定分。"
-)
-
-
-# 金融域纪律注入块
-# 【为什么】qd_system.txt 的用户裁定：框架系统提示词必须保持
-# **通用性**，专用领域内容一律外挂——「agent 框架保持通用、领域内容走外挂/
-# 插件」。qwd_system 原三段金融纪律（R1 排序势指令、大盘资金定性判据、输出
-# 相对强弱口径）全部迁到本注入块，按 finance 门控条件注入（与 market_rules
-# 同一触发条件：domain==finance 或含标的实体）。
-# 【与 market_rules 的分层】market_rules=制度宪法层（T+1/涨跌停，不可变制度）；
-# 本块=**域纪律层**（排序证据口径/资金定性判据/输出格式约定）——领域方法论
-# 的家，后续金融域新纪律只进本块，不回框架提示词。
-# 【回滚开关】QD_FINANCE_DISCIPLINE_INJECT=0/off/false 整块关。
-# （拔插化  / 用户批评后修正）金融域纪律是**领域方法论外挂**,按
-# domain==finance 门控注入不进通用 system 提示词——但**内容不应硬编码在框架代码里**,
-# 框架代码硬编码领域方法论会破坏整体通用性。改为读 prompts/finance_discipline.md
-# (同 market_rules.md 同款路径):内容修改只动 md 文件,代码不动;金融方法论
-# 不依赖任何具体技能/工具目录。
-def _load_finance_discipline_text() -> str:
-    """拔插化金融域纪律:读 prompts/finance_discipline.md,失败 fail-open 回空串并 warn。"""
-    try:
-        here = _Path(__file__).resolve().parent / "prompts" / "finance_discipline.md"
-        txt = here.read_text(encoding="utf-8").strip()
-        if not txt:
-            logger.warning("[finance_discipline] prompts/finance_discipline.md 为空,域纪律层未注入")
-            return ""
-        return txt
-    except Exception as e:
-        logger.warning("[finance_discipline] 域纪律层加载失败(fail-open): %s", e)
-        return ""
-
-
-_FINANCE_DISCIPLINE_TEXT = _load_finance_discipline_text()
+    """制度宪法层 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
+    from .domain_packs.finance.context_blocks import _market_rules_block as _impl
+    return _impl(domain, date)
 
 
 def _finance_discipline_block(domain: str = "") -> str:
-    """金融域纪律注入块(域纪律层,纯文本无依赖)。
-
-    与 _market_rules_block 完全同构:domain 门控 + fail-open 空串返回。
-    承接 qd_system.txt 迁出的三段金融纪律(排序势/资金定性/输出相对强弱)。
-    """
-    _flag = (os.getenv("QD_FINANCE_DISCIPLINE_INJECT") or "").strip().lower()
-    if _flag in ("0", "false", "off"):
-        return ""
-    dom = str(domain or "").strip().lower()
-    if dom != "finance":
-        return ""
-    return _FINANCE_DISCIPLINE_TEXT
+    """域纪律层 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
+    from .domain_packs.finance.context_blocks import _finance_discipline_block as _impl
+    return _impl(domain)
 
 
 def _prob_contract_block() -> tuple[str, dict]:
-    """概率契约块(纯文本,无依赖)。
-
-    与 _market_rules_block / _pup_inject_block 完全同构:
-    单入单出 + block_dict + fail-open 空串返回。
-    """
-    try:
-        return _PROB_CONTRACT_TEXT, {
-            "kind": "prob_contract", "injected": True,
-            "chars": len(_PROB_CONTRACT_TEXT),
-            "reason": "金融域预测类任务",
-        }
-    except Exception as e:
-        logger.debug("[prob_contract] 注入失败(fail-open): %s", type(e).__name__)
-        return "", {"kind": "prob_contract", "injected": False, "chars": 0,
-                    "reason": f"注入异常(fail-open): {type(e).__name__}"}
+    """概率契约 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
+    from .domain_packs.finance.context_blocks import _prob_contract_block as _impl
+    return _impl()
 
 
 def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dict]:

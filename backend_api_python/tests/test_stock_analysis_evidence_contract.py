@@ -23,8 +23,8 @@ def test_stock_daily_flow_marks_legacy_main_net_as_approximate(monkeypatch):
         lambda fn, codes: {"error": None, "data": {code: fn(code) for code in codes}},
     )
 
-    # 2026-12-12 签名升级：旧 (scope, codes) → 现 (codes, mode)；日频走 mode="daily"
-    result = fund_flow_tools.get_fund_flow(codes="000915", mode="daily")
+    # 2026-12-15 资金流工具拆分：日频走 stock_flow_daily
+    result = fund_flow_tools.stock_flow_daily(codes="000915")
     stock = result["data"]["000915"]
 
     assert stock["approx"] is True

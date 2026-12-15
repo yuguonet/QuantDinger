@@ -10,11 +10,13 @@
   它和 schema 生成同属「工具面元信息」层，放一起便于一眼看全判据。
 
 ★ 易错点（都踩过）
-  1. `func_to_openai_schema` 必须**保留 Returns 段并机械压缩**、**排除 Args 段**：
-     2026-09-15 前旧解析器把空行后仍当 args、把 'Returns:' 当参数行跳过 ⇒
-     工具返回结构永远进不了 schema，模型只能猜返回形态（实测对 dict 切片烧步数）。
-     2026-12-09 §11.3：Returns 段**不删**（模型调用前需知形态），但机械压缩到
-     ≤ QD_SCHEMA_RETURNS_MAX_CHARS（首句 + 顶层键名），免人工维护长度。
+  1. `func_to_openai_schema` **排除 Args 段**；Returns 段按 A 轨（2026-12-09 拍板）：
+     结构化返回（默认）**退役 Returns 契约**——结构由结果 JSON 自描述，工具 docstring
+     不必写 Returns 段；仅非结构返回（声明 Output-Format: tsv/text）才从 docstring 抽结构。
+     兼容处理：若 docstring 仍写了 Returns 段，会机械压缩后并入 description（结构型先去
+     {...} 块、留 prose/⚠指路/口径），≤ QD_SCHEMA_RETURNS_MAX_CHARS（首句 + 顶层键名）。
+     历史教训：2026-09-15 前旧解析器把空行后仍当 args、把 'Returns:' 当参数行跳过 ⇒
+     工具返回结构进不了 schema（实测对 dict 切片烧步数）；根因是解析边界，非 Returns 契约。
   2. 本模块的 `func_to_openai_schema` 是"公开 + 有 docstring" ⇒ **完全符合工具函数
      判据**。故本文件名为 `_schema_gen.py`（下划线前缀）：扫描器天然跳过，
      不依赖任何名单。
@@ -29,7 +31,7 @@ import inspect
 import os
 import re
 import typing
-from typing import Any, Callable, Dict, get_type_hints
+from typing import Any, Callable, Dict, List, get_type_hints
 
 # Returns 段机械压缩上限（§11.3）：首句 + 顶层键名，≤此值，超长截断标 ...
 _RETURNS_MAX_CHARS = int(os.getenv("QD_SCHEMA_RETURNS_MAX_CHARS", "200"))
@@ -171,6 +173,21 @@ def _payload_track(doc: str) -> str:
     return "struct"
 
 
+def tool_dimensions(doc: str) -> List[str]:
+    """P2-4（2026-12-14）：工具 docstring 自述维度（`dimension: quote,kline`）——
+    finance 插件自声明（方案 P2-4：维度信息由工具自述，plan 按维度聚合）；
+    tool_plan 从注册表读自述、回退硬编码表（渐进基建，pack 化时整体迁）。"""
+    out: List[str] = []
+    for line in (doc or "").split("\n"):
+        s = line.strip().lower()
+        if s.startswith("dimension:") or s.startswith("维度:"):
+            for tok in s.split(":", 1)[1].split(","):
+                tok = tok.strip()
+                if tok:
+                    out.append(tok)
+    return out
+
+
 def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
     """函数 → OpenAI Function Calling JSON Schema（A 轨：结构型免 Returns、非结构才抽）。"""
     sig = inspect.signature(func)
@@ -186,9 +203,10 @@ def func_to_openai_schema(func: Callable) -> Dict[str, Any]:
         stripped = line.strip()
         header = stripped.lower().rstrip(":")
         _low = stripped.lower()
-        if _low.startswith(("output-format:", "output-kind:", "output-capture:")) \
-                or stripped.startswith(("输出格式:", "输出种类:", "输出捕获:")):
-            continue  # 内部元数据标记（A轨/输出种类/捕获）不进 LLM description
+        if _low.startswith(("output-format:", "output-kind:", "output-capture:",
+                            "dimension:")) \
+                or stripped.startswith(("输出格式:", "输出种类:", "输出捕获:", "维度:")):
+            continue  # 内部元数据标记（A轨/输出种类/捕获/维度）不进 LLM description
         if header in ("args", "parameters", "参数"):
             in_args = True
             in_returns = False

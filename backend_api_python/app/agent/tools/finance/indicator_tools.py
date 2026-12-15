@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from ...log import logger
 from .._base import ToolResult
+from ._analysis_utils import _truncated_codes
 from typing import Any, Dict, List, Literal, Optional
 
 # 显式依赖检查
@@ -23,6 +24,7 @@ except ImportError as _e:
     logger.warning("[indicator_tools] 依赖缺失: %s — 指标功能不可用", _e)
 
 # tushare 名: stk_factor / indicator_* （近似，非一一对应）
+@_truncated_codes(limit=20)
 def indicator(mode: Literal["list", "params", "run", "analysis"] = "list",
               indicator_id: Optional[int] = None,
               codes: str = "",

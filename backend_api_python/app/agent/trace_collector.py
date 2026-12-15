@@ -43,47 +43,15 @@ from .qd_config import tool_connect_invalid
 from .utils.json_parser import extract_decision
 
 
-# 标的代码识别
-# 工具入参里可能承载股票代码的键名（按命中概率排序）。
-_STOCK_CODE_KEYS = (
-    "stock_code", "stockcode", "stock", "symbol", "code", "codes",
-    "stock_codes", "symbols", "ts_code", "secid", "security", "ticker",
-    "stock_list", "symbol_list",
+# ── finance 域抽取词表（**pack 居住点**——P2-1 pack 化落地，2026-12-15）──
+# 词表 + 代码抽取函数已迁 `domain_packs/finance/extractors.py`（行为冻结，
+# 否定检测/句读截断/结论段优先的抽取逻辑随平移）；本模块 import 词表并调 pack
+# 抽取函数——框架 generic_event 只留事件模型。换域 = pack 切换（装配层）。
+from .domain_packs.finance.extractors import (
+    _STOCK_CODE_KEYS, _CODE_RE, _CODE_ANCHOR_RE,
+    _BEAR_WORDS, _BULL_WORDS, _STRONG_BEAR, _STRONG_BULL,
+    extract_stock_code_from_query as _extract_stock_code_from_query,
 )
-# A 股代码：6 位数字。首位白名单排除掉日期/金额/百分比等纯数字噪音
-# （0=深主板/中小, 3=创业板, 6=沪主板, 8=北交所, 4/9=科创/转板等）。
-# 要求左右不为数字/小数点，避免从 "1234567.89" 里截出假代码。
-_CODE_RE = re.compile(r"(?<![0-9.])([036894][0-9]{5})(?![0-9])")
-# 代码前后的锚定词：说明这个 6 位数字**确实是标的**而不是金额/日期/编号。
-# 除"股票/代码"等显式词外，也收常见任务动词（分析/走势/行情…）——
-# 实测 "请分析一下603466当前的走势" 的锚定词在代码**之前**，只认显式词会漏。
-_CODE_ANCHOR_RE = re.compile(
-    r"(股票|个股|代码|标的|证券|stock|symbol|code|分析|走势|行情|资金|技术|"
-    r"止损|买入|卖出|预测|看看|查一?下?|帮我)", re.I)
-
-
-def _extract_stock_code_from_query(query: str) -> str:
-    """从用户问题里兜底提取股票代码。
-
-    为什么需要兜底：工具入参键名对不上时（批量接口、模型自定义参数名），
-    stock_code 就永远为空，T+N 闭环拿不到标的 ⇒ 决策无法被行情验证。
-    用户几乎总会把代码写在问题里（"分析603466"），故作为二级来源。
-
-    降噪：命中多个时要求代码**前后 16 字内**有锚定词；只命中唯一一个则直接采信
-    （单一 6 位数字出现在问句里，是标的的概率远高于是金额）。
-    """
-    if not query:
-        return ""
-    hits = list(_CODE_RE.finditer(query))
-    if not hits:
-        return ""
-    if len(hits) == 1:
-        return hits[0].group(1)
-    for m in hits:
-        seg = query[max(0, m.start() - 16): m.end() + 16]
-        if _CODE_ANCHOR_RE.search(seg):
-            return m.group(1)
-    return ""
 
 
 class TraceCollector:
@@ -382,15 +350,8 @@ class TraceCollector:
     # 改法：**结论段优先**（prompt 要求结论先行，模型第一段就是结论），
     # 结论段内命中即定；否则全文加权计分（结论段权重 3，论据段权重 1）。
 
-    _BEAR_WORDS = ("看空", "偏空", "看跌", "做空", "走弱", "空头", "偏弱", "下行",
-                   "卖出", "减持", "离场", "回避", "谨慎", "bearish", "sell", "跌破")
-    _BULL_WORDS = ("看多", "偏多", "看涨", "做多", "走强", "多头", "偏强", "上行",
-                   "买入", "增持", "建仓", "加仓", "bullish", "buy", "突破")
-    # 强判断词：出现即代表模型**下了结论**，优先级高于计分。
-    # （"综合方向：偏空""结论：看多"这类显式表述，不该被后面风险段里的
-    #   "若跌破…卖出" 稀释掉 —— 实测看多用例就被稀释成了 neutral。）
-    _STRONG_BEAR = ("看空", "偏空", "看跌", "做空", "bearish")
-    _STRONG_BULL = ("看多", "偏多", "看涨", "做多", "bullish")
+    # P2-1（2026-12-14）：词表上移模块级（见类外 `_BEAR_WORDS`… `_STRONG_BULL`
+    # 注册点声明）——行为冻结，只挪居住点。
 
     @staticmethod
     def _conclusion_text(answer: str, span: int = 600) -> str:
@@ -444,12 +405,12 @@ class TraceCollector:
         """强判断词净优势（带否定检测）：>0 偏多，<0 偏空，0 无显式结论。"""
         low = (text or "").lower()
         bull = bear = 0
-        for w in cls._STRONG_BULL:
+        for w in _STRONG_BULL:
             for m in re.finditer(re.escape(w), low):
                 neg = cls._negated(low, m.start(), m.end())
                 bear += 1 if neg else 0
                 bull += 0 if neg else 1
-        for w in cls._STRONG_BEAR:
+        for w in _STRONG_BEAR:
             for m in re.finditer(re.escape(w), low):
                 neg = cls._negated(low, m.start(), m.end())
                 bull += 1 if neg else 0
@@ -460,8 +421,8 @@ class TraceCollector:
     def _score_direction(cls, text: str) -> int:
         low = (text or "").lower()
         bull = bear = 0
-        for words, add_bull, add_bear in ((cls._BULL_WORDS, "bull", "bear"),
-                                          (cls._BEAR_WORDS, "bear", "bull")):
+        for words, add_bull, add_bear in ((_BULL_WORDS, "bull", "bear"),
+                                          (_BEAR_WORDS, "bear", "bull")):
             for w in words:
                 for m in re.finditer(re.escape(w), low):
                     negated = cls._negated(low, m.start(), m.end())

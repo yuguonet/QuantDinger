@@ -88,9 +88,10 @@ def daily_bars(code: str, n: Optional[int] = None) -> List[Dict[str, Any]]:
     if not code:
         return []
     _n = int(n or bars_default())
+    # P2-5a（2026-12-15）：CNStockDataSource 直连收口进 FinanceAdapter（行为冻结）
     try:
-        from app.data_sources.cn_stock import CNStockDataSource
-        raw = CNStockDataSource().get_kline(code, "1D", _n)
+        from .adapter import finance_adapter
+        raw = finance_adapter().get_daily_bars(code, _n)
     except Exception as e:
         logger.debug("[KlineFeed] 取 %s 日线失败(fail-open): %s: %s", code, type(e).__name__, e)
         return []

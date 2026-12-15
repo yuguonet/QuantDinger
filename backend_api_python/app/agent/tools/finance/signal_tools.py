@@ -9,6 +9,7 @@ from typing import Union
 from .._base import ToolResult
 
 from ._em_utils import em_datacenter
+from ._analysis_utils import _truncated_codes
 def _strip_prefix(s):
     from app.data_sources.normalizer import strip_market_prefix
     return strip_market_prefix(s)
@@ -190,8 +191,10 @@ def _get_stock_concept_blocks(codes: str) -> Union[dict, ToolResult]:
     return _batch_execute(_one, code_list)
 # 限售解禁
 
+@_truncated_codes(limit=20)
 def get_lockup_expiry(codes: str, forward_days: int = 90) -> Union[dict, ToolResult]:
     """限售解禁日历：返回指定股票未来解禁日期、解禁数量、占总股本比例。
+    dimension: capital
 
     Args:
         codes: 逗号分隔的股票代码，如 "002475" 或 "002475,600519"

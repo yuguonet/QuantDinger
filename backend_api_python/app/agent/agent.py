@@ -250,18 +250,24 @@ def _build_retriever():
 
 
 def _load_analysis_memory_docs() -> list:
-    """从 qd_analysis_memory 加载历史分析文档，供关键词召回。"""
+    """从 qd_analysis_memory 加载历史分析文档，供关键词召回。
+
+    **P2-8（2026-12-15）**：表名收敛 `QD_ANALYSIS_MEMORY_TABLE` env（pack 化后
+    pack 声明表名，对齐 rag/postgres_fts.py:51 `table` 参数先例）；默认值保现状。
+    """
     if not DATABASE_URL:
         return []
     conn = None
     try:
+        import os as _os
         import psycopg2
         from .rag._doc_item import doc_item
         conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
         cur = conn.cursor()
+        _table = _os.getenv("QD_ANALYSIS_MEMORY_TABLE", "qd_analysis_memory")
         cur.execute("""
             SELECT summary, decision, symbol, created_at
-            FROM qd_analysis_memory
+            FROM """ + _table + """
             WHERE summary IS NOT NULL AND summary != ''
             ORDER BY created_at DESC
             LIMIT 500
@@ -339,7 +345,7 @@ def _startup_init() -> None:
 
 
 # ---------- Agent 实例（mimoagent 执行核， 一步到位） ----------
-_startup_init()  # 惰性初始化：import 时不触发，仅在模块加载完成后执行一次
+_startup_init()  # 模块加载完成后立即执行一次（P5-1 勘误：注释原写"惰性"失实——本行在 import 期触发；真惰性化需改首次 chat 触发，留 P5 尾巴）
 # 旧 TaskAgent/graph/nodes/llm 适配层已退役；对外契约不变（chat/run_agent）。
 # 技能读取/记忆/RAG 均已工具化（tools/skill_tools、memory_tools、knowledge）；
 # 记忆近史 + RAG 命中由 QDAgentService 自动预取（体验与旧注入管线等价）。

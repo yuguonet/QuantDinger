@@ -7,6 +7,13 @@
   3. `get_realtime_quote` 只走个股源，指数代码拉不到
 
 本包装复用 `app.market_cn.index` 既有接口：参数归一 + 缓存过滤 + 统一信封。
+
+时效（2026-12-15）：
+  provider 取数层已解析行情时点 → row["time"]（tencent v[30] / eltdx update_time_raw，
+  实测为「解析时丢失」而非源缺失）。本层映射 row→by_code 必须透传 time，出口统一打
+  as_of(time[:10] 真实数据日) + stale(!= default_data_day())，口径同 get_realtime_quote
+  个股/指数分支——否则 AI 拿到隔夜/旧快照却没有过期信号。akshare 兜底源无 time，
+  该情形不打时效字段（宁缺勿假，不臆造 as_of）。
 """
 from __future__ import annotations
 
@@ -57,6 +64,30 @@ def _norm_codes(codes: Union[str, List[str]]) -> List[str]:
 def _looks_etf(code: str) -> bool:
     """6 位代码是否为 ETF/LOF（沪市 5 开头、深市 159 开头）；指数前缀不在其列。"""
     return len(code) == 6 and (code.startswith("5") or code.startswith("159"))
+
+
+def _stamp_freshness(data: Dict[str, Any]) -> None:
+    """就地为按 code 索引的行情 dict 打时效字段（口径同 get_realtime_quote）。
+
+    逐条读取 provider 已解析的 time（YYYY-MM-DD HH:MM:SS），取日期段为 as_of，
+    与 default_data_day() 比对得 stale。无 time（如 akshare 兜底源）/ error 条目
+    跳过——宁缺勿假，不臆造时效。直接改入参，调用方无需接返回值。
+    """
+    try:
+        from ._analysis_utils import default_data_day
+        data_day = default_data_day()
+    except Exception:
+        data_day = ""
+    for item in data.values():
+        if not isinstance(item, dict) or item.get("error") or not item.get("time"):
+            continue
+        ts = str(item["time"])
+        if len(ts) < 10:
+            continue
+        as_of = ts[:10]
+        item["as_of"] = as_of
+        if data_day:
+            item["stale"] = (as_of != data_day)
 
 
 # ── 指定指数 / ETF 实时 ──
@@ -129,6 +160,9 @@ def get_index_quote(codes: Union[str, List[str]] = "",
                 "change_percent": r.get("change_percent"),
                 "volume": r.get("volume"),
                 "amount": r.get("amount"),
+                # provider 取数层已解析的行情时点（tencent v[30]/eltdx update_time_raw），
+                # 此前映射时丢弃 → AI 拿到旧快照无时效信号。原样透传，出口统一盖章。
+                "time": r.get("time"),
             }
 
     if etf_list:
@@ -153,6 +187,10 @@ def get_index_quote(codes: Union[str, List[str]] = "",
         source = "index_realtime"
     else:
         source = "index_realtime+etf"
+
+    # 统一盖章：provider 时点 → as_of/stale（单码经 as_code_envelope 镜像到顶层，多码在 data 内）
+    _stamp_freshness(by_code)
+
     if len(code_list) == 1:
         out = as_code_envelope(code_list[0], by_code.get(code_list[0], {}))
         out.setdefault("source", source)

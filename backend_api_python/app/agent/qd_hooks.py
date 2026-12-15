@@ -45,15 +45,13 @@ class _ProbeInterrupt(TerminatingException):
     """
 
 
-_HOOKS: dict = {}          # session_id -> {event_cb, step_checks, probes, active_agent}
+# P1-1（2026-12-15）：钩子表键 session_id → run_id（根治并发会话误覆盖——
+# run B 注册/注销不再伤同会话 run A）；_run_id 为 P1-1 主键，session 旧键保回退
+# （未绑 run_id 的旧路径仍可查，行为冻结）。
+_HOOKS: dict = {}          # run_id(主) / session_id(回退) -> {event_cb, step_checks, probes, active_agent}
 # _HOOKS 受 _HOOKS_LOCK 互斥保护
 _HOOKS_LOCK = threading.Lock()
 # 当前上下文的会话绑定（F7）：ContextVar 而非 threading.local。
-#   `asyncio.to_thread` 每次调用 `copy_context()` ⇒ 绑定随上下文进工作线程，
-#     线程池复用不残留上一次的 session_id；
-#   并发任务/协程间天然隔离，`set` 不跨任务泄漏。
-# 钩子字典本身仍按 session_id 存 `_HOOKS`（"活跃会话索引"）—— `_hooks_now()`
-# 用当前 session_id 去查，`unregister_run_hooks` 注销后立即查不到（语义同改造前）。
 _RUN_SESSION: contextvars.ContextVar = contextvars.ContextVar(
     "qd_hooks_session", default=None)
 
@@ -64,8 +62,10 @@ def bind_run_session(session_id: str) -> None:
 
 
 def register_run_hooks(session_id: str, *, event_cb=None, step_checks=None, probes=None) -> None:
+    """注册钩子——P1-1 键 run_id（未绑 run_id 的旧路径回落 session 键，行为冻结）。"""
     with _HOOKS_LOCK:
-        _HOOKS[str(session_id)] = {
+        key = str(current_run_id() or session_id or "")
+        _HOOKS[key] = {
             "event_cb": event_cb,
             "step_checks": list(step_checks or ()),
             "probes": list(probes or ()),
@@ -73,12 +73,21 @@ def register_run_hooks(session_id: str, *, event_cb=None, step_checks=None, prob
 
 
 def unregister_run_hooks(session_id: str) -> None:
+    """注销钩子——P1-1 按 run_id（未绑则 session 回退键），删本 run 键不伤邻居 run。"""
     with _HOOKS_LOCK:
-        _HOOKS.pop(str(session_id), None)
+        key = str(current_run_id() or session_id or "")
+        _HOOKS.pop(key, None)
 
 
 def _hooks_now() -> dict:
-    """当前上下文绑定的钩子；未绑定 → 空字典（所有钩子点自然降级为 no-op）。"""
+    """当前上下文绑定的钩子——P1-1 主键 run_id（current_run_id），未绑回落
+    session_id（行为冻结：旧路径仍可查）。均未绑定 → 空字典（钩子点 no-op）。"""
+    rid = current_run_id()
+    if rid is not None:
+        with _HOOKS_LOCK:
+            h = _HOOKS.get(str(rid))
+            if h is not None:
+                return h
     sid = _RUN_SESSION.get()
     if sid is None:
         return {}
