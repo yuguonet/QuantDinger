@@ -190,7 +190,7 @@ def load_tree(root_id: int) -> Optional[EvalNode]:
         with get_db_connection() as conn:
             cur = conn.cursor()
             # BUG-2（2026-12-14）：原 SELECT 漏 plan/session_id/user_query/model/total_tokens
-            # 五列——EvalNode 有字段但 load_tree 取不到（对账/复盘/成本审计链断）。
+            # 六列（2026-12-15 补 cached_tokens）——EvalNode 有字段但 load_tree 取不到（对账/复盘/成本审计链断）。
             cur.execute("""
                 SELECT id, parent_id, root_id, layer, name, step_order,
                        exec_date, stock_code, stock_name,
@@ -200,7 +200,8 @@ def load_tree(root_id: int) -> Optional[EvalNode]:
                        status, error, elapsed_ms,
                        exit_date, exit_reason, pnl_pct, hold_days,
                        correct, calibration,
-                       plan, session_id, user_query, model, total_tokens
+                       plan, session_id, user_query, model, total_tokens,
+                       cached_tokens
                 FROM qd_agent_traces
                 WHERE root_id = %s
                 ORDER BY step_order ASC
@@ -272,6 +273,7 @@ def _row_to_node(row) -> EvalNode:
     user_query = row.get("user_query") or ""
     model = row.get("model") or ""
     total_tokens = row.get("total_tokens")
+    cached_tokens = row.get("cached_tokens")
 
     def _parse_json(val, default=None):
         if val is None:
@@ -308,6 +310,7 @@ def _row_to_node(row) -> EvalNode:
         plan=plan or "", session_id=session_id or "",
         user_query=user_query or "", model=model or "",
         total_tokens=total_tokens,
+        cached_tokens=cached_tokens,
     )
 # 查询
 
@@ -812,7 +815,11 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                SELECT t.name AS chain_name,
+                # BUG-9 序修（2026-12-15）：GROUP BY 归一前置——变体链
+                # （stock+analyze+600929 vs stock+analyze）在 LIMIT 前坍缩同一键，
+                # runs 正确聚合不再被变体挤占名额（原 LIMIT 后 Python merge
+                # 丢聚合精度）；_sql_chain_norm 与 Python 侧 _normalize_chain_name 同源。
+                SELECT _sql_chain_norm(t.name) AS chain_name,
                        COUNT(*) AS runs,
                        COUNT(*) FILTER (WHERE t.correct IS FALSE) AS falsified,
                        COUNT(*) FILTER (WHERE t.correct) AS verified_correct,
@@ -823,7 +830,7 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
                 WHERE t.layer = 'chain' AND t.status = 'ok'
                   AND t.stock_code IS NOT NULL AND t.stock_code <> ''
                   AND position('unknown' in t.name) = 0
-                GROUP BY t.name
+                GROUP BY _sql_chain_norm(t.name)
                 HAVING COUNT(*) FILTER (WHERE t.correct) >= 1
                    AND (COUNT(*) FILTER (WHERE t.correct))::float
                        / GREATEST(COUNT(*) FILTER (WHERE t.correct IS NOT NULL), 1)

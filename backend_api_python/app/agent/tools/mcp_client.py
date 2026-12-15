@@ -435,6 +435,8 @@ def _sweep_locked(ttl: float) -> None:
     now = time.time()
     for name in list(_SESSIONS):
         entry = _SESSIONS[name]
+        if entry.get("in_flight", 0) > 0:      # #14：RPC 在途视为活跃不回收
+            continue
         if (now - entry["last_used"]) > ttl or not entry["sess"].alive():
             entry["sess"].close()
             _SESSIONS.pop(name, None)
@@ -465,7 +467,7 @@ def _acquire(name: str, cfg: dict) -> Tuple[_StdioSession, bool]:
             entry["last_used"] = time.time()
             keep = entry["sess"]
         else:
-            _SESSIONS[name] = {"sess": fresh, "last_used": time.time(), "sig": sig}
+            _SESSIONS[name] = {"sess": fresh, "last_used": time.time(), "sig": sig, "in_flight": 0}
             keep = fresh
     if keep is not fresh:
         fresh.close()
@@ -506,6 +508,7 @@ def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     超时（-32001）不重试 —— 否则最坏要等 2×timeout，对调用方更糟。
     """
     sess, _pooled = _acquire(name, cfg)
+    _SESSIONS.get(name, {}).update(in_flight=1)   # #14：RPC 在途——sweep 视为活跃
     try:
         with sess.rpc_lock:
             return fn(sess)
@@ -521,6 +524,8 @@ def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     except _McpError:
         _evict(name, sess2)
         raise
+    finally:
+        _SESSIONS.get(name, {}).update(in_flight=0)
 
 
 # ── 结果规整 ───────────────────────────────────────────────────────────────

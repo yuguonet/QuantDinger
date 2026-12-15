@@ -43,8 +43,12 @@ def _default_cfg_path() -> Path:
 
 
 def _load_config() -> Dict[str, Any]:
-    with open(_cfg_path(), encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(_cfg_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        # P1-4（2026-12-15）：缺配置显式 config_missing（run() 据此 refused，不冒充加载成功）
+        return {"status": "config_missing"}
 
 
 # ---------------------------------------------------------------- stats helpers

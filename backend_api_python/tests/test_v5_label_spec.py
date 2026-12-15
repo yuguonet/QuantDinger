@@ -78,8 +78,9 @@ def test_resolve_hold_days_has_default():
 
 def test_hold_label_roundtrip():
     """days ⇄ label 必须往返，0 不得映射成 'n/a'，5 天规范名必须是 'T+5'。"""
-    for lab, days in (("T+1", 1), ("T+3", 3), ("T+5", 5), ("2W", 10),
-                      ("1M", 21), ("3M", 63), ("1Y", 252)):
+    # 2026-12-15 用户裁定：反查规范名 = T+10/T+20，2W/1M 退为别名
+    for lab, days in (("T+1", 1), ("T+3", 3), ("T+5", 5), ("T+10", 10),
+                      ("T+20", 21), ("3M", 63), ("1Y", 252)):
         assert ls.hold_label(days) == lab, f"{days} 天的规范标签应为 {lab}"
         assert ls.hold_days(ls.hold_label(days)) == days
     assert ls.hold_label(0) == "T+0", "0 不该被反推成 n/a（HOLD_LABELS 必须剔除 0）"
@@ -144,7 +145,7 @@ def test_claims_delegates_to_label_spec():
 def test_resolver_delegates_to_label_spec():
     from app.agent.chain import resolver
 
-    for lab, days in (("T+1", 1), ("T+3", 3), ("1M", 21)):
+    for lab, days in (("T+1", 1), ("T+3", 3), ("T+20", 21)):  # T+20 为规范名
         assert resolver._horizon_days(lab) == days
         assert resolver._days_label(days) == lab
     assert resolver._horizon_days("乱写") == 3

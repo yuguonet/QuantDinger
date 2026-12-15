@@ -158,38 +158,7 @@ def build_skill_candidates(adapter) -> List[Candidate]:
     return out
 
 
-def build_tool_candidates(provider) -> List[Candidate]:
-    """从 ToolProvider 构建工具候选池（schema 只进工具池）。"""
-    if provider is None:
-        return []
-    try:
-        schemas = provider.get_schemas() or []
-    except Exception as e:
-        logger.debug("[candidate_index] 工具 schema 获取失败（fail-open 空池）: %s", e)
-        return []
-    out: List[Candidate] = []
-    for sc in schemas:
-        if not isinstance(sc, dict):
-            continue
-        name = str(sc.get("name") or "").strip()
-        if not name:
-            continue
-        try:
-            domain = provider.get_domain(name)
-        except Exception:
-            domain = "common"
-        out.append(Candidate(
-            kind="tool", id=name, name=name,
-            description=str(sc.get("description") or "")[:300],
-            source="tool_provider", tool_domain=str(domain or "common"),
-            schema=sc, registered=True,
-        ))
-    return out
-
-
-# 硬约束过滤（§3.2）
-
-_LIFECYCLE_CACHE: Dict[str, str] = {}   # P1-1：上次成功查询的 lifecycle 快照（DB 抖动降级用）
+_LIFECYCLE_CACHE: Dict[str, dict] = {}   # 技能生命周期态缓存（删函数连带恢复）
 
 
 def _skill_states(names: Sequence[str]) -> Optional[Dict[str, str]]:

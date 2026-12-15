@@ -1705,7 +1705,8 @@ class QDAgentService:
             # 最终清理：先释放同会话锁（让同会话后续 run 可进），再删全局 _HOOKS[session_id]。
             # 顺序重要：锁释放后同会话后续 run 的 `_run_with_events` 才 register，不会被本次
             # unregister 误删（A-02 方向2 已知边缘局限：若后续 run 已提前 register，本次
-            # unregister 可能误删其钩子 ⇒ 该 run 暂时不可中断，但不破坏状态；残留钩子被
+            # unregister 按 run_id 键删本 run 钩子（P1-1 后不再误删邻居 run——旧"session 键误覆盖"
+# 语义已随 run_id 键消除）
             # 误读才会「误停止」，故此处无脑清理优于泄漏）。
             try:
                 lk.release()

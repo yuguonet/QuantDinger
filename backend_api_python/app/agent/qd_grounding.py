@@ -238,7 +238,7 @@ class GroundingMixin:
             return ""
         messages, _prompt = _evidence_review_block(answer, corpus)
         try:
-            # 走 llm.complete():thinking 默认注入在 llm.get_model() 内部生效
+            # 走 llm.complete()：thinking 默认由 llm.complete/get_model 内部注入（本函数不手动传 thinking）
             # (.env QD_LLM_THINKING=off 时自动 thinking={"type":"disabled"});
             # max_tokens=400 给正文 + reasoning 冗余(实测 Xing4.1 reasoning
             # 116~139 token 起步,加正文 200 token 冗余够用)。

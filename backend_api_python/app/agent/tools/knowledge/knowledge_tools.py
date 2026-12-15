@@ -42,6 +42,22 @@ from typing import Any, Dict, List
 logger = logging.getLogger(__name__)
 
 
+def _run_sync(coro):
+    """异步检索器同步化（P0 修复 2026-12-15）：无运行中事件循环 → asyncio.run；
+    有运行中事件循环（工具在协程上下文被调）→ 丢独立线程跑（工具面同步语义，
+    不能吐协程给执行器）。"""
+    try:
+        asyncio.get_running_loop()
+        box: dict = {}
+        def _runner():
+            box["r"] = asyncio.run(coro)
+        th = threading.Thread(target=_runner)
+        th.start()
+        th.join()
+        return box["r"]
+    except RuntimeError:
+        return asyncio.run(coro)
+
 
 def _search_analysis_memory(query: str, count: int):
     """来源①：qd_analysis_memory 历史分析结论（PG FTS，只读）。返回 (rows, note)。"""

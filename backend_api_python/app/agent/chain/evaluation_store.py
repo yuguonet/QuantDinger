@@ -816,7 +816,7 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                   _s(predicted_direction, 16), _s(verdict, 24), verdict_score,
                   brier_score, _s(execution_status, 24), _s(data_quality, 24),
                   _j(actual_windows or {}), _j(deviation_windows or {}),
-                  _j(ext), bool(canonical), tuple(COUNTED_VERDICTS)))
+                  _j(ext), bool(canonical), list(COUNTED_VERDICTS)))
             conn.commit()
             cur.close()
         return oid

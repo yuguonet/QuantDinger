@@ -80,26 +80,6 @@ def test_skill_candidates_typed():
     assert names == {"market-screener", "auto-finance-query-stock", "auto-stock-analyze"}
 
 
-def test_tool_candidates_typed():
-    cands = ci.build_tool_candidates(_FakeProvider(_TOOL_SCHEMAS, {"agent_get_kline": "finance"}))
-    assert len(cands) == 3
-    for c in cands:
-        assert c.kind == "tool"
-        assert c.source == "tool_provider"
-        assert c.schema is not None, "工具候选必须带 schema"
-        assert c.body_uri is None, "工具候选不得带技能正文引用"
-        assert not c.declared_tools, "工具候选不得携带技能声明工具"
-    dom = {c.name: c.tool_domain for c in cands}
-    assert dom["agent_get_kline"] == "finance"
-
-
-def test_no_cross_contamination_between_pools():
-    skills = ci.build_skill_candidates(_FakeAdapter(_SKILL_INFOS))
-    tools = ci.build_tool_candidates(_FakeProvider(_TOOL_SCHEMAS))
-    assert all(c.kind == "skill" for c in skills)
-    assert all(c.kind == "tool" for c in tools)
-
-
 def test_skill_candidate_carries_declared_tools_and_facets():
     cands = ci.build_skill_candidates(_FakeAdapter(_SKILL_INFOS))
     ms = next(c for c in cands if c.name == "market-screener")
@@ -125,30 +105,6 @@ def test_filter_registry_unavailable_fail_open(monkeypatch):
     monkeypatch.setattr(ci, "_skill_states", lambda names: None)
     kept = ci.filter_available(cands)
     assert len(kept) == 3
-
-
-def test_filter_excludes_unregistered_tool():
-    tools = ci.build_tool_candidates(_FakeProvider(_TOOL_SCHEMAS))
-    tools[0].registered = False
-    kept = ci.filter_available(tools)
-    assert all(c.registered for c in kept) and len(kept) == 2
-
-
-# ═══════════════════════════════════════════════════════════════
-# 三、分池排序与截断（§3.1：禁止混排后截断）
-# ═══════════════════════════════════════════════════════════════
-
-def test_pools_ranked_and_capped_separately(monkeypatch):
-    monkeypatch.setenv("QD_PRESELECT_SKILL_TOPK", "2")
-    monkeypatch.setenv("QD_TOOL_TOPM", "2")
-    skills = ci.filter_available(ci.build_skill_candidates(_FakeAdapter(_SKILL_INFOS)))
-    tools = ci.filter_available(ci.build_tool_candidates(_FakeProvider(_TOOL_SCHEMAS)))
-    top_s, top_t = ci.rank_pools("分析贵州茅台的技术面", skills, tools)
-    assert len(top_s) <= 2 and len(top_t) <= 2
-    assert all(c.kind == "skill" for c in top_s)
-    assert all(c.kind == "tool" for c in top_t)
-    # 技能 cap 不得吞掉工具候选（工具全集合法性不被技能截断改变）
-    assert len(ci.filter_available(ci.build_tool_candidates(_FakeProvider(_TOOL_SCHEMAS)))) == 3
 
 
 def test_no_skill_match_returns_empty_skill_pool(monkeypatch):

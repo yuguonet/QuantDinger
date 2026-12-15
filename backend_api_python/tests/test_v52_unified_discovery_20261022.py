@@ -111,7 +111,7 @@ def test_search_cascade_lands_on_tool_layer(monkeypatch):
     assert not _entries(out2, "tool"), "显式 kind=skill 不得下探到 tool 层"
     # skill 层先命中时级联停在第一层
     monkeypatch.setattr(_rc, "_list_skills",
-                        lambda: {"count": 1, "skills": [dict(_FAKE_SKILL, name="fund-scan")]})
+                        lambda: {"count": 1, "skills": [dict(_FAKE_SKILL, name="flow-scan")]})
     out3 = search_resources("flow")
     assert _entries(out3, "skill") and not _entries(out3, "tool"), \
         "skill 层命中时应在第一层返回，不下探"
@@ -202,7 +202,7 @@ def test_layer_order_not_rewritten(monkeypatch):
     provider = _tool_provider()
     # tool 层：provider.search 原序（截 count）逐一对拍
     expected = [n for n, _ in provider.search("flow")]
-    out = search_resources("fund", count=8)
+    out = search_resources("flow", count=8)
     assert _entries(out, "tool") == expected[:8], \
         f"tool 层序被改写:\n{[_entries(out, 'tool')]}\nvs\n{expected[:8]}"
     # skill 层：真实 skills priority 降序原样保留（不加 monkeypatch）
@@ -270,7 +270,7 @@ def test_old_five_verbs_output_snapshot_unchanged():
     assert "按需域（默认未激活，需 search_resources/activate_tools）：" in out
     assert "提示：domain='all' 可看全部；按需层工具须 activate_tools 激活后才能调用。" in out
     # 2) _search_tools：命中头部 + 条目模板（无 _context ⇒ 不激活）
-    out2 = _rc._search_tools("fund", count=3)
+    out2 = _rc._search_tools("flow", count=3)
     m = re.match(r"命中 (\d+) 个，展示 (\d+) 个，已激活 (\d+) 个：", out2)
     assert m, out2[:120]
     assert m.group(3) == "0", "无 _context 时不得声称已激活"

@@ -36,8 +36,13 @@ def config_path() -> Path:
 
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     p = Path(path) if path else config_path()
-    with open(p, encoding="utf-8") as fh:
-        cfg = json.load(fh)
+    try:
+        with open(p, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        # P1-4（2026-12-15）：缺配置文件显式 config_missing（不冒充加载成功/不抛穿透）
+        return {"ok": False, "reason": "config_missing",
+                "keys": {}, "ops": []}
     if not isinstance(cfg, dict):
         raise ValueError("condition whitelist must be a JSON object")
     if cfg.get("schema_version") != SCHEMA_VERSION:

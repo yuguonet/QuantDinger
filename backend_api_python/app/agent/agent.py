@@ -315,7 +315,7 @@ logger.info(
     _mode, len(skills), LLM_PROVIDER, LLM_MODEL,
 )
 
-# ---------- 启动自检：工具可用性探测（惰性，import 不触发）----------
+# ---------- 启动自检：工具可用性探测（P5-1 勘误：原注释称惰性 import 不触发失实——import 期即跑）----------
 # 2026-12-08 审计修复（import 副作用）：probe_tools / warmup_tool_face 改为
 # 惰性初始化——import agent 包不再触发工具探测与工具面预热，仅在首次
 # QDAgentService 实例化时执行。TOOL_AVAILABILITY 仅供启动日志，

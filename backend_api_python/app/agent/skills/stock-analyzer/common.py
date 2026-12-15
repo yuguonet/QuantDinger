@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-market-screener/common.py
+stock-analyzer/common.py
 
 通用基础设施：SkillResult/SkillReport 数据结构、K 线门面（fetch_kline，前复权
 统一出口）、涨跌停三池与实时行情分块、技术指标计算、交易日口径（_data_day）。
