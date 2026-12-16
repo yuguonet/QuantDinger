@@ -163,10 +163,22 @@ def compute(days: int) -> dict:
             _r = cur.fetchone() or {}
             brier_total = int(_r.get("total") or 0)
             brier_n = int(_r.get("with_brier") or 0)
+            # P1-8⑤（2026-12-16 T+N Brier 按 horizon）：outcome 表按 horizon 切——
+            # claim 抽取层已产 T+3/T+5 horizon claim（Brier 随 P1-8 E 链接自然落）。
+            cur.execute("""
+                SELECT horizon, count(*) AS n, count(brier_score) AS brier
+                  FROM qd_agent_evaluation_outcomes
+                 WHERE resolved_at >= NOW() - INTERVAL '%s days'
+                 GROUP BY horizon ORDER BY horizon
+            """ % max(1, int(days)))
+            brier_by_h = {str(r.get("horizon") or "?"): {"n": int(r.get("n") or 0),
+                           "brier": int(r.get("brier") or 0)}
+                           for r in (cur.fetchall() or [])}
     except Exception as e:
         weight_flip = None  # DB 不可用显式 None（不冒充）
         brier_total = 0
         brier_n = 0
+        brier_by_h = {}
 
     return {
         "window_days": days,
@@ -185,6 +197,7 @@ def compute(days: int) -> dict:
                 fields["claim_dropped"] / fields["claim_extracted"], 4)
                 if fields["claim_extracted"] else None,
             "span_adoption_rate": span_adoption,
+            "brier_by_horizon": brier_by_h,
         },
         "raw": {k: v for k, v in fields.items()},
         "daily_rows": len(daily),

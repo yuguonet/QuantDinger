@@ -148,28 +148,34 @@ def resolve_subject(claim: Optional[Dict[str, Any]]) -> Optional[str]:
 
 
 def _predict_next_day(stock_klines: Sequence[Dict[str, Any]],
-                      market_klines: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+                      market_klines: Sequence[Dict[str, Any]],
+                      horizon: int = 1) -> Optional[Dict[str, Any]]:
     """冻结基线的**唯一**入口（惰性 import，方便单测替换）。
 
     ★ 只调用 `app.watchlist.predict.predict_next_day`，**不改**它（红线 R2：
       基线的系数必须保持冻结，否则 Δp 的分母会自己漂移）。
+    horizon（T+N 链 2026-12-16）：穿参到 predict_next_day——horizon≠1 时装载
+      pred_weights.json 的 horizon_N 标定系数（单次隔离）。
     """
     from app.watchlist.predict import predict_next_day
-    return predict_next_day(list(stock_klines or []), list(market_klines or []))
+    return predict_next_day(list(stock_klines or []), list(market_klines or []),
+                           horizon=max(1, int(horizon or 1)))
 
 
-def p_base_of(code: str) -> Optional[float]:
-    """冻结基线给出的 P(涨)。取不到返回 `None` —— **不许兜底成 0.5**。
+def p_base_of(code: str, horizon: int = 1) -> Optional[float]:
+    """冻结基线给出的 P(T+horizon 涨)。取不到返回 `None` —— **不许兜底成 0.5**。
 
     兜底成 0.5 的危害：事后分不清「模型真给了 0.5」与「这次根本没算出来」，
     而这两者在 Δp 统计里必须是不同的处理方式（后者要丢弃，不是记 0）。
+    horizon（T+N 链）：T+1（默认）/ T+3 / T+5——各自标定的系数（refit 后精确）。
     """
     try:
         bars = _kf.daily_bars(code, bars_n())
         if not _kf.enough(bars, _MIN_BARS):
             logger.debug("[C3P] %s 日线不足 %d 根 ⇒ p_base 取不到（不兜底）", code, _MIN_BARS)
             return None
-        pred = _predict_next_day(bars, _kf.market_bars(bars_n()))
+        pred = _predict_next_day(bars, _kf.market_bars(bars_n()),
+                               horizon=max(1, int(horizon or 1)))
         if not isinstance(pred, dict):
             return None
         p = pred.get("p_up")

@@ -371,13 +371,18 @@ def zhuang_signal(stock_klines: Sequence[Dict[str, Any]],
 
 def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
                      market_klines: Sequence[Dict[str, Any]],
-                     chip_core: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """完整 v2 预测：大盘基础分 + 个股独立分 + beta/反向 + 庄代理 → P(T+1 涨)。
+                     chip_core: Optional[Dict[str, Any]] = None,
+                     horizon: int = 1) -> Optional[Dict[str, Any]]:
+    """完整 v2 预测：大盘基础分 + 个股独立分 + beta/反向 + 庄代理 → P(T+horizon 涨)。
+
+    horizon（2026-12-16 T+N 链）：T+1（默认）/ T+3 / T+5——不同 horizon 语义需要
+    **各自标定的系数**（build_samples(horizon) 重标后才能精确）；horizon≠1 时装载
+    pred_weights.json 的 horizon_N 子 dict 临时覆盖系数（调用后还原——单次隔离）。
 
     Returns:
         None ⇒ 数据不足，不产出（= 空白）。
         dict ⇒
-          p_up, exp_ret_bp, score (=p_up*100),
+          p_up, exp_ret_bp, score (=p_up*100), horizon,
           market: {p_up, features...},
           beta: {beta, corr, regime, mkt_weight},
           zhuang: {...},
@@ -386,6 +391,22 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
     """
     if not stock_klines or len(stock_klines) < MIN_BARS:
         return None
+
+    # T+N 系数装载（horizon≠1）：pred_weights.json 的 horizon_N 子 dict 临时覆盖，
+    # 预测后还原——单次调用隔离（不影响其他调用方的 T+1 系数）。
+    if horizon != 1:
+        try:
+            import json as _json
+            from pathlib import Path as _P
+            from . import model as _model
+            _wpath = _P(__file__).resolve().with_name("pred_weights.json")
+            if _wpath.is_file():
+                _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
+                _hw = _payload.get("horizon_%d" % max(1, int(horizon)))
+                if isinstance(_hw, dict) and _hw:
+                    _model.load_pred_weights(_hw)
+        except Exception:
+            pass
 
     m_klines = list(market_klines or [])
     mfeats = market_raw_features(m_klines) if m_klines else {}
@@ -402,6 +423,14 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
         zhuang_score=zh.get("score"),
         beta=br.get("beta"),
     )
+    # 还原 T+1 系数（单次调用隔离——预测值已产出，含 pred=None 早退路径）
+    if horizon != 1:
+        try:
+            from . import model as _model
+            _model.load_pred_weights(None)
+        except Exception:
+            pass
+
     if pred is None:
         return None
 
@@ -409,6 +438,7 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
         "score": pred["score"],
         "p_up": pred["p_up"],
         "exp_ret_bp": pred["exp_ret_bp"],
+        "horizon": max(1, int(horizon)),
         "market": {"p_up": mres.get("p_up"), "logit": mres.get("logit"),
                    "breakdown": mres.get("breakdown"), **{k: mfeats.get(k) for k in mfeats}},
         "beta": br,

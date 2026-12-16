@@ -139,12 +139,17 @@ def _asof_market(market_klines: Sequence[dict], t_time: int) -> List[dict]:
 
 
 def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
-                  *, limit: int = FIT_LIMIT, step: int = FIT_STEP
+                  *, limit: int = FIT_LIMIT, step: int = FIT_STEP,
+                  horizon: int = 1
                   ) -> Tuple[List[Dict[str, float]], List[int], List[float], List[str]]:
-    """as-of 样本。返回 `(X, y, r_{t+1}, days)`。
+    """as-of 样本。返回 `(X, y, r_{t+horizon}, days)`。
 
     `days[i]` = 第 i 个样本的**所属交易日**（决策日）。它是截面评估与训练/验证切分的
     唯一依据：两个样本同日 ⇒ 它们在 metric 里必须被放在一起比，在切分时必须同进同出。
+
+    horizon（2026-12-16 T+N 链）：标签窗 = ks[t+horizon] 相对 ks[t] 的收益——
+    T+1（默认）/ T+3 / T+5 是**不同 horizon 语义**（P1-6 B2 档：T+1 系数不可套 T+3，
+    各自重标）。t 上界随 horizon 下移（t+horizon < len(ks)）。
     """
     from datetime import datetime as _dt
 
@@ -163,9 +168,11 @@ def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
             ks = ks[-limit:]
         if len(ks) < MIN_BARS + 2:
             continue
-        for t in range(MIN_BARS, len(ks) - 1, max(1, step)):
+        hz = max(1, int(horizon or 1))
+        for t in range(MIN_BARS, len(ks) - hz, max(1, step)):
             hist = ks[: t + 1]
-            nxt = ks[t + 1]["close"] / ks[t]["close"] - 1 if ks[t]["close"] else 0.0
+            nxt = (ks[t + hz]["close"] / ks[t]["close"] - 1
+                   if ks[t]["close"] else 0.0)
             m_hist = _asof_market(market_klines, hist[-1]["time"]) if market_klines else []
             sfeats = stock_raw_features(hist, None)
             mfeats = market_raw_features(m_hist) if m_hist else {}
@@ -717,7 +724,8 @@ def detect_decay(*, limit: int = EVAL_LIMIT, step: int = EVAL_STEP,
 
 
 def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
-                max_symbols: int = FIT_MAX_SYMBOLS) -> Dict[str, Any]:
+                max_symbols: int = FIT_MAX_SYMBOLS,
+                horizon: int = 1) -> Dict[str, Any]:
     """训练窗拟合 + **验证窗同日截面**质量门。门不过 ⇒ applied=False，**不**覆盖线上权重。
 
     与旧实现（全样本拟合 + 全样本 pooled 评估）的三处关键差异：
@@ -725,10 +733,14 @@ def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
       2. 判定一律走验证窗的同日截面 AUC / rank-IC，pooled 结果只留作对照；
       3. 与旧模型的对照也在**同一个验证窗**上做（旧实现是拿不同的窗在两个口径下比，
          得到的"新旧差距"里混着样本差异，不可作）。
+
+    horizon（T+N 链 2026-12-16）：标签窗 = ks[t+horizon]——T+1（默认）/ T+3 / T+5
+    各自重标（不同 horizon 语义，T+1 系数不可套 T+3）。
     """
     mk: List[dict] = []
     klines_list, info = _load_universe_klines(mk, limit=limit, max_symbols=max_symbols)
-    X_raw, y, fr, days = build_samples(klines_list, mk, limit=limit, step=step)
+    X_raw, y, fr, days = build_samples(klines_list, mk, limit=limit, step=step,
+                                      horizon=horizon)
     if len(X_raw) < 200:
         return {"ok": False, "applied": False, "reason": f"insufficient_samples:{len(X_raw)}",
                 "data_source": info}
@@ -799,9 +811,14 @@ def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
         "n_symbols": len(klines_list),
         "data_source": info,               # 可追溯：这版系数到底是用哪些数据拟合的
     }
-    applied = apply_weights(payload, reason=f"auto_recal auc_xs={auc_xs:.4f} ic={ic:+.4f}")
-    return {"ok": True, "applied": True, "score_version": applied.get("score_version"),
-            "report_valid": rep_va_xs, "payload": applied}
+    if horizon == 1:
+        applied = apply_weights(payload, reason=f"auto_recal auc_xs={auc_xs:.4f} ic={ic:+.4f}")
+        return {"ok": True, "applied": True, "score_version": applied.get("score_version"),
+                "report_valid": rep_va_xs, "payload": applied}
+    # horizon≠1（T+N 链）：**不**覆盖线上 T+1 键——payload 原样返回由调用方写入
+    # horizon_N 子键（predict_next_day(horizon=N) 运行时装载，单次隔离）。
+    return {"ok": True, "applied": False, "horizon": horizon,
+            "report_valid": rep_va_xs, "payload": payload}
 
 
 def run_auto_calibrate(*, force: bool = False) -> Dict[str, Any]:
