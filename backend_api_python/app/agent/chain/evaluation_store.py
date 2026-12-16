@@ -894,6 +894,39 @@ def backfill_decision_by_session(session_id: str, decision_id: int,
         return 0
 
 
+def _has_falsifiers(r: dict, dec_date) -> bool:
+    """发现3（2026-12-16 falsified_wrong）：claim 的 subject 在决策月 evidence 里有
+    falsifiers 证伪条件且 direction 判 miss（证伪后结论仍错）——最有价值训练样本。
+    独立函数（dec_date 显式传，避免 sync 块内作用域问题）；fail-open。
+    """
+    try:
+        import json
+        from pathlib import Path
+        if not dec_date:
+            return False
+        _asof = str(dec_date)[:7]
+        _edir = Path(__file__).resolve().parents[1] / "data" / "evidence"
+        _epaths = sorted(_edir.glob(f"evidence_{_asof}*.jsonl"))
+        for _ep in _epaths:
+            try:
+                for _l in _ep.read_text(encoding="utf-8", errors="replace").splitlines():
+                    _l = _l.strip()
+                    if not _l:
+                        continue
+                    try:
+                        _e = json.loads(_l)
+                    except Exception:
+                        continue
+                    if str(_e.get("subject") or "") == str(r.get("subject") or "") \
+                            and any(str(f).strip() for f in (_e.get("falsifiers") or [])):
+                        return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
 def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                                  verdict: str = "", verdict_score: Optional[float] = None,
                                  actual: Optional[dict] = None,
@@ -1017,6 +1050,11 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
                 coverage.append("brier_calc_failed")
         if p_val is None and str(verdict or "") in ("hit", "miss", "partial"):
             coverage.append("no_probability")
+        # 发现3（2026-12-16 falsified_wrong 归因）：verdict=miss（方向错）且 claim 带
+        # falsifiers 证伪条件 —— 证伪后结论仍错 = 最有价值训练样本；标记进 outcome
+        # coverage（数据诚实：falsified_wrong 样本可事后按 coverage 筛出、再做特征归因）。
+        if str(verdict or "") == "miss" and _has_falsifiers(r, dec_date):
+            coverage.append("falsified_wrong")
         oid = upsert_outcome(
             decision_id=r.get("decision_id"), claim_id=claim_id,
             resolution_id=resolution_id, subject=str(r.get("subject") or ""),

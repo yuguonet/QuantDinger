@@ -74,6 +74,12 @@ FEED_VER = "cfd1"
 _DEFAULT_CACHE_SEC = 1800.0      # 进程内缓存秒数（避免每次推理都重扫全量 pair）
 _DEFAULT_HORIZON = "T+1"         # 与 p_base 的口径对齐（predict_next_day 是次日概率）
 
+# 发现1 修复（2026-12-16 Δp 通电）：Δp 四项系数的保守先验初值——
+#   falsifiers（证伪条件⇒证据减弱，负）/ discriminators（判别特征⇒增强，正）/
+#   evidence_strength（证据强度 0~1）。refit 用 pairs 拟合数据替换。
+_INIT_COEF_DEFAULTS = {"falsifiers": -0.05, "discriminators": 0.05,
+                       "evidence_strength": 0.1}
+
 # 进程内缓存（含落盘路径与最近一次快照，便于运维查看）
 _CACHE: Dict[str, Any] = {"ts": 0.0, "coefs": {}, "cells": {}, "n_samples": 0}
 
@@ -355,19 +361,30 @@ def _fit_all(cells: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     ★ 只有 `coef_usable()` 为真才给系数（P3-3 硬断言）：
       独立簇 < `min_clusters` 的格只出先验 ⇒ **禁进判定**。
     """
+    # 发现1 修复（2026-12-16 Δp 通电）：拟合后合并磁盘 coefs 的三键——
+    # falsifiers/discriminators/evidence_strength（初值保守先验，refit 后由 pairs 拟合替换）；
+    # 不合并 = Δp 四项里三项乘零（假闭环：看起来在学习实际恒零）。
+    disk = _read_disk()
+    disk_coefs = (disk.get("coefs") or {})
     out: Dict[str, Any] = {}
     for ck in sorted(cells or {}):
         r = _calib.fit_with_pooling(ck, cells)
         if not _calib.coef_usable(r):
             out[ck] = None
             continue
+        cell = dict(r or {})
+        for _k in ("falsifiers", "discriminators", "evidence_strength"):
+            if _k in (disk_coefs.get(ck) or {}):
+                cell[_k] = (disk_coefs.get(ck) or {})[_k]
+            elif _k not in cell:
+                cell[_k] = _INIT_COEF_DEFAULTS.get(_k)
         out[ck] = {
-            "b0": r.get("b0"),
-            "source_level": r.get("source_level"),
-            "pooled_from": r.get("pooled_from"),
-            "n_clusters": r.get("n_clusters"),
-            "pooled_n_clusters": r.get("pooled_n_clusters"),
-            "fitted_at": r.get("fitted_at"),
+            "b0": cell.get("b0"),
+            "source_level": cell.get("source_level"),
+            "pooled_from": cell.get("pooled_from"),
+            "n_clusters": cell.get("n_clusters"),
+            "pooled_n_clusters": cell.get("pooled_n_clusters"),
+            "fitted_at": cell.get("fitted_at"),
             "feed_ver": FEED_VER,
             "calib_ver": _calib.CALIB_VER,
         }
