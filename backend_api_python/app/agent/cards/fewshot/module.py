@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """fewshot：从 case_memory 取 1 条相似案例的骨架/坑，pre_plan 注入。
 
-Phase B 先 shadow：只记录会注入的文本与命中率，不改变主链。
+已转 active：pre_plan 真正注入（env QD_CARD_FEWSHOT=0 可回退）。
 不走 LLM，不新建示例库；复用 `utils/case_memory`。
 """
 from __future__ import annotations

@@ -1,6 +1,7 @@
 # 能力卡（提智卡）落地记录
 
 > 署名：Loomy agent | 2026-12-13 | 对应《Agent提智能力体系_统一实施文档》Step 0 + A1..A6 + Phase B 第一批
+> 增量：Loomy agent | 2026-12-16 | memory_loop / fewshot 转 active（教训/案例注入真正生效，非只观测）
 > 本目录是执行核内嵌的提智能力卡；与 `domain_profiles/` 的「域卡片」不是一套东西。
 
 ## Phase A（Step 0 + A1..A6）已落地
@@ -16,9 +17,9 @@
 
 | 卡 | kind/status | 说明 |
 |---|---|---|
-| `memory_loop` | online / shadow | 从最近 trace 事故提 ≤3 条「近期教训」，pre_plan 注入（shadow 只记录） |
+| `memory_loop` | online / active | 从最近 trace 事故提 ≤3 条「近期教训」，pre_plan 注入（env `QD_CARD_MEMORY_LOOP=0` 可回退） |
 | `failure_mining` | offline / active | trace 事故签名归一/聚类，输出失败分布报告 |
-| `fewshot` | online / shadow | 复用 case_memory 取 1 条相似案例骨架/坑，pre_plan 注入（shadow） |
+| `fewshot` | online / active | 复用 case_memory 取 1 条相似案例骨架/坑，pre_plan 注入（env `QD_CARD_FEWSHOT=0` 可回退；planner 侧同源块是 `[PLANNER_ONLY]`，主 agent 侧不重复） |
 
 ## Phase C 起步：失败分布报告
 

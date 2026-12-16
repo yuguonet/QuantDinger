@@ -249,7 +249,9 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None) -> tu
                 _stamp = _date[:16] if _date else ""
                 content = f"[历史会话·{_stamp}·非本轮数据] {content}" if _stamp \
                     else f"[历史会话·非本轮数据] {content}"
-            sc = _relevance(message, content)
+            # 过滤与检索同口径：用 _rag_query（可能含补的标的码），否则裸指代
+            # 追问"再分析一下"召回命中、却按原句打分≈1 < 闸门 2 ⇒ 自己扔掉。
+            sc = _relevance(_rag_query, content)
             if sc >= 2:
                 lines.append(f"- {_clip(content, 300)}")
                 kept += 1

@@ -279,6 +279,7 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         # 模型采纳标注后 span 级自动生效）。
         return True, ""
     unannotated: list = []
+    _span_ranges = [(mm.start(), mm.end()) for mm in _SPAN_RE.finditer(text or "")]
     for m in _NUM_RE.finditer(text or ""):
         n = m.group(0)
         if len(n.lstrip("0.")) < 2:
@@ -286,8 +287,9 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         ctx = (text or "")[max(0, m.start() - 30): m.end() + 10]
         if _PROB_CTX_RE.search(ctx):
             continue
-        pre = (text or "")[max(0, m.start() - 5): m.start()]
-        if "]" in pre or _SPAN_RE.search(pre):
+        # 断点4修复（2026-12-16 fork 评审）：数字在任一 span 字符范围内（[算式:44.94 内）即已标注——
+        # 原 pre-window 检查漏 span 起始数字（[算式:44.94 的 44.94 前 5 字是"算式:"无"]）→ 误标未标注。
+        if any(s0 <= m.start() and m.end() <= e0 for s0, e0 in _span_ranges):
             continue
         unannotated.append(n)
     if not unannotated:
@@ -299,7 +301,16 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         bad = []
         for s in spans:
             if s.startswith("算式"):
-                continue
+                # 断点4修复（2026-12-16 fork 评审）：算式标注不 skip——提取算式括号里的数字核
+                # value_in_corpus（12.5=前收×1.05 的 12.5/前收是输入值）——L2b 同口径
+                try:
+                    _numm = _re2.search(r"[\d.]+", s or "")
+                    if _numm and not any(numbers_match(float(_numm.group(0)), x)
+                                      for x in extract_numbers(corpus or "")):
+                        bad.append("%s 算式数字 %s 不在语料" % (s[:20], _numm.group(0)))
+                except Exception:
+                    pass
+                continue   # 算式无机工具归因——数字核已在上方 pass（bad 已 append 则拦）
             mm = _re2.match(r"^(\w+)", s or "")
             tool = mm.group(1) if mm else ""
             if tool not in _segs:

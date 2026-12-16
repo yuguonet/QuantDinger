@@ -111,19 +111,62 @@ def apply_weights(payload: Dict[str, Any], *, reason: str = "") -> Dict[str, Any
     return payload
 
 
-def _features_row(sfeats, mfeats, br, zh) -> Optional[Dict[str, float]]:
+# ── 市场情绪特征（T+N 2026-12-16：涨停率/炸板率对 T+3/T+5 的市场体制信号）──
+# cnd_limit_pool_list 表：kind ∈ limit_up_pool | limit_down_pool | broken_board_pool
+# 每日全市场级：涨停率 = zt_count / universe_size（62 只训练 universe 近似），
+# 炸板率 = broken_count / (zt_count + broken_count)。
+# 失败/无数据 → None 特征（不填——不进 STOCK_LOGIT_W 需直接入 T+N _features_row 全入路径）。
+_SENTIMENT = None
+
+
+def _load_market_sentiment(days_back: int = 400) -> Dict[str, Dict[str, float]]:
+    """返回 {date_str: {"zr": 涨停率, "br": 炸板率}}——决策日市场情绪。"""
+    global _SENTIMENT
+    if _SENTIMENT is not None:
+        return _SENTIMENT
+    out: Dict[str, Dict[str, float]] = {}
+    try:
+        from app.data_sources.limit_pool_local import query_pool
+        from datetime import datetime, timedelta
+        today = datetime.now()
+        for d in range(days_back):
+            ds = (today - timedelta(days=d)).strftime("%Y-%m-%d")
+            zt = len(query_pool("limit_up_pool", ds) or [])
+            dt = len(query_pool("limit_down_pool", ds) or [])
+            br = len(query_pool("broken_board_pool", ds) or [])
+            out[ds] = {
+                "zr": zt / 50.0 if zt > 0 else 0.0,   # 涨停家数/50（截断 1.0）
+                "br": br / (zt + br + 0.001) if (zt + br) > 0 else 0.0,  # 炸板率
+                "dr": dt / 50.0,                     # 跌停家数/50
+            }
+    except Exception:
+        pass
+        _SENTIMENT = out
+    return out
+
+
+def _features_row(sfeats, mfeats, br, zh, msent=None) -> Optional[Dict[str, float]]:
     x: Dict[str, float] = {}
     for k, v in (mfeats or {}).items():
         if v is not None and k in model.MARKET_LOGIT_W:
             x[f"M:{k}"] = float(v)
     for k, v in (sfeats or {}).items():
-        if v is not None and k in model.STOCK_LOGIT_W:
+        # 全入（T+N 重标需特征发现——STOCK_LOGIT_W 过滤会挡掉新增强特征
+        # s_mom60/s_drift20/s_vol60/s_vr60/s_dd20/s_sharpe20/s_range60）
+        if v is not None:
             x[f"S:{k}"] = float(v)
     regime = (br or {}).get("regime") or "unknown"
     x["R:inv"] = 1.0 if regime == "inverse" else 0.0
     x["R:indep"] = 1.0 if regime == "independent" else 0.0
     if (zh or {}).get("score") is not None:
         x["Z:score"] = float(zh["score"]) / 100.0
+    # market sentiment（T+N 2026-12-16：zr=涨停率/br=炸板率——市场体制特征）
+    if msent:
+        zr = float(msent.get("zr") or 0.0)
+        br_rate = float(msent.get("br") or 0.0)
+        x["MS:zr"] = zr
+        x["MS:br"] = br_rate
+        x["MS:dr"] = float(msent.get("dr") or 0.0)
     return x or None
 
 
@@ -140,7 +183,8 @@ def _asof_market(market_klines: Sequence[dict], t_time: int) -> List[dict]:
 
 def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
                   *, limit: int = FIT_LIMIT, step: int = FIT_STEP,
-                  horizon: int = 1
+                  horizon: int = 1,
+                  msent: Optional[Dict[str, Dict[str, float]]] = None
                   ) -> Tuple[List[Dict[str, float]], List[int], List[float], List[str]]:
     """as-of 样本。返回 `(X, y, r_{t+horizon}, days)`。
 
@@ -178,7 +222,9 @@ def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
             mfeats = market_raw_features(m_hist) if m_hist else {}
             br = beta_regime(hist, m_hist)
             zh = zhuang_signal(hist, None, m_hist)
-            row = _features_row(sfeats, mfeats, br, zh)
+            _day = _dt.fromtimestamp(int(ks[t]["time"])).strftime("%Y-%m-%d")
+            _msent = (msent or {}).get(_day) or {}
+            row = _features_row(sfeats, mfeats, br, zh, msent=_msent)
             if not row:
                 continue
             xs.append(row)
@@ -725,7 +771,8 @@ def detect_decay(*, limit: int = EVAL_LIMIT, step: int = EVAL_STEP,
 
 def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
                 max_symbols: int = FIT_MAX_SYMBOLS,
-                horizon: int = 1) -> Dict[str, Any]:
+                horizon: int = 1,
+                use_sentiment: bool = True) -> Dict[str, Any]:
     """训练窗拟合 + **验证窗同日截面**质量门。门不过 ⇒ applied=False，**不**覆盖线上权重。
 
     与旧实现（全样本拟合 + 全样本 pooled 评估）的三处关键差异：
@@ -739,8 +786,9 @@ def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
     """
     mk: List[dict] = []
     klines_list, info = _load_universe_klines(mk, limit=limit, max_symbols=max_symbols)
+    _msent = _load_market_sentiment() if use_sentiment else None
     X_raw, y, fr, days = build_samples(klines_list, mk, limit=limit, step=step,
-                                      horizon=horizon)
+                                      horizon=horizon, msent=_msent)
     if len(X_raw) < 200:
         return {"ok": False, "applied": False, "reason": f"insufficient_samples:{len(X_raw)}",
                 "data_source": info}

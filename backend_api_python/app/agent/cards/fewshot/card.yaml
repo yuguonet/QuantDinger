@@ -5,14 +5,14 @@ generic: true
 version: 1
 kind: online
 fail_mode: fail-open
-status: shadow
+status: active
 idea: 按任务指纹取 1 条高分/低坑历史案例，只给骨架与坑，不给全量正文
 purpose: 复用既有 case_memory 金例，把 planner-only 的示例扩到主 agent
 impl: app/agent/cards/fewshot/module.py
 hooks: [pre_plan]
 depends: []
 metrics: [fewshot_hit_rate]
-switch: {env: QD_CARD_FEWSHOT, default: shadow}
+switch: {env: QD_CARD_FEWSHOT, default: active}
 budget: {token: 300, calls: 0}
 anti_pattern:
   strongest_objection: 相似案例可能误导；只给骨架/坑、不照搬结构，先 shadow 对照

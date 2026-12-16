@@ -106,6 +106,9 @@ def compute(days: int) -> dict:
                 fields["case_injected"] += 1
             if e.get("event") == "card_metric":
                 m = e.get("metric") or ""
+                # 两卡已转 active ⇒ 不再产生 card_shadow，改按 metric 名口径计
+                if m in ("fewshot_hit_rate", "memory_loop_lessons"):
+                    fields["case_injected"] += 1
                 if m.startswith("claim"):
                     v = e.get("value")
                     try:

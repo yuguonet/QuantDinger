@@ -33,7 +33,7 @@ def main(argv=None) -> int:
     for hz in horizons:
         print(f"── horizon={hz} 重标 ──")
         try:
-            res = cal.recalibrate(horizon=hz)
+            res = cal.recalibrate(horizon=hz, use_sentiment=True)
         except Exception as e:
             print(f"  ✗ recalibrate 异常: {type(e).__name__}: {e}")
             continue
@@ -43,7 +43,7 @@ def main(argv=None) -> int:
         payload = res.get("payload") or {}
         if not payload:
             # 质量门未过（auc_xs<floor）——T+N 模型不达标，**不写空键**（诚实：链通但模型弱）
-            print(f"  ✗ 质量门未过（auc_xs 低于 floor）——T+{hz} 模型不达标，权重不写盘"
+            print(f"  ✗ 质量门未过（auc_xs 低于 floor）——T+{hz} 模型不达标，权重不写盘")
             print(f"     明细: {str(res.get('report_valid'))[:120]}")
             continue
         # additive T+N 键（不覆盖 T+1 基键）

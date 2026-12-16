@@ -274,13 +274,13 @@ def _worker_loop():
                 # 主线程只能置 future 取消位；agent.run 的 step callback 是天然检查点——
                 # 每个 step 边界看一眼 future.cancelled()，命中即中止 run，
                 # 每个 step 边界检查取消位，避免已中断任务继续烧 token。
-                def _cancel_check(_step_data):
+                def _cancel_check(_step_data, _t=task):   # bug5 修复：默认参定义时捕获
                     # 触发源：本 run 的停止位（任意终端 request_stop；CLI Ctrl+C 也归一到此）。
                     # 不再查 future.cancelled()——Future.cancel 对运行中任务返回 False
                     # 且不置位（concurrent.futures 语义），查它是坏开关。
                     # ★ A-02 止血①：按 run_id 查，不是 session——同会话并发的
                     #   另一个 run 不会被"误杀邻居"。
-                    if is_stop_requested_run(str(task["run_id"])):
+                    if is_stop_requested_run(str(_t["run_id"])):
                         raise _UserInterruptError("user interrupted")
 
                 async def _run_with_events(_t=task):   # bug5 修复：默认参数在定义时捕获 task——
@@ -293,7 +293,7 @@ def _worker_loop():
                     _ta_mod.bind_run_session(_sid)
                     # P1-1（2026-12-15）：worker 绑本轮 run_id（uuid4，submit 时生成）——
                     # register/unregister 按 run_id 键，run B 注销不伤同会话 run A（B1 根治）。
-                    _ta_mod.bind_run_id(str(task.get("run_id") or ""))
+                    _ta_mod.bind_run_id(str(_t.get("run_id") or ""))
 
                     # 立即停止：工具级中断探针，触发源——会话停止位
                     # （任意终端 request_stop，CLI Ctrl+C 归一到此）。工具守卫每次工具调用进入前执行探针 → step 内即停。
@@ -325,7 +325,7 @@ def _worker_loop():
                         #   否则孤儿 run 在钩子断掉后才收到停止位 ⇒ 读不到、停不下来（A-02 缺口）。
                         import sys
                         if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                            request_stop_run(str(task["run_id"]))   # ← 先置停止位
+                            request_stop_run(str(_t["run_id"]))   # ← 先置停止位
                         else:
                             _ta_mod.unregister_run_hooks(_sid)          # ← 仅非超时路径注销
 

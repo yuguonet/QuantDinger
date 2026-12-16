@@ -849,8 +849,9 @@ def _index_flow_daily(days: int = 30) -> Union[dict, ToolResult]:
             continue
         la, lb = a["last"], b["last"]
         bars = min(int(a["bars"]), int(b["bars"]))
-        def _sum_yi(field):
-            return _yi(float(la.get(field) or 0) + float(lb.get(field) or 0))
+        # 默认参数捕获当次 la/lb，避免闭包晚绑定到循环末值（同 message_queue task 洞）
+        def _sum_yi(field, _a=la, _b=lb):
+            return _yi(float(_a.get(field) or 0) + float(_b.get(field) or 0))
         series.append({
             "date": day,
             "main_net_yi": _sum_yi("main_net"),

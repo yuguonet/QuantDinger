@@ -5,14 +5,14 @@ generic: true
 version: 1
 kind: online
 fail_mode: fail-open
-status: shadow
+status: active
 idea: 把最近 run 的断路器/失败/回炉事件压缩成 ≤3 条教训，规划前注入
 purpose: 让"止损"变"预防"；长期记忆已有，补近期教训
 impl: app/agent/cards/memory_loop/module.py
 hooks: [pre_plan]
 depends: []
 metrics: [memory_loop_lessons]
-switch: {env: QD_CARD_MEMORY_LOOP, default: shadow}
+switch: {env: QD_CARD_MEMORY_LOOP, default: active}
 budget: {token: 400, calls: 0}
 anti_pattern:
   strongest_objection: 跨 run 教训可能污染当前任务；必须限定条数/相似度并 shadow 对照

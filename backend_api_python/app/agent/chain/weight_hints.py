@@ -161,7 +161,6 @@ def hint_text(available_tools: Optional[List[str]] = None,
         if low_calib:
             parts.append("以下领域的预测概率校准偏差偏大，置信度请放宽并多给不确定性说明："
                          + "、".join(low_calib))
-    return "；".join(parts)
     # 4① 教训反哺（2026-12-15，路线图）：case_memory failure_modes → 规划提示 ≤2 条（fail-open）
     try:
         from ..utils.case_memory import retrieve_cases
@@ -176,6 +175,7 @@ def hint_text(available_tools: Optional[List[str]] = None,
             parts.append("历史失败教训（可行动）：" + "；".join(lessons))
     except Exception:
         pass
+    return "；".join(parts)
 
 
 def _query_domains(query: str) -> set:

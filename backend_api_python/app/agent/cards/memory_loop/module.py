@@ -2,7 +2,7 @@
 """memory_loop：从最近 trace 事故提取 ≤3 条「近期教训」，pre_plan 注入。
 
 只读 `traces/qd_agent_runs.jsonl` 的**事件元数据**（tool/error/status），不读用户正文。
-Phase B 先 shadow：只记录会被注入的文本与条数，不改变主链。
+已转 active：pre_plan 真正注入（env QD_CARD_MEMORY_LOOP=0 可回退）。
 """
 from __future__ import annotations
 

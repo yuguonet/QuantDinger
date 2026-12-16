@@ -240,10 +240,58 @@ def stock_raw_features(klines: Sequence[Dict[str, Any]],
         # （完整 MACD 在 utils.indicators；此处避免重复依赖细节，用 dif 动量）
         s_macd = dif / c if c > 0 else None
 
+    # ── T+N 增强特征（2026-12-16 P1-6 B2：长 horizon 标签需更长窗信号）──
+    # s_mom60：60 日动量（长趋势方向——T+3/T+5 的趋势延续信号比 5/20 日更相关）
+    s_mom60 = (c / closes[-61] - 1) if n >= 61 else None
+    # s_drift20：20 日价格漂移斜率/收盘（线性回归 β≈方向偏置——长持有期的
+    # 趋势漂移比短期反转更决定兑现）
+    s_drift20 = None
+    if n >= 20 and closes[-20] > 0:
+        xm = list(range(20))
+        xb = sum(xm) / 20.0
+        yb = sum(closes[-20:]) / 20.0
+        num = sum((xm[i] - xb) * (closes[-20 + i] - yb) for i in range(20))
+        den = sum((xm[i] - xb) ** 2 for i in range(20))
+        if den > 0:
+            s_drift20 = (num / den) / closes[-20] if closes[-20] else None
+    # s_vol60：60 日收益波动（长窗波动体制——T+3/T+5 的波动容忍特征）
+    s_vol60 = _std(rets[-60:]) if len(rets) >= 60 else None
+    # s_vr60：量能比 10/60（长窗量能变化——趋势确认特征）
+    s_vr60 = None
+    if n >= 60:
+        mv60 = _mean(vols[-60:]) or 0
+        mv10 = _mean(vols[-10:])
+        if mv60 > 0 and mv10 is not None:
+            s_vr60 = mv10 / mv60
+    # s_dd20：20 日最大回撤（风险特征——长持有期的回撤风险）
+    s_dd20 = None
+    if n >= 20:
+        w_hi20 = max(highs[-20:])
+        peak = w_hi20
+        dd = 0.0
+        for i in range(20):
+            peak = max(peak, highs[-20 + i])
+            dd = max(dd, (peak - lows[-20 + i]) / peak if peak > 0 else 0.0)
+        s_dd20 = -dd
+    # s_sharpe20：20 日风险调整收益（收益/波动——长持有期的性价比特征）
+    s_sharpe20 = None
+    if n >= 20 and s_vol is not None:
+        w_ret = sum(rets[-20:]) / 20.0
+        s_sharpe20 = (w_ret / s_vol) if s_vol > 0 else None
+    # s_range60：60 日振幅/收盘（长区间结构特征——窄幅整理的持续性）
+    s_range60 = None
+    if n >= 60 and c > 0:
+        w_hi60 = max(highs[-60:])
+        w_lo60 = min(lows[-60:])
+        s_range60 = (w_hi60 - w_lo60) / c
+
     return {
         "s_trend": s_trend, "s_mom5": s_mom5, "s_mom20": s_mom20, "s_rev": s_rev,
         "s_vol": s_vol, "s_vr": s_vr, "s_profit": s_profit, "s_amp": s_amp,
         "s_macd": s_macd,
+        "s_mom60": s_mom60, "s_drift20": s_drift20, "s_vol60": s_vol60,
+        "s_vr60": s_vr60, "s_dd20": s_dd20, "s_sharpe20": s_sharpe20,
+        "s_range60": s_range60,
     }
 
 
