@@ -50,10 +50,13 @@ _MARKET_RULES_TEXT = _load_market_rules_text()
 
 
 def _pup_inject_block(entity_code: str) -> str:
-    """冻结基线当日 P(T+1涨) 注入块；env 关或取不到均返回空串。
+    """冻结基线 P(T+N涨) 三档注入块（T+1/T+3/T+5）；env 关或取不到均返回空串。
 
-    概率源固定 `app.watchlist.predict`（C3P `p_base_of`），与任何 skill 解耦。
-    只认单标的（多标的会触发抽取器的 P() 全文唯一约束），且只补 T+1 标定档。
+    概率源固定 `app.watchlist.predict`（C3P `p_base_of(code, horizon)`）——**全部用
+    冻结 T+1 标定系数**（horizon≠1 重标实测过拟合：训练 0.65/验证 0.44；冻结系数跨 horizon
+    泛化可信：T+3 验证 AUC 0.68，同窗对比实测）。horizon≠1 的 horizon_N 系数键不存在时
+    predict_next_day 自动回退冻结系数（miss 静默用 T+1——正是验证有效的路径）。
+    只认单标的（多标的会触发抽取器的 P() 全文唯一约束）。
     """
     if (os.getenv("QD_INJECT_P_UP") or "").strip() not in ("1", "true", "True"):
         return ""
@@ -62,49 +65,56 @@ def _pup_inject_block(entity_code: str) -> str:
         return ""
     try:
         from ...chain.c3p import p_base_of
-        p = p_base_of(code)
+        try:
+            from ...chain.prediction_contract import CALIBRATED
+            src = CALIBRATED
+        except Exception:
+            src = "calibrated(冻结T+1系数)"
+        _blocks = []
+        for _hz, _label in ((1, "T+1"), (3, "T+3"), (5, "T+5")):
+            try:
+                _p = p_base_of(code, horizon=_hz)
+            except Exception:
+                _p = None
+            if _p is None or not (0.0 <= float(_p) <= 1.0):
+                continue
+            _pt = "%.3f" % float(_p)
+            _blocks.append(
+                "- %s 的冻结基线标定 P(%s涨)=%s（口径=%s，基准=决策当日；"
+                "horizon 语义：T+1=次日，T+3/T+5=持有期兑现）" % (code, _label, _pt, src))
+        if not _blocks:
+            return ""
+        # P1-6 A档（同条件历史兑现率——该标的 T+1 direction claim 的 hit/miss 统计）
+        _hit_rate = ""
+        try:
+            from app.utils.db import get_db_connection
+            with get_db_connection() as _conn:
+                _cur = _conn.cursor()
+                _cur.execute("""
+                    SELECT count(*) FILTER (WHERE o.verdict = 'hit') AS hits,
+                           count(*) FILTER (WHERE o.verdict IN ('miss','partial')) AS misses
+                      FROM qd_agent_claims c
+                      JOIN qd_agent_evaluation_outcomes o ON o.claim_id = c.id
+                     WHERE c.subject = %s AND c.claim_type = 'direction'
+                """, (code,))
+                _r = _cur.fetchone()
+                _h = int((_r or {}).get("hits") or 0)
+                _m = int((_r or {}).get("misses") or 0)
+                if _h + _m >= 3:
+                    _hit_rate = ("同条件历史兑现率（T+1 看多结论）：命中 %d/%d（%.0f%%）——"
+                                 "历史兑现参考，与标定概率同口径。"
+                                 % (_h, _h + _m, 100.0 * _h / (_h + _m)))
+        except Exception:
+            pass
+        _base = ("[标定概率参考]\n" + "\n".join(_blocks) +
+                  ("\n" + _hit_rate if _hit_rate else "") + "\n" + (
+                    "- 结论给出方向判断时，T+1/T+3/T+5 任一层可引用对应档概率；"
+                    "看空/中性不写概率值（p_up 是涨概率，不等价于看空把握）。"
+                ))
+        return _base
     except Exception as e:
         logger.debug("[p_up注入] 冻结基线取数失败(fail-open): %s", type(e).__name__)
         return ""
-    if p is None or not (0.0 <= float(p) <= 1.0):
-        return ""
-    try:
-        from ...chain.prediction_contract import CALIBRATED
-        src = CALIBRATED
-    except Exception:
-        src = "calibrated"
-    p_txt = "%.3f" % float(p)
-    _base = (
-        "[标定概率参考]\n"
-        "- %s 的 predict_nextday 次日上涨标定概率 P(T+1涨)=%s。\n"
-        "- 若对该标的给出 T+1 方向结论且为看多，在结论段原样写一次「P(T+1涨)=%s」；"
-        "口径=%s，基准=决策当日。看空/中性不写此值（p_up 是涨概率，不等价于看空把握）。"
-        % (code, p_txt, p_txt, src)
-    )
-    # P1-6 A档（2026-12-15 同条件历史命中率）：该标的同 T+1 历史兑现率——direction
-    # claim 落 outcome 后 hit/miss 统计（概率配同条件基准）；fail-open 无数据不占位。
-    _hit_rate = ""
-    try:
-        from app.utils.db import get_db_connection
-        with get_db_connection() as _conn:
-            _cur = _conn.cursor()
-            _cur.execute("""
-                SELECT count(*) FILTER (WHERE o.verdict = 'hit') AS hits,
-                       count(*) FILTER (WHERE o.verdict IN ('miss','partial')) AS misses
-                  FROM qd_agent_claims c
-                  JOIN qd_agent_evaluation_outcomes o ON o.claim_id = c.id
-                 WHERE c.subject = %s AND c.claim_type = 'direction'
-            """, (code,))
-            _r = _cur.fetchone()
-            _h = int((_r or {}).get("hits") or 0)
-            _m = int((_r or {}).get("misses") or 0)
-            if _h + _m >= 3:
-                _hit_rate = ("同条件历史兑现率（T+1 看多结论）：命中 %d/%d（%.0f%%）——"
-                             "历史兑现参考，与标定概率同口径。"
-                             % (_h, _h + _m, 100.0 * _h / (_h + _m)))
-    except Exception:
-        pass
-    return _base + ("\n" + _hit_rate if _hit_rate else "")
 
 
 def _market_today_facts_block() -> str:

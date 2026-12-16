@@ -315,6 +315,7 @@ def early_scan(day: str, ranked: Dict[str, Any],
 
     # 批量取昨日量与近4收（一次 kline_batch，避免逐票往返）；
     # bars 最后一根即 day 前一交易日收盘（kline ≤as_of 且不回落语义）⇒ 昨收/昨量同源
+    missing: List[Dict[str, Any]] = []   # 先定义——except 处理器引用它（原先用后定义=kline 失败时处理器自己崩）
     yv_map: Dict[str, float] = {}
     cl4_map: Dict[str, List[float]] = {}
     pc_map: Dict[str, float] = {}
@@ -330,8 +331,6 @@ def early_scan(day: str, ranked: Dict[str, Any],
                               if float(b.get("close") or 0) > 0][-4:]
     except Exception as e:
         missing.append({"code": "*", "reason": f"K线批量取数失败: {type(e).__name__}: {e}"})
-
-    missing: List[Dict[str, Any]] = []
 
     high_health: List[Dict[str, Any]] = []
     promo: List[Dict[str, Any]] = []

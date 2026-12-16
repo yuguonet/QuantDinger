@@ -387,6 +387,10 @@ def _fit_all(cells: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
             "fitted_at": cell.get("fitted_at"),
             "feed_ver": FEED_VER,
             "calib_ver": _calib.CALIB_VER,
+            # Δp 三键（发现1 通电）——字面拷贝进 out，否则消费方 aggregator._coef 键缺返 0
+            "falsifiers": cell.get("falsifiers"),
+            "discriminators": cell.get("discriminators"),
+            "evidence_strength": cell.get("evidence_strength"),
         }
     return out
 
@@ -424,6 +428,18 @@ def coefs_for(condition_key: Optional[str], refresh: bool = False) -> Optional[D
         samples = load_samples()
         cells = build_cells(samples)
         coefs = _fit_all(cells)
+        # 发现1 修复②（2026-12-16）：_write_disk 前合并磁盘 coefs 残留键——拟合不合格的格
+        #   （out=None）/ 磁盘独有的键不被覆盖抹掉；拟合出的三键已在 _fit_all 进 coefs。
+        for _ck, _old in (disk.get("coefs") or {}).items():
+            if not isinstance(_old, dict):
+                continue
+            if _ck not in coefs or coefs[_ck] is None:
+                coefs[_ck] = _old          # 不可用格：保留磁盘系数（含三键）
+                continue
+            _new = coefs[_ck] or {}
+            for _k in _old:
+                _new.setdefault(_k, _old[_k])   # 磁盘独有键保留
+            coefs[_ck] = _new
         _CACHE.update(ts=now, coefs=coefs, cells=cells, n_samples=len(samples))
         _write_disk(coefs, cells, len(samples))
         if not any(coefs.values()):

@@ -283,13 +283,13 @@ def _worker_loop():
                     if is_stop_requested_run(str(task["run_id"])):
                         raise _UserInterruptError("user interrupted")
 
-                async def _run_with_events():
+                async def _run_with_events(_t=task):   # bug5 修复：默认参数在定义时捕获 task——
                     #  提智 0.7：并发槽位收编——原 _current_event_cb /
                     # _user_step_callbacks / _INTERRUPT_CHECKS 均“赋值 + finally 恢复”，
                     # 多 worker 并发互踩（A 收尾抹掉 B 的注册 / 陈旧探针串会话误杀，审计 B1）。
                     # 现按 session 注册到 task_agent 会话钩子表 + 线程局部绑定当前 run。
                     from . import qd_agent as _ta_mod
-                    _sid = str(task["session_id"])
+                    _sid = str(_t["session_id"])
                     _ta_mod.bind_run_session(_sid)
                     # P1-1（2026-12-15）：worker 绑本轮 run_id（uuid4，submit 时生成）——
                     # register/unregister 按 run_id 键，run B 注销不伤同会话 run A（B1 根治）。
@@ -300,7 +300,7 @@ def _worker_loop():
                     def _interrupt_probe():
                         # 只查本 run 停止位 + interrupt_switch
                         # （future.cancelled() 对运行中任务恒 False）
-                        if is_stop_requested_run(str(task["run_id"])):
+                        if is_stop_requested_run(str(_t["run_id"])):
                             raise _UserInterruptError("user interrupted")
                         _ca = _ta_mod._hooks_now().get("active_agent")
                         if _ca is not None and getattr(_ca, "interrupt_switch", False):
@@ -308,12 +308,12 @@ def _worker_loop():
 
                     _ta_mod.register_run_hooks(
                         _sid,
-                        event_cb=task.get("event_cb"),
+                        event_cb=_t.get("event_cb"),
                         step_checks=[_cancel_check],
                         probes=[_interrupt_probe],
                     )
                     try:
-                        return await agent.chat(task["message"], session_id=task["session_id"])
+                        return await agent.chat(_t["message"], session_id=_t["session_id"])
                     except _UserInterruptError:
                         raise
                     finally:

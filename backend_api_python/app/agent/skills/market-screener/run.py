@@ -116,6 +116,7 @@ def phase2(day: Optional[str] = None, p1: Optional[Dict[str, Any]] = None) -> Di
         MA10斜率 透明加权；实时信息保留为描述性参考不进公式）
     """
     import importlib
+    import json as _json   # bug4 修复：_json 原只在 phase1 定义，:146 在 phase2 用→ NameError
     from app.utils.trading_calendar import current_data_day
 
     d = str(day or current_data_day())[:10]

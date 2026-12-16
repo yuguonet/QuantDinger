@@ -270,8 +270,6 @@ def _slim_row(r: Dict[str, Any], px: Dict[str, Any], board_n: int = 3) -> Dict[s
         "profit_pct": r.get("profit_pct"),
         "avg_cost": r.get("avg_cost"),
         "lhb_net_yi": r.get("lhb_net_yi"),
-        "turnover": px.get("turnover"),
-        "vol_up": px.get("vol_up"),
         "board_best": {"name": best.get("name"), "kind": best.get("kind"),
                        "score": best.get("score"), "predict": best.get("predict")},
         "boards": [{"name": b.get("name"), "score": b.get("score")} for b in pick],

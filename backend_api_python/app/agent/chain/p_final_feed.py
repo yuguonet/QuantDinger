@@ -253,7 +253,9 @@ def feed(dry_run: bool = False) -> Dict[str, Any]:
                                            "reason": f"样本 < {th}，只记账不写"})
                     continue
                 reliability = round(max(0.0, min(1.0, 1.0 - brier)), 4)
-                upsert_weight(
+                from . import store as _store
+                _store.upsert_weight(
+                    cur,
                     """
                     INSERT INTO qd_agent_weights
                         (layer, name, skill_name, weight, win_rate, sample_count,
@@ -268,7 +270,6 @@ def feed(dry_run: bool = False) -> Dict[str, Any]:
                     """,
                     (_LAYER, dom, reliability, mean_y, n,
                      reliability, mean_y, n))
-                cur.fetchone()
                 out["updated"][dom] = {"n": n, "brier": brier,
                                        "brier_base": s["brier_base"],
                                        "reliability": reliability}
