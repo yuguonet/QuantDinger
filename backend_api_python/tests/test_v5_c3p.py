@@ -221,7 +221,7 @@ def test_p_base_of_uses_frozen_model(tmp_path, monkeypatch):
         return [{"time": 1760000000 + i, "close": 3000.0 + i,
                  "open": 3000.0, "high": 3010.0, "low": 2990.0} for i in range(120)]
 
-    def fake_predict(stock_klines, market_klines, chip_core=None):
+    def fake_predict(stock_klines, market_klines, chip_core=None, horizon=1):
         seen["n_stock"] = len(stock_klines)
         seen["time_type"] = type(stock_klines[0]["time"]).__name__
         return {"p_up": 0.6123, "score": 61.23}
@@ -278,9 +278,9 @@ def test_thresholds_come_from_env(monkeypatch):
 
 def test_bars_n_never_below_model_minimum(monkeypatch):
     """取数根数必须 ≥ 模型下限，否则 `predict_next_day` 直接返回 None（白取一次网络）。"""
-    from app.watchlist.predict import MIN_BARS
+    from app.agent.chain.frozen_predict.predict import MIN_BARS
     assert c3p._MIN_BARS == MIN_BARS, (
-        "c3p._MIN_BARS 与 app.watchlist.predict.MIN_BARS 必须同步 —— "
+        "c3p._MIN_BARS 与 chain.frozen_predict.predict.MIN_BARS 必须同步 —— "
         "改了模型下限却忘了改这里，会静默取回不够长的 K 线（不报错，只返回 None）")
     monkeypatch.setenv("QD_C3P_BARS", "10")
     assert c3p.bars_n() >= MIN_BARS

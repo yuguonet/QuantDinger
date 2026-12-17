@@ -3,11 +3,11 @@
 market-screener/_helpers.py — 事实与证据层（不做选股决策）
 
 职责三条：
-    1. 取数与计算：日线、量价结构、资金流、指标快照、T+1 标定预测
+    1. 取数与计算：日线、量价结构、资金流、指标快照、T+1 研判
     2. deep 层证据加工：tech_summary / seal_summary / flow_summary /
        same_time_stats / intraday_shape / fetch_rt_map + apply_rt_overlay
     3. 选人/_deep 共用件：market_calib_stats / location_tier / cross_verdict /
-       _mood_regime / prewarm_market_klines
+       _mood_regime
 
 决策（选谁、留几只、要不要折价、如何叙述）由 LLM 依据 SKILL.md 的分析框架完成；
 选人链路唯一为 run._run_topdown 三层漏斗（_topdown.py）。
@@ -1961,73 +1961,21 @@ def apply_rt_overlay(row: Dict[str, Any], rt: Optional[Dict[str, Any]],
 
 
 # ═══════════════════════════════════════════════════════════════
-#  T+1 标定预测（P(次日涨)×100）
+#  T+1 研判（P(次日涨)×100）
 # ═══════════════════════════════════════════════════════════════
-# 复用 app.watchlist.predict 的已标定模型（AUC≈0.61），而非手拍技术分。
-# 2026-09-29：旧 enrich_predictive 会按情绪分桶**替 LLM 裁剪掉**候选（门槛 + 条数上限），
-# 现改为「只给分数和建议」，裁剪权交还 LLM（详见 SKILL.md 的评分语义段）。
+# 由 LLM 基于结构化客观证据研判 P(T+1↑)，不再复用已标定 AUC 模型。
+# 客观事实来自 row/日线，LLM 只给方向与置信度；裁剪权始终在 LLM（SKILL.md 评分语义段）。
 
-_MKT_KLINES_CACHE = {"data": None}
-# 冷启互斥（2026-10-25 P1-①）：后台预热线程与画像期首票 predict_one 可能
-# 并发触发 _market_klines()。无锁时双方都 miss ⇒ 各建一次 mootdx 客户端
-# （bestip 扫描 ~74s/次），纯浪费。双重检查锁保证整个进程只取一次。
-_MKT_KLINES_LOCK = threading.Lock()
-
-
-def _market_klines():
-    if _MKT_KLINES_CACHE["data"] is None:
-        with _MKT_KLINES_LOCK:
-            if _MKT_KLINES_CACHE["data"] is None:
-                try:
-                    from app.watchlist.predict import load_market_klines
-                    _MKT_KLINES_CACHE["data"] = load_market_klines(120) or []
-                except Exception:
-                    _MKT_KLINES_CACHE["data"] = []
-    return _MKT_KLINES_CACHE["data"]
-
-
-def prewarm_market_klines() -> None:
-    """后台预热指数日线（2026-10-25 P1-①）。粗筛/细筛两轮入口都调，内容相同。
-
-    根因（主探针 probe_screener_timing_20261024 实锤）：画像期
-    attach_prediction 的首个 predict_one 触发 _market_klines() 冷启 →
-    get_index_daily_kline("000001",120) → mootdx 客户端创建（冷进程里
-    provider.tdx_ex 无 live 服务器 ⇒ bestip 全扫 ~74s）+ 腾讯兜底，
-    单点 78.35s，占 run() 总耗时 44%。该取数与选人层取数无依赖 ⇒ run() 入口
-    起后台线程预热，重叠后单点基本隐藏。失败仅记 warning：主流程到时按原
-    路径自取，行为与无预热时一致（不静默吞，见模块头纪律）。
-
-    ★ 预热内容只有指数 K 线（predict_one 的唯一外部依赖）：个股 K 线走
-      fetch_kline → CNStockDataSource 门面，无进程级缓存可填充，按票预热
-      无从谈起（2026-11-25 审查：删除曾在此假挂的 selected_codes 参数——
-      它只进日志文案、不改变预热内容，「细筛轮只预热目标股票」从未成立）。
-    """
-    def _bg():
-        try:
-            _market_klines()
-            logger.info("[market-screener] 指数K线后台预热完成")
-        except Exception as e:
-            logger.warning("[market-screener] 指数K线后台预热失败: %s", e)
-
-    threading.Thread(target=_bg, name="mktkl-prewarm", daemon=True).start()
-
-
-def _norm_bars(bars: list) -> list:
-    """fetch_kline 的 time 是日期串；predict._by_day 要 int 时间戳。"""
-    from datetime import datetime as _dt
-    out = []
-    for b in bars or []:
-        if not isinstance(b, dict):
-            continue
-        x = dict(b)
-        tm = x.get("time")
-        if isinstance(tm, str):
-            try:
-                x["time"] = int(_dt.strptime(tm[:10], "%Y-%m-%d").timestamp())
-            except Exception:
-                continue
-        out.append(x)
-    return out
+_JUDGE_SYSTEM = """你是 A 股短线交易的概率研判员。给你一只票的结构化客观事实（日线技术面、量价、位置、涨停结构、情绪上下文），判断它 T+1（次日）收涨的概率。
+【铁律】
+1. 结论只能来自 facts 里的事实字段，不得自己取数或推算派生量；缺失字段按未知处理，不得脑补。
+2. p_up 是"次日收盘价高于今日收盘价"的概率，取值 0~1；证据不足时向 0.5 收敛，不要极端下注。
+3. 位置过高（pos_in_20d_pct>90 或 dist_ma20_pct>15）压低赔率；弱势情绪（mood_regime=weak）整体压低；连板>=3 截断周期上限。
+4. 方向词三选一：bullish / neutral / bearish；confidence 是"对该判断有多确定"，与 p_up 偏离 0.5 的幅度不是一回事。
+5. 只输出研判，不给买卖指令或具体价位。
+【输出】严格输出一个 JSON 对象，不要任何额外文字或代码块围栏：
+{"p_up":0.0,"direction":"neutral","confidence":0.0}
+"""
 
 
 def _mood_regime(market: dict) -> str:
@@ -2051,37 +1999,51 @@ def _mood_regime(market: dict) -> str:
 
 
 def predict_one(code: str, bars: List[Dict], regime: str = "neutral") -> Dict[str, Any]:
-    """给单只票打 P(T+1 涨) —— 客观模型输出 + 可选的弱势折价标记（折价不自动生效）。
+    """给单只票打 P(T+1 涨)：把日线算出的客观事实交 LLM 研判，字段形状对下游不变。
 
     Returns:
-        {ok, p_up, exp_ret_bp, model:{beta,regime,zhuang,...}, note}
+        {ok, p_up, exp_ret_bp, model:{source,mood_regime}, mood_regime, suggest_dir,
+         confidence, note}；LLM 不可用时 ok=False + reason，不伪造 p_up。
     """
-    try:
-        from app.watchlist.predict import predict_next_day
-    except Exception as e:
-        return {"ok": False, "reason": f"预测模块不可用: {e}"}
-    bars = _norm_bars(bars or [])
+    bars = bars or []
     if not bars:
         return {"ok": False, "reason": "日线为空"}
     try:
-        pred = predict_next_day(bars, _market_klines())
+        tech = tech_summary(bars, code)
     except Exception as e:
-        return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
-    if not pred or pred.get("score") is None:
-        return {"ok": False, "reason": "模型未给出分数"}
-    p_up = float(pred.get("p_up") or 0.5)
+        return {"ok": False, "reason": f"技术事实计算失败: {type(e).__name__}: {e}"}
+    if not tech.get("ok"):
+        return {"ok": False, "reason": f"技术事实不足: {tech.get('reason')}"}
+    facts = {
+        "code": code,
+        "mood_regime": regime,
+        "change_pct": tech.get("change_pct"),
+        "vol_ratio": tech.get("vol_ratio"),
+        "dist_ma20_pct": tech.get("dist_ma20_pct"),
+        "pos_in_20d_pct": tech.get("pos_in_20d_pct"),
+        "ret_5d_pct": tech.get("ret_5d_pct"),
+        "rsi14": tech.get("rsi14"),
+        "zt_streak": tech.get("zt_streak"),
+        "zt_10d": tech.get("zt_10d"),
+        "location": tech.get("location"),
+        "regime_tag": tech.get("regime"),
+        "rs_d0": tech.get("rs_d0"),
+        "rs_5d": tech.get("rs_5d"),
+        "vr_rel": tech.get("vr_rel"),
+    }
+    from .._p_up_judge import judge_p_up
+    verdict = judge_p_up(_JUDGE_SYSTEM, facts, log_tag=code or "stock")
+    if not verdict.get("ok"):
+        return {"ok": False, "reason": f"LLM研判不可用: {verdict.get('reason')}"}
+    p_up = verdict["p_up"]
     return {
         "ok": True,
-        "p_up": round(p_up, 4),
-        "exp_ret_bp": pred.get("exp_ret_bp"),
-        "model": {
-            "beta": (pred.get("beta") or {}).get("beta"),
-            "regime": (pred.get("beta") or {}).get("regime"),
-            "zhuang": (pred.get("zhuang") or {}).get("score"),
-            "market_p_up": (pred.get("market") or {}).get("p_up"),
-        },
+        "p_up": p_up,
+        "exp_ret_bp": verdict.get("exp_ret_bp"),
+        "model": {"source": "llm_judge", "mood_regime": regime},
         "mood_regime": regime,
-        "suggest_dir": "bullish" if p_up >= 0.55 else ("bearish" if p_up <= 0.45 else "neutral"),
+        "suggest_dir": verdict["direction"],
+        "confidence": verdict.get("confidence"),
     }
 
 

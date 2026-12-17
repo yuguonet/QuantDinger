@@ -32,10 +32,12 @@ observations 已被 _truncate_observations 截到 400 字符，拿它当语料�
 - 改阈值/触发条件前先看 check_grounding 两条规则的注释（0.3 / 0.5 各有出处）。
 """
 
+import math
 import re
 from typing import Tuple
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_NEXT_VALUE_RE = re.compile(r"[ \t]*(?:[:：=][ \t]*)?(\d+(?:\.\d+)?)")
 
 # 执行器 state 的内部键（与 infra/guided_executor.py::_NON_VAR_STATE_KEYS 同源，
 # 但**刻意保留 `_print_outputs`**——print 过的数值算可溯源）。
@@ -272,14 +274,21 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
     """
     if not text:
         return True, ""
-    spans = _SPAN_RE.findall(text or "")
+    span_matches = list(_SPAN_RE.finditer(text or ""))
+    spans = [mm.group(1) for mm in span_matches]
     if not spans:
         # 渐进模式（方案 §5 风险缓解）：协议未采纳（无任何标注）→ 降级比例门——
         # 硬拦未标注数字会在协议采纳率=0 时误伤全部数值答案（无回归，只少收益；
         # 模型采纳标注后 span 级自动生效）。
         return True, ""
     unannotated: list = []
-    _span_ranges = [(mm.start(), mm.end()) for mm in _SPAN_RE.finditer(text or "")]
+    _span_ranges = [(mm.start(), mm.end()) for mm in span_matches]
+    for _span_match in span_matches:
+        if not _span_match.group(1).startswith("算式:"):
+            _next_value = _NEXT_VALUE_RE.match((text or "")[_span_match.end():])
+            if _next_value:
+                _span_ranges.append((_span_match.end() + _next_value.start(1),
+                                     _span_match.end() + _next_value.end(1)))
     for m in _NUM_RE.finditer(text or ""):
         n = m.group(0)
         if len(n.lstrip("0.")) < 2:
@@ -299,26 +308,56 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         for _sm in _re2.finditer(r"== tool=(\S+) ==\n(.*?)(?=\n== tool=|\Z)", corpus or "", _re2.S):
             _segs.setdefault(_sm.group(1), []).append(_sm.group(2))
         bad = []
-        for s in spans:
+        for _span_match in span_matches:
+            s = _span_match.group(1)
             if s.startswith("算式"):
-                # 断点4修复（2026-12-16 fork 评审）：算式标注不 skip——提取算式括号里的数字核
-                # value_in_corpus（12.5=前收×1.05 的 12.5/前收是输入值）——L2b 同口径
                 try:
-                    _numm = _re2.search(r"[\d.]+", s or "")
-                    if _numm and not any(numbers_match(float(_numm.group(0)), x)
-                                      for x in extract_numbers(corpus or "")):
-                        bad.append("%s 算式数字 %s 不在语料" % (s[:20], _numm.group(0)))
-                except Exception:
-                    pass
-                continue   # 算式无机工具归因——数字核已在上方 pass（bad 已 append 则拦）
+                    _body = (s or "")[len("算式:"):]
+                    _corpus_nums = [float(x) for x in extract_numbers(corpus or "")]
+                    _number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                    _m = _re2.fullmatch(
+                        rf"\s*({_number})\s*=\s*({_number})\s*[×*]\s*({_number})\s*",
+                        _body)
+                    _md = _re2.fullmatch(
+                        rf"\s*({_number})\s*=\s*({_number})\s*/\s*({_number})\s*",
+                        _body)
+                    if _m:
+                        # A=B×C：输入 B、C 须在语料；重算 B×C ≈ A
+                        _res = float(_m.group(1))
+                        _op1 = float(_m.group(2))
+                        _op2 = float(_m.group(3))
+                        if not all(math.isfinite(v) for v in (_res, _op1, _op2)):
+                            bad.append("%s 含非有限数字" % s[:20])
+                        elif not (any(numbers_match(_op1, c) for c in _corpus_nums)
+                                and any(numbers_match(_op2, c) for c in _corpus_nums)):
+                            bad.append("%s 输入操作数不在语料（%s,%s）" % (s[:20], _op1, _op2))
+                        elif abs(_res - _op1 * _op2) > max(0.05, abs(_res) * 0.005):
+                            bad.append("%s 重算偏差（%.4f vs %.4f）" % (s[:20], _res, _op1 * _op2))
+                    elif _md:
+                        _res = float(_md.group(1))
+                        _op1 = float(_md.group(2))
+                        _op2 = float(_md.group(3))
+                        if not all(math.isfinite(v) for v in (_res, _op1, _op2)):
+                            bad.append("%s 含非有限数字" % s[:20])
+                        elif _op2 == 0:
+                            bad.append("%s 除数为零" % s[:20])
+                        elif not (any(numbers_match(_op1, c) for c in _corpus_nums)
+                                and any(numbers_match(_op2, c) for c in _corpus_nums)):
+                            bad.append("%s 输入操作数不在语料（%s,%s）" % (s[:20], _op1, _op2))
+                        elif abs(_res - _op1 / _op2) > max(0.05, abs(_res) * 0.005):
+                            bad.append("%s 重算偏差（%.4f vs %.4f）" % (s[:20], _res, _op1 / _op2))
+                    else:
+                        bad.append("%s 算式格式不支持或无效" % s[:20])
+                except (ValueError, OverflowError):
+                    bad.append("%s 含无效数字" % s[:20])
+                continue
             mm = _re2.match(r"^(\w+)", s or "")
             tool = mm.group(1) if mm else ""
             if tool not in _segs:
                 bad.append(s + "（工具无输出）")
                 continue
             # 标注数字（span 后第一个数值）须在 tool 段内——跨工具数字降级统计信号（前置 B）
-            _txt = text or ""
-            _after = _txt.split(s, 1)[-1][:40] if s in _txt else ""
+            _after = (text or "")[_span_match.end():_span_match.end() + 40]
             _num_after = _re2.search(r"\d+(?:\.\d+)?", _after)
             if _num_after:
                 _vals = extract_numbers(" ".join(_segs[tool]))

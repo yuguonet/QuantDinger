@@ -58,13 +58,13 @@
 
 | 字段 | 定义 | 来源 | 取值范围 |
 |------|------|------|----------|
-| p_up | P(大盘次日上涨) | watchlist.predict.market_score_from_features + 可用维度重新归一融合 | 0.0-1.0 |
-| logit | Logistic 模型 logit 值 | 同上 | -8 到 8 (已钳制) |
-| direction | 方向标签 | p_up 阈值判定 | bullish/neutral/bearish |
-| confidence | 模型置信度 | 一致性 × 完整度折扣 + 完整度，降级维度不伪装一致 | 0.1-0.95 |
+| p_up | P(大盘次日上涨) | 共享 LLM 研判层基于五维因子事实给出；因子仍加权得 factor_p_up 作交叉校验 | 0.0-1.0 |
+| logit | p_up 的 logit 变换（输出形状兼容） | _p_to_logit(p_up) | -8 到 8 (已钳制) |
+| direction | 方向标签 | LLM 研判输出（bullish/neutral/bearish 三选一） | bullish/neutral/bearish |
+| confidence | 研判置信度 | LLM 研判置信度 ×0.6 + 因子完整度 ×0.4，降级维度折扣 | 0.1-0.95 |
 | exp_ret_bp | 预期收益(基点) | 45 * (p_up - 0.5) * 2，钳制 ±180 | -180 到 180 |
 | breakdown.available_dimensions / degraded_dimensions | 因子可用/降级维度 | compute_all_factors() | list |
-| breakdown.weights | 动态权重（因子全降级时 model=1.0） | predict_market_direction() | dict |
+| breakdown.source | 研判来源 | 恒为 llm_judge；失败时 breakdown.error 留痕 | str |
 
 ---
 
@@ -130,7 +130,7 @@
 | `app.market_cn.emotion` | `fetch_emotion_cycle` | 市场宽度/情绪快照 | 无 |
 | `app.market_cn.fear_greed_index` | `fear_greed_index` | 贪恐指数（顶层 composite_score） | 无 |
 | akshare（技能内直连） | `stock_market_{pe,pb}_lg / stock_index_{pe,pb}_lg / stock_zh_index_value_csindex / bond_zh_us_rate` | 估值分位/股债利差 | 失败则该维度降级 |
-| `app.watchlist.predict` | `load_market_klines/market_raw_features/market_score_from_features` | 大盘预测模型 | 无 |
+| `app.agent.skills._p_up_judge` | `judge_p_up` | 共享 LLM 研判（p_up/direction/confidence） | 研判不可用则降级中性、confidence=0 |
 | `app.services.news_search` | `fetch_financial_news` | 政策/国内/国际新闻取数（缓存未命中允许实时搜索） | 失败则该类降级 |
 | `app.services.news_analysis` | `composite_score` | 新闻情绪聚合（∈[-5,5] → 0-100，一票否决） | 无 |
 

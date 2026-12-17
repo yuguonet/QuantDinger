@@ -106,6 +106,16 @@ from ...paths import backend_root
 _BACKEND_ROOT = backend_root()
 
 ENV_OVERLAY_DIR = "QD_STRATEGY_YAML_OVERLAY_DIR"
+ENV_STRATEGY_DIR = "QD_STRATEGY_DIR"   # 活策略树根可配（替代 import 外部私有 _paths 实现）
+
+
+def _strategy_dir() -> Path:
+    """活策略树根：优先 env `QD_STRATEGY_DIR`；缺省镜像 auto.core 结构
+    （`<backend>/app/market_cn/auto/strategies`）。**不 import 外部私有 `_paths`**（可复用边界）。"""
+    raw = (os.getenv(ENV_STRATEGY_DIR) or "").strip()
+    if raw:
+        return Path(raw)
+    return _BACKEND_ROOT / "app" / "market_cn" / "auto" / "strategies"
 # P2-5b（2026-12-15）**finance 域桥居住点**：本模块整体是 agent × 双回测链的
 # 域桥（CLI_MODULE/STRATEGY_DIR/子进程均为 A 股回测链判据）——pack 化（domain_packs/
 # finance）整体迁 finance/backtest_bridge.py，消费方零改动。渐进基建：先声明居住点，
@@ -289,8 +299,7 @@ def _assert_guards(job: Path) -> None:
     易错：startswith 必须以 os.sep 锚定 —— 裸前缀会把 strategies_backup 这类
     兄弟目录误判为树内；作业根恰好等于策略树本身也属违规（相等单独判）。
     """
-    from app.market_cn.auto.core._paths import STRATEGY_DIR
-    tree = str(Path(STRATEGY_DIR).resolve())
+    tree = str(_strategy_dir().resolve())
     loc = str(job.resolve())
     if loc == tree or loc.startswith(tree + os.sep):
         raise BridgeError("作业目录不得位于活策略树内（QD_BT_ROOT 配置错误）")
@@ -300,8 +309,7 @@ def _assert_guards(job: Path) -> None:
 
 def _live_yaml_path(key: str) -> Path:
     """活策略树 yaml 路径（只读引用；测试唯一接缝——monkeypatch 这里）。"""
-    from app.market_cn.auto.core._paths import STRATEGY_DIR
-    return Path(STRATEGY_DIR) / f"{key}.yaml"
+    return _strategy_dir() / f"{key}.yaml"
 
 
 def _run_proposal_cli(args: list, timeout_s: int = TIMEOUT_S) -> str:

@@ -39,10 +39,12 @@ import pytest
 # ── 公共工具 ────────────────────────────────────────────────────────────
 
 def _patch_plan_env(monkeypatch, *, done: bool, trading: bool):
-    """钉死 plan 的两个外部判定（函数内延迟导入 ⇒ 打源模块属性即生效）。"""
-    from app.market_cn import scheduler as _sched
+    """钉死交易日判定。
+
+    2026-12-17 最简版：盘后"数据就绪/批次完成/等待"整条退役——计划只读 health 的
+    完成标识(`last_success_at`) + 交易日；`done` 仅保留签名兼容、不再使用。
+    """
     from app.utils import trading_calendar as _cal
-    monkeypatch.setattr(_sched, "scheduler_task_done", lambda *a, **k: done)
     monkeypatch.setattr(_cal, "is_trading_day", lambda *a, **k: trading)
 
 
@@ -66,23 +68,22 @@ def _fake_next_trading_day(monkeypatch):
 
 # ── B：停摆自愈判定 _post_market_catchup_plan ───────────────────────────
 
-def test_catchup_wait_when_past_trigger_and_batch_not_done(monkeypatch, tmp_path):
-    """B 主型：flask 20:00 起（交易日、批次未跑）⇒ 等事件，不睡到明日 15:30。"""
+def test_catchup_none_when_past_trigger_and_no_evidence(monkeypatch, tmp_path):
+    """最简版：过盘后 + 无健康证据 ⇒ none（不再"等事件"；无证据不敢双算）。"""
     _patch_plan_env(monkeypatch, done=False, trading=True)
     monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", str(tmp_path / "h.jsonl"))
     from app.agent.chain import evaluator as EV
     plan = EV._post_market_catchup_plan(now=datetime(2026, 10, 14, 20, 0, 0))  # 周三晚
-    assert plan["mode"] == "wait", plan
-    assert "批次未完成" in plan["reason"], plan
+    assert plan["mode"] == "none", plan
 
 
 def test_catchup_boundary_at_trigger_exact(monkeypatch, tmp_path):
-    """15:30:00 整 = 已到盘后时刻（scheduler Task 同口径），必须判 wait 不是 none。"""
+    """15:30:00 整 = 已到盘后时刻；无证据 ⇒ none（不再判 wait 等数据就绪）。"""
     _patch_plan_env(monkeypatch, done=False, trading=True)
     monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", str(tmp_path / "h.jsonl"))
     from app.agent.chain import evaluator as EV
     plan = EV._post_market_catchup_plan(now=datetime(2026, 10, 14, 15, 30, 0))
-    assert plan["mode"] == "wait", plan
+    assert plan["mode"] == "none", plan
 
 
 def test_catchup_none_before_trigger(monkeypatch, tmp_path):
@@ -146,43 +147,7 @@ def test_catchup_none_when_never_succeeded(monkeypatch, tmp_path):
     assert plan["mode"] == "none", plan
 
 
-# ── B'：_wait_post_market_done（等待 + 消费即清）────────────────────────
-
-def test_wait_consumes_and_clears_event():
-    """事件已置 ⇒ 返回 True 且**清掉**（长跑进程次日的等待才有效）。"""
-    from app.market_cn import scheduler as _sched
-    _sched.post_market_done.set()
-    from app.agent.chain import evaluator as EV
-    assert EV._wait_post_market_done(timeout=0.2) is True
-    assert not _sched.post_market_done.is_set(), "消费即清失效 ⇒ 次日等待恒跳过"
-
-
-def test_wait_timeout_returns_false_and_keeps_unset():
-    """未置 ⇒ 等到超时返回 False，事件保持未置（不冒充"数据就绪"）。"""
-    from app.market_cn import scheduler as _sched
-    _sched.post_market_done.clear()
-    from app.agent.chain import evaluator as EV
-    assert EV._wait_post_market_done(timeout=0.15) is False
-    assert not _sched.post_market_done.is_set()
-
-
-def test_wait_returns_true_when_set_during_wait():
-    """等待期间被 set（批次跑完）⇒ True 且清掉。"""
-    import threading
-    from app.market_cn import scheduler as _sched
-    _sched.post_market_done.clear()
-    threading.Timer(0.05, _sched.post_market_done.set).start()
-    from app.agent.chain import evaluator as EV
-    assert EV._wait_post_market_done(timeout=5.0) is True
-    assert not _sched.post_market_done.is_set()
-
-
-def test_wait_proceeds_when_event_unavailable(monkeypatch):
-    """market_cn 不可用（导入失败）⇒ 按旧语义返回 True 继续执行，不炸 worker。"""
-    import sys
-    monkeypatch.setitem(sys.modules, "app.market_cn.scheduler", None)
-    from app.agent.chain import evaluator as EV
-    assert EV._wait_post_market_done(timeout=0.1) is True
+# ── B'：等待/数据就绪检查 已于 2026-12-17 退役（正确性交 maturity/重试自愈）──
 
 
 # ── C：健康落盘 + 只读探针 ──────────────────────────────────────────────
@@ -304,13 +269,14 @@ def test_probe_unreadable_when_no_parseable_line(monkeypatch, tmp_path):
 
 # ── 接线守卫 + 进程内视图 + CLI ─────────────────────────────────────────
 
-def test_worker_loop_wires_catchup_and_wait_helper():
-    """接线守卫：_worker 必须真的消费自愈判定与事件等待助手（防落成死代码）。"""
+def test_worker_loop_wires_catchup_and_runs_cycle():
+    """接线守卫：_worker 消费自愈判定、不再等数据就绪（等待助手已退役）。"""
     import inspect
     from app.agent.chain import evaluator as EV
     src = inspect.getsource(EV.start_eval_worker)
     assert "_post_market_catchup_plan" in src, "停摆自愈判定未接线 ⇒ B 失效"
-    assert "_wait_post_market_done" in src, "事件等待助手未接线 ⇒ B' 失效"
+    assert "_run_eval_cycle" in src, "worker 未跑评估循环"
+    assert "_wait_post_market_done" not in src, "旧等待助手应已退役"
 
 
 def test_get_worker_health_merges_probe_fields(monkeypatch, tmp_path):

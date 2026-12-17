@@ -264,6 +264,23 @@ class PostgresCursor:
         self._returning_row: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
+    # Context manager（与 psycopg2 原生 cursor 等价，勿删）
+    # ------------------------------------------------------------------
+    #  ★ 2026-12-16 修：旧实现缺 __enter__/__exit__，导致所有按 psycopg2 原生写法
+    #    写的 `with conn.cursor() as cur:` 全在进入块时抛 TypeError
+    #    （'PostgresCursor' object does not support the context manager protocol），
+    #    tasks 幂等/风控的 _db_exec 首当其冲 → 全部动作型任务分发失败。
+    #    本类自称「游标包装」，就必须是原生 cursor 的忠实替身；缺协议即不是。
+
+    def __enter__(self) -> "PostgresCursor":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        """与 psycopg2 一致：块结束关闭游标，异常继续向上抛。"""
+        self.close()
+        return False
+
+    # ------------------------------------------------------------------
     # Placeholder / SQL conversion
     # ------------------------------------------------------------------
 
@@ -540,6 +557,16 @@ class PostgresCursor:
     def rowcount(self) -> int:
         """Get affected row count"""
         return self._cursor.rowcount
+
+    @property
+    def description(self):
+        """结果集元信息（None = 本条语句无结果集，如 UPDATE/DELETE/SET）。
+
+        ★ 2026-12-16 补：原生 cursor 有这个属性，包装层漏了它 → 调用方只能靠
+        「SQL 前缀猜有没有结果集」，猜错就 `fetchall()` 撞
+        `ProgrammingError: no results to fetch`。有无结果集就认它，勿按 SQL 前缀判。
+        """
+        return self._cursor.description
 
 
 class PostgresConnection:

@@ -31,6 +31,9 @@ class RunContext:
         "spiral_notified",        # set 已注入换参提示的工具（每工具本轮至多一次）
         "tool_fail_streak",       # {tool: n} 工具连败计数（env 回退路径提示）
         "tool_fail_notified",     # {tool: bool} 已注入连败提示的工具
+        "spiral_replan_streak",   # int run_skill 同名(不分参)连续计数（换参→回炉断路器）
+        "spiral_replan_last",     # str 上一次工具名（换参→回炉断路器独立追踪）
+        "correctable_streak",     # {tool: n} 可修正参数错误连败计数（首败放行、二败才熔断）
     )
 
     def __init__(self) -> None:
@@ -42,3 +45,6 @@ class RunContext:
         self.spiral_notified: Set[str] = set()
         self.tool_fail_streak: Dict[str, int] = {}
         self.tool_fail_notified: Dict[str, bool] = {}
+        self.spiral_replan_streak: int = 0
+        self.spiral_replan_last: str = ""
+        self.correctable_streak: Dict[str, int] = {}

@@ -13,14 +13,14 @@
 
 ## 易错处
 
-· ★ `app.watchlist.predict._by_day` 用 `datetime.fromtimestamp(int(k["time"]))`
+· ★ `chain.frozen_predict.predict._by_day` 用 `datetime.fromtimestamp(int(k["time"]))`
   ⇒ `time` **必须**是 int 时间戳。给成日期串不会报错，只会在 `beta_regime` 里
   静默返回 `{"beta": None, "corr": None, "regime": "unknown"}` —— 大盘权重退化，看不出来。
 · ★ `predict.MIN_BARS = 60` ⇒ 根数不足时 `predict_next_day` 直接返回 `None`（**不报错**）。
   所以本模块的默认根数（120）远大于下限，且调用方**不许**把 `None` 兜底成 0.5。
 · 取不到日期的行**整行丢弃**，不猜、不填占位符（占位日期会污染 base_idx 定位）。
-· 大盘 K 线走 `app.watchlist.predict.load_market_klines`（已是 int 时间戳形状），
-  **不要自己再取一遍指数** —— 那是第二条口径，两边必然漂移。
+· 大盘 K 线走 data_sources 的 `coord_index` 指数日线门面（多源降级），返回
+  日期串需经 `_to_date_str`/`_to_ts` 转成 int 时间戳，与个股同口径。
 """
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def _to_date_str(v: Any) -> Optional[str]:
 
 
 def _to_ts(date_str: str) -> Optional[int]:
-    """`YYYY-MM-DD` → int 时间戳（本地时区，与 `load_market_klines` 同口径）。"""
+    """`YYYY-MM-DD` → int 时间戳（本地时区，个股/大盘两路共用同一口径）。"""
     try:
         return int(datetime.strptime(date_str[:10], "%Y-%m-%d").timestamp())
     except (ValueError, TypeError):
@@ -119,17 +119,40 @@ def daily_bars(code: str, n: Optional[int] = None) -> List[Dict[str, Any]]:
 
 
 def market_bars(n: Optional[int] = None) -> List[Dict[str, Any]]:
-    """大盘日线（上证 `000001`），形状已是 `predict` 要的 `time`(int ts) + OHLC。
+    """大盘日线（上证 `000001`），形状 `time`(int ts) + OHLCV（与个股同口径）。
 
-    失败返回 `[]` ⇒ `predict_next_day` 会退化成"仅个股独立分"，**不会崩**（设计如此）。
+    走 data_sources 的 `coord_index` 指数日线门面（多源顺序降级，akshare 全历史兜底；
+    与 market_cn 本地聚合逐日对拍一致）。失败返回 `[]` ⇒ `predict_next_day`
+    退化为"仅个股独立分"，**不会崩**（设计如此）。
     """
     _n = int(n or bars_default())
     try:
-        from app.watchlist.predict import load_market_klines
-        return list(load_market_klines(_n) or [])
+        from app.data_sources.coord_index import coordinate
+        out = coordinate("index_kline", code="000001", timeframe="1D", limit=_n)
+        rows = ((out.get("data") or {}).get("rows") or []) if out.get("ok") else []
     except Exception as e:
         logger.debug("[KlineFeed] 取大盘日线失败(fail-open): %s: %s", type(e).__name__, e)
         return []
+
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        d = _to_date_str(r.get("date"))
+        if not d:
+            continue                      # ★ 日期解析不出 ⇒ 整行丢，不猜
+        ts = _to_ts(d)
+        if ts is None:
+            continue
+        out.append({
+            "time": ts,
+            "open": _f(r.get("open")),
+            "high": _f(r.get("high")),
+            "low": _f(r.get("low")),
+            "close": _f(r.get("close")),
+            "volume": _f(r.get("volume")),
+        })
+    return out
 
 
 def enough(bars: Optional[Sequence[Any]], minimum: int = 60) -> bool:

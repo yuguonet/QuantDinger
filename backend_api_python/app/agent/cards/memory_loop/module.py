@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
-from typing import List
+from typing import Dict, List
 import json
 
 from ...log import logger
@@ -17,40 +17,60 @@ from ..runtime import Effect
 _TRACE = Path(__file__).resolve().parents[2] / "traces" / "qd_agent_runs.jsonl"
 
 
-def _incidents(limit_lines: int = 3000) -> Counter:
-    c: Counter = Counter()
+def _incident_of(e: dict) -> str:
+    """事件 → 失败签名（类型+条目，去用户正文）。"""
+    ev = str(e.get("event") or "")
+    if ev == "tool_banned":
+        return f"熔断：{str(e.get('tool') or '?')}｜{str(e.get('error') or '')[:60]}"
+    if ev == "future_dates_fabricated":
+        return "编造未来日期"
+    if ev == "step_error":
+        return f"步骤错误：{str(e.get('error') or '')[:60]}"
+    if ev == "run_exception":
+        return f"run 异常：{str(e.get('exc') or '')[:60]}"
+    if ev == "plan_replan":
+        return f"计划回炉：{str(e.get('status') or '?')}"
+    return ""
+
+
+def _incidents(limit_lines: int = 3000) -> Dict[str, int]:
+    """按 run 分段的事故计数（run_id 分段；素材2 修复：教训=同类跨 run 反复，
+    非全局高频——跨 ≥2 个近 run 出现的签名才入选）。"""
+    runs: Dict[str, Counter] = {}
     if not _TRACE.is_file():
-        return c
+        return {}
     try:
         lines = _TRACE.read_text(encoding="utf-8", errors="replace").splitlines()[-limit_lines:]
     except Exception:
-        return c
+        return {}
     for line in lines:
         try:
             e = json.loads(line)
         except Exception:
             continue
-        ev = str(e.get("event") or "")
-        if ev == "tool_banned":
-            tool = str(e.get("tool") or "?")
-            err = str(e.get("error") or "")[:80]
-            c[f"{tool} 被熔断：{err}"] += 1
-        elif ev == "future_dates_fabricated":
-            c["编造未来日期（需先按交易日历核对）"] += 1
-        elif ev == "step_error":
-            c[f"步骤异常：{str(e.get('error') or '')[:60]}"] += 1
-        elif ev == "run_exception":
-            c[f"run 异常：{str(e.get('exc') or '')[:60]}"] += 1
-        elif ev == "plan_replan":
-            c[f"计划回炉（status={e.get('status')}）"] += 1
-    return c
+        run_id = str(e.get("run_id") or "").strip()
+        if not run_id:
+            continue
+        if run_id not in runs:
+            runs[run_id] = Counter()
+        sig = _incident_of(e)
+        if sig:
+            runs[run_id][sig] += 1
+    # 近 3 个 run 窗口：签名跨 run 频度（≥2 个 run 反复才入选——同类反复，
+    # 非全局高频）
+    recent = list(runs.values())[-3:]
+    score: Dict[str, int] = {}
+    for run_counter in recent:
+        for sig in run_counter:
+            score[sig] = score.get(sig, 0) + 1
+    return {sig: run_count for sig, run_count in score.items() if run_count >= 2}
 
 
 def recent_lessons() -> List[str]:
-    c = _incidents()
+    s = _incidents()
     out = []
-    for text, n in c.most_common(3):
-        out.append(f"- {text}（近 {n} 次）")
+    for text, score in sorted(s.items(), key=lambda kv: -kv[1])[:2]:
+        out.append(f"- {text}（跨 run 重复 {int(score)} 次）")
     return out
 
 

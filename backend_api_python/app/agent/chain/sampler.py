@@ -168,7 +168,12 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
         #   5 个板块全部报 {code:0, msg:'非法板块代码'}）。
         #   sector_members 内部有 _resolve_board_code(name) 做名字→代码映射。
         try:
-            return _fn_sector_members(mode="board_stocks", board_name=name)
+            out = _fn_sector_members(mode="board_stocks", board_name=name)
+            if isinstance(out, (list, dict)):
+                return out
+            logger.debug("[sampler] 板块成分股失败(%s): %s", name,
+                         getattr(out, "error", type(out).__name__))
+            return None
         except Exception as e:
             logger.debug("[sampler] 板块成分股失败(%s): %s", name, e)
             return None

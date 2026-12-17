@@ -28,7 +28,7 @@ def _on_pre_plan(ctx: dict) -> List[Effect]:
     except Exception:
         return []
     return [Effect("advise", "【fewshot·骨架（只参考，不照搬）】\n" + text[:600]),
-            Effect("metric", {"metric": "fewshot_hit_rate", "value": 1.0,
+            Effect("metric", {"metric": "fewshot_retrieved", "value": 1.0,
                               "window": "run", "card_id": "fewshot",
                               "card_version": 1})]
 

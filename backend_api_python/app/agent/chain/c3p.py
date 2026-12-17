@@ -78,7 +78,7 @@ _DEFAULT_LLM_TIMEOUT = 180.0     # 秒
 #   后降级（白烧且拿不到证据）。改走独立通道（`llm.complete_direct`，attempts=2）
 #   后，本值即"单次读取超时"，最坏墙钟 ≈ 2×180+6s，且只影响后台旁路。
 #   可用 `QD_C3P_LLM_TIMEOUT` 覆盖（换更快的网关/小模型时可下调）。
-_MIN_BARS = 60                   # 与 app.watchlist.predict.MIN_BARS 对齐（有守卫测试）
+_MIN_BARS = 60                   # 与 chain.frozen_predict.predict.MIN_BARS 对齐（有守卫测试）
 
 _CODE_RE = re.compile(r"(\d{6})")
 
@@ -152,12 +152,12 @@ def _predict_next_day(stock_klines: Sequence[Dict[str, Any]],
                       horizon: int = 1) -> Optional[Dict[str, Any]]:
     """冻结基线的**唯一**入口（惰性 import，方便单测替换）。
 
-    ★ 只调用 `app.watchlist.predict.predict_next_day`，**不改**它（红线 R2：
+    ★ 只调用 `chain.frozen_predict.predict.predict_next_day`，**不改**它（红线 R2：
       基线的系数必须保持冻结，否则 Δp 的分母会自己漂移）。
     horizon（T+N 链 2026-12-16）：穿参到 predict_next_day——horizon≠1 时装载
       pred_weights.json 的 horizon_N 标定系数（单次隔离）。
     """
-    from app.watchlist.predict import predict_next_day
+    from .frozen_predict.predict import predict_next_day
     return predict_next_day(list(stock_klines or []), list(market_klines or []),
                            horizon=max(1, int(horizon or 1)))
 

@@ -1,4 +1,4 @@
-TOTAL=43
+﻿TOTAL=43
 
 ### code/code_tools.py
 | python_calc | 安全计算一个数学表达式（四则/幂/取整/取模 + 少量数学函数），**不执行任意代码**。 |
@@ -53,7 +53,7 @@ TOTAL=43
 | search_intel | 情报检索统一入口：按 scope 返回个股/板块/政策的新闻情报。 |
 
 ### finance/screen_pool.py
-| screen_pool | 全市场选股管道（六池加载 → 均线/换手过滤），Agent/技能直调。 |
+| screen_pool | 全市场选股管道（八池加载 → 均线/换手过滤），Agent/技能直调。 |
 
 ### finance/screener_tools.py
 | search_stocks | 选股：根据自然语言条件（如"PE<20 半导体"）或结构化 filters 从全市场筛选股票， |
@@ -97,3 +97,4 @@ TOTAL=43
 | list_cron_jobs | 列出当前所有定时任务（含下次执行时间、上次运行状态、累计执行次数、错误）。 |
 | remove_cron_job | 彻底删除一个定时任务。 |
 | toggle_cron_job | 启用或禁用一个定时任务（任务记录保留，可再启用）。 |
+

@@ -398,6 +398,7 @@ class PlanMixin:
 
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
+        report["domains"] = plan.get("domains") or []
         # plan 层产出 skill 级规划文本（去 JSON 骨架）。
         # plan_text 全文注入执行器。
         report["plan_text"] = plan.get("plan_text") or ""

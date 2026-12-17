@@ -72,6 +72,7 @@ from .breakers.tool_fail import precheck as _tf_precheck
 from .breakers.tool_fail import on_failure as _tf_on_failure
 from .breakers.bash_spiral import check as _bash_spiral_check
 from .breakers.swap_spiral import check as _swap_spiral_check
+from .breakers.spiral_replan import check as _spiral_replan_check
 from .breakers.fabricated_entity import check as _fe_check
 from .breakers.fabricated_entity import user_codes_of as _fe_user_codes
 from .breakers.format_error import build_correction as _fe_build_correction
@@ -479,9 +480,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             pass
 
     def _card_apply(self, emissions, phase: str = ""):
-        """应用 active 卡的 Effect；shadow 只落 card_shadow 观测。"""
+        """应用 active 卡的 Effect；shadow 只落 card_shadow 观测。
+        §16 A：同时记录本轮 cards_active/cards_injected（run_finish 对照基线字段）。"""
         block = None
         injects = []
+        _active, _injected = set(), set()
         for em in emissions or []:
             card = getattr(em, "card", None)
             status = getattr(em, "status", "")
@@ -502,12 +505,14 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     except Exception:
                         pass
                 continue
+            _active.add(getattr(card, "id", "") or "")
             for e in effects:
                 if e.kind == "metric":
                     self._card_metric(e.payload, card)
                 elif e.kind == "advise":
                     try:
                         self.add_message("user", str(e.payload))
+                        _injected.add(getattr(card, "id", "") or "")
                     except Exception:
                         pass
                 elif e.kind == "block" and e.terminal:
@@ -526,6 +531,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     injects.append(str(e.payload or ""))
                 elif e.kind == "rewrite":
                     injects.append(str(e.payload or ""))
+        try:
+            self._qd_cards_active = sorted(_active)
+            self._qd_cards_injected = sorted(_injected)
+        except Exception:
+            pass
         return block, ("\n\n".join(x for x in injects if x) if injects else "")
 
     def _card_dispatch(self, hook: str, **ctx):
@@ -550,6 +560,53 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self.trace.emit(event, **fields)
         except Exception:
             pass
+
+    # ── 换参回炉（2026-12-17）：helper 抽到 _execute_action_impl 外，保持调度体精简 ──
+    def _spiral_gate(self, action: dict, name: str):
+        """run_skill 换参回炉闸：已禁用技能直接拒；同名换参连续 K ⇒ 判死禁用 + 置回炉理由。
+
+        非 run_skill：仅清零本闸计数（互不干扰）后返回 None。
+        """
+        if name != "run_skill":
+            _spiral_replan_check(action, self._run_ctx)
+            return None
+        params = action.get("params") or {}
+        _sk = str(params.get("name") or params.get("skill") or "").strip()
+        banned = getattr(self, "_qd_spiral_banned_skills", None) or set()
+        if _sk and _sk in banned:
+            return {"output": (
+                f"[已禁用·换参回炉] 本轮已判定 run_skill({_sk}) 换参死螺旋，禁止再调——"
+                "直接据已取结果写结论，或改走别的工具/技能；已有 full_path 请据其读明细。"),
+                "success": False,
+                "metadata": {"tool": "run_skill", "spiral_banned": True, "skill": _sk}}
+        _sr = _spiral_replan_check(action, self._run_ctx)
+        if not _sr:
+            return None
+        _bsk = str(_sr.get("ban_skill") or "")
+        if _bsk:
+            if not hasattr(self, "_qd_spiral_banned_skills"):
+                self._qd_spiral_banned_skills = set()
+            self._qd_spiral_banned_skills.add(_bsk)
+        self._qd_force_replan = _sr.get("replan_reason") or getattr(self, "_qd_force_replan", "")
+        try:
+            self._emit("spiral_replan", tool="run_skill", skill=_bsk,
+                       streak=int((_sr.get("block", {}).get("metadata") or {}).get("streak", 0)),
+                       step=self._steps_taken)
+        except Exception:
+            pass
+        return _sr["block"]
+
+    def _note_bash_kill_replan(self) -> None:
+        """bash 末级（bash_spiral kill）：disable 已生效，补置回炉理由。"""
+        self._qd_force_replan = (getattr(self, "_qd_force_replan", "") or
+            "bash 连续调用未收敛已被禁用——改走非 shell 路径，或用已取结果收尾写结论")
+
+    def _capture_skill_fp(self, name: str, result) -> None:
+        """记录最近一次成功 run_skill 的 full_path（回炉 hint 复用锚点，勿整段重跑）。"""
+        if name == "run_skill" and isinstance(result, dict):
+            _fp = result.get("full_path")
+            if _fp:
+                self._qd_last_skill_fp = str(_fp)
 
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
@@ -599,6 +656,10 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._emit("tool_banned", tool=name, error=_tf["metadata"]["error"],
                        step=self._steps_taken, rehit=True)
             return _tf
+        # 螺旋回炉闸（禁用拦截 + run_skill 同名换参连续 K → 判死禁用+置回炉理由）
+        _sg = self._spiral_gate(action, name)
+        if _sg is not None:
+            return _sg
         #  收尾（评审切片，署名：Loomy agent）：update_plan 触达
         if name == "update_plan":
             self._qd_plan_touched = True
@@ -612,6 +673,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             if _bs["kill"]:
                 self._emit("bash_spiral_disable",
                            step=self._steps_taken, streak=self._run_ctx.bash_streak)
+                # bash 末级：disable 已生效（bash_spiral 已把 bash 摘出工具面）+ 置回炉理由
+                self._note_bash_kill_replan()
             return _bs["block"]
         if _bs["advise"]:
             self.add_message("user", _bs["advise"])
@@ -626,6 +689,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
             raise
         self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
+        self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill full_path 供回炉复用
         # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
         _tf_banned, _tf_msg = _tf_on_failure(action, result, self._run_ctx,
                                             self._qd_banned_tools,
@@ -897,9 +961,14 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._replan_hint = ""       # 每条消息只带本轮产生的回炉摘要（防跨消息残留）
             self._qd_force_s_name = ""   # R4：锻造成功后，下一轮强制用新技能走 S（机器强制，不等 LLM 判）
             self._qd_forged_name = None  # 本轮锻造产物技能名（跨轮消费一次）
+            # 换参回炉（2026-12-17）：run 级、跨回炉轮存活，新请求重置
+            self._qd_spiral_banned_skills = set()   # 本轮判死禁用的 run_skill 技能名
+            self._qd_force_replan = ""              # 换参回炉理由（拼进 hint 后消费一次清空）
+            self._qd_last_skill_fp = ""             # 最近成功 run_skill 的 full_path 锚点（复用）
             # 自适应步数预算：显式 QD_STEP_LIMIT（>0）优先；否则由
             # `_run_inner` 按规划文本步骤数设 3×step+2（上限 24），run 结束恢复原值。
             self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
+            self._qd_plan_body_paths = []
             _cap = _plan_rounds_cap()
             _round = 0
             status, message = "empty", ""
@@ -938,7 +1007,8 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # P1-2（2026-12-14）：状态字面量收敛 RunStatus 单源
                 _failed = (status not in (_RunStatus.IDLE.value,)
                           or (bool(_uncovered)
-                              and getattr(self, "_qd_task_mode", "数据") != "方法论"))
+                              and getattr(self, "_qd_task_mode", "数据") != "方法论")
+                          or bool(getattr(self, "_qd_force_replan", "")))
                 if not _failed:
                     break
                 if _round >= _cap:
@@ -968,6 +1038,20 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     self._replan_hint += (
                         "\n上一轮规划框架（保持其维度结构，勿漂移）：\n"
                         + _prior_text[:1200])
+                # 换参回炉（2026-12-17）：把失败手段 + 禁用 + full_path 锚点带进下一轮 task，
+                # 让规划层真改路、执行层真禁用（否则回炉复读同一 skill）。
+                _fr = str(getattr(self, "_qd_force_replan", "") or "")
+                if _fr:
+                    self._replan_hint += "\n【换参回炉·必须改路】" + _fr
+                    _banned = sorted(getattr(self, "_qd_spiral_banned_skills", set()) or set())
+                    if _banned:
+                        self._replan_hint += (
+                            "\n本轮禁用技能（禁止再选/再调 run_skill）：" + ",".join(_banned))
+                    _fp = str(getattr(self, "_qd_last_skill_fp", "") or "")
+                    if _fp:
+                        self._replan_hint += (
+                            f"\n已有结果落盘(full_path)：{_fp}；据其读明细，勿整段重跑技能。")
+                    self._qd_force_replan = ""   # 消费一次（禁用名单/锚点跨轮保留）
                 if self.trace is not None:
                     try:
                         self.trace.emit("plan_replan", round=_round, status=status)
@@ -989,6 +1073,15 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 self.config.step_limit = int(getattr(self, "_qd_step_limit_orig", 0) or 0)
             except Exception:
                 pass
+            for _path in getattr(self, "_qd_plan_body_paths", []):
+                try:
+                    os.remove(_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as _e:
+                    logger.warning("[plan] 清理临时规划文件失败: %s: %s",
+                                   _path, _e)
+            self._qd_plan_body_paths = []
             if hooks and hooks.get("active_agent") is self:
                 hooks.pop("active_agent", None)
             # Phase A：释放本 run 的卡片预算/状态（防 _turn_usage 跨会话累积）
@@ -1122,6 +1215,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if _plan_text or _goal or _dels or _skill:
             self._qd_task_spec = {"goal": _goal, "deliverables": ([] if _plan_mode == "F" else _dels),
                                   "plan_text": _plan_text, "skill": _skill}
+            _domains = _rep.get("domains")
+            if isinstance(_domains, (list, tuple)) and _domains:
+                _domain = str(_domains[0] or "").strip()
+                if _domain:
+                    self._qd_task_spec["domain"] = _domain
             self._qd_task_mode = _task_mode
             lines = []
             if _skill:
@@ -1147,14 +1245,15 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 # 执行到对应节时 read 全文。小规划零成本（逐字不变）。
                 _cap = _safe_env_int("QD_PLAN_BODY_CAP", 2200)
                 if len(_plan_text) > _cap:
-                    import time as _t
+                    import uuid as _uuid
                     _p = os.path.join(
                         os.path.dirname(os.path.abspath(__file__)),
-                        "tmp", f"plan_body_{int(_t.time())}.md")
+                        "tmp", f"plan_body_{_uuid.uuid4().hex}.md")
                     try:
                         os.makedirs(os.path.dirname(_p), exist_ok=True)
                         with open(_p, "w", encoding="utf-8") as _fh:
                             _fh.write(_plan_text)
+                        self._qd_plan_body_paths.append(_p)
                     except Exception:
                         _p = ""   # 存盘失败 ⇒ 退回全量注入（fail-open，不断链）
                     _secs = re.split(r"(?m)^##\s*", _plan_text)
@@ -1234,6 +1333,26 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # ★ F23：collector 先于动态上下文建，否则注入头污染 user_query/pairs（实测 42 条）
         self._collector = self._make_collector(task)
         task = self._dynamic_context_text(task)
+        _calib = ""
+        try:
+            from .chain.weight_hints import snapshot as _ws
+            _dc = (_ws() or {}).get("domain_calib") or {}
+            _dom = str((getattr(self, "_qd_task_spec", None) or {}).get("domain") or "").strip()
+            _dm = _dc.get(_dom) if _dom else None
+            if _dm is not None:
+                try:
+                    _v = float(_dm)
+                except (TypeError, ValueError):
+                    _v = None
+                if _v is not None and 0 <= _v <= 1:
+                    _calib = (
+                        "【校准参考】你对%s历史预测的概率校准可靠度约 %.0f/100"
+                        "——结论给置信度时按此校准（校准质量非胜率，历史统计窗口参考）。"
+                        % (_dom, _v * 100))
+        except Exception:
+            pass
+        if _calib and isinstance(task, str):
+            task = task + "\n\n" + _calib
         if self.trace is not None:
             # 当轮下发面（装配已完成）；带逐工具 token ⇒ 归档可直接算本轮 schema 成本
             try:
@@ -1331,34 +1450,26 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         #  证据审查回合()
         # grounding 通过后追加一次轻量反问(不重写 message,只用问答段追加到末尾;
         # 异常状态(truncated/empty/budget_wrapped/grounding_failed)不做——那些
-        # 已经在主链处理过,再加自审无意义)。env QD_EVIDENCE_REVIEW=1 才开。
+        # 已经在主链处理过,再加自审无意义)。默认开,env QD_EVIDENCE_REVIEW=0/off/false/no 才关。
         # P1-2：状态字面量收敛 RunStatus 单源
         if status not in (_RunStatus.TRUNCATED.value, _RunStatus.EMPTY.value,
                          _RunStatus.BUDGET_WRAPPED.value, _RunStatus.GROUNDING_FAILED.value):
             _corpus = self._observation_corpus()
-            _review_text = self._run_evidence_review_call(message, _corpus)
-            if _review_text:
-                message = (message or "") + (
-                    "\n\n【证据强度自审·P1-6】\n" + _review_text)
-            # P1-8（2026-12-15 自评置信注入）：按本轮域查 domain_calib——结论段
-            # 自评历史预测兑现率（校准参考）；无数据 fail-open 不注入（未积累不冒充精度）。
-            _calib = ""
+            # §12 A+C（2026-12-16）：消费结构化 verdict；hold 必须改写或隐藏原结论。
+            _review = self._run_evidence_review_call(message, _corpus)
+            _verdict = _review.get("verdict") if isinstance(_review, dict) else "unknown"
+            _rewrote = False
+            if _verdict == "hold":
+                message, _rewrote = self._rewrite_held_answer(message, _corpus)
+            # 埋点：每次自审落 evidence_review trace 事件。
             try:
-                from .chain.weight_hints import snapshot as _ws
-                _dc = (_ws() or {}).get("domain_calib") or {}
-                _dm = _dc.get(str((getattr(self, "_qd_task_spec", None) or {}).get("domain")
-                            or "finance") or {})
-                if _dm:
-                    _v = float(_dm.get("weight") or 0)
-                    if 0 <= _v <= 1:
-                        _calib = ("【自评置信参考】你对%s历史预测的自评兑现率约 %.0f%%——"
-                                 "结论置信度据此校准（兑现率与当日判断无关，历史参考）。"
-                                 % (_dm.get("name") or "本域", _v * 100))
+                self.trace.emit("evidence_review", **{
+                    "verdict": _verdict,
+                    "reason_head": str(_review.get("reason") or "")[:80],
+                    "rewrote": _rewrote,
+                })
             except Exception:
                 pass
-            if _calib:
-                message = (message or "") + ("\n" + _calib)
-
         # ① 结果先出：收尾链转后台（C3P 实测 80~155s，原先用户干等）；细节见
         #   `qd_aftercare._spawn_tail`，QD_TAIL_ASYNC=0 回退同步。
         # ★ 收尾移到 `run()` 的 plan 循环**之后**（多轮 run 只收尾一次，

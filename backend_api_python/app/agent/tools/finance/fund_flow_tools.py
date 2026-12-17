@@ -666,10 +666,10 @@ def sector_flow_daily(board_type: Literal["industry", "concept"] = "industry",
 def _index_flow_rows(days: int = 1) -> Dict[str, List[Dict[str, Any]]]:
     """读各指数资金流分钟序列（kline_index_fflow；本地优先，断档才远端兜底）。
 
-    走 `hub.index_fflow` 契约（app/market_cn/auto/core/data/hub.py → cn_stock_ext），
-    不直连表、不另造读取实现。hub 内部已有新鲜度闸门与远端 300s 熔断。
+    走 `cn_stock_ext.index_fflow` 契约（hub.index_fflow 即转调此实现），
+    不直连表、不另造读取实现。内部已有新鲜度闸门与远端 300s 熔断。
     """
-    from app.market_cn.auto.core.data.hub import index_fflow as _hub
+    from app.data_sources.cn_stock_ext import index_fflow as _hub
     out: Dict[str, List[Dict[str, Any]]] = {}
     for code, _name in _INDEX_FFLOW_INDICES:
         try:

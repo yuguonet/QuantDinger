@@ -157,6 +157,9 @@ class TraceAdapter:
 
     @_failsoft("run_finish")
     def run_finish(self, agent: Any, result: str, status: str) -> None:
+        # §16 A（2026-12-16）：补可观测字段——本轮实际生效/注入的卡 id 列表（对照基线原料）
+        cards_active = getattr(agent, "_qd_cards_active", None) or []
+        cards_injected = getattr(agent, "_qd_cards_injected", None) or []
         self.emit(
             "run_finish",
             status=status,
@@ -164,4 +167,6 @@ class TraceAdapter:
             steps=getattr(agent, "_steps_taken", None),
             tool_call_errors=sum(1 for e in getattr(agent, "tool_call_errors", []) if e),
             duration_s=round(time.time() - self._t0, 3),
+            cards_active=cards_active,
+            cards_injected=cards_injected,
         )

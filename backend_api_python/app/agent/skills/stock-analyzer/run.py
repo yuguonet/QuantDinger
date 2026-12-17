@@ -1741,9 +1741,9 @@ def _fallback_card(code: str, missing: List[str]) -> Optional[Dict[str, Any]]:
 
       · 日线三级复用（deep 暂存 `take_bars` → 60s 缓存 → 自拉），取不到 ⇒ None
         ——连降级地基都没有，调用方维持「装配失败」返回；
-      · name/实时快照/涨停池/资金流/标定分五路并发补齐（墙钟 `_FETCH_TIMEOUT_S`）；
-        标定分走单票 `predict_one` 而非 `attach_prediction`（后者要完整 row，且其
-        `_market_klines` 冷启 bestip 扫描实测可达 74s——放波里受墙钟切断，超时如实缺）；
+      · name/实时快照/涨停池/资金流/研判分五路并发补齐（墙钟 `_FETCH_TIMEOUT_S`）；
+        研判分走单票 `predict_one` 而非 `attach_prediction`（后者要完整 row）；
+        `predict_one` 内的 LLM 研判受波墙钟约束，超时如实缺；
       · tech/patterns 本地计算，rt 对账/封板/拉高出货识别与 deep 同款函数。
 
     仍缺的维度（分时同刻校准/分时形态/多周期）如实缺，missing 留痕——降级只救
@@ -2186,7 +2186,7 @@ def analyze(code: str = "", deep: bool = False,
     market_outlook = {
         "ok": market_p_up is not None,
         "p_up": market_p_up,
-        "source": "watchlist.predict.market_p_up",
+        "source": "model.market_p_up",
         "caliber": "大盘次日涨概率；描述性事实，不进七维投票，也不外推到 T+3 及以后",
     }
     if not market_outlook["ok"]:

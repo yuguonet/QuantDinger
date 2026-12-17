@@ -42,6 +42,18 @@ def on_failure(action: dict, result: Any, ctx: RunContext,
     if not (isinstance(result, dict) and result.get("success", True) is False):
         return (False, None)
     _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
+    # 可修正参数错误（未知参数 / 未放 kwargs / 非法 JSON / fn 不在白名单 / kwargs 非对象）：
+    # 属"机械可修"，**首败不熔断整轮**——给一次按 hint 改正后重试的机会（二败才 ban，防原样空转）。
+    # 否则一次参数笔误（如把 day 写成 date）就把整轮 run_skill 封死（实测 2026-12-17 01:00）。
+    _CORRECTABLE = ("未知参数", "参数必须放在 kwargs", "arguments 不是合法 JSON",
+                    "fn 不在白名单", "kwargs 必须是对象")
+    if any(mk in _err for mk in _CORRECTABLE):
+        _n = int(ctx.correctable_streak.get(name, 0)) + 1
+        ctx.correctable_streak[name] = _n
+        if _n < 2:
+            return (False, f"（参数可修正）{name} 调用参数有误：{_err[:160]}。"
+                           "请按报错/hint 改正参数后**再调一次**"
+                           "（如日期参数名用 day、参数放 kwargs）；不要原样重试。")
     if ban_enabled:
         banned_tools[name] = _err or "执行失败"
         return (True, None)

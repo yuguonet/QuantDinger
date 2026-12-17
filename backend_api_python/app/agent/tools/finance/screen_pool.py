@@ -2,7 +2,7 @@
 """screen_pool —— 全市场选股管道（金融域通用工具，2026-12-11 从 market-screener
 技能选人层搬迁）。
 
-【为什么工具化】universe 加载（六池聚合）+ KPI 过滤（均线/换手）是纯管道、零
+【为什么工具化】universe 加载（七池聚合）+ KPI 过滤（均线/换手）是纯管道、零
 任务意图——板块轮动诊断、环境强弱分层等任何金融数据任务都能复用。market-screener
 技能退役为薄壳（方法论文档+展示规制），数据管道在此。
 
@@ -14,7 +14,7 @@
 
 短中线池常量（工具 docstring 声明，可 env 覆盖）：
   · 均线快/慢/换手下限：QD_SCR_MA_FAST=10 / QD_SCR_MA_SLOW=20 / QD_SCR_TURNOVER_MIN=4.0
-  · 池来源：涨停池/炸板池/龙虎榜/人气榜/连板/历史（六池聚合，_pools 原口径）
+  · 池来源：涨停池/炸板池/龙虎榜/人气榜/连板/昨日首板/昨日炸板（七池聚合，_pools 原口径；历史池已移除）
 """
 from __future__ import annotations
 
@@ -38,11 +38,9 @@ logger = get_logger(__name__)
 
 
 def _limit_frac(code: str) -> float:
-    """板块名义涨停幅度（0~1，如 0.10/0.20/0.30），来自市场 canon
-    `app.market_cn.auto.core.market`（取代原 wheels.gbdt_tail.score.limit_up_threshold）。"""
-    from app.market_cn.auto.core.market import default_market, get_board_type
-    m = default_market()
-    return m.nominal_up_pct(get_board_type(code, m))
+    """板块名义涨停幅度（0~1，如 0.098/0.198），读市场事实源 a.yaml。"""
+    from app.agent.utils.market_rules import board_of, nominal_up_pct
+    return nominal_up_pct(board_of(code))
 
 
 def _norm_code(raw: Any) -> str:
@@ -168,6 +166,62 @@ def _load_zt(day: str) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _load_prev_zt(day: str) -> Dict[str, Dict[str, Any]]:
+    """g 昨日首板池：上一交易日涨停且 continuous_zt_days==1 的股票。
+
+    为什么需要：当日涨停池 `zt` 只含**今日**涨停——昨日首板若今日既未续板、
+    也未炸板，就不在当日任何池里，导致「1进2」候选在候选宇宙层缺失。本池
+    专门把昨日首板补入 universe，供 1进2 接力分析（仅首板，==1）。
+    """
+    from app.data_sources.cn_stock_ext import limit_pool
+    from app.utils.trading_calendar import prev_trading_day
+    prev = prev_trading_day(day, 1)
+    if not prev:
+        return {}
+    rows = limit_pool("limit_up_pool", trade_date=prev)
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        code = _norm_code(r.get("stock_code"))
+        if not code:
+            continue
+        if int(r.get("continuous_zt_days") or 0) != 1:
+            continue
+        out[code] = {
+            "y1_zt": True, "y1_zt_days": 1,
+            "y1_zt_time": str(r.get("zt_time") or ""),
+            "y1_seal_amount": float(r.get("seal_amount") or 0),
+            "y1_turnover_rate": float(r.get("turnover_rate") or 0),
+            "stock_name": str(r.get("stock_name") or ""),
+        }
+    return out
+
+
+def _load_prev_broken(day: str) -> Dict[str, Dict[str, Any]]:
+    """h 昨日炸板池：上一交易日炸板的股票。
+
+    给「昨日炸板→今日回封/承接」候选播种（封板未遂的接力观察），与当日
+    炸板池 `broken` 语义区分开（那是今日炸板）。
+    """
+    from app.data_sources.cn_stock_ext import limit_pool
+    from app.utils.trading_calendar import prev_trading_day
+    prev = prev_trading_day(day, 1)
+    if not prev:
+        return {}
+    rows = limit_pool("broken_board_pool", trade_date=prev)
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        code = _norm_code(r.get("stock_code"))
+        if not code:
+            continue
+        out[code] = {
+            "y1_broken": True,
+            "y1_break_time": str(r.get("break_time") or ""),
+            "y1_open_count": int(r.get("open_count") or 0),
+            "stock_name": str(r.get("stock_name") or ""),
+        }
+    return out
+
+
 def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
     """从K线低位首板起统计「N天M板」波次（不按固定窗口）。
 
@@ -287,25 +341,6 @@ def _load_lianban(day: str, window: Optional[int] = None,
     return out
 
 
-def _load_history(day: str, days: Optional[int] = None) -> List[str]:
-    """f 历史池：最近 N 日内已入选的股票代码（去重）。
-
-    私有：内部读取 helper，不注册为工具（技能侧经 _pools 兼容面取用）。
-    """
-    import importlib
-    from app.utils.trading_calendar import prev_trading_day, trade_date_range
-    history = importlib.import_module("app.agent.skills.market-screener._history")
-    n = days if days is not None else _env_int("QD_SCR_HIST_DAYS", 5)
-    trade_days = trade_date_range(prev_trading_day(day, n), prev_trading_day(day, 1))
-    out = history.read(days=n, end_day=day, selected_only=True, trade_days=trade_days)
-    codes: Set[str] = set()
-    for r in out["rows"]:
-        code = _norm_code(r.get("stock_code"))
-        if code:
-            codes.add(code)
-    return sorted(codes)
-
-
 def _names_from_basic(codes: Set[str]) -> Union[dict, ToolResult]:
     """从 stock_basic_info 补齐各池未携带的股票名称（只读批量，缺库不阻断筛选）。"""
     if not codes:
@@ -324,7 +359,7 @@ def _names_from_basic(codes: Set[str]) -> Union[dict, ToolResult]:
 
 
 def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
-    """第一步总入口：六池取数 → 代码归一化 → 统计每票在哪些池出现。
+    """第一步总入口：七池取数 → 代码归一化 → 统计每票在哪些池出现。
 
     Args:
         day: 目标交易日 YYYY-MM-DD
@@ -336,10 +371,11 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     broken = _load_broken(day)
     zt = _load_zt(day)
     lianban = _load_lianban(day)
-    history = _load_history(day)
+    prev_zt = _load_prev_zt(day)
+    prev_broken = _load_prev_broken(day)
 
     names: Dict[str, str] = {}
-    for m in (lhb, broken, hot, zt):
+    for m in (lhb, broken, hot, zt, prev_zt, prev_broken):
         for code, rec in m.items():
             nm = rec.get("stock_name") if isinstance(rec, dict) else ""
             if nm:
@@ -347,7 +383,8 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
 
     pool_maps = {
         "lhb": lhb, "hot": hot, "broken": broken, "zt": zt,
-        "lianban": lianban, "history": {c: 1 for c in history},
+        "lianban": lianban,
+        "prev_zt": prev_zt, "prev_broken": prev_broken,
     }
     universe: Dict[str, Dict[str, Any]] = {}
     for name, m in pool_maps.items():
@@ -372,11 +409,17 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
             rec["lianban_days"] = lianban[code]
         if code in lhb:
             rec.update({k: v for k, v in lhb[code].items() if k not in rec})
+        if code in prev_zt:
+            rec["y1_zt"] = True
+            rec.update({k: v for k, v in prev_zt[code].items() if k not in rec})
+        if code in prev_broken:
+            rec["y1_broken"] = True
+            rec.update({k: v for k, v in prev_broken[code].items() if k not in rec})
         rec["stock_name"] = names.get(code, "")
 
     return {
         "day": day,
-        "source": "screen_pool六池管道(cn_stock_ext+dragon_tiger_local+screen_query+history)",
+        "source": "screen_pool七池管道(cn_stock_ext+dragon_tiger_local+screen_query)",
         "universe": universe,
         "pools": pool_maps,
         "missing": [],
@@ -483,7 +526,7 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
 
 
 def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
-    """全市场选股管道（六池加载 → 均线/换手过滤），Agent/技能直调。
+    """全市场选股管道（七池加载 → 均线/换手过滤），Agent/技能直调。
 
     落盘渐进披露（2026-12-11 用户裁定）：数据本体全量写 tmp 文件、上下文
     只给路径+计数+前5锚点——观测信封瘦身（全量进上下文=几十 KB 观测），
@@ -577,7 +620,7 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     # 落盘失败 fail-open：全量兜底（不断链）
     return {
         "day": day,
-        "source": "screen_pool六池管道(cn_stock_ext+dragon_tiger_local+screen_query+history)",
+        "source": "screen_pool七池管道(cn_stock_ext+dragon_tiger_local+screen_query)",
         "universe": collected["universe"],
         "pools": collected["pools"],
         "filtered": filtered,

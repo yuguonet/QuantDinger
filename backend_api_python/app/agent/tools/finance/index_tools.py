@@ -29,7 +29,7 @@ def _index_minute_bars(code: str, days: int = 1) -> List[Dict[str, Any]]:
     个股分时请走 _get_intraday_structure（同码 000001 在那边是个股=平安银行）。
     """
     try:
-        from app.market_cn.auto.core.data.hub import index_minute
+        from app.data_sources.cn_stock_ext import index_minute
         rows = index_minute(code=code, days=days) or []
     except Exception as e:
         logger.warning("[index_tools] %s 指数分时读取失败: %s", code, e)

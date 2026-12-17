@@ -1,6 +1,6 @@
 ---
 name: market-prediction
-description: A股大盘择时预测。当用户问"大盘怎么走""现在能不能买""大盘择时""仓位建议""市场风险"时触发。基于本地数据源（market_cn + watchlist.predict），输出结构化择时报告。不含资金流曲线/序列快照类数据呈现问题（曲线走 market_flow_realtime() 工具取证）。
+description: A股大盘择时预测。当用户问"大盘怎么走""现在能不能买""大盘择时""仓位建议""市场风险"时触发。基于本地数据源（market_cn）与 LLM 研判，输出结构化择时报告。不含资金流曲线/序列快照类数据呈现问题（曲线走 market_flow_realtime() 工具取证）。
 metadata:
   version: 1.0.0
   tags: market, prediction, timing, a_share, index
@@ -36,7 +36,7 @@ metadata:
 | 大盘资金流向 | `app.market_cn.fund_flow_api.market_flow_summary` | DB 分钟资金聚合（本地），北向/两融已彻底剔除 |
 | 情绪指标（涨跌停/炸板/贪恐/市场宽度） | `app.market_cn.dragon_limit` + `emotion.fetch_emotion_cycle`（贪恐指数） | 本地协调器/缓存 |
 | 板块轮动/热度 | `app.market_cn.hot_sectors` / `sector_history` | 本地 DB 计算 |
-| 预测模型（P(T+1↑)） | `app.watchlist.predict` | 已标定 Logistic；实际入口为 `market_score_from_features()` |
+| 大盘研判（P(T+1↑)） | `app.agent.skills._p_up_judge`（共享 LLM 研判层） | LLM 基于五维因子事实给 p_up/direction；不复用 AUC 标定模型 |
 | 估值分位（PE/PB/股债利差） | 技能内直连 akshare：上证 `stock_market_{pe,pb}_lg`（短周期）+ 沪深300 `stock_index_{pe,pb}_lg`（长周期）+ `bond_zh_us_rate` | 用户 2026-11-28 拍板：技能内直连，不动数据层；30 分钟进程内缓存 |
 
 ## 架构分层
@@ -46,7 +46,7 @@ market-prediction (Skill)
 ├── scripts/               # 可执行代码（Anthropic SKILL 标准目录约定）
 │   ├── run.py             # 入口：predict_market() → SkillReport
 │   ├── _factors.py        # 纯计算：五维因子（技术/资金/情绪/估值/新闻刺激）
-│   ├── _model.py          # 模型推理：复用 watchlist.predict + 大盘专用逻辑
+│   ├── _model.py          # 研判层：共享 LLM judge + 五维因子交叉校验
 │   ├── _report.py         # 报告生成：formal/brief 双模板
 │   └── common.py          # 共享类型与工具
 └── references/
@@ -139,7 +139,7 @@ position_advice = report["position_sizing"]["current_tier"]
 - **情绪面 (15%)**：涨跌停、炸板率、贪恐指数、市场宽度（上涨家数占比）
 - **估值面 (15%)**：上证短周期 + 沪深300长周期 PE/PB 分位融合（长 0.6 / 短 0.4）、股债利差、估值中枢偏离
 
-**模型层**：复用 `app.watchlist.predict.market_score_from_features()`（已标定 Logistic；旧文档写的 `market_p_up()` 不存在），输出 `p_up`、`logit`、`breakdown`。降级维度不混入因子分，置信度按可用维度数打折；当模型健康度未实测（`data_status != "available"`）时，最终 `confidence` 上限 0.75，原始一致性保留在 `confidence_raw`，报告中标注“已折减”。
+**研判层**：`app.agent.skills._p_up_judge` 共享 LLM 研判层基于五维因子事实给出 `p_up` / `direction` / `confidence`（不使用 AUC 标定模型）。五维因子仍独立加权得 `factor_p_up` 作交叉校验，降级维度不混入因子分，置信度结合 LLM 研判置信度与因子完整度；研判不可用时降级为中性且 `confidence=0`，并在 `breakdown.error` 留痕。当模型健康度未实测（`data_status != "available"`）时，最终 `confidence` 上限 0.75，原始一致性保留在 `confidence_raw`，报告中标注“已折减”。
 
 ## 仓位建议逻辑
 
@@ -160,7 +160,7 @@ position_advice = report["position_sizing"]["current_tier"]
 
 ## 依赖说明
 
-- **本地模块**：`app.market_cn.*` + `app.watchlist.predict`
+- **本地模块**：`app.market_cn.*` + 共享研判层 `app.agent.skills._p_up_judge`
 - **估值**：技能内直连 akshare（用户拍板，不动数据层），30 分钟进程内缓存
 - **新闻**：`app.services.news_search` + `app.services.news_analysis`，缓存未命中允许实时搜索，10 分钟进程内缓存
 - **缓存复用**：`market_cn.china_market` 文件缓存 + 内存缓存双层

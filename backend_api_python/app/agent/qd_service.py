@@ -1410,12 +1410,9 @@ class QDAgentService:
     # 同步执行（worker 线程内跑）
     def _run_sync(self, message: str, session_id: str) -> str:
         bind_run_session(session_id)  # to_thread 换线程，重新绑定钩子表
-        # R3：run_id 分级到 <session>_<turn>（turn=一次 chat），observe/aftercare 同源
-        try:
-            from .qd_hooks import bind_run_id, next_run_turn
-            bind_run_id(f"{session_id}_{next_run_turn()}")
-        except Exception:
-            pass
+        # 队列入口沿用其 UUID，使停止位与钩子表使用同一身份；直调才分配 turn ID。
+        from .qd_hooks import ensure_run_id
+        _run_id = ensure_run_id(session_id)
         # A-01（更正）：同会话串行化在 **本线程（T2）** 内用 threading.Lock
         # 实现 —— 覆盖超时孤儿 run（asyncio.Lock 在 chat 层会在取消时提前释放）。
         # A-02 方向2：run 真正结束（含超时后的孤儿 run 自然结束）时
@@ -1436,6 +1433,16 @@ class QDAgentService:
             _got_lock = True
         if not _got_lock:
             logger.warning("[session] 会话锁等待超时 %ss，拒绝本轮：%s", _lock_to, session_id)
+            try:
+                unregister_run_hooks(session_id)
+            except Exception:
+                pass
+            try:
+                from .message_queue import clear_stop_run
+                clear_stop_run(_run_id)
+            except Exception as e:
+                logger.warning("[session] 清理停止标记失败: %s: %s",
+                               type(e).__name__, e)
             return ("[会话繁忙] 该会话上一个任务仍在执行（可能已卡死）；本次未执行。"
                     "请稍后重试，或先发送停止指令。")
         agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
@@ -1455,7 +1462,8 @@ class QDAgentService:
         except Exception:
             _service_cancel_check = None
         try:
-            if _service_cancel_check is not None:
+            if (_service_cancel_check is not None
+                    and not _hooks_now().get("step_checks")):
                 register_run_hooks(session_id, step_checks=[_service_cancel_check])
         except Exception:
             pass
@@ -1745,6 +1753,12 @@ class QDAgentService:
                 unregister_run_hooks(session_id)
             except Exception:
                 pass
+            try:
+                from .message_queue import clear_stop_run
+                clear_stop_run(_run_id)
+            except Exception as e:
+                logger.warning("[session] 清理停止标记失败: %s: %s",
+                               type(e).__name__, e)
 
     # 对外契约：agent.chat(message, session_id=...)
     async def chat(self, message: str, session_id: str = None, **kwargs):

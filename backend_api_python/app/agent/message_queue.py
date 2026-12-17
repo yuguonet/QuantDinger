@@ -17,6 +17,7 @@ import json
 import logging
 import queue
 import threading
+import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
 from typing import Optional
@@ -226,13 +227,16 @@ def _worker_loop_guarded():
     的二次 set_result）就会让该 worker 线程永久消失——4 个消费者变 3 个、2 个…
     表现为"队列悄悄堆积"，日志里只有一条 traceback，极易误判为"agent 卡死"。
     """
+    failures = 0
     while True:
         try:
             _worker_loop()
             return          # 正常退出只可能是毒丸
         except BaseException as e:      # noqa: BLE001 - 保活优先
+            failures += 1
             logger.error("[MQ] Worker 循环异常，重启消费循环(线程保活): %s",
                          e, exc_info=True)
+            time.sleep(min(2 ** min(failures - 1, 5), 30))
 
 
 def _worker_loop():

@@ -319,13 +319,13 @@ def main() -> int:
         # 模型还会误以为第二轮失败而反复重试 —— 这里直接显式报错并给正确写法。
         stray = sorted((set(spec) - {"fn", "kwargs"}) & set(sig.parameters))
         if stray:
-            print(json.dumps({
-                "ok": False,
-                "error": f"参数必须放在 kwargs 里: {stray}",
-                "hint": ("正确写法: arguments='{\"kwargs\": {\"codes\": \"600000,000001\"}}'；"
-                         "顶层参数会被忽略，别把 codes/fn 平铺在 arguments 第一层"),
-            }, ensure_ascii=False))
-            return 2
+            # 折叠治法（2026-12-17 用户指示，历史既定）：顶层 stray 参数直接并入 kwargs，
+            # 不报错——"参数写错→报错→换写法重试"这一路收窄（此前报错模型会换写法重试
+            # 浪费一轮；折叠一次到位）。
+            merged = dict(kwargs or {})
+            for _k in stray:
+                merged[_k] = spec[_k]
+            kwargs = merged
         unknown = set(kwargs) - set(sig.parameters)
         if unknown:
             # 模型编造 kwargs（strategy/market_cap/with_mtf…）被拒后

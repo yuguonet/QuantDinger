@@ -318,6 +318,42 @@ def list_system_tasks() -> List[Dict[str, Any]]:
     return out
 
 
+def _db_exec(sql: str, params: tuple = ()):
+    """幂等/风控状态执行器（契约见 tasks/idempotency.set_db_exec）。
+
+    ★ 2026-12-16 修（四条缺陷，逐个都会让动作型任务全线失败）：
+      1. `with conn.cursor() as cur` 曾撞 TypeError（包装游标缺上下文管理器协议），
+         已由 db_postgres.PostgresCursor 补齐 `__enter__/__exit__`，此处保留契约写法；
+      2. **写语句必须显式 commit**——get_db_connection 归还连接前统一 rollback，
+         不 commit 等于「认领了幂等键又悄悄回滚」，qd_action_idem/qd_risk_state
+         永不落库 → 幂等形同虚设（重复下单/预算清零风险）；
+      3. UPDATE/DELETE 无结果集，无条件 fetchall() 会抛
+         `ProgrammingError: no results to fetch`，故按 cur.description 判有无结果集；
+      4. 契约要求**元组行**（消费方 risk.state_get 用 `rows[0][0]`、
+         idem._get_row 用 `rows[0][:3]` 解包），而连接层是 RealDictCursor 的字典行，
+         必须在本层适配成元组；且 INSERT…RETURNING 的首行被游标包装吃掉
+         （留给 lastrowid，见 PostgresCursor.execute docstring），要补回结果行里。
+
+    放在模块级（不在 install 闭包里）是为了可被冒烟/回归直接实调——注入体本身
+    必须能被单独验证，否则只能靠跑整轮调度才发现它坏。
+    """
+    from app.utils.db import get_db_connection       # 惰性 import：保持无 DB 环境可 import
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            if cur.description is None:              # 无结果集（UPDATE/DELETE/DDL）
+                rows = []
+            else:
+                rows = cur.fetchall()
+                cached = cur.returning_row           # INSERT…RETURNING 首行（被包装缓存）
+                if cached is not None:
+                    rows = [cached] + rows
+        conn.commit()
+        # 字典行 → 元组行（按结果集列序；RealDictRow 保留列序）
+        return [tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in rows]
+
+
 def install(conn_factory: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
     """集成F 启动接线：①system 登记 ②事件转发 ③触发适配器注册 ④动作适配器/风控闸/fire_fn/scanner/agent sweep。
 
@@ -334,13 +370,6 @@ def install(conn_factory: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
     #    未注入时幂等和风控状态全是内存态，重启丢失 → 可能重复下单/预算清零
     try:
         from ..idempotency import set_db_exec
-        from app.utils.db import get_db_connection
-
-        def _db_exec(sql: str, params: tuple = ()):
-            with get_db_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    return cur.fetchall()
 
         set_db_exec(_db_exec)
         report["db_exec"] = True

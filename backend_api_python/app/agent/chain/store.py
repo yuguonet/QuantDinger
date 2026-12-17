@@ -815,10 +815,10 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                # BUG-9 序修（2026-12-15）：GROUP BY 归一前置——变体链
-                # （stock+analyze+600929 vs stock+analyze）在 LIMIT 前坍缩同一键，
-                # runs 正确聚合不再被变体挤占名额（原 LIMIT 后 Python merge
-                # 丢聚合精度）；_sql_chain_norm 与 Python 侧 _normalize_chain_name 同源。
+                -- BUG-9 序修（2026-12-15）：GROUP BY 归一前置——变体链
+                -- （stock+analyze+600929 vs stock+analyze）在 LIMIT 前坍缩同一键，
+                -- runs 正确聚合不再被变体挤占名额（原 LIMIT 后 Python merge
+                -- 丢聚合精度）；_sql_chain_norm 与 Python 侧 _normalize_chain_name 同源。
                 SELECT _sql_chain_norm(t.name) AS chain_name,
                        COUNT(*) AS runs,
                        COUNT(*) FILTER (WHERE t.correct IS FALSE) AS falsified,

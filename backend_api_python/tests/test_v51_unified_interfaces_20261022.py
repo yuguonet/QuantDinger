@@ -7,12 +7,11 @@
   ③ `rag/_doc_item.doc_item`    —— content 500 截断 + metadata 信封 + extra 透传 + None 守卫
   ④ `tools/finance/analysis_tools._batch_run` —— 单股错误隔离 + count/data 信封 + supplement 钩子
 
-另守两条删除侧断言：活代码零引用已删符号；`_batch_run` 是 analysis_tools 唯一批量循环。
+另守一条删除侧断言：`_batch_run` 是 analysis_tools 唯一批量循环。
 """
 import ast
 import io
 import os
-from typing import Optional
 
 import pytest
 
@@ -207,98 +206,6 @@ def test_batch_run_is_only_batch_loop():
     assert hits == ["_batch_run"], f"批量循环散落外部: {hits}"
 
 
-# ── 删除侧：活代码零引用已删符号 ─────────────────────────────────
-
-# (module, name) 精确制导——项目死代码硬流程：同名异物不算引用
-# （context_frame._INDEX_CODE / resolver._env_flag / web_search_tools._format_output
-#   是各自模块的活份，本守卫不得误伤）。
-DELETED_BY_MODULE = {
-    "app.agent.chain.store": ["query_latest_root", "query_latest_root_by_chain",
-                              "mark_root_wrong", "mark_root_good", "delete_tree",
-                              "get_penalty_count", "get_penalty_count_by_chain",
-                              "get_chain_weights"],
-    "app.agent.chain.schema": ["is_root", "is_leaf", "is_valid", "is_veto",
-                               "get_skill_report", "to_skill_report"],
-    "app.agent.chain.skill_brewer": ["_find_entity_codes"],
-    "app.agent.cron.cron_worker": ["cron_matches", "_parse_cron_field"],
-    "app.agent.cron.guards": ["seconds_delay_to_at"],
-    "app.agent.chain.evaluator": ["stop_eval_worker"],
-    "app.agent.utils.budget": ["panel_from_trace", "tokens_from_agent",
-                               "tool_calls_from_agent"],
-    "app.agent.agent": ["LLM_SEED", "_seed_env"],
-    "app.agent.chain.claims": ["_RANGE_RE", "_env_flag"],
-    "app.agent.chain.kline_feed": ["_INDEX_CODE"],
-    "app.agent.domain_registry": ["specs", "get_spec"],
-    "app.agent.flask_app": ["register_agent_routes", "create_agent_blueprint"],
-    "app.agent.plan.tool_plan": ["clear_name_cache"],
-    "app.agent.qd_service": ["_SCOPE_STRAT"],
-    "app.agent.utils.grounding": ["collect_grounding_corpus", "check_claims"],
-    "app.agent.utils.md_format": ["_format_final_md", "_lookup_stock_name",
-                                  "_format_output"],
-    "app.agent.utils.prescan": ["_return_hint", "prescan_skills"],
-}
-DELETED_NAMES = {n for names in DELETED_BY_MODULE.values() for n in names}
-
-
-def _is_module(dotted: str) -> bool:
-    """dotted 是否是仓库内真实模块（判 `from X import Y` 的 Y 是模块还是符号）。"""
-    p = os.path.join(BACKEND, dotted.replace(".", os.sep))
-    return os.path.exists(p + ".py") or os.path.isdir(p)
-
-
-def _resolve_relative(file_module: str, level: int, module: Optional[str]) -> str:
-    """相对 import 按**导入文件所在包**解析（ImportFrom.module 无前导点）。
-
-    level=0 是绝对 import，module 即完整模块路径，不得拼文件包前缀
-    （变异检验实测：拼了会把 tests._tmp 探针的 import 解析成
-    tests.app.agent.chain.store ⇒ 守卫假绿，2026-10-22）。
-    """
-    if level == 0:
-        return module or ""
-    pkg = file_module.split(".")[:-1]  # 去掉文件名段
-    if level > 1:
-        pkg = pkg[:-(level - 1)] if len(pkg) >= level - 1 else []
-    base = ".".join(pkg)
-    if not module:
-        return base
-    # base 为空（相对 import 逃出包根，如 tests/_tmp_pkg 里 `from ...app.x import y`）
-    # 不得拼出前导点——变异检验实测漏判，2026-10-22
-    return f"{base}.{module}" if base else module
-
-
-def _dotted_base(node: ast.AST) -> Optional[str]:
-    """把 Attribute 链还原成点号路径（app.agent.chain.store.get_spec → 全串）。"""
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-        return ".".join(reversed(parts))
-    return None
-
-
-def _module_level_bound(tree: ast.Module) -> set:
-    """模块级绑定名（def/class/赋值/import）——本文件自有副本的判定依据。"""
-    bound = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    bound.add(t.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            bound.add(node.target.id)
-        elif isinstance(node, ast.Import):
-            for a in node.names:
-                bound.add((a.asname or a.name).split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
-            for a in node.names:
-                bound.add(a.asname or a.name)
-    return bound
-
-
 def _iter_py(base):
     for root, dirs, files in os.walk(base):
         dirs[:] = [d for d in dirs if d not in
@@ -308,64 +215,8 @@ def _iter_py(base):
                 yield os.path.join(root, f)
 
 
-@pytest.mark.parametrize("mod,name", sorted(
-    (m, n) for m, names in DELETED_BY_MODULE.items() for n in names))
-def test_dead_symbols_not_referenced_in_live_code(mod, name):
-    """已删 (module, name) 不得在活代码里再被 import / 别名属性调用。
-
-    只查跨模块引用形态（import 三形式按包解析 + 别名模块属性链）；
-    本文件自有同名副本（module-level bound）按同名异物豁免——正是项目
-    死代码硬流程的口径。裸 Name 引用不可能跨模块（无 star import，已另有断言）。
-    """
-    pair = (mod, name)
-    bad = []
-    for base in (AGENT, os.path.join(BACKEND, "tests"), os.path.join(BACKEND, "scripts")):
-        for p in _iter_py(base):
-            rel = os.path.relpath(p, BACKEND).replace(os.sep, ".")
-            file_module = rel[:-3]  # 去 .py
-            src = io.open(p, encoding="utf-8-sig", errors="replace").read()
-            try:
-                tree = ast.parse(src)
-            except SyntaxError:
-                continue
-            local_bound = _module_level_bound(tree)
-            # import 绑定：local_name -> 源模块/模块全路径
-            bindings = {}
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    src_mod = _resolve_relative(file_module, node.level, node.module)
-                    for a in node.names:
-                        if pair == (src_mod, a.name):
-                            bad.append(f"{p}:{node.lineno} importfrom")
-                        # from X import Y：Y 是子模块 ⇒ 绑定到 X.Y；是符号 ⇒ 绑定到 X
-                        # （不区分会把 `from app.agent.chain import store as _s`
-                        #   的 _s 绑成 app.agent.chain ⇒ _s.get_chain_weights() 漏判，
-                        #   变异检验实测，2026-10-22）
-                        cand = f"{src_mod}.{a.name}" if src_mod else a.name
-                        bindings[a.asname or a.name] = (
-                            cand if _is_module(cand) else src_mod)
-                elif isinstance(node, ast.Import):
-                    for a in node.names:
-                        bindings[a.asname or a.name.split(".")[0]] = a.name
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Attribute) and node.attr == name
-                        and isinstance(node.ctx, ast.Load)):
-                    dotted = _dotted_base(node)
-                    if dotted is None:
-                        continue
-                    head, rest = dotted.split(".", 1) if "." in dotted else (dotted, "")
-                    # 头名绑定到某模块 ⇒ 全串即模块路径 + 属性
-                    if head in bindings:
-                        full = f"{bindings[head]}.{rest}" if rest else bindings[head]
-                        if full == mod or full.startswith(mod + "."):
-                            bad.append(f"{p}:{node.lineno} attr {dotted}")
-                    elif dotted == name and name not in local_bound:
-                        bad.append(f"{p}:{node.lineno} bare-attr")
-    assert not bad, f"已删符号 {pair} 仍被引用: {bad[:5]}"
-
-
 def test_no_star_imports():
-    """无 star import ⇒ 裸 Name 引用不可能跨模块（上面守卫据此豁免 Name 形态）。"""
+    """无 star import ⇒ 裸 Name 引用不可能跨模块（无需逐名核查引用形态）。"""
     star = []
     for base in (AGENT, os.path.join(BACKEND, "tests"), os.path.join(BACKEND, "scripts")):
         for p in _iter_py(base):

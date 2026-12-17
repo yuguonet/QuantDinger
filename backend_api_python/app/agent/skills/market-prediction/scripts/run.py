@@ -3,7 +3,7 @@
 market-prediction/run.py — A股大盘择时预测技能入口
 
 设计原则：
-1. 纯本地数据源（market_cn + watchlist.predict），无外部依赖
+1. 本地数据源（market_cn）+ 共享 LLM 研判层，无外部直连依赖
 2. 输出标准化 SkillReport，供其他技能复用
 3. 四维因子（技术/资金/情绪/估值）+ 模型推理 + 报告生成
 4. 兼容 Anthropic SKILL 标准，SKILL.md 零配置插件

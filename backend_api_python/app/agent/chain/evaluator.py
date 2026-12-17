@@ -1114,10 +1114,10 @@ def get_worker_health() -> Dict[str, Any]:
 # 盘后批次触发时刻 —— 与 scheduler.TASKS 的 post_market_batch(15:30) **同口径**；
 # 改时刻必须两处同改（本常量是 EvalWorker 侧的自愈判据，不是新事实源）。
 _POST_MARKET_TRIGGER = (15, 30)
-# P2-5b（2026-12-15）：盘后批次事件名（A 股判据）收敛——与 scheduler.TASKS 的
-# 任务名同口径，env `QD_POST_MARKET_BATCH_EVENT` 可覆盖（pack 化后 pack 声明）。
-_POST_MARKET_BATCH_EVENT = os.getenv(
-    "QD_POST_MARKET_BATCH_EVENT", "post_market_batch")
+# 2026-12-17：盘后"批次完成事件 / 数据就绪 / 等待"整条**退役**——正确性靠
+# truncated/not_mature + 视界门 + 重试自愈兜住"数据没齐"；停摆自愈只用 health 的
+# 完成标识 `last_success_at`（见 _post_market_catchup_plan）。chain 不再 import
+# app.market_cn.scheduler（可复用边界）。
 
 
 def _wait_post_market_secs() -> float:
@@ -1187,18 +1187,16 @@ def _read_last_health_line() -> Optional[Dict[str, Any]]:
 
 
 def _post_market_catchup_plan(now: Optional[datetime] = None) -> Dict[str, Any]:
-    """停摆自愈判定（B）。返回 {"mode": "wait"|"run_now"|"none", "reason": str}。
+    """停摆自愈判定（B，最简版）。返回 {"mode": "run_now"|"none", "reason": str}。
 
-    - wait:    今日已过盘后触发时刻、批次今日未完成 ⇒ 批次会由 scheduler 主循环
-               补跑（单一触发点不破，EvalWorker **不自己跑批次**）⇒ 本线程应等
-               事件，而非睡到次日 15:30。
-    - run_now: 批次今日已完成、但评估今日未成功跑过（健康落盘有历史成功证据）
-               ⇒ 数据已就绪，立即补评（补的是当日闭环，不是重跑批次）。
-    - none:    未到时刻 / 非交易日 / 今日闭环已大概率完成 / 无证据（首次部署）。
+    2026-12-17 简化：**不再检测"批次完成/数据就绪"**——正确性靠 evaluator 既有的
+    truncated/not_mature + 视界门 + 重试自愈兜住"数据没齐"。本判定只做两件事：
+    - run_now：已过盘后、今日评估未成功跑过（健康落盘有历史成功证据）⇒ 补一轮
+      （flask 晚起时不自愈就顺延一天，v5 当日情境帧 C 类不可重建）。
+    - none：未到时刻 / 非交易日 / **今日已完成（完成标识=`last_success_at` 命中今天）**
+      / 无历史证据（首次部署，不敢双算）。
 
-    ★ run_now 的证据要求：健康落盘必须存在且历史 total_successes>0。没有证据时
-      宁可漏一次自愈，也不冒"评估其实已跑过"的风险双算（weight_feed 是 EMA 慢调，
-      同数据双跑会双步进）。漏诊由 C 探针暴露，不错算。
+    完成标识 = 健康落盘的 `last_success_at`（日期+时间）——无需任何外部事件/查库/等待。
     """
     now = now or datetime.now()
     today = now.strftime("%Y-%m-%d")
@@ -1208,44 +1206,18 @@ def _post_market_catchup_plan(now: Optional[datetime] = None) -> Dict[str, Any]:
     from app.utils.trading_calendar import is_trading_day
     if not is_trading_day(today):
         return {"mode": "none", "reason": "非交易日"}
-    from app.market_cn.scheduler import scheduler_task_done
-    if not scheduler_task_done(_POST_MARKET_BATCH_EVENT, today):
-        return {"mode": "wait",
-                "reason": f"今日({today})盘后批次未完成 ⇒ 等 scheduler 主循环补跑后 set 的事件"}
     last = _read_last_health_line()
     if last and str(last.get("last_success_at") or "").startswith(today):
-        return {"mode": "none", "reason": "今日盘后闭环已成功完成"}
+        return {"mode": "none", "reason": "今日已完成（完成标识命中 last_success_at）"}
     if last and int(last.get("total_successes") or 0) > 0:
         return {"mode": "run_now",
-                "reason": "批次已完成但评估今日未成功跑过(有历史成功证据) ⇒ 数据就绪，立即补评"}
+                "reason": "已过盘后、今日未成功跑过(有历史成功证据) ⇒ 直接补评"}
     return {"mode": "none",
-            "reason": "批次已完成、评估无历史成功证据(首次部署/从未跑过) ⇒ 不敢双算，回归正常节拍"}
+            "reason": "无历史成功证据(首次部署/从未跑过) ⇒ 不补评，回归正常节拍"}
 
 
-def _wait_post_market_done(timeout: float) -> bool:
-    """等盘后批次完成事件；**等到即消费（clear）**，返回是否等到（B/B'）。
-
-    ★ 为什么消费即清：post_market_done 历史上从不 clear ⇒ 长跑进程从第 2 天起
-      `is_set()` 恒真，"等待盘后数据同步完成"永远跳过，15:30 评估与 backfill
-      赛跑（靠视界门② + 重试治理兜底，但违背设计意图）。
-    ★ 导入失败（market_cn 不可用）⇒ 返回 True 按旧语义继续执行，不炸 worker
-      （C-1 事故教训：启动期导入失败必须显式记一笔，不能静默）。
-    """
-    try:
-        from app.market_cn.scheduler import post_market_done
-    except Exception as e:
-        logger.warning("[EvalWorker] 盘后事件不可用(%s: %s)，按旧语义继续执行",
-                       type(e).__name__, e)
-        return True
-    if not post_market_done.is_set():
-        logger.info("[EvalWorker] 等待盘后数据同步完成...")
-        if not post_market_done.wait(timeout=timeout):
-            return False
-        logger.info("[EvalWorker] 盘后数据同步完成，开始回溯验证")
-    post_market_done.clear()   # 消费即清：次日等待才有效
-    return True
-
-
+# 2026-12-17：`_wait_post_market_done` 已退役（不再等待/轮询数据就绪）——
+# 正确性靠 maturity/重试自愈；完成标识用 health `last_success_at`（见 catchup plan）。
 def probe_worker_health(now: Optional[datetime] = None) -> Dict[str, Any]:
     """只读健康探针（C）：不依赖进程内状态/DB，宿主down了也能从外部调。
 
@@ -1539,11 +1511,8 @@ def start_eval_worker():
     _eval_stop = threading.Event()
 
     def _worker():
-        # 停摆自愈判定（B）
-        # flask 15:30 之后才起 ⇒ scheduler 主循环 ~10s 内补跑当日 post_market_batch
-        # （启动补跑路径刻意跳过它，主循环不跳过，scheduler.py:833-881），但本线程
-        # 若按 _seconds_until_post_market() 睡到次日 15:30，事件被错过、当日闭环
-        # 静默顺延、 情境帧（C 类不可重建）永久丢失 ⇒ 启动时改判一次。
+        # 停摆自愈判定（B，最简版）：只判"今日是否已完成/需补跑"（health 完成标识），
+        # 不再检测批次完成/数据就绪、不等待——正确性靠 maturity/重试自愈兜住"数据没齐"。
         plan = _post_market_catchup_plan()
         if plan["mode"] != "none":
             logger.info("[EvalWorker] 停摆自愈(%s): %s", plan["mode"], plan["reason"])
@@ -1551,31 +1520,16 @@ def start_eval_worker():
 
         while not _eval_stop.is_set():
             mode = plan["mode"]
-            if mode == "wait":
-                # 批次由 scheduler 主循环补跑（单一触发点不破）；本线程只负责等它
-                if not _wait_post_market_done(_wait_post_market_secs()):
-                    logger.warning(
-                        "[EvalWorker] 停摆自愈等待超时(%ds)：盘后批次未完成，照常评估"
-                        "（数据可能未齐，追责重试治理兜底）", _wait_post_market_secs())
-            elif mode == "run_now":
-                pass   # 批次已完成（数据就绪），无需等待，直接评估
-            else:
-                # 计算距离下一个盘后 15:30 的等待时间
+            if mode != "run_now":
+                # 正常节拍：睡到下一个盘后 15:30 再评（run_now 则立即补评，不等）
                 wait_secs = _seconds_until_post_market()
                 logger.info("[EvalWorker] 下次盘后验证: %.0f 秒后 (%.1f 小时)",
                             wait_secs, wait_secs / 3600)
                 if _eval_stop.wait(timeout=wait_secs):
                     break  # 收到停止信号
-
-                # 等待盘后批次完成（K线数据同步就绪；B'：消费即清）
-                if not _wait_post_market_done(_wait_post_market_secs()):
-                    logger.warning("[EvalWorker] 等待盘后批次超时(%ds)，照常评估",
-                                   _wait_post_market_secs())
-
             plan = {"mode": "none"}   # 自愈只生效一次，之后回归正常节拍
             if _eval_stop.is_set():
                 break
-
             _run_eval_cycle(mode)
 
     _eval_thread = threading.Thread(target=_worker, daemon=True, name="eval-worker")

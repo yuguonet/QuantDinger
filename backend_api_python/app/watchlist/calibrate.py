@@ -616,7 +616,7 @@ def _load_remote_stock_bars(market: str, symbols: Sequence[str],
 #: 远端（KlineService / index 降级链）只在本地不足时兜底 —— 校准是要反复跑的离线作业，
 #: 打外网既慢（远端 vs 本地 ~1000x）又不可复现，还会把批次量的请求打到免费接口上。
 LOCAL_FIRST = True
-#: 本地缓存落后多少个日历日就告警（不阻断：全部特征都是 as-of 因果的，只会少最后几天）
+#: 本地指数缓存落后多少个日历日即判无效、转新鲜兜底链（避免 M 组特征冻结在旧值）
 LOCAL_STALE_DAYS = 7
 #: 单票本地 K 线少于此根数 ⇒ 视为该票本地缺失，转兜底
 LOCAL_MIN_BARS = 62
@@ -630,7 +630,7 @@ _FALLBACK_SYMBOLS = (
 
 
 def _load_local_index_bars(code: str = "000001", days: int = 400) -> List[dict]:
-    """本地指数日线（磁盘缓存）→ label 侧 kline 形状。失败/缺失返回 []。"""
+    """本地指数日线（磁盘缓存）→ label 侧 kline 形状。失败/缺失/陈旧返回 []（交调用方走兜底）。"""
     p = _INDEX_CACHE_DIR / f"{code}_1d.json"
     if not p.is_file():
         return []
@@ -660,8 +660,9 @@ def _load_local_index_bars(code: str = "000001", days: int = 400) -> List[dict]:
         last = datetime.fromtimestamp(bars[-1]["time"])
         lag = (datetime.now() - last).days
         if lag > LOCAL_STALE_DAYS:
-            logger.warning("[label.cal] 指数缓存偏旧: %s 末根 %s（落后 %d 天）",
+            logger.warning("[label.cal] 指数缓存陈旧，弃用转兜底: %s 末根 %s（落后 %d 天）",
                            code, last.date().isoformat(), lag)
+            return []
     return bars
 
 

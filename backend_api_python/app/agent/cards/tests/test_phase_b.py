@@ -58,7 +58,7 @@ def test_fewshot_card_hit(monkeypatch):
                         lambda cases, with_checklist=True: '- 任务"分析600519"：校验错误，此路不通。')
     effs = fs._on_pre_plan({"task": "分析600519"})
     assert any(e.kind == "advise" for e in effs)
-    assert any(e.kind == "metric" and e.payload.get("metric") == "fewshot_hit_rate"
+    assert any(e.kind == "metric" and e.payload.get("metric") == "fewshot_retrieved"
                for e in effs)
 def test_calibration_card_report(monkeypatch):
     from app.agent.cards.calibration import module as cal

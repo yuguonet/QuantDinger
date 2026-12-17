@@ -130,3 +130,13 @@ def bind_run_id(run_id: Optional[str]) -> None:
 def current_run_id() -> Optional[str]:
     """当前上下文绑定的完整 run_id（未绑定 → None，调用方回落 session 旧口径）。"""
     return _RUN_ID.get()
+
+
+def ensure_run_id(session_id: str) -> str:
+    """沿用调用方的 run_id；直调入口没有绑定时才分配本地 turn ID。"""
+    run_id = current_run_id()
+    if run_id:
+        return run_id
+    run_id = f"{session_id}_{next_run_turn()}"
+    bind_run_id(run_id)
+    return run_id
