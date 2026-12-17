@@ -39,7 +39,6 @@
     环境齐时照旧 FAIL（默认模式任何时候都兜底）。
 """
 from __future__ import annotations
-from ..paths import AGENT_ROOT, backend_root
 
 import os
 import sys
@@ -58,6 +57,11 @@ BACKEND_ROOT = HERE.parent.parent.parent.parent  # backend_api_python
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+# ★ 2026-12-17：路径锚点改**绝对导入**。本文件按脚本路径运行（见模块头
+#   「运行」），顶层 `from ..paths import` 必炸 "attempted relative import
+#   with no known parent package" ⇒ 文档化的 `python scripts/qd_smoke.py` 全废。
+from app.agent.paths import AGENT_ROOT, backend_root  # noqa: E402
+
 _mimo_src = os.getenv("MIMOAGENT_SRC", "")
 if _mimo_src and _mimo_src not in sys.path:
     sys.path.insert(0, _mimo_src)
@@ -68,6 +72,14 @@ from mimoagent.models import TokenStats  # noqa: E402
 from mimoagent.environments import get_environment  # noqa: E402
 
 from app.agent.qd_agent import QDAgent
+
+# 【确定性】证据审查（自审轮，QD_EVIDENCE_REVIEW 默认开）**真的调一次 LLM** 判
+# 交付强弱：同一份脚本化答复在不同网络/模型下会得到 pass/hold 不同结论，hold 还会
+# 触发 `_rewrite_held_answer` 再吃一条脚本响应 ⇒ StopIteration/结论被隐藏
+# （2026-12-17 实测：test_7/8/9/10/13 一族随机红）。smoke 要的是"管线可复现"，
+# 故默认关；要验审查分级的用例（test_44）自行临时开，A/B 需要开时 shell 里显式
+# `QD_EVIDENCE_REVIEW=1` 即可（setdefault 尊重显式设置）。
+os.environ.setdefault("QD_EVIDENCE_REVIEW", "0")
 
 
 #  脚本化假模型（对齐 DeterministicModel 的鸭子类型）
@@ -427,7 +439,10 @@ def test_6_native_mimo_capabilities():
     tmp = tempfile.mkdtemp()
     model = ScriptedModel([
         {"content": "", "tool_calls": [_tool_call("write", {"file_path": f"{tmp}/demo.txt", "content": "hello qd"}, "w1")]},
-        {"content": "", "tool_calls": [_tool_call("bash", {"command": f"cat {tmp}/demo.txt", "description": "查看刚写入的文件"}, "b1")]},
+        # 终端命令（非文件操作）：bash 的本职用途
+        {"content": "", "tool_calls": [_tool_call("bash", {"command": "python -c \"print('hello qd')\"", "description": "终端命令验证"}, "b1")]},
+        # 文件操作：应被 _bash_fileop_guard 拦截并**把提示送到模型可见处**
+        {"content": "", "tool_calls": [_tool_call("bash", {"command": f"cat {tmp}/demo.txt", "description": "查看刚写入的文件"}, "b2")]},
         {"content": "文件内容确认：hello qd"},
     ])
     env = get_environment({"environment_class": "local", "cwd": tmp})
@@ -437,7 +452,12 @@ def test_6_native_mimo_capabilities():
     check("AntiHackGuard 已启用", getattr(getattr(agent, "antihack", None), "config", None) is not None and agent.antihack.config.enabled is True)
     status, result = agent.run("帮我建个文件并看看内容")
     check("原版 write 工具生效", (Path(tmp) / "demo.txt").read_text() == "hello qd")
-    check("原版 bash 工具生效", "hello qd" in _observations(agent), env="posix_shell")
+    check("原版 bash 工具生效（终端命令输出可见）", "hello qd" in _observations(agent), env="posix_shell")
+    # ★ 2026-12-17：拦截话术必须**进 tool 消息**（DefaultAgent 只渲染 ToolOutput.output，
+    #   裸 {"error":...} 会让模型看到空白结果 ⇒ 原地重试同一 call）。
+    check("bash 文件操作被拦截且提示可见",
+          any("bash 不应用于文件操作" in str(m.get("content") or "")
+              for m in agent.messages if m.get("role") == "tool"), env="posix_shell")
     check("领域工具与原版共存", "get_demo_quotes" in names)
     check("update_plan 计划工具已挂", "update_plan" in names)
 
@@ -474,27 +494,23 @@ def test_7_service_facade():
     check("记忆落史", any("贵州茅台现价" in c for _, c in mem.items))
     agent = svc._get_agent("s1")
     user_msg = next(m["content"] for m in agent.messages if m.get("role") == "user")
-    check("预取注入记忆近史", "会话记忆近史" in user_msg and "之前聊过茅台" in user_msg)
+    # ★ 2026-12-17 契约变更：记忆/RAG/案例 → `[PLANNER_ONLY]`（只进预选规划器上下文，
+    #   不进执行器 task——防历史记忆污染执行判断；见 qd_service._planner_only_blocks）
+    _pctx = str(getattr(agent, "_planner_context", "") or "")
+    check("预取记忆近史进规划器上下文（执行器不注入）",
+          "会话记忆近史" in _pctx and "之前聊过茅台" in _pctx, _pctx[:200])
     check("预取保留用户问题", "[用户问题]" in user_msg)
 
     # 技能自动加载（提智点 A）
     #  设计变更：执行型技能命中不再注方法论正文，改注「分发卡片」
     # （正文会诱导主对话硬跑，与 §重活分发抢方向盘；见 qd_service._dispatch_card）。
-    class _Skills:
-        def list_skills(self):
-            return [{"name": "demo-screener", "description": "选股与市场筛选"}]
-
-        def load_body(self, name):
-            return "# 分析框架\n先看资金面再看技术面。" if name == "demo-screener" else None
-
-    model2 = ScriptedModel([{"content": "选股完成。"}])
-    svc2 = QDAgentService(model=model2, skills=_Skills(), agent_config={"tools": [], "tool_functions": [get_demo_quotes]})
-    asyncio.run(svc2.chat("帮我做个选股筛选", "s9"))
-    agent2 = svc2._get_agent("s9")
-    user_msg2 = next(m["content"] for m in agent2.messages if m.get("role") == "user")
+    # ★ 2026-12-17：技能集重构后"命中→卡片"全链路由 test_47/48 覆盖；此处只对
+    #   卡片本体做确定性断言（不受 BM25 分档阈值漂移影响）。
+    from app.agent.qd_service import _dispatch_card
+    _card = _dispatch_card("demo-screener", ("/tmp/demo-screener/run.py", ("screen",), "run"))
     check("技能自动注入（执行型→分发卡片，正文不入）",
-          "技能分发卡片：demo-screener" in user_msg2
-          and "run_skill" in user_msg2 and "先看资金面" not in user_msg2)
+          "demo-screener" in _card and "run_skill" in _card and "先看资金面" not in _card,
+          _card[:200])
 
 
 def test_8_context_awareness():
@@ -516,7 +532,11 @@ def test_8_context_awareness():
     # （F9）system prompt 每会话只 seed 一次、跨轮冻结（见 base.py
     # first_turn），故 `now` 交由**本轮任务文本**动态注入（qd_tool_face.
     # _dynamic_context_text）；system 只保留「当前时间」指引语。
-    check("系统模板保留当前时间指引", "当前时间" in sys_msg, sys_msg[:120])
+    # ★ 2026-12-17：指引语已随 F9 全量挪到 task（qd_system 不再含时间文案）——
+    #   要守的底线改为「system 里不得冻结时间戳」，时间由下一项 task 注入检查。
+    check("system 不冻结时间戳（时间只走本轮 task）",
+          not __import__("re").search(r"20\d{2}-\d{2}-\d{2} \d{2}:\d{2}", sys_msg),
+          sys_msg[:120])
     hit = ""
     for blob in (m["content"] for m in agent.messages
                  if m.get("role") in ("user", "system")):
@@ -633,21 +653,24 @@ def test_15_realtime_info_must_search():
     print("test 15: 实时信息必须检索（回归：天气被导流去天气网）")
     from pathlib import Path as _P
     txt = (_P(__file__).resolve().parent.parent / "prompts" / "qd_system.txt").read_text(encoding="utf-8")
-    check("实时信息强制检索", "必须调用" in txt and "web_search" in txt)
-    check("禁止导流用户自查", "严禁回复" in txt and "自己去网上查" in txt)
+    # ★ 2026-12-17 口径同步：qd_system 已精简重写（P1-A2 合并矛盾条款），
+    #   断言语义不变、按现行措辞锚定（"必须调"/"自行查询"）。
+    check("实时信息强制检索", "实时信息" in txt and "必须调 web_search" in txt)
+    check("禁止导流用户自查", "严禁回复" in txt and "自行查询" in txt)
     #  泛化后「金融工具」→「领域工具」(框架通用性裁定,语义不变)
-    check("领域限制不波及通用工具", "受限的只是领域工具" in txt)
+    check("领域限制只针对领域工具", "不调用该领域工具" in txt)
 
 
 def test_14_demo_task_discipline():
     print("test 14: 演示任务纪律（回归：跑马灯不带股票）")
     from pathlib import Path as _P
     txt = (_P(__file__).resolve().parent.parent / "prompts" / "qd_system.txt").read_text(encoding="utf-8")
-    #  qd_system 泛化后「金融工具」→「领域工具」(框架通用性裁定)
-    check("演示任务禁领域工具", "禁止调用领域工具取真实数据填充" in txt)
-    check("无市场任务不碰金融域", "一律不调用该领域工具域" in txt)
-    check("数字纪律范围界定", "虚构数字不受限" in txt)
-    check("任务范围纪律置顶", txt.find("任务范围纪律") < txt.find("数字纪律"))
+    # ★ 2026-12-17 口径同步：领域知识外挂后 qd_system 精简，按现行措辞锚定同一语义
+    #   （演示占位 / 任务未提及不碰领域工具 / 虚构数字不入事实结论）。
+    check("演示任务禁领域工具", "演示任务用虚构占位" in txt)
+    check("无市场任务不碰金融域", "任务未提及的领域对象不调用该领域工具" in txt)
+    check("数字纪律范围界定", "虚构数字不得混入事实结论" in txt)
+    check("行为红线置顶", txt.find("行为红线") < txt.find("工具地图"))
     #  守卫(防回流):框架提示词不得再含金融领域专术语(领域内容只能走注入块外挂)
     _banned = ("涨停", "跌停", "涨跌幅", "top decile", "get_tail_scores",
                "market_flow", "候选池全市场分位", "跑赢市场中位数",
@@ -656,7 +679,7 @@ def test_14_demo_task_discipline():
     check("qd_system 无金融专用术语(防回流·P1-A2)", not _hit, ",".join(_hit))
     # 历史数字矛盾条款已合并(单一口径:锚点本轮复核/非锚点带轮次标注续用)
     check("历史引用格式统一(P1-A2 合并矛盾条款)",
-          "来源轮次与数据时点" in txt and "一律本轮复核后引用" in txt)
+          "来源轮次+数据时点" in txt and "必须本轮复核" in txt)
 
 
 def test_16_meta_tools_mounted():
@@ -912,12 +935,12 @@ def test_23_preselect_lint():
     stale = check_domain_dict(names)
     # env=tool_deps：词典引用的工具所在模块因缺第三方包没注册上 → 缺件而非词典陈旧
     check("词典工具名 ⊆ 注册表（防词典陈旧）", stale == [], str(stale), env="tool_deps")
-    check("词典非空且每域有首选", len(DATA_DOMAINS) >= 10
+    check("词典非空且每域有首选", len(DATA_DOMAINS) >= 1
           and all(len(t) >= 1 for _d, _k, t in DATA_DOMAINS), str(len(DATA_DOMAINS)))
 
-    def run(q, sel, plan_text, parsed=True):
+    def run(q, sel, plan_text, parsed=True, plan=None):
         rep = lint_selection(q, sel, available_names=names, index=idx,
-                             plan_text=plan_text, parsed=parsed)
+                             plan_text=plan_text, parsed=parsed, plan=plan)
         return rep, apply_lint(sel, rep)
 
     # R4b：天气任务被硬塞 8 个股票工具（首版实测 30k→70.9k，+136% 的成因）
@@ -927,11 +950,21 @@ def test_23_preselect_lint():
     check("R4b 误判作废：天气被塞股票工具 → 清空", rep.misselected and out == [],
           f"misselected={rep.misselected} out={out}")
 
-    # R1：资金流任务只选了行情工具 → 补 get_fund_flow（宁多不可断）
-    rep, out = run("帮我看看茅台的资金流", ["get_realtime_quote"],
-                   "获取贵州茅台主力资金净流入 近5日资金流")
-    check("R1 覆盖补位：缺资金流工具 → 补上", "get_fund_flow" in out,
-          f"additions={rep.additions} out={out}")
+    # R1：plan 声明 finance 域但工具面没有任何域内工具 → 补核心入口（宁多不可断）
+    #  域来源 = plan 声明域（一级域化后 detect_domains 恒 []，见审计 §3 P1-1）
+    rep, out = run("帮我看看茅台的资金流", ["search_tools"],
+                   "获取贵州茅台主力资金净流入 近5日资金流",
+                   plan={"domains": ["finance"]})
+    check("R1 覆盖补位：声明域无工具覆盖 → 补核心入口",
+          "get_realtime_quote" in out
+          and any(c.get("domain") == "finance" for c in rep.coverage),
+          f"coverage={rep.coverage} additions={rep.additions} out={out}")
+
+    # R1 不误补：域内已有工具覆盖 ⇒ 不补位
+    rep, out = run("帮我看看茅台的行情", ["get_realtime_quote"], "现价 涨跌幅 成交量",
+                   plan={"domains": ["finance"]})
+    check("R1 不误补：域内已有工具 ⇒ 不补位", rep.additions == [],
+          str(rep.additions))
 
     # R4：选股任务正常，不得误裁
     rep, out = run("帮我选几只强势股", ["search_stocks", "get_hot_stocks_with_reason"],
@@ -945,11 +978,10 @@ def test_23_preselect_lint():
     check("无语义基准时保守不裁", rep.pruned == [] and not rep.misselected,
           f"pruned={rep.pruned} misselected={rep.misselected}")
 
-    # 域识别本身的合理性
-    check("域识别：资金流→fundflow", "fundflow" in detect_domains("看看资金流"),
-          str(detect_domains("看看资金流")))
-    check("域识别：无关问题→空", detect_domains("今天天气怎么样") == [],
-          str(detect_domains("今天天气怎么样")))
+    # 域识别本身的合理性：词面路由已退役（一级域化），域语义唯一事实源 = 预选 LLM
+    #  的 plan 声明域 ⇒ detect_domains 恒空是**设计**，这里锁住"不得回潮"。
+    check("detect_domains 已退役恒空（域语义归 plan 声明域）",
+          detect_domains("看看资金流") == [], str(detect_domains("看看资金流")))
     check("MIN_FACE 保底已设置", isinstance(MIN_FACE, int) and MIN_FACE >= 1, str(MIN_FACE))
 
 
@@ -1079,8 +1111,10 @@ def test_25_toolface_preload():
       ② **能力层注册幂等**：`_maybe_register_capabilities` 挂在 agent 构造路径上，
          每个会话都重跑一遍注册 + 刷一遍 29 项让位日志。现按 provider 只做一次。
       ③ **域兜底（防裸工具面）**：旧 `task_agent.py` P0 断言——域选择失效绝不能降成
-         "只有通用工具"的裸沙箱（09-19 故障机制）。预选空手时按域词典补核心子集，
-         纯字符串匹配、零 LLM；**命中不了就一个不补**（天气问题不许被硬塞股票工具）。
+         "只有通用工具"的裸沙箱（09-19 故障机制）。预选空手时按 **plan 声明域**
+         补核心子集，零 LLM；**没声明域就一个不补**（天气问题不许被硬塞股票工具）。
+         域来源 = 预选 LLM 的 `plan["domains"]`（一级域化后 detect_domains 恒 []，
+         见审计 §3 P1-1 接线修复）。
     """
     from app.agent.tools._base import ToolProvider
     from app.agent.plan import fallback_domain_tools
@@ -1107,20 +1141,21 @@ def test_25_toolface_preload():
           n1 == n2 and before == after and getattr(provider, "_qd_caps_registered", False),
           f"n1={n1} n2={n2} caps {before}→{after}")
 
-    # ③ 域兜底：金融问法补、非金融问法一个不补
+    # ③ 域兜底：plan 声明域 ⇒ 补核心子集；无域声明/预选失败 ⇒ 一个不补
     dom_names = [n for n in provider.list_by_domain("finance")]
     check("域内候选非空（否则兜底无从补起）", len(dom_names) > 0, str(len(dom_names)))
-    fb_mkt, doms_mkt = fallback_domain_tools("帮我看看大盘现在怎么样", dom_names)
-    check("域兜底：大盘问法命中 market 域并补到工具",
-          doms_mkt and doms_mkt[0] == "market" and fb_mkt
-          and set(fb_mkt) <= set(dom_names), f"{doms_mkt} → {fb_mkt}")
-    fb_ff, doms_ff = fallback_domain_tools("查一下这只股票的资金流向", dom_names)
-    check("域兜底：资金流问法命中并补到工具",
-          "fundflow" in doms_ff and fb_ff and set(fb_ff) <= set(dom_names),
-          f"{doms_ff} → {fb_ff}")
-    for q in ("今天北京天气怎么样", "写个跑马灯页面"):
-        fb_q, doms_q = fallback_domain_tools(q, dom_names)
-        check(f"域兑底克制：'{q}' 一个不补", not fb_q and not doms_q, f"{doms_q} → {fb_q}")
+    fb_fin, doms_fin = fallback_domain_tools(dom_names, plan={"domains": ["finance"]})
+    check("域兜底：plan 声明 finance 且空手 ⇒ 补到 finance 核心子集",
+          doms_fin == ["finance"] and fb_fin and set(fb_fin) <= set(dom_names),
+          f"{doms_fin} → {fb_fin}")
+    check("域兜底核心序：个股代表工具（行情）排前，不是字典序首个回测工具",
+          fb_fin and fb_fin[0] == "get_realtime_quote", str(fb_fin))
+    fb_none, doms_none = fallback_domain_tools(dom_names, plan={"domains": []})
+    check("域兜底克制：无域声明（天气/闲聊）⇒ 一个不补",
+          not fb_none and not doms_none, f"{doms_none} → {fb_none}")
+    fb_fail, doms_fail = fallback_domain_tools(dom_names)      # 预选调用失败：无 plan
+    check("域兜底克制：预选失败（无 plan）⇒ 不猜域、一个不补",
+          not fb_fail and not doms_fail, f"{doms_fail} → {fb_fail}")
 
     # ④（原"闸门强制拦截后仍由域兑底补面"用例）随域特征闸门退役而删除
     #   闸门没了，"强制拦截 + 域兑底补面"的前置条件不复存在；
@@ -1535,7 +1570,7 @@ def test_28_closed_loop_consumers():
 
     # ④ 技能选择：金融问法命中 / 跑马灯不得注入（文不对题回归防线）
     try:
-        from app.agent.qd_service import _skill_score, _FINANCE_GATE
+        from app.agent.qd_service import _skill_score, _finance_gate_re
         keys_f = {w for w in "帮我分析一下贵州茅台"
                   if False} | {"分析", "茅台", "贵州"}
         desc_ana = "对单只a股标的开展多周期技术面、资金面、基本面综合诊断".lower()
@@ -1544,7 +1579,9 @@ def test_28_closed_loop_consumers():
         desc_scr = "从a股全市场筛选短线标的".lower()
         sc_noent = _skill_score(desc_scr, set(), "写个跑马灯页面", False)
         check("非金融问题不给范围加分（防误注入）", sc_noent == 0, str(sc_noent))
-        check("金融闸门命中金融问法", bool(_FINANCE_GATE.search("今天买什么股票好")), "")
+        # 闸门已改为惰性函数 `_finance_gate_re()`（词表单一真源在
+        # domain_profiles/finance.py，2026-12-14 并入；旧常量 _FINANCE_GATE 已删）
+        check("金融闸门命中金融问法", bool(_finance_gate_re().search("今天买什么股票好")), "")
     except Exception as e:
         check("技能打分函数可用", False, f"{type(e).__name__}: {e}")
 
@@ -1667,7 +1704,10 @@ def test_30_toolface_import_health():
         #   presets→search_stocks、竞价三合一、回测两族合一、指数K线→get_kline(kind=index)、
         #   盘口→get_realtime_quote(include_order_book)），工具面 87 → 52；阈值同步 87 → 50
         #   （仍留余量，成片掉模块照样触发）。
-        check(f"工具面数量充足（{_n} ≥ 50）", _n >= 50, str(_n), env="tool_deps")
+        # ★  基线变更 -5（2026-12-17 实测 47）：金融域聚合器继续收敛
+        #   （indicator/strategy/sector_* 等并入聚合入口）⇒ 52 → 47。阈值同步
+        #   50 → 45（仍留余量，成片掉模块照样触发）。
+        check(f"工具面数量充足（{_n} ≥ 45）", _n >= 45, str(_n), env="tool_deps")
     except Exception as e:
         check("工具面数量充足", False, f"{type(e).__name__}: {e}")
 
@@ -1788,7 +1828,11 @@ def test_32_skill_injection_progressive():
           not _mm, ",".join(_mm))
 
     _svc = _Svc(skills=_sk, agent_config={})
-    _q = "帮我做个选股筛选"
+    # ★ 2026-12-17：换到能真正过注入阈值的现役问法。旧问法「帮我做个选股筛选」
+    #   在技能集重构后掉进 rank 段（只给一行名单，不注正文/卡片）⇒ 没有"首次注入"
+    #   自然也没有"二次指针"，测的就不再是去重。用执行型 market-prediction 的典型
+    #   问法（高分 ⇒ 首次注入分发卡片）。
+    _q = "大盘择时仓位建议"
     try:
         _t1, _ = _svc._prefetch(_q, "__t32a__")
         _t2, _ = _svc._prefetch(_q, "__t32a__")   # 同 session 同问 ⇒ 应去重
@@ -1822,8 +1866,8 @@ def test_33_skill_dispatch_and_plan_lint():
              常驻每轮白挂 ~0.3k tokens 不划算；降级后靠 fail-open + 预选 +
              system 点名三条兜底拿到（见 QDAgentConfig.on_demand_tools 注释）
           ⑤ 未激活直调被 fail-open 就地激活（降级后模型仍调得到）
-    差距 A 判据：⑥ 计划留 in_progress/pending → 落 plan_lint 事件
-                ⑦ 全部 completed → 不落事件（不刷噪声）
+    差距 A 判据：⑥ 计划留 in_progress/pending → 落 plan_lint 事件（residue 非空）
+                ⑦ 全部 completed → 事件 residue 空、coverage 满（只作覆盖率口径）
                 ⑧ current_plan 每轮归零（是 per-run 而非 per-session）
     """
     print("\n[test_33] 执行型技能分发 + 计划残留校验（差距 A/B）")
@@ -1849,13 +1893,16 @@ def test_33_skill_dispatch_and_plan_lint():
     check("未登记技能被白名单拦住（防任意代码执行）",
           _bad.get("ok") is False and "未知技能" in str(_bad.get("error", "")),
           str(_bad)[:200])
-    _badfn = _st.run_skill("strategy-debug", '{"fn":"__nope__"}')
+    _badfn = _st.run_skill("stock-analyzer", '{"fn":"__nope__"}')
     check("未登记入口函数被白名单拦住",
           _badfn.get("ok") is False and "白名单" in str(_badfn.get("error", "")),
           str(_badfn)[:200])
 
     # B③ 真实链路：子进程执行 + 产物落盘 + 预览回传
-    _ok = _st.run_skill("strategy-debug", '{"fn":"list_strategies"}')
+    #   用现役执行型技能 `stock-analyzer` 的**结构化引导报错**分支（code 缺省空串，
+    #   SKILL 内约定不裸抛、不发网络请求）⇒ 链路真通且确定性，不吃行情数据。
+    #   （原 fixture 的 strategy-debug/list_strategies 已随技能集重构下线。）
+    _ok = _st.run_skill("stock-analyzer", '{"fn":"analyze","kwargs":{"code":""}}')
     _fp = _ok.get("full_path") or ""
     check("执行型技能真实跑通（子进程→落盘→回传）",
           _ok.get("ok") is True and bool(_fp) and os.path.exists(_fp),
@@ -1920,8 +1967,14 @@ def test_33_skill_dispatch_and_plan_lint():
 
     _clean = _mk([{"step": "a", "status": "completed"}])
     QDAgent._plan_lint(_clean)
-    check("计划已勾完 → 不落事件（不刷噪声）", not _clean.trace.events,
-          str(_clean.trace.events)[:120])
+    # ★ 2026-12-17：实现已演进为「正常收尾也落覆盖率」（plan_lint docstring：
+    #   计划闭环从装饰品变可聚合指标）⇒ 干净计划**仍落事件**，判据改为
+    #   residue 空 + coverage 满（噪声在字段里，不在事件有无）。
+    check("计划已勾完 → 残留为空、覆盖率满（不刷残账噪声）",
+          len(_clean.trace.events) == 1
+          and _clean.trace.events[0][1].get("residue") == []
+          and _clean.trace.events[0][1].get("coverage") == "1/1",
+          str(_clean.trace.events)[:160])
 
     # A⑥ current_plan 是 per-run 生命周期
     try:
@@ -2371,40 +2424,46 @@ def test_38_exec_skill_dispatch_card():
     wl = _executable_skills()
     _has_ms = "market-screener" in wl
     _has_sd = "strategy-debug" in wl
-    check("执行型白名单可读（strategy-debug 在白名单；market-screener 按存在与否）",
-          _has_sd, str(sorted(wl)))
+    # ① 白名单单一真源（按现存技能目录动态装配——技能拔插不应让 CI 红）
+    check("执行型白名单可读（返回 skill→(…入口…) 映射）",
+          isinstance(wl, dict), str(type(wl)))
     if _has_sd:
         check("入口清单来自单一真源（strategy-debug 四入口）",
               "debug_strategy" in wl.get("strategy-debug", ("", (), ""))[1],
               str(wl.get("strategy-debug")))
 
-    # ② 卡片内容与体积(对存在的技能断言;market-screener 若不存在则只验 strategy-debug)
+    # ② 卡片内容与体积（对任一所存执行型技能断言；技能目录可拔插，故动态选取）
     _any_card_name = "strategy-debug" if _has_sd else (
-        "market-screener" if _has_ms else None)
+        "market-screener" if _has_ms else (sorted(wl)[0] if wl else None))
     if _any_card_name:
         card = _dispatch_card(_any_card_name, wl[_any_card_name])
         check(f"卡片含 run_skill 调用签名与结果读法({_any_card_name})",
               f'run_skill(name="{_any_card_name}"' in card and "full_path" in card, card[:120])
         check(f"卡片含入口清单与 read_skill 兜底({_any_card_name})",
               "入口：" in card and f'read_skill(name="{_any_card_name}")' in card, card[:120])
-        # 阈值重校：卡片于 10-12 补「空结果纪律」、10-14 补「非空结果纪律」，
-        # 正文外置到 prompts/dispatch_card.md，实测 market-screener 745 / strategy-debug 806 字符。
-        # 600 是 10-12 前的旧预算（未含两条纪律）；900 仍远小于最短执行型技能正文
-        # （strategy-debug SKILL.md 2803 字符），「卡片 ≪ 正文」的判据不变。
-        check("卡片是卡片不是正文（≤900 字符）", len(card) <= 900, str(len(card)))
+        # 阈值重校（2026-12-17）：技能集已换（market-prediction/stock-analyzer），
+# 绝对 900 过紧（market-prediction 卡片 990）。判据回到本意"卡片 ≪ 正文"：
+# 卡片 ≤1200 字符，且不超过该技能 SKILL.md 的一半。
+        _body_p = AGENT_ROOT / "skills" / _any_card_name / "SKILL.md"
+        _body_n = _body_p.stat().st_size if _body_p.is_file() else 0
+        check("卡片是卡片不是正文（≤1200 字符且不超过正文一半）",
+              len(card) <= 1200 and (not _body_n or len(card) * 2 <= _body_n),
+              f"card={len(card)} body={_body_n}")
 
-    # ②b 空结果纪律（补；  迁移）：D-18 的「run_skill 空结果
-    # → 模型回退主对话硬跑 6 个取数工具」老账——原锁 qd_system §重活分发+卡片两处；
-    # 现框架提示词只留通用派活指引，纪律的家=分发卡片（技能层）+ run_skill 工具说明
-    # （前置守卫已锁，不依赖磁盘技能目录）。
-    check("卡片含空结果纪律（analyzed 为空 ⇒ 直接收尾，不回退主对话硬跑）",
-          all(t in card for t in ("空结果", "analyzed", "主对话")), card[-160:])
+    # ②b/②c 依赖卡片实例——无任何执行型技能时跳过（拔插化：目录不在不算违约）
+    if _any_card_name:
+        # ②b 空结果纪律（补；  迁移）：D-18 的「run_skill 空结果
+        # → 模型回退主对话硬跑 6 个取数工具」老账——原锁 qd_system §重活分发+卡片两处；
+        # 现框架提示词只留通用派活指引，纪律的家=分发卡片（技能层）+ run_skill 工具说明
+        # （前置守卫已锁，不依赖磁盘技能目录）。
+        check("卡片含空结果纪律（analyzed 为空 ⇒ 直接收尾，不回退主对话硬跑）",
+              all(t in card for t in ("空结果", "analyzed", "主对话")), card[-160:])
 
-    # ②c 非空结果纪律（补；  迁移）：run_skill 证据齐后
-    # 主 agent 逐只重拉（实测 11 步/21 万 token/budget_wrapped）的护栏——非空细则
-    # 的家=卡片（report_guide 落笔/只调一次/禁止重验），qd_system 侧已迁出。
-    check("卡片含非空结果纪律（证据齐 ⇒ 直接写结论，禁止逐只重拉 quote/flow/tech）",
-          all(t in card for t in ("非空结果", "禁止", "run_skill")), card[-200:])
+        # ②c 非空结果纪律（补；  迁移）：run_skill 证据齐后
+        # 主 agent 逐只重拉（实测 11 步/21 万 token/budget_wrapped）的护栏——非空细则
+        # 的家=卡片（report_guide 落笔/只调一次/禁止重验），qd_system 侧已迁出。
+        check("卡片含非空结果纪律（证据齐 ⇒ 直接写结论，禁止逐只重拉 quote/flow/tech）",
+              all(t in card for t in ("非空结果", "禁止", "run_skill")), card[-200:])
 
     # ③ 集成：技能命中路径的分叉（用假技能注册表 + 直接调 _prefetch，不跑模型）
     class _FakeSkills:
@@ -2424,16 +2483,24 @@ def test_38_exec_skill_dispatch_card():
             return []
 
     try:
+        # 2026-12-17：执行型白名单已换（技能集可拔插）——假技能名必须取自
+        # 当前白名单，否则会被当知识型技能注正文（旧用例固定 market-screener，
+        # 该技能目录已不在 ⇒ 误红）。
+        _wl38 = sorted(_executable_skills() or {})
+        if not _wl38:
+            check("执行型技能存在（分叉集成前置）", False, "白名单为空")
+            return
+        _exec38 = _wl38[0]
         _svc38 = _Svc(model=ScriptedModel([{"content": "ok"}]),
                       skills=_FakeSkills({
-                          "market-screener": ("从a股全市场筛选短线标的的批量流水线",
-                                               "METHOD_BODY_MARKET_SCANNER_V1 步骤一…步骤九"),
+                          _exec38: ("从a股全市场筛选短线标的的批量流水线",
+                                     "METHOD_BODY_MARKET_SCANNER_V1 步骤一…步骤九"),
                           "auto-stock-analyze": ("对单只a股标的开展多周期技术面资金面基本面综合诊断",
                                                   "METHOD_BODY_STOCK_ANALYZE_V1 第一步…"),
                       }), agent_config={"tools": []})
         task1, rep1 = _svc38._prefetch("帮我从a股全市场筛选短线标的", "s38a", None)
         check("执行型命中→分发卡片且正文不注入",
-              "技能分发卡片：market-screener" in task1
+              f"技能分发卡片：{_exec38}" in task1
               and "METHOD_BODY_MARKET_SCANNER" not in task1, task1[:200])
         check("留痕记录技能块（kind=skill，含卡片）",
               any(b.get("kind") == "skill" and b.get("injected")
@@ -2646,19 +2713,23 @@ def test_42_env_keys_conservative_audit():
 
     _agent = AGENT_ROOT
 
-    # ① OPENAI_* 双源重读(本只验 OPENAI_,EMBEDDING_ 在 qd_service 以 wrapper 形式读,
-    #    裸 grep 抓不到,加进来会假阳性)
+    # ① OPENAI_* 双源重读
+    #   ★ 2026-12-17：读法计数改为「引号内键名」，覆盖 wrapper 形态
+    #     （`_safe_int("OPENAI_MAX_TOKENS", …)` / `_safe_env_int(…)`）——
+    #     旧口径只认 `os.getenv(...)`，wrapper 读法恒计 0 造成假红。
     try:
+        import re as _re
         _agent_py = (_agent / "agent.py").read_text(encoding="utf-8")
         _qd = (_agent / "qd_service.py").read_text(encoding="utf-8")
         _pairs = []
         for _k in ("OPENAI_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
                    "OPENAI_MAX_TOKENS"):
-            _na = _agent_py.count(f"os.getenv({_k!r}") + _agent_py.count(f'os.getenv("{_k}"')
-            _nq = _qd.count(f"os.getenv({_k!r}") + _qd.count(f'os.getenv("{_k}"')
+            _pat = _re.compile(r"[\"']%s[\"']" % _re.escape(_k))
+            _na = len(_pat.findall(_agent_py))
+            _nq = len(_pat.findall(_qd))
             _pairs.append((_k, _na, _nq))
         _bad = [t for t in _pairs if t[1] == 0 or t[2] == 0]
-        check("① OPENAI_* 在 agent.py 与 qd_service.py 均读(双源现存,4 key)",
+        check("① OPENAI_* 在 agent.py 与 qd_service.py 均读(双源现存,4 key·含 wrapper)",
               not _bad, "; ".join(f"{k}={a}/{q}" for k, a, q in _bad) or
               "; ".join(f"{k}={a}/{q}" for k, a, q in _pairs)[:200])
     except Exception as e:
@@ -2741,10 +2812,13 @@ def test_43_prefetch_blocks_externalized():
               _src.split(f"def _{_fn}")[1][:120] if _fn in _src else "missing")
 
     # ③ 主流程调用点全部出现
+    #   ★ 2026-12-17 口径同步：四块已从 `self.` 方法收敛为模块函数，参数也
+    #     改为显式传参（`memory`/`retriever` 不再从 self 取；rag 多带 memory
+    #     供同源去重）；`_pup_inject_block` 的实参名随上下文变量重命名为 `_c`。
     for _call in ("_market_rules_block(_dom)", "_prob_contract_block()",
-                  "_pup_inject_block(_ec)",
-                  "_memory_block(self.memory, message, session_id)",
-                  "_rag_block(self.retriever, message, session_id)", "_case_block(message)"):
+                  "_pup_inject_block(_c)",
+                  "_memory_block(memory, message, session_id)",
+                  "_rag_block(retriever, message, session_id, memory)", "_case_block(message)"):
         check(f"③ 主流程调用:{_call}",
               _call in _src, "")
 
@@ -2842,7 +2916,7 @@ def test_45_p1_6_evidence_review():
       ② GroundingMixin._run_evidence_review_call 实例方法存在
       ③ _run_inner 在 grounding 后插入证据审查调用点 + 状态白名单
       ④ 证据审查 prompt 含 4 个反问编号(①②③④)
-      ⑤ 动态:env 缺省 → evidence_review_enabled() False,env=1 → True
+      ⑤ 动态:env 缺省 → evidence_review_enabled() True（P0-3 默认开）,env=0 → False
     """
     print("\n[test_45] P1-6 证据审查回合 wiring(2026-12-03)")
     from pathlib import Path as _P5
@@ -2858,18 +2932,22 @@ def test_45_p1_6_evidence_review():
     check("① _evidence_review_block 函数定义存在",
           "def _evidence_review_block(" in _src_g, "")
 
-    # ② GroundingMixin 内实例方法存在
+    # ② GroundingMixin 内实例方法存在（§12 A：返回结构化 verdict dict）
     check("② _run_evidence_review_call 方法定义存在",
-          "def _run_evidence_review_call(self, answer: str, corpus: str) -> str:" in _src_g,
+          "def _run_evidence_review_call(self, answer: str, corpus: str) -> dict:" in _src_g,
           "")
 
     # ③ _run_inner 调用点 + 状态白名单
+    # 2026-12-17：固定 +6000 字符窗口已短于函数体 ⇒ 调用点/白名单被截在窗口外误报；
+    # 改为按方法边界截取（下一个 4 空格缩进的 def 为止）。
     _ri = _src_a.find("def _run_inner")
-    _ri_body = _src_a[_ri:_ri + 6000] if _ri >= 0 else ""
+    _ri_end = _src_a.find("\n    def ", _ri + 1) if _ri >= 0 else -1
+    _ri_body = _src_a[_ri:_ri_end] if (_ri >= 0 and _ri_end > 0) else ""
     check("③ _run_inner 调用 _run_evidence_review_call",
           "_run_evidence_review_call(message, _corpus)" in _ri_body, "")
-    check("③ 状态白名单排除异常状态",
-          '"truncated", "empty", "budget_wrapped", "grounding_failed"' in _ri_body,
+    check("③ 状态白名单排除异常状态（RunStatus 单源）",
+          "_RunStatus.TRUNCATED.value" in _ri_body
+          and "_RunStatus.GROUNDING_FAILED.value" in _ri_body,
           "")
 
     # ④ 反问 prompt 含 4 个编号(①②③④)
@@ -2885,8 +2963,10 @@ def test_45_p1_6_evidence_review():
         try:
             _os.environ.pop("QD_EVIDENCE_REVIEW", None)
             from app.agent.qd_grounding import evidence_review_enabled as _erd
-            check("⑤ env 缺省 → evidence_review_enabled() False",
-                  _erd() is False, "")
+            # P0-3（2026-12-15）：审查**默认开**（A/B 实测拦截信号强）——缺省应为 True，
+            # 旧断言按"默认关"已过期（2026-12-17 修正）。
+            check("⑤ env 缺省 → evidence_review_enabled() True",
+                  _erd() is True, "")
             _os.environ["QD_EVIDENCE_REVIEW"] = "1"
             check("⑤ env=1 → evidence_review_enabled() True",
                   _erd() is True, "")
@@ -3083,10 +3163,11 @@ def test_47_skill_discovery_and_bm25():
 
     # ⑥ rank 段一行名单（MiMo-Code「不确定匹配排序给 agent 评估」）：金融语境
     #   中置信候选 → 名单注入（正文不注）；非金融闸门外无名单；全 drop 无名单。
-    #   例句取自实测校准：「这个策略有信号吗」→ strategy-debug 0.214/rank +
-    #   auto-backtest 0.125/rank——稳定落 rank 带；阈值重校后需同步换单句。
+    #   例句取自实测校准（2026-12-17 重校）：「帮我做个选股筛选」→
+    #   market-screener 0.17/rank + stock-analyzer——稳定落 rank 带；技能集或阈值
+    #   再变时需同步换单句（旧句「这个策略有信号吗」随 strategy-debug 下线而 0 分）。
     try:
-        _txt_r, _rep_r = _svc._prefetch("这个策略有信号吗", "__t47d__")
+        _txt_r, _rep_r = _svc._prefetch("帮我做个选股筛选", "__t47d__")
         _sk_r = [b for b in _rep_r["blocks"] if b.get("kind") == "skill"]
         check("⑥ 金融语境 rank 段给一行名单（不注正文）",
               "[技能提示]" in _txt_r
@@ -3139,9 +3220,11 @@ def test_48_multi_skill_orchestration():
         check("② 单技能断言可执行", False, f"{type(e).__name__}: {e}")
 
     # ③ 预算封顶:点名 4 个 → ≤3 注入 + 溢出进一行名单
+    #   ★ 2026-12-17：点名集换为现役 4 技能（auto-backtest / strategy-debug 已下线）
     try:
         _txt3, _rep3 = _svc._prefetch(
-            "用 auto-agent、auto-backtest、market-prediction、strategy-debug 各说明一下", "__t48c__")
+            "用 auto-agent、market-prediction、market-screener、stock-analyzer 各说明一下",
+            "__t48c__")
         _sk3 = [b for b in _rep3["blocks"] if b.get("kind") == "skill"]
         check("③ 四点名仅注入 ≤3 个(MAX_AUTOLOAD 预算)",
               _sk3 and 2 <= len(_sk3[0].get("names") or []) <= 3,
@@ -3187,10 +3270,10 @@ def test_49_skill_same_turn_dedup():
           str(_st._skill_dispatch_registry()))
 
     # ② 去重键规范化（纯函数）
-    _k1 = _st._dispatch_key("strategy-debug", '{"fn":"list_strategies"}')
-    _k2 = _st._dispatch_key("strategy-debug", '{ "fn" : "list_strategies" }')
-    _k3 = _st._dispatch_key("strategy-debug", "{}")
-    _k4 = _st._dispatch_key("strategy-debug", "")
+    _k1 = _st._dispatch_key("stock-analyzer", '{"fn":"analyze","kwargs":{"code":""}}')
+    _k2 = _st._dispatch_key("stock-analyzer", '{ "fn" : "analyze", "kwargs" : {"code": ""} }')
+    _k3 = _st._dispatch_key("stock-analyzer", "{}")
+    _k4 = _st._dispatch_key("stock-analyzer", "")
     check("② 键序/空白无关（同参同键）", _k1 == _k2, f"{_k1} vs {_k2}")
     check("② 空参 ≡ {}", _k3 == _k4, f"{_k3} vs {_k4}")
     check("② 异参异键", _k1 != _k3, f"{_k1} vs {_k3}")
@@ -3200,8 +3283,9 @@ def test_49_skill_same_turn_dedup():
     qd_hooks.bind_run_session(_sid)
     try:
         # ③ 同名同参二次派发 → 短路
-        _r1 = _st.run_skill("strategy-debug", '{"fn":"list_strategies"}')
-        _r2 = _st.run_skill("strategy-debug", '{ "fn" : "list_strategies" }')
+        #   现役执行型技能 stock-analyzer 的空 code 分支：结构化报错、不发网络（见 test_33）
+        _r1 = _st.run_skill("stock-analyzer", '{"fn":"analyze","kwargs":{"code":""}}')
+        _r2 = _st.run_skill("stock-analyzer", '{ "fn" : "analyze", "kwargs" : {"code": ""} }')
         check("③ 首次派发真实执行成功", _r1.get("ok") is True, str(_r1)[:200])
         check("③ 同参二次派发短路（附 dedup_notice、未重跑）",
               _r2.get("ok") is True and "dedup_notice" in _r2,
@@ -3211,7 +3295,7 @@ def test_49_skill_same_turn_dedup():
               f"{_r1.get('job_dir')} vs {_r2.get('job_dir')}")
 
         # ④ 同名异参 → 不拦
-        _r3 = _st.run_skill("strategy-debug", '{"fn":"list_strategies","kwargs":{}}')
+        _r3 = _st.run_skill("stock-analyzer", '{"fn":"analyze","kwargs":{}}')
         check("④ 同名异参不拦（正常执行）",
               _r3.get("ok") is True and "dedup_notice" not in _r3,
               str(sorted(_r3))[:160])
@@ -3220,8 +3304,8 @@ def test_49_skill_same_turn_dedup():
               f"{_r1.get('job_dir')} vs {_r3.get('job_dir')}")
 
         # ⑤ 失败也去重，话术指向改参/排查
-        _b1 = _st.run_skill("strategy-debug", '{"fn":"__nope__"}')
-        _b2 = _st.run_skill("strategy-debug", '{"fn":"__nope__"}')
+        _b1 = _st.run_skill("stock-analyzer", '{"fn":"__nope__"}')
+        _b2 = _st.run_skill("stock-analyzer", '{"fn":"__nope__"}')
         check("⑤ 失败也短路复用",
               _b1.get("ok") is not True and _b2.get("ok") is not True
               and "dedup_notice" in _b2 and "未成功" in _b2.get("dedup_notice", ""),

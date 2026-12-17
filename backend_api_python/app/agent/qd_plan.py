@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from .plan import build_catalog_grouped, build_plan_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, detect_domains, shrink_catalog, _plan_catalog_limit, single_target_default_tools
+from .plan import build_catalog_grouped, build_plan_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, shrink_catalog, _plan_catalog_limit, single_target_default_tools
 #  skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
 # QD_PRESELECT_SKILL_TOOLS_MAX），关停时整段不出现（见 _preselect_skill_on）
 #  阶段3：Top-K 渐进披露为单一入口（QD_PRESELECT_SKILL_TOPK ≤0 时
@@ -219,7 +219,11 @@ class PlanMixin:
         Returns:
             {"enabled","selected","reason","catalog_size","unknown","raw"}
         """
-        report = {"enabled": bool(getattr(self.config, "tool_plan", True)),
+        # 开关真名是 config.tool_preselect（env QD_TOOL_PRESELECT，见 qd_config）。
+        # ★ 2026-12-17 修复：原读 `tool_plan`（不存在的字段）⇒ getattr 恒回退 True
+        #   ⇒ env/配置关停**永远无效**（smoke test_21 实锤）。getattr 保留仅为
+        #   兼容无该字段的测试桩（缺字段 = 默认开）。
+        report = {"enabled": bool(getattr(self.config, "tool_preselect", True)),
                   "selected": [], "reason": "", "catalog_size": 0, "unknown": [], "raw": ""}
         if not report["enabled"]:
             report["reason"] = "已关闭(QD_TOOL_PRESELECT=0)"
@@ -246,9 +250,11 @@ class PlanMixin:
         # 能力层（capabilities/ 准入函数）是兜底：目录里排在域内之后并明确标注
         # "仅当域内无覆盖时才选"；即便模型仍选了它，lint 的 R0 也会让位裁掉。
         # ★ 域特征闸门已退役（ 用户裁定：简洁性优先，宁可每问多付一次
-        #   预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧域兜底在
-        #   一级域化后恒空手（detect_domains 恒 []），漏判即落回裸必选层。
+        #   预选 LLM）——词表属框架层领域硬编码（约束第 3 条）。
         #   退役登记见 plan/domain_state.py 四。
+        # ★ 空手兜底已接线（2026-12-17 审计 §3 P1-1）：不再依赖已退役的
+        #   `detect_domains`（恒 []），改由 `_finish_preselect` 读**本函数的
+        #   plan 声明域**补核心子集（见 plan/tool_plan.fallback_domain_tools）。
         cap_domain = capability_domain()
         cap_names = [n for n in on_demand if self._tool_domain(n) == cap_domain]
         dom_names = [n for n in on_demand if n not in set(cap_names)]
@@ -279,11 +285,11 @@ class PlanMixin:
         #   —— 这是"省 token"与"能力可达"的取舍，本项目取后者：省下的 token 换不来
         #      一条被误删的交付要素。
         # ★★  目录预过滤接线（用户点破"所有工具+描述都喂给 LLM，300 个爆掉"）：
-        #   `shrink_catalog` 自  写好后零调用，预选每次全量 87 行目录
-        #   （实测 7197 字符）。现按 QD_PRESELECT_CATALOG_MAX（默认 24）收窄**域内段**：
-        #   域词命中 ⇒ 命中域全收（细粒度域映射，DATA_DOMAIN_TOOLS 反转）；
-        #   无域词 + 单标的（「分析600519」）⇒ 单股十域首选代表集；
-        #   都不命中 ⇒ 原样返回（fail-open：空目录比冗余更致命）。
+        #   `shrink_catalog` 现按 QD_PRESELECT_CATALOG_MAX（默认 24）收窄**域内段**：
+        #   有唯一标的锚点（「分析600519」）⇒ 单股十域代表集；
+        #   无锚点 ⇒ 原样返回（fail-open：空目录比冗余更致命）。
+        #   ★ 2026-12-17：原"域词命中 ⇒ 命中域全收"分支随 detect_domains 退役删除
+        #     （缩目录发生在预选 LLM 之前，拿不到 plan 声明域，无法真接线）。
         #   能力层段**保持全量**（裁定的不可见即不可用；其 O(N) 治理另行拍板）。
         #   ⚠ 分离原则：缩的只是**目录呈现**，`parse_plan`/`lint_selection`/域兜底
         #   的合法点名集仍是全量按需层（`valid`）——目录外的工具模型从正文/历史
@@ -302,8 +308,7 @@ class PlanMixin:
         if catalog_cap > 0 and tier_on:
             defaults = single_target_default_tools(query, dom_names)
             cat_dom_names = shrink_catalog(
-                query, dom_names, self._defs_by_name,
-                limit=catalog_cap, defaults=defaults)
+                query, dom_names, limit=catalog_cap, defaults=defaults)
         report["catalog"] = {
             "cap": catalog_cap, "pre_size": len(dom_names),
             "post_size": len(cat_dom_names), "capability_size": len(cap_names),
@@ -496,28 +501,33 @@ class PlanMixin:
 
     def _finish_preselect(self, report: dict, query: str, names: List[str],
                           plan: Optional[dict] = None) -> dict:
-        """预选收口：**空手而归时不许落回裸必选层**，按域词典补核心子集。
+        """预选收口：**空手而归时不许落回裸必选层**，按 plan 声明域补核心子集。
 
         Args:
             names: **合法点名集（全网按需层）**——2026-10-17 目录预过滤后，调用方
                 一律传 shrink 前的全集（`dom_names + cap_names`），兜底/计数都不受
                 目录裁剪影响（缩的只是 LLM 能看到的目录呈现）。
+            plan: 规划器的解析结果。**域兜底的唯一域来源**（`plan["domains"]`，
+                由预选 LLM 在 `## 规划元信息 领域=X` 声明）——一级域化后
+                `detect_domains` 恒 []，本函数不再自己判域（审计 §3 P1-1）。
+                预选调用本身失败时 plan=None ⇒ 不猜域、空手，交第三层计数观测。
 
         【旧系统 P0 教训】`agents/task_agent.py` 断言：域选择失效属退化，绝不能降成
         "只有通用工具"的裸沙箱（那是 2026-09-19 故障的直接机制），并配了三层兜底网。
         本系统预选空手时工具面只剩必选层，模型得靠 `search_tools` 自救一轮。
 
         【为什么不是整域注入】旧系统是 CodeAgent（注入函数名 + Returns 契约文本）；
-        本系统 tool-calling 下整域 ≈ 15k tokens/轮，抄不起 ⇒ 只补词典核心子集。
+        本系统 tool-calling 下整域 ≈ 15k tokens/轮，抄不起 ⇒ 只补核心子集
+        （`fallback_domain_tools`，默认 4 个）。
 
-        【克制】纯字符串匹配（零 LLM 成本）且与 lint 同源；命中不了就一个不补，
-        宁可让模型走 search_tools，也不硬塞（"天气"不会命中任何域）。
+        【克制】零 LLM 成本；plan 没声明域就一个不补，宁可让模型走 search_tools，
+        也不硬塞（"天气"任务不会被塞股票工具）。
 
-        【第三层兜底 = 观测，2026-10-01】兜底也没补上时，旧系统的处置是
-        `plan_domain_empty_degraded`（warning + trace）。本系统改成先**量化**：
-        走这里 ≠ 一定是缺陷 —— 天气/写代码这类本来就不该给工具面，只有当
-        空域占比真的抬头时才值得救。所以先计数 + 告警，判据与升级阈值写死在
-        `plan/plan_stats.py`（含 >2% 补词典 / >10% 查 prompt）。
+        【第三层兜底 = 观测，2026-10-01】兜底也没补上时（含"预选调用失败"——
+        此时没有域声明可用），旧系统的处置是 `plan_domain_empty_degraded`
+        （warning + trace）。本系统改成先**量化**：走这里 ≠ 一定是缺陷 ——
+        天气/写代码这类本来就不该给工具面，只有当空域占比真的抬头时才值得救。
+        所以先计数 + 告警，判据与升级阈值写死在 `plan/plan_stats.py`。
         ★ 日志 keyword：`preselect-empty-face`（观察期请 grep 这个而不是肉眼盯日志）。
         """
         if report.get("selected"):
@@ -531,7 +541,7 @@ class PlanMixin:
             # 可用候选本身就是空的 ⇒ 不是预选的锅，不计入分子也不计入分母
             return report
         try:
-            fb, doms = fallback_domain_tools(query, names, plan=plan)
+            fb, doms = fallback_domain_tools(names, plan=plan)
         except Exception as e:
             logger.warning("[preselect] 域兜底异常(fail-open): %s", e)
             try:

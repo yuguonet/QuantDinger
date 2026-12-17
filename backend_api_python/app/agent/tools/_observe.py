@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 # ── 配置项（§8，唯一权威维度是字节；行数仅与 read.py 同源常量）────────────────────
-MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "51200"))  # same-source read.py ReadToolConfig.max_output_bytes
+MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "2048"))  # same-source read.py ReadToolConfig.max_output_bytes
 MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))  # 同源 read.py ReadToolConfig.max_view_lines（默认 2000，env 可覆盖）；FIELD_MAX_BYTES 已随 A 轨字段截断退役删除
 SPILL_BYTES = int(os.getenv("QD_OBS_MAX_SPILL_BYTES", str(64 * 1024 * 1024)))
 NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))

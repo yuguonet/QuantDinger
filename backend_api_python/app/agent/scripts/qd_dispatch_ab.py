@@ -36,7 +36,6 @@
      这正是对照臂想要的：没有通道，也没有"发现这个通道"的开销。
 """
 from __future__ import annotations
-from ..tools._provider import _SKILL_DISPATCH_TOOL
 
 import argparse
 import json
@@ -120,7 +119,13 @@ def _all_tool_names() -> List[str]:
 
 
 def arm_whitelist(arm: str, names: Optional[List[str]] = None) -> List[str]:
-    """实验臂工具白名单：dispatch=全量；inline=全量-{run_skill}（无分发方案）。"""
+    """实验臂工具白名单：dispatch=全量；inline=全量-{run_skill}（无分发方案）。
+
+    ⚠ 常量**函数内**取：本文件按脚本路径运行（见模块头用法），顶层相对导入
+    会炸 "attempted relative import with no known parent package"（2026-12-17
+    修复；同 skill_run.py 的成因）。其余依赖已是局部绝对导入，此处对齐口径。
+    """
+    from app.agent.tools._provider import _SKILL_DISPATCH_TOOL
     names = names if names is not None else _all_tool_names()
     if arm == "inline":
         return [n for n in names if n != _SKILL_DISPATCH_TOOL]

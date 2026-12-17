@@ -58,21 +58,50 @@ def evidence_review_enabled() -> bool:
     return v not in ("0", "false", "off", "no")
 
 
+#  审查适用域（2026-12-17 真实链路复测后加）：只审**事实/判定类**交付。
+#  审查协议是"结论 vs 本轮工具语料"；纯代码/方法论交付没有可核验的证据链，
+#  实测（"写个去重函数"）被必判 hold ⇒ 多花 1 次 LLM（9.4s）且原答复不交付。
+#  域名口径 = `chain.claims.classify_domain`（追责入库同一函数、同一张域名表），
+#  不新增第二套域词面。
+_REVIEW_DOMAINS = frozenset({"finance", "data"})
+
+
+def review_applies(query: str) -> bool:
+    """本轮交付是否**适用**证据审查（确定性域门，零 LLM）。
+
+    · finance / data（含实测/预测等事实类结论）⇒ 审；
+    · code / general（代码、方法论、闲聊）⇒ 不审，直接放行（等价 verdict=unknown）；
+    · 分类器不可用/异常 ⇒ 不审（fail-open：不因分类故障改变交付）。
+    """
+    try:
+        from .chain.claims import classify_domain
+        dom = str(classify_domain(str(query or ""), "") or "general")
+    except Exception:
+        return False
+    return dom in _REVIEW_DOMAINS
+
+
 #  §12 改动 A（2026-12-16 P1-d）：verdict 结构化解析（纯函数可单测）。
 #   返回 {"verdict": "pass"|"hold"|"unknown", "reason": str}——
+#   · 命中 "暂不判断[:：]" → hold，理由取冒号后文本（截 120 字）——**否定优先**
 #   · 文本命中 "结论可交付" → pass
-#   · 命中 "暂不判断[:：]" → hold，理由取冒号后文本（截 120 字）
 #   · 其余（空串/格式跑偏/自由发挥）→ unknown——模型跑偏不当证据不足（诚实红线）
 def parse_evidence_verdict(text: str) -> dict:
-    """从自审文本解析 verdict（§12 A 改动，纯函数可单测）。"""
+    """从自审文本解析 verdict（§12 A 改动，纯函数可单测）。
+
+    2026-12-17 复核修复：**否定优先**——先判「暂不判断」再判「结论可交付」。
+    根因：原顺序下，自审文本同时含两个短语（如"不能说结论可交付，暂不判断：
+    证据不足"）会命中 pass，绕过 hold 的改写/隐藏路径。安全方向的判定（hold）
+    必须先于放行判定（pass）。`unknown` 仍原样交付（诚实红线，不伪造 hold）。
+    """
     import re as _re
     t = str(text or "").strip()
-    if "结论可交付" in t:
-        return {"verdict": "pass", "reason": ""}
-    # 全角/半角冒号变体（"暂不判断:" / "暂不判断："）
+    # 全角/半角冒号变体（"暂不判断:" / "暂不判断："）——否定优先，先判 hold
     m = _re.search(r"暂不判断[:：](.{1,120})", t)
     if m:
         return {"verdict": "hold", "reason": str(m.group(1)).strip()[:120]}
+    if "结论可交付" in t:
+        return {"verdict": "pass", "reason": ""}
     return {"verdict": "unknown", "reason": t[:120]}
 
 
@@ -239,6 +268,29 @@ class GroundingMixin:
             return "grounding_failed", message
         return status, message
 
+    def _evidence_review_applies(self, query: str) -> bool:
+        """证据审查域门（实例侧）：域词面 ∪ **本轮实际调用的工具域**。
+
+        【为什么两路信号】`review_applies` 的域词面来自卡片 `domain_keywords`，
+        对"6700xx 今天涨了吗"这类**只有标的、没有域词**的问法会判 general（实测）。
+        而这类问法恰恰是审查的主战场 ⇒ 用"本轮真调过 finance 域工具"兜底：
+        调过取数工具 = 事实类交付 = 必须审。
+        代码任务只调 bash（native，不在工具注册表）⇒ 两路都不命中 ⇒ 不审。
+        """
+        if review_applies(query):
+            return True
+        try:
+            from .tools._base import ToolProvider
+            p = ToolProvider.get_or_build()
+            for m in (getattr(self, "messages", None) or []):
+                for tc in (m.get("tool_calls") or []):
+                    name = str(((tc.get("function") or {}).get("name")) or "")
+                    if name and p.get_domain(name) in _REVIEW_DOMAINS:
+                        return True
+        except Exception:
+            return False
+        return False
+
     def _run_evidence_review_call(self, answer: str, corpus: str) -> dict:
         """P1-6 证据审查回合；§12 A 改动(2026-12-16)返回结构化 verdict。
 
@@ -247,11 +299,18 @@ class GroundingMixin:
             max_tokens=400 给正文 + reasoning 冗余。
           · 失败 fail-open：返 {"verdict": "unknown", "reason": ""}
             （不伪造 pass、也不因解析失败拦交付——诚实红线）。
+          · **域门**（2026-12-17）：仅 finance/data 跑审查（`review_applies`），
+            代码/方法论交付直接 unknown 放行，不花 LLM 也不误拦。
 
         返回:{"verdict": "pass"|"hold"|"unknown", "reason": str}。
         """
         if not evidence_review_enabled():
             return {"verdict": "unknown", "reason": ""}
+        # 域门（2026-12-17）：代码/方法论交付没有"结论 vs 证据"可比对，审查必判
+        # hold ⇒ 白花一次 LLM 且误拦交付。只对 finance/data 跑（见 review_applies）。
+        _q = str(getattr(self, "last_user_query", "") or "")
+        if not self._evidence_review_applies(_q):
+            return {"verdict": "unknown", "reason": "skip:non-factual-domain"}
         if not (answer or "").strip():
             return {"verdict": "unknown", "reason": ""}
         messages, _prompt = _evidence_review_block(answer, corpus)

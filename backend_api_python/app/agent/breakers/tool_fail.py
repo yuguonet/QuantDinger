@@ -7,6 +7,9 @@
 `QD_TOOL_FAIL_BAN`、同 trace 事件 `tool_banned`（rehit=True 预检 / rehit=False 登记）。
 
 **为什么不做偶发重试**（原注释随迁）：Run K 实测同一失败空转重试可烧穿整轮预算。
+
+★ 2026-12-17 增补判据：**拦截器结果不算工具失败**（`metadata.intercepted`）——
+  工具没被执行，不存在"失败"；首拦豁免、同工具连拦 ≥2 才熔断（详见 `on_failure`）。
 """
 from __future__ import annotations
 
@@ -42,6 +45,18 @@ def on_failure(action: dict, result: Any, ctx: RunContext,
     if not (isinstance(result, dict) and result.get("success", True) is False):
         return (False, None)
     _err = str(result.get("output") or "执行失败")[:200].replace("\n", " ").strip()
+    # 策略拦截 ≠ 工具失败（2026-12-17）：拦截器（bash 文件操作/危险面/交易确认…）
+    # 返回 success=False 时，工具**根本没执行**——按失败记账会让一次误用把整轮
+    # 封死。实测：代码任务里模型用 heredoc 写文件被拦（引导"改用 write"），随后
+    # 合法地 `python dedup.py` 验证却被"本轮已失败"反复拒绝 ⇒ bash 无法再用于
+    # 终端操作，模型原样重试烧穿步数（274s/45 次 LLM 后截断）。
+    # 处置：首拦豁免（拦截文案本身已含"该换哪个工具"的引导），同工具连续 ≥2 拦
+    # 才熔断（防"被拦了还原样重试"的空转，保留原治理意图）。
+    if (result.get("metadata") or {}).get("intercepted"):
+        _n = int(ctx.correctable_streak.get(name, 0)) + 1
+        ctx.correctable_streak[name] = _n
+        if _n < 2:
+            return (False, None)
     # 可修正参数错误（未知参数 / 未放 kwargs / 非法 JSON / fn 不在白名单 / kwargs 非对象）：
     # 属"机械可修"，**首败不熔断整轮**——给一次按 hint 改正后重试的机会（二败才 ban，防原样空转）。
     # 否则一次参数笔误（如把 day 写成 date）就把整轮 run_skill 封死（实测 2026-12-17 01:00）。

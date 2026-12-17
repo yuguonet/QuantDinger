@@ -39,6 +39,29 @@ from typing import Tuple
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 _NEXT_VALUE_RE = re.compile(r"[ \t]*(?:[:：=][ \t]*)?(\d+(?:\.\d+)?)")
 
+# 代码示例剥离（2026-12-17）：数值溯源只针对**交付正文**，代码块里的演示数字
+# （`[1, 2, 2, 3]` 之类）不是"本轮从工具取到的数据"。
+#  · fenced 块整体剥离；
+#  · 行内代码**只剥纯数值/符号**（含数字且不含字母）——`[get_kline#2]` / `[算式:…]`
+#    这类**溯源标注**常被模型包成行内代码，剥掉会把标注当缺失、反过来误杀真数据。
+_FENCE_RE = re.compile(r"```.*?```", re.S)
+_INLINE_NUM_CODE_RE = re.compile(r"`(?=[^`\n]*\d)(?![^`\n]*[A-Za-z_])[^`\n]+`")
+
+
+def _strip_code(text: str) -> str:
+    """剥掉代码示例（fenced 块 + 纯数字/符号行内代码），返回交付正文。
+
+    【为什么必须有·2026-12-17 真实链路实测】纯代码任务（"写个去重函数"）的答复里
+    `[1, 2, 2, 3]` 被 `_NUM_RE` 当结论数值要求溯源 ⇒ 3 轮重写后整条答复被拒交付
+    （130s、bash×3，最终不交付）。提示词本就允许"示例数字标注即可"，实现层却
+    对代码示例无豁免——本函数补上这条豁免。
+    """
+    t = str(text or "")
+    if not t:
+        return t
+    t = _FENCE_RE.sub(" ", t)
+    return _INLINE_NUM_CODE_RE.sub(" ", t)
+
 # 执行器 state 的内部键（与 infra/guided_executor.py::_NON_VAR_STATE_KEYS 同源，
 # 但**刻意保留 `_print_outputs`**——print 过的数值算可溯源）。
 _INTERNAL_STATE_KEYS = frozenset({"__name__", "__builtins__", "_qd_stats"})
@@ -383,6 +406,9 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
       **唯一定位** ⇒ 强溯源，直接通过；否则（未溯源/多处定位/只到文件级）回落
       下方比例判定（弱溯源沿用）。默认 None ⇒ 行为与旧比例式**完全一致**（零风险）。
 
+    ★ 2026-12-17：数值/标注核验只看**交付正文**（`_strip_code` 剥掉代码块与
+      纯数值行内代码）——代码示例里的演示数字不参与溯源（此前纯代码任务被误拦）。
+
     规则①（总量级，2026-09-16）：孤立数值 ≥4 个且可溯源率 <30% → 拒收。
     规则②（价格/金额类加严，2026-09-19）：含小数点且 ≥1 的数值 ≥4 个且
           可溯源率 <50% → 拒收（这类数字几乎只可能来自工具数据）。
@@ -390,10 +416,12 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
     E2（2026-09-24）：可溯源计数改「变体归一」`_grounded_count`（千分位/百分号/亿·万/
     正负号无关/±容差），降低对**真数据**的误杀。
     """
-    # 忽略 0/1/2 这类噪音数值（两位有效字符以下）
-    nums = [n for n in _NUM_RE.findall(text) if len(n.lstrip("0.")) >= 2]
     if not text:
         return True, ""
+    # 数值核验基准 = 交付正文（剥掉代码示例，见 `_strip_code`）
+    scan_text = _strip_code(text)
+    # 忽略 0/1/2 这类噪音数值（两位有效字符以下）
+    nums = [n for n in _NUM_RE.findall(scan_text) if len(n.lstrip("0.")) >= 2]
     # P0-4a（2026-12-13）：空语料加严分支——本轮零工具输出、答复却含 ≥2 个
     # ≥2 位有效数字 ⇒ 无来源可溯源，拦下逼删/改"未获取"（此前 corpus 空直接
     # return True 整门跳过，实测编造数字的根因之一）。
@@ -407,7 +435,7 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
         return True, ""
     # P0-2 L2（2026-12-15）：span 级标注核验优先于宽松门（len<4 早退前）——
     # 全标注（L2a+L2b）过则放行；span 拦下（编造/无标注）先于比例门。
-    _span_ok, _span_guide = verify_spans(text, corpus)
+    _span_ok, _span_guide = verify_spans(scan_text, corpus)
     if not _span_ok:
         return False, _span_guide
     if len(nums) < 4:
@@ -434,10 +462,7 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
             if all_unique:
                 return True, ""         # 强溯源直接通过（短路，不跑比例）
 
-    # P0-2 L2（2026-12-15）：span 级标注核验先于比例门——全标注（L2a）过则放行
-    _span_ok, _span_guide = verify_spans(text, corpus)
-    if not _span_ok:
-        return False, _span_guide
+    # （span 级标注核验已在上方执行过——同一份 scan_text，重复调用无意义，2026-12-17 删除）
     grounded = _grounded_count(nums, corpus)
     if grounded / len(nums) < 0.3:
         ungrounded = [n for n in nums

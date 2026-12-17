@@ -57,6 +57,7 @@ from . import mimo_boot
 
 from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
 from mimoagent.agents.base import FormatError
+from mimoagent.tools.base import ToolOutput
 from .audit.trace_adapter import TraceAdapter
 # 工具面快照（T1/T2 埋点）：纯计算函数，写 trace 仍走 trace.emit
 from .trace_collector import tool_face_snapshot
@@ -403,12 +404,18 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         hint = ("写文件用 `write` 工具。" if write else
                 "读文件用 `read` 工具，搜内容用 `grep` 工具，"
                 "找文件用 `glob` 工具。")
-        return {
-            "error": (f"bash 不应用于文件操作（{cmd} {operand[:40]}）。"
-                      f"{hint}bash 仅用于终端操作"
-                      "（git/npm/python 脚本/runner 批调用）。"),
-            "retriable": False,
-        }
+        # ⚠ 必须走 ToolOutput 契约（`output` 键）：DefaultAgent._format_observation
+        # 只渲染 output ⇒ 此前返回裸 `{"error": ...}` 时模型看到的是**空**工具结果
+        # （被拦了却不知道原因、也不知道该换哪个工具，直接重试同一 call）。
+        # 2026-12-17 实测（smoke test_6）修正。
+        return ToolOutput(
+            output=(f"Error: bash 不应用于文件操作（{cmd} {operand[:40]}）。"
+                    f"{hint}bash 仅用于终端操作"
+                    "（git/npm/python 脚本/runner 批调用）。"),
+            success=False,
+            metadata={"tool": "bash", "intercepted": "bash_fileop_guard",
+                      "retriable": False},
+        ).to_dict()
 
 
     # ── write 参数容错（2026-12-07）──────────────────────────────────────
@@ -533,8 +540,13 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 elif e.kind == "rewrite":
                     injects.append(str(e.payload or ""))
         try:
-            self._qd_cards_active = sorted(_active)
-            self._qd_cards_injected = sorted(_injected)
+            # §16 A（2026-12-17 复核）：按 run **累计**（并集），不是每次 hook 覆盖——
+            # 一轮有 7 处 dispatch，覆盖式写入只剩最后一个 hook 的集合，落库不可信。
+            # 生命周期：run() 循环前重置（本 run 生效/注入全集）。
+            self._qd_cards_active = sorted(
+                set(getattr(self, "_qd_cards_active", None) or []) | _active)
+            self._qd_cards_injected = sorted(
+                set(getattr(self, "_qd_cards_injected", None) or []) | _injected)
         except Exception:
             pass
         return block, ("\n\n".join(x for x in injects if x) if injects else "")
@@ -569,7 +581,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         非 run_skill：仅清零本闸计数（互不干扰）后返回 None。
         """
         if name != _SKILL_DISPATCH_TOOL:
-            _spiral_replan_check(action, self._run_ctx)
+            _spiral_replan_check(action, self._qd_run_ctx)
             return None
         params = action.get("params") or {}
         _sk = str(params.get("name") or params.get("skill") or "").strip()
@@ -580,7 +592,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 "直接据已取结果写结论，或改走别的工具/技能；已有 full_path 请据其读明细。"),
                 "success": False,
                 "metadata": {"tool": _SKILL_DISPATCH_TOOL, "spiral_banned": True, "skill": _sk}}
-        _sr = _spiral_replan_check(action, self._run_ctx)
+        _sr = _spiral_replan_check(action, self._qd_run_ctx)
         if not _sr:
             return None
         _bsk = str(_sr.get("ban_skill") or "")
@@ -648,7 +660,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if _sd["advise"]:
             self.add_message("user", _sd["advise"])
         # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
-        _np = _no_progress_check(action, self._run_ctx)
+        _np = _no_progress_check(action, self._qd_run_ctx)
         if _np is not None:
             return _np
         # 工具失败熔断（严格，1 次失败即本轮禁用）——判据已迁 breakers/tool_fail.py
@@ -668,19 +680,19 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 and name not in self._core_names and name not in self._activated):
             self.activate_tools([name])
         # bash 螺旋断路器（2026-12-10 升级·真短路）——递进阶梯已迁 breakers/bash_spiral.py
-        _bs = _bash_spiral_check(action, self._run_ctx,
+        _bs = _bash_spiral_check(action, self._qd_run_ctx,
                                  getattr(self, "_disabled_names", None))
         if _bs["block"] is not None:
             if _bs["kill"]:
                 self._emit("bash_spiral_disable",
-                           step=self._steps_taken, streak=self._run_ctx.bash_streak)
+                           step=self._steps_taken, streak=self._qd_run_ctx.bash_streak)
                 # bash 末级：disable 已生效（bash_spiral 已把 bash 摘出工具面）+ 置回炉理由
                 self._note_bash_kill_replan()
             return _bs["block"]
         if _bs["advise"]:
             self.add_message("user", _bs["advise"])
         # 换参螺旋断路（补盲区）——判据/文案已迁 breakers/swap_spiral.py
-        _sp_msg = _swap_spiral_check(action, self._run_ctx)
+        _sp_msg = _swap_spiral_check(action, self._qd_run_ctx)
         if _sp_msg:
             self.add_message("user", _sp_msg)
         t0 = _time.perf_counter()
@@ -692,7 +704,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
         self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill full_path 供回炉复用
         # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
-        _tf_banned, _tf_msg = _tf_on_failure(action, result, self._run_ctx,
+        _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
                                             self._qd_banned_tools,
                                             _tool_fail_ban_enabled())
         if _tf_banned:
@@ -976,6 +988,9 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._qd_run_tokens = 0
             self._qd_run_steps_total = 0
             self._qd_run_tool_calls = 0
+            # §16 A：卡片生效/注入集合按 run 累计（_card_apply 并集写入），此处重置
+            self._qd_cards_active = []
+            self._qd_cards_injected = []
             _round = 0
             status, message = "empty", ""
             while True:
@@ -1112,22 +1127,41 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 pass
 
     def _run_inner(self, task: str | dict, **kwargs) -> tuple[str, str]:
+        # ★ 首轮 system 必须**在这里** seed（2026-12-17 回归修复）
+        #   根因：mimo `base.py:210` 用 `first_turn = not self.messages` 判是否
+        #   seed system，而本方法在 `super().run()` 之前会注入 pre_plan/工作记忆
+        #   user 消息（见下 `add_message("user", _pblock)`）⇒ 首轮 first_turn 恒
+        #   False ⇒ **system 模板（含工具纪律/可用性）从未进上下文**，模型只看到
+        #   user 块（smoke test_8/19 实测：messages 里 0 条 system）。
+        #   这里先 seed ⇒ base.run 的 first_turn 分支不动（仍只 seed 一次）。
+        #   ⚠ 首轮因此走"非首轮"分支：task 原样进 user，不再套
+        #   `instance_template`（"Your task: {{task}}"）——qd 的 task 文本本就自带
+        #   `[用户问题]`/prefetch 结构，套壳无信息增量，故不额外复刻。
+        #   `tool_availability` 是进程内不变量、只在首个 run 渲染（F9），故先挂上。
+        if not self.messages:
+            try:
+                self.extra_template_vars["tool_availability"] = self._tool_availability_text()
+            except Exception:
+                pass
+            self.add_message("system", self.render_template(self.config.system_template))
         # 修复（用户实测：带上下文的会话空结果静默退出）：
         # mimo 的 step_limit 是「单次 run 预算」，而我们会话复用同一 agent，
         # _steps_taken 跨请求累积 → 轮次多了新消息一进来就 LimitsExceeded()
         # 且 str(e)=="" → 空结果退出。每轮 run 前归零，预算语义改为按请求。
         self._steps_taken = 0
-        # Phase A：pre_plan（每轮规划前；能力卡可注入/观测）
-        _pblock, pinj = self._card_dispatch("pre_plan", task=task)
-        # 跨轮防泄漏：先清掉**上一轮**残留的预算/步数/溯源/空回复
+        # 跨轮防泄漏：先清掉**上一轮**残留的预算/步数/溯源/空回复/教训/案例
         # 控制消息，否则模型会把"已停止继续探索"当成对本轮的约束（002866 零调用根因）。
-        # 必须在预选与 super().run 之前 —— 那时本轮的 task 还没进 messages。
+        # 2026-12-17 复核：必须在 pre_plan **派发之前** 清——pre_plan 卡片（memory_loop/
+        # fewshot）的 advise 在派发时即写入 messages，若之后清，本轮的教训/案例会被
+        # 自己的清理器吃掉（memory_loop 转 active 后零效果即此因）。
         purged = _purge_transient_control(self.messages)
         if purged and self.trace is not None:
             try:
                 self.trace.emit("purge_transient_control", removed=purged)
             except Exception:
                 pass
+        # Phase A：pre_plan（每轮规划前；能力卡可注入/观测）
+        _pblock, pinj = self._card_dispatch("pre_plan", task=task)
         # CR-3 修复（2026-12-17 审计）：pre_plan 的 ledger 工作记忆 inject 在 purge 后
         # 注入为 user 消息——本轮模型能看到外置工作记忆（此前 inject 全丢弃）。
         if _pblock:
@@ -1143,7 +1177,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 实际预算 = 标称 × QD_PLAN_ROUNDS（3 轮回炉 ⇒ 步数/工具上限放 3 倍）。
         # 它们按**请求**归零（chat→run 入口，见 run() 循环前）——回炉轮内累计，
         # 单 run 预算语义不被回炉放大。只有 `_steps_taken`（mimo 单轮预算）按轮归零。
-        self._run_ctx = RunContext()   # P4-1 步0：轮内断路器状态容器（每 run 新建，
+        self._qd_run_ctx = RunContext()   # P4-1 步0：轮内断路器状态容器（每 run 新建，
         # 回炉重置=对象生命周期；替代 _qd_* 手工清零）
         self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置，run 级留 agent）
         self._qd_format_streak = {}     # 参数级失败连败计数（每 run 重置）
@@ -1161,13 +1195,13 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
-        self._run_ctx.tool_fail_streak = {}     # 同工具连续失败计数（每轮重置）
-        self._run_ctx.tool_fail_notified = {}    # 本轮已提示过的工具（防反复骚扰）
-        self._run_ctx.bash_streak = 0                  # bash 螺旋断路器（每轮重置）
-        self._run_ctx.bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
-        self._run_ctx.last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
-        self._run_ctx.last_tool_streak = 0
-        self._run_ctx.spiral_notified = set()        # 每轮重置（容器字段）
+        self._qd_run_ctx.tool_fail_streak = {}     # 同工具连续失败计数（每轮重置）
+        self._qd_run_ctx.tool_fail_notified = {}    # 本轮已提示过的工具（防反复骚扰）
+        self._qd_run_ctx.bash_streak = 0                  # bash 螺旋断路器（每轮重置）
+        self._qd_run_ctx.bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
+        self._qd_run_ctx.last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
+        self._qd_run_ctx.last_tool_streak = 0
+        self._qd_run_ctx.spiral_notified = set()        # 每轮重置（容器字段）
         self._qd_forge_mode = False               # 模式 F 锻造轮（每轮重置；plan_mode==F 才置真）
         self._qd_forge_key = ""                    # R5 去重键（本 run 的 F 锻造请求指纹）
         self._qd_forge_gap = ""                    # 本 run 缺口文本（供 record_forge digest）

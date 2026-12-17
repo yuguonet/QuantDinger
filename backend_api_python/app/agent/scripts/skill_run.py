@@ -30,7 +30,6 @@ QDSkillAdapter 自动发现技能目录下的 run.py 并导出公开函数。本
 通过 PEP 562 `__getattr__` 懒导出 `EXECUTABLE_SKILLS` 兼容旧消费者。
 """
 from __future__ import annotations
-from ..paths import AGENT_ROOT, backend_root
 
 import inspect
 import json
@@ -41,12 +40,21 @@ import time
 from pathlib import Path
 from typing import Any
 
+# ⚠ 本文件按**脚本路径**运行（`python scripts/skill_run.py`，见模块头「用法」），
+#   此时没有包上下文 ⇒ 顶层 `from ..paths import ...` 必炸
+#   （ImportError: attempted relative import with no known parent package）。
+#   2026-12-17 实测：该顶层相对导入让**所有执行型技能** rc=1（run_skill/test_33/
+#   test_49 全红）——文件迁进 scripts/ 后没改掉包级导入。根锚点一律从 __file__
+#   派生：scripts/skill_run.py ⇒ parents[0]=scripts、[1]=app/agent、[2]=backend，
+#   脚本 / 包（app.agent.scripts.skill_run）两种加载方式同值。
+_AGENT_ROOT = Path(__file__).resolve().parents[1]
+
 
 def _find_backend() -> Path:
     """向上搜索 backend 根（含 app/__init__.py 的目录），与 agent 嵌套深度无关。
 
-    skill_run 按**脚本路径**运行（非 `-m`），不能用包相对导入 ⇒ 内联本逻辑。
-    `QD_BACKEND_ROOT` env 可显式指定。
+    skill_run 按**脚本路径**运行（非 `-m`），不能用包相对导入 ⇒ 内联本逻辑
+    （口径同 `paths.backend_root`）。`QD_BACKEND_ROOT` env 可显式指定。
     """
     env = (os.getenv("QD_BACKEND_ROOT") or "").strip()
     if env and Path(env).is_dir():
@@ -58,7 +66,8 @@ def _find_backend() -> Path:
         if p.parent == p:
             break
         p = p.parent
-    return backend_root()  # 兜底：app/agent/scripts → backend
+    # 兜底（非常规布局）：app/agent/scripts → scripts → agent → app → backend
+    return _AGENT_ROOT.parents[1]
 
 
 def _executable_skills_registry() -> dict[str, tuple[str, tuple[str, ...], str]]:
@@ -116,7 +125,7 @@ def __getattr__(name: str) -> Any:
 # 产物根锚 agent 子项目根（AGENT_ROOT=app/agent），随 agent 搬迁 —— agent 目录可迁移。
 #   （早前一度迁到 backend/tmp，与「app/agent 为子项目根、产物自带」原则冲突，已改回）
 #   parents: 0=scripts 1=agent
-_OUT_DIR = AGENT_ROOT / "tmp" / "skill_output"
+_OUT_DIR = _AGENT_ROOT / "tmp" / "skill_output"
 # 预览裁剪（结构化裁剪替代字符盲切）
 # 预算推导（test_skill_run_preview.py ① 号契约锁定）：技能 run() 交付 =
 # rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+ 顶层信封 ⇒

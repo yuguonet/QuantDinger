@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """A1：CardRuntime / registry 单测。"""
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+sys.path.insert(0, str(backend_root()))
 
 from app.agent.cards.runtime import CardRuntime, CardSpec, Effect
 from app.agent.cards import registry

@@ -385,6 +385,18 @@ def create_app(config_name='default'):
             return  # 静默，不记录
         # 其他异常交给 Flask 默认处理
     
+    # ── 测试态不启动后台运行时（2026-12-17，TraeCode）─────────────────
+    # 本段以下是**生产运行时**的启动钩子：订单/组合 worker、行情调度器、
+    # 任务执行机（bridge.install 拉起 qd-scanner / qd-agent-sweep）、MQ worker、
+    # 盘后评估 worker、股票名录远端同步等，全部是常驻 daemon 线程。
+    # 此前 create_app("testing") 也照单全启 ⇒ pytest 进程里这些线程全程存活并
+    # 持续扫库（其中 bus.stream 兜底唤醒空转已单独修，见 app/tasks/bus.py），
+    # GIL 饥饿把主线程 import 拖到约 8s/模块，全量测试表现为「卡在 58%~74%」
+    # （2026-12-17 py-spy 抓栈定位：qd-scanner active+gil）。测试只装配 app。
+    if str(config_name or "").strip().lower() == "testing":
+        logger.info("[startup] testing 模式：跳过后台 worker/scheduler 启动")
+        return app
+
     # Startup hooks.
     with app.app_context():
         start_pending_order_worker()

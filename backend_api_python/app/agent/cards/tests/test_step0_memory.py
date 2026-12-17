@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """Step 0 回归：长期记忆在 hist 为空时仍必须注入（P0-5 修复）。"""
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+sys.path.insert(0, str(backend_root()))
 
 from app.agent.qd_service import _memory_block
 

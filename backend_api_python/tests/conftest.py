@@ -73,3 +73,17 @@ def app():
 def client(app):
     """A test client for the app."""
     return app.test_client()
+
+
+# ── 网络用例分组（2026-12-17，TraeCode）─────────────────────────────────
+# 少数用例走真实 HTTP（行情源/搜索），离线环境不是快速失败而是**挂起**，
+# 会拖死整批 `pytest tests/`（CI 与本地全量都不可用）。分组口径：
+#   · 测试侧标 `@pytest.mark.network`（marker 已在 pytest.ini 注册）；
+#   · 默认 skip，`QD_RUN_NETWORK_TESTS=1` 才真跑——离线默认全绿且确定性。
+def pytest_collection_modifyitems(config, items):
+    if (os.getenv("QD_RUN_NETWORK_TESTS") or "").strip().lower() in ("1", "true", "yes"):
+        return
+    skip = pytest.mark.skip(reason="网络用例：设 QD_RUN_NETWORK_TESTS=1 才跑（离线默认分组跳过）")
+    for item in items:
+        if "network" in item.keywords:
+            item.add_marker(skip)

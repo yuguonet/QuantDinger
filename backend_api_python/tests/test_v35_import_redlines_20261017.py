@@ -23,6 +23,8 @@ from typing import Iterable, Set, Tuple
 
 import pytest
 
+from tests._repo_scan_cache import tree as _cached_tree
+
 _BACKEND = Path(__file__).resolve().parent.parent
 _AGENT_DIR = _BACKEND / "app" / "agent"
 
@@ -140,7 +142,12 @@ def _main_block_ids(tree: ast.AST) -> Set[int]:
 
 
 def _parse(p: Path) -> ast.AST:
-    return ast.parse(p.read_text(encoding="utf-8", errors="ignore"))
+    """解析走 tests/_repo_scan_cache（进程内缓存，R2/R3 两条共用一遍扫描）；
+    解析失败返回 None → 抛 SyntaxError，调用方 `except SyntaxError: continue` 口径不变。"""
+    tree = _cached_tree(p)
+    if tree is None:
+        raise SyntaxError(f"无法解析: {p}")
+    return tree
 
 
 # ── R2：非入口脚本，不得有裸名内部导入 ────────────────────────────

@@ -32,7 +32,7 @@
 
 **规则**
 1. **外 → 内**：agent 目录外的代码只允许依赖对外接口面（`app/agent/api.py` facade、各包 `__init__.py` 明示导出、文档化的稳定入口），禁止 import agent 内部实现模块（下划线模块、二级子模块深处）。
-2. **内 → 外**：CORE 不 import `app.*`（agent 以外）的任何模块；PLUGIN 可 import 域基础设施（`app.market_cn`/`app.data_sources`/`app.services` 等）但禁止掏对方私有（`_` 模块/`._attr`）；WIRING 可装配一切。
+2. **内 → 外**：CORE 不 import `app.*`（agent 以外）的任何模块；PLUGIN 可 import 域基础设施（`app.data_sources`/`app.services` 等）但禁止掏对方私有（`_` 模块/`._attr`）；WIRING 可装配一切。
 3. 需要宿主能力（DB/日历/认证/调度）时，CORE 定义**端口小接口**（Protocol），WIRING 注入实现；缺省实现 fail-soft（显式"不可用"态，不静默）。
 4. agent 内部模块之间：同包内相对导入；跨包不 import 对方下划线私有符号；卡片/技能只准依赖"稳定 API 面"。
 

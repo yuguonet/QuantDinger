@@ -204,10 +204,20 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
             return out
 
         extracted = None
+        _rule_fallback = None     # P3·双通道分歧度量：LLM 成功时规则通道也跑一份（只度量不覆盖）
         if _llm_claims_enabled():
             from . import claim_extract_llm as _cll
             extracted = _cll.extract_claims(user_query, answer, domain,
                                             exec_date=exec_date, policy=pol)
+            if extracted is not None:
+                # 双通道分歧度量（审计 P3#8）：LLM 成功时规则通道也跑——
+                # 度量两通道 claim 内容重叠率（提智依据：规则词表要不要扩）。
+                # 只度量不覆盖（extracted 保持 LLM 结果），落 metrics JSONL。
+                try:
+                    _rule_fallback = _claims.extract_claims(
+                        user_query, answer, domain, exec_date=exec_date, policy=pol)
+                except Exception:
+                    _rule_fallback = None
         if extracted is None:
             extracted = _claims.extract_claims(user_query, answer, domain,
                                               exec_date=exec_date, policy=pol)
@@ -217,6 +227,35 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
             from .claim_extract_llm import EXTRACTOR_VER as _LLM_VER
             out["extract_channel"] = "llm"
             extractor_ver = _LLM_VER
+        # 双通道分歧度量落盘（fail-open——度量是旁路，绝不阻断主链）
+        # 仅 channel=llm 时度量（rule 通道是 LLM 失败回退——无 LLM 对照，分歧率无意义）
+        try:
+            if out.get("extract_channel") == "llm" and _rule_fallback is not None:
+                _llm_set = {(str(c.get("claim_type") or ""),
+                             str(c.get("subject") or ""),
+                             str(c.get("predicted") or ""),
+                             str(c.get("horizon") or ""))
+                            for c in (extracted or []) if isinstance(c, dict)}
+                _rule_set = {(str(c.get("claim_type") or ""),
+                             str(c.get("subject") or ""),
+                             str(c.get("predicted") or ""),
+                             str(c.get("horizon") or ""))
+                            for c in _rule_fallback if isinstance(c, dict)}
+                _div = 1.0 if not _llm_set and not _rule_set else (
+                    1.0 - len(_llm_set & _rule_set) / max(1, len(_llm_set | _rule_set)))
+                from ..paths import AGENT_ROOT
+                from ..utils.jsonl_io import append_jsonl as _app
+                _app(AGENT_ROOT / "tmp" / "metrics" / "claim_extract_divergence.jsonl", [{
+                    "ts": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
+                    "run_id": str(run_id or ""),
+                    "domain": str(domain or ""),
+                    "llm_count": len(_llm_set),
+                    "rule_count": len(_rule_set),
+                    "overlap": len(_llm_set & _rule_set),
+                    "divergence_rate": round(_div, 4),
+                }])
+        except Exception:
+            pass
         decision_id = _as.save_decision(
             session_id=session_id, trace_root_id=trace_root_id, run_id=run_id,
             domain=domain, intent=intent, user_query=user_query, answer=answer,

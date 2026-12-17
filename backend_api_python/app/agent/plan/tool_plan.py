@@ -77,10 +77,10 @@ from .plan_io import (  # noqa: F401
     build_plan_messages, parse_plan, parse_tool_names, parse_skill_field,
 )
 from .catalog import (  # noqa: F401
-    CAP_SECTION_NOTE, _cap_keep, _capability_folded_text, _capability_symbol,
+    CAP_SECTION_NOTE, _capability_folded_text, _capability_symbol,
     _plan_catalog_limit, _preselect_skill_on, _preselect_skill_tools_max,
     _preselect_skill_topk, _preselect_tier_chars, _render_skill_section,
-    _SKILL_LINE, _SKILL_POINTER, _tool_domain_map, build_catalog, build_catalog_grouped,
+    _SKILL_LINE, _SKILL_POINTER, build_catalog, build_catalog_grouped,
     build_skill_catalog, build_skill_catalog_topk, capability_domain,
     plan_catalog_chars, schema_chars_of, shrink_catalog,
     tier_catalog_enabled,
@@ -110,43 +110,86 @@ __all__ = [
 #    不再需要 `_NOT_TOOLS` 名单——压根不会被扫到。名单方案的病根是"新增公开
 #    函数必须手工同步登记"，这条约定必被遗忘且忘了是静默的；移出目录才是根治。
 
-def fallback_domain_tools(text: str, available_names: Iterable[str],
+def _plan_domains(plan: Optional[dict]) -> List[str]:
+    """plan **声明**的语义域（`## 规划元信息 领域=X`；parse_plan 已按域注册表校验）。
+
+    一级域化后 `detect_domains` 恒返回 []（词面路由退役）⇒ 域语义的唯一事实源
+    就是预选 LLM 这一次的声明。R1 补位 / R4 相关性证据 / 域兜底统一从这里取域，
+    不再各自调 `detect_domains`（那是死链，审计 §3 P1-1）。
+    """
+    if not isinstance(plan, dict):
+        return []
+    out: List[str] = []
+    for d in (plan.get("domains") or []):
+        d = str(d or "").strip()
+        if d and d in DATA_DOMAIN_TOOLS and d not in out:
+            out.append(d)
+    return out
+
+
+def _core_order(dom: str, cands: Sequence[str]) -> List[str]:
+    """域内核心子集排序：**十维代表工具优先**，其余按注册表序。
+
+    【为什么不能直接用注册表序】`data_domain_tools` 的派生序是字典序——finance
+    域首个是 `agent_backtest_strategy`、兜底补出来的前 4 个全是回测工具，对
+    "空手补面/补位"毫无语义。十维代表表（`_SINGLE_STOCK_DIM_TOOLS`）才是个股/
+    行情任务的真实取数入口（行情/K线/技术面/资金流…），故排前；不在表内的域
+    （knowledge/sysctl/code）保持注册表序（各自只有 1~5 个工具，字典序无歧义）。
+    """
+    cands = list(cands)
+    if dom != "finance":
+        return cands
+    cset = set(cands)
+    first = [t for t in _SINGLE_STOCK_DIM_TOOLS.values() if t in cset]
+    if not first:
+        return cands
+    return list(dict.fromkeys(first)) + [t for t in cands if t not in set(first)]
+
+
+def fallback_domain_tools(available_names: Iterable[str],
                           limit: int = 4, *, plan: Optional[dict] = None,
                           ) -> Tuple[List[str], List[str]]:
-    """词典兜底：预选**空手而归**时，按命中的数据域补一个「核心子集」。
+    """域兜底：预选**空手而归**时，按 plan 声明的语义域补一个「核心子集」。
 
     【为什么需要·旧系统 P0 教训】`agents/task_agent.py` 里写得明明白白：域选择
     失效属退化，绝不能降成"只有通用工具"的裸沙箱——那是 2026-09-19 故障的直接
-    机制；并为此配了三层兜底网（从 planner 原文回收工具名 → 域兜底 fallback_domain
-    → 空域不许静默）。本系统预选一旦空手（闸门拦截 / 模型未点名 / lint 整体作废），
-    工具面就只剩必选层，模型只能靠 `search_tools` 自救一轮。
+    机制。本系统预选一旦空手（模型未点名 / lint 整体作废），工具面就只剩必选层，
+    模型只能靠 `search_tools` 自救一轮。
 
-    【为什么不整域注入】旧系统是 CodeAgent，注入的是函数名 + Returns 契约文本；
-    本系统是 tool-calling，整域（finance 61 个）≈ 15k tokens/轮，抄不起。故只补
-    词典登记的**核心子集**（默认 4 个）：关键链路不断，代价可控。
+    【域从哪来·2026-12-17 接线修复（审计 §3 P1-1）】
+    此前本函数自己调 `detect_domains(text, plan)` 判域，而一级域化后它恒返回 []
+    ⇒ 兜底永远补不出工具，"空手不落裸沙箱"是死链（约束 C3.3 明令禁止）。
+    现域**只**从 plan 声明读（`_plan_domains`）：预选 LLM 说"这是 finance 任务
+    但一个工具都没点名"时，补 finance 的核心子集；预选调用本身失败（无 plan）
+    ⇒ 空手，由上层 `record_empty_face` 计数观测（不猜域，宁可让模型走 search_tools）。
 
-    【成本与克制】纯字符串匹配，零 LLM 调用；与 lint 同源（`DATA_DOMAIN_TOOLS`），
-    命中不了就一个不补——宁可不补，不硬塞（"天气"不会命中任何域）。
+    【为什么不整域注入】旧系统是 CodeAgent（注入函数名 + Returns 契约文本）；
+    本系统 tool-calling 下整域（finance 60+）≈ 15k tokens/轮，抄不起。故只补
+    **核心子集**（默认 4 个，排序见 `_core_order`）：关键链路不断，代价可控。
+
+    【克制】零 LLM 调用；plan 没声明域就一个不补（"天气"不会被硬塞股票工具）。
 
     Returns:
         (工具名列表, 命中的域列表)
     """
     avail = set(available_names or ())
-    if not avail:
-        return [], []
-    doms = detect_domains(text, plan)   # 有 plan 时吃语义域（声明/派生）
-    if not doms:
+    if not avail or limit <= 0:
         return [], []
     out: List[str] = []
-    for dom in doms:
-        for t in data_domain_tools(dom):   # 域拔插化：卡片段优先、注册表派生兑底
-            if t in avail and t not in out:
+    hit: List[str] = []
+    for dom in _plan_domains(plan):
+        cands = [t for t in data_domain_tools(dom) if t in avail]
+        if not cands:              # 域内无可用工具（缺依赖/域表空）⇒ 不算命中
+            continue
+        hit.append(dom)
+        for t in _core_order(dom, cands):
+            if t not in out:
                 out.append(t)
             if len(out) >= limit:
                 break
         if len(out) >= limit:
             break
-    return out[:limit], doms
+    return out[:limit], hit
 
 #  二·补 确定性拦截名单退役登记（清理）
 # 旧「确定性快路由」（_FAST_ROUTE_DOMAINS / fast_route_tools）已删除：一级域化后
@@ -352,7 +395,8 @@ def lint_selection(
     """对预选结果做确定性校正（纯函数，不改入参）。
 
     Args:
-        query: 用户问题（plan 不可用时的退化来源）。
+        query: 用户问题（**当前不参与判定**：域语义已归 plan 声明域，词面路由
+            一级域化后退役；形参保留保持调用面稳定，勿据它做域判断）。
         selected: LLM 点名的工具。
         available_names: 注册表全部工具名（校验词典/索引候选真实性）。
         index: 工具倒排索引（None = 跳过低置信兜底与裁剪）。
@@ -362,9 +406,9 @@ def lint_selection(
             走**保守**路径（见下）。
         capability_names: 能力层工具名（三级）。域内已有同功能工具 ⇒ 让位裁掉。
         domain_names: 域内工具名全集（二级），作为让位的比对基准。
-        plan: 解析后的 plan 字典（P5，2026-11-28）——只用于 R1 加法路径的
-            语义域融合（声明域/派生域，见 detect_domains）；None=纯词面，
-            行为与旧版逐字一致。
+        plan: 解析后的 plan 字典——**语义域的唯一来源**（`_plan_domains`：
+            R1 补位与 R4 相关性证据都吃它的声明域）。None/未声明域 ⇒ 不补位、
+            R4 只认正文/索引证据（行为与一级域化前不传 plan 时一致）。
 
     【判据来源为什么是 plan 正文而不是用户问题·2026-10-01】
     与旧系统 `lint_plan(task, ...)` 同源：以**模型自述的目标**校验**模型自选的
@@ -377,15 +421,14 @@ def lint_selection(
 
     三步（加法先于减法，与旧系统 apply_report 同序）：
       R1 覆盖补位（高置信·加法）：域需求无工具落在工具面 → 补首选工具。
-      R4 零相关裁剪（减法）：非词典命中、非索引命中、非保护名单 → 裁。
+      R4 零相关裁剪（减法）：非声明域/正文/索引命中、非保护名单 → 裁。
       R4b 整体作废：零相关占比 ≥ MISSELECT_RATIO 且**无补位** → 全部作废。
-          ★ "有补位"说明词典确认了任务确有工具需求，此时不得作废——
+          ★ "有补位"说明 plan 声明域确认了任务确有工具需求，此时不得作废——
             否则会把 R1 刚补上的正确工具一起丢掉（实测：资金流任务被误清空）。
     """
     rep = LintReport()
     avail = set(available_names or ())
     face = set(selected or ())
-    src = " ".join(x for x in (plan_text, query) if x).strip()
 
     # R0：能力层让位（**域内工具优先**）
     # 能力层是三级兜底：只要域内（二级）存在同功能工具，模型却选了能力层，就让位。
@@ -405,26 +448,23 @@ def lint_selection(
                 % (len(rep.capability_yield),
                    [f"{x['capability']}→{x['yielded_to']}" for x in rep.capability_yield]))
 
-    # R1：数据域覆盖（词典，高置信·加法）
-    # 加法路径吃全量语义域（L0 词面 ∪ plan 声明/派生域）——补位宁多不可断。
-    for dom in detect_domains(src, plan):
-        cands = DATA_DOMAIN_TOOLS.get(dom) or ()
-        if set(cands) & face:
-            continue                                  # 已有工具覆盖 → OK
-        pick = _PREFERRED.get(dom)
-        if not pick:
+    # R1：数据域覆盖（plan 声明域，高置信·加法）
+    # 【域源·2026-12-17 接线修复】一级域化后 `detect_domains` 恒 []（词面路由退役）
+    # ⇒ 唯一事实源 = 预选 LLM 的 plan 声明域（`_plan_domains`）。无 plan
+    # （预选失败/未解析）⇒ 不补位：宁可不补，也不猜域。
+    for dom in _plan_domains(plan):
+        cands = [t for t in data_domain_tools(dom) if t in avail]
+        if not cands:
+            # 域表/卡片陈旧（域内工具全不在注册表）——报出来，别静默
+            rep.warnings.append("数据域 %s 在注册表无可用工具（域表/卡片陈旧？）" % dom)
             continue
-        item = {"domain": dom, "tool": pick, "auto_added": False}
-        if pick not in avail:
-            # 词典条目陈旧（工具改名/下架）——报出来，别静默
-            item["reason"] = "tool_not_registered"
-            rep.warnings.append(
-                "数据域 %s 首选工具 %s 不在注册表（词典条目陈旧，请修 DATA_DOMAINS）"
-                % (dom, pick))
-        else:
-            rep.additions.append(pick)
-            item["auto_added"] = True
-        rep.coverage.append(item)
+        if set(cands) & face:
+            continue                                  # 已有该域工具覆盖 → OK
+        # 首选 = 域内核心序首个（十维代表优先，见 `_core_order`），
+        # 不用 `_PREFERRED`（字典序派生，finance 首个是回测工具，语义错位）。
+        pick = _core_order(dom, cands)[0]
+        rep.additions.append(pick)
+        rep.coverage.append({"domain": dom, "tool": pick, "auto_added": True})
     if rep.additions:
         rep.warnings.append("R1 覆盖补位 %d 个（宁多不可断）：%s" % (
             len(rep.additions), rep.additions))
@@ -432,11 +472,12 @@ def lint_selection(
     # R4：零相关裁剪（减法）
     if index and face and parsed and plan_text.strip():
         rel: Set[str] = set(protected_names or ())
-        # 词典命中域的候选工具全集（本任务相关的域 ⇒ 其工具一律视为相关）。
-        # ⚠ R4 只认**证据**（词面/索引/声明域），不吃派生域——用模型自选
-        # 工具反推的域给模型自选的工具作证是循环论证（见 detect_domains 头注）。
-        for dom in detect_domains(src, plan, include_derived=False):
-            rel |= set(DATA_DOMAIN_TOOLS.get(dom) or ())
+        # plan 声明域的候选工具全集（本任务相关的域 ⇒ 其工具一律视为相关）。
+        # ⚠ 只认**证据**：plan 明文声明的域（预选 LLM 自己的域判断）——旧
+        # `detect_domains` 的"派生域"（用模型自选工具反推域）是循环论证，已随
+        # 一级域化退役（见 domain_state 头注）。
+        for dom in _plan_domains(plan):
+            rel |= set(data_domain_tools(dom))
         rel |= _relevant_names(plan_text, index, avail)
         pruned = [t for t in (selected or []) if t not in rel]
         if pruned:

@@ -334,6 +334,11 @@ class AftercareMixin:
             "cached": read_cache_tokens(self.model) or 0,
             "model": str(getattr(getattr(self.model, "config", None),
                                 "model_name", "") or ""),
+            # §16 A（2026-12-17 复核）：卡片对照基线字段必须随快照走——后台线程
+            # 不能回读 agent（可能已被下一轮复用），此前 `_SnapAgent` 缺这两项
+            # ⇒ 落库恒空、card_baseline 永远分不出 A 组。
+            "cards_active": list(getattr(self, "_qd_cards_active", None) or []),
+            "cards_injected": list(getattr(self, "_qd_cards_injected", None) or []),
         }
 
         import threading as _threading
@@ -373,11 +378,13 @@ class AftercareMixin:
             #   先放行退出点，再跑增益层（C3P 实测 80~155s、案例依赖其 evidence）。
             if trace is not None:
                 try:
-                    class _SnapAgent:               # run_finish 只读这两个字段
+                    class _SnapAgent:               # run_finish 只读这四个字段
                         pass
                     _sa = _SnapAgent()
                     _sa._steps_taken = _snap["steps"]
                     _sa.tool_call_errors = _snap["err"]
+                    _sa._qd_cards_active = _snap["cards_active"]
+                    _sa._qd_cards_injected = _snap["cards_injected"]
                     trace.run_finish(_sa, message or "", status)
                 except Exception:
                     pass

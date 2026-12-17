@@ -27,11 +27,13 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
 
 from tests._p8_indicator_baseline import collect, diff, load_baseline, series  # noqa: E402
+from tests._repo_scan_cache import text as _cached_text, tree as _cached_tree  # noqa: E402
 
 BACKEND = Path(__file__).resolve().parents[1]
 FINANCE = BACKEND / "app" / "agent" / "tools" / "finance"
@@ -206,16 +208,24 @@ def test_finance_matches_authoritative_layer(name: str):
 @pytest.mark.parametrize("fname", _SINGLE_SOURCE_FUNCS)
 def test_algorithm_defined_only_once(fname: str):
     """`def bollinger(` 全仓只许出现一次，且必须在权威层。"""
-    hits = [
-        p for p in BACKEND.rglob("*.py")
-        if "node_modules" not in p.parts and ".venv" not in p.parts
-        # ★ 用 utf-8-sig：带 BOM 的文件用 utf-8 读会让 ast.parse 抛 SyntaxError，
+    hits = []
+    _def_re = re.compile(r"\bdef\s+" + re.escape(fname) + r"\b")
+    for p in BACKEND.rglob("*.py"):
+        if "node_modules" in p.parts or ".venv" in p.parts:
+            continue
+        # 文本预筛：源码不字面出现 `def <fname>` ⇒ 不可能有该顶层函数定义
+        # （ast.FunctionDef.name 的标识符必然原样出现在源码里）⇒ 不 parse。
+        src = _cached_text(p)
+        if src is None or not _def_re.search(src):
+            continue
+        # ★ 解析走 tests/_repo_scan_cache（utf-8-sig 读 + 进程内缓存）：
+        #   带 BOM 的文件用 utf-8 读会让 ast.parse 抛 SyntaxError，
         #   那会让整份扫描静默跳过，守卫形同虚设（P5 真踩过）。
-        and any(
-            isinstance(n, ast.FunctionDef) and n.name == fname
-            for n in ast.parse(p.read_text(encoding="utf-8-sig")).body
-        )
-    ]
+        tree = _cached_tree(p)
+        if tree is None:
+            continue
+        if any(isinstance(n, ast.FunctionDef) and n.name == fname for n in tree.body):
+            hits.append(p)
     assert hits == [UTILS], (
         f"{fname} 应在 {UTILS.relative_to(BACKEND)} 唯一定义，实际出现在 "
         f"{[str(h.relative_to(BACKEND)) for h in hits]}")

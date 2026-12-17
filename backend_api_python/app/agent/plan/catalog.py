@@ -6,8 +6,9 @@
 （build_skill_catalog[_topk] + §14.4 单一字符预算）。变更驱动：呈现策略
 （token 预算/折叠口径/Top-K 治理）随治理决策变，与 lint 规则无关。
 
-⚠ 依赖 domain_state（表/域识别/锚点）与 plan_io（_PLAN_FIXED_CHARS
-  固定模板骨架），单向无环。
+⚠ 依赖 plan_io（_PLAN_FIXED_CHARS 固定模板骨架），单向无环；**不依赖**
+  domain_state——缩目录只认单标的代表集（域语义归预选 LLM 的 plan 声明域，
+  见 shrink_catalog 头注）。
 """
 from __future__ import annotations
 from ..tools._provider import _SKILL_DISPATCH_TOOL
@@ -20,9 +21,6 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..log import logger
-from .domain_state import (
-    DATA_DOMAIN_TOOLS, detect_domains,
-)
 from .plan_io import _PLAN_FIXED_CHARS
 
 __all__ = [
@@ -198,102 +196,37 @@ def _with_incomplete_note(text: str, shown_names, defs_by_name) -> tuple:
     return text, list(shown_names or ())
 
 def shrink_catalog(query: str, names: Sequence[str],
-                   defs_by_name: Dict[str, dict],
                    limit: int = 0,
-                   per_domain_keep: int = 0,
-                   domain_of=None,
                    defaults: Sequence[str] = ()) -> List[str]:
     """按查询把候选目录**预过滤**到 limit 个（保持原顺序；limit<=0 时原样返回）。
 
     【2026-10-16 实测动机】预选那一次 LLM 调用实测 37~50s，输入本体 = 86 个工具的目录
     （≈6–7k tokens）。该网关对大输入极敏感 ⇒ 缩输入是最直接的提速手段。
-    本函数是**纯字符串打分**（零 LLM / 零网络），命中三条线索：
-      ① 工具名（含下划线拆词）出现在查询里   —— 最强
-      ② 工具描述里的词出现在查询里           —— 中（描述截前 120 字，避免长尾噪声）
-      ③ detect_domains 命中的域 → 该域候选加分
-    并**保底**保留每个域前 `per_domain_keep` 个，防"没命中但确实需要"。
 
-    【2026-10-17 接线修复】本函数自 2026-10-16 写好后**在 app/ 全仓零调用**——
-    预选每次仍把 87 个工具全量目录塞进 prompt（实测 7197 字符）。三个失效点：
-      ① `domain_of` 没人传对：`qd_tool_face._tool_domain` 返回粗粒度来源域
-         （finance），与 detect_domains 的细粒度域（quote/kline…）对不上
-         ⇒ `hit` 恒 False ⇒ keep 空 ⇒ 原样返回（不缩）。现 `domain_of=None`
-         时内部用 `DATA_DOMAIN_TOOLS` 反转的细粒度映射（唯一事实源，不另维护）。
-      ② 无域词查询（最常见问法「分析600519」——"分析"不在任何域关键词里）
-         旧逻辑 `if not doms: return list(names)` 原样返回 ⇒ 不缩。
-         新增 `defaults` 形参：调用方给单标的默认代表集（见
-         `single_target_default_tools`），无域词时走它。
-      ③ 目录缩了 ≠ 不可达：调用方必须把 `parse_plan`/`lint_selection` 的
-         合法点名集保持**全量按需层**（qd_plan._run_external_plan
-         已分离 `names`（目录呈现）与 `valid`（合法点名）两个集合）——
-         缩的只是 LLM 能看到什么，不是它能激活什么。
+    【唯一收窄判据：单标的默认代表集】`defaults` 由调用方给（见
+    `single_target_default_tools`：有唯一标的锚点 ⇒ 单股十维代表）。没有默认集
+    （多标的/无锚点）⇒ 原样返回（fail-open：空目录比冗余更致命——目录空 =
+    模型没有任何候选可选，而未进目录的工具仍可由 search_tools 发现）。
 
-    成本账（300 工具场景）：目录 ≤ limit（默认 24）行 ⇒ 预选输入恒定 ≈2k 字符，
-    与工具总数脱钩；未命中工具仍可由 search_tools/list_tools 发现（fail-open）。
+    ★ 2026-12-17 死分支清理（审计 §3 P1-1 同源，约束 C3.3"要么真接线、要么删除"）：
+      原实现还按 `detect_domains` 命中的域"全收"——一级域化后它恒 []，该分支永不
+      执行；且缩目录发生在预选 LLM **之前**，此时拿不到 plan 声明域 ⇒ 无法真接线。
+      故删除该分支，连同只服务它的 `defs_by_name`/`per_domain_keep`/`domain_of`
+      形参与 `_tool_domain_map` 反转表（零调用方，留着是"看起来能缩域"的假象）。
+
+    【目录缩了 ≠ 不可达】调用方必须把 `parse_plan`/`lint_selection` 的合法点名集
+    保持**全量按需层**（qd_plan 已分离 `names`（目录呈现）与 `valid`（合法点名））。
     """
     if limit <= 0 or not names:
         return list(names)
-    q = str(query or "").lower()
-    if not q:
+    if not str(query or "").strip():
         return list(names)
-    # 域优先（二次修正）
-    # 纯关键词打分对无关键词查询（如 "分析002343"）无区分度，故改按域分组：
-    # 改为先按 detect_domains 命中的域分组：命中域**全收**（语义主力），
-    # 未命中域只保代表作。
-    doms = set(detect_domains(q))
-    if not doms:
-        # 无域词：单标的默认代表集（"分析600519" 的唯一收窄信号）。
-        # 连默认集都没有（非单标的、无锚点）⇒ 不缩，行为与改造前一致（fail-open：
-        # 宁可全量也不要空目录——目录空 = 模型没有任何候选可选）。
-        default_set = [n for n in (defaults or ()) if n in set(names)]
-        if default_set:
-            # defaults 是调用方按域优先级排好的优选序（quote/kline/trend…），
-            # **不按 names 字典序重排**——域序即语义序，重排等于把 quote 和
-            # dragon 混同。只做 limit 截断。
-            return list(default_set)[:max(0, limit)]
+    default_set = [n for n in (defaults or ()) if n in set(names)]
+    if not default_set:
         return list(names)
-    dom_map = domain_of if callable(domain_of) else _tool_domain_map()
-    keep: List[str] = []
-    generic: List[str] = []
-    for n in names:
-        try:
-            nd = str(dom_map(n) or "") if callable(dom_map) else ""
-        except Exception:
-            nd = ""
-        hit = bool(nd) and any(d and (d in nd or nd in d) for d in doms)
-        if hit:
-            keep.append(n)
-        else:
-            generic.append(n)
-    if per_domain_keep > 0 and len(keep) < limit:
-        keep.extend(generic[:max(0, limit - len(keep))])
-    if not keep:
-        return list(names)
-    return _cap_keep(keep, names, limit)
-
-
-def _cap_keep(keep: Sequence[str], names: Sequence[str], limit: int) -> List[str]:
-    """按 limit 截断并保持 `names` 原顺序（裁剪不改呈现次序，模型按目录序取用）。"""
-    keep = list(keep)[:max(0, limit)]
-    order = {n: i for i, n in enumerate(names)}
-    keep.sort(key=lambda n: order.get(n, 1 << 30))
-    return keep
-
-
-# 工具名 → 细粒度数据域 的反转映射（DATA_DOMAIN_TOOLS 唯一事实源派生，勿单独维护）。
-# shrink_catalog 的 domain_of 默认值——此前没人传对（粗粒度 finance
-# 对不上细粒度 quote），导致缩目录恒不生效。
-_TOOL_DOMAIN_MAP: Dict[str, str] = {}
-
-
-def _tool_domain_map():
-    """返回 工具名→细粒度域 的查找函数（懒建 + 进程级缓存）。"""
-    global _TOOL_DOMAIN_MAP
-    if not _TOOL_DOMAIN_MAP:
-        for dom, tools in DATA_DOMAIN_TOOLS.items():
-            for t in tools:
-                _TOOL_DOMAIN_MAP.setdefault(t, dom)
-    return lambda n: _TOOL_DOMAIN_MAP.get(n, "")
+    # defaults 是调用方按语义排好的优选序（行情/K线/技术面…），**不按 names
+    # 字典序重排**——语义序即域序，重排等于把行情和龙虎榜混同。只做 limit 截断。
+    return list(default_set)[:max(0, limit)]
 
 def _plan_catalog_limit() -> int:
     """目录上限（`QD_PRESELECT_CATALOG_MAX`，默认 24；0/负 = 关闭预过滤）。"""

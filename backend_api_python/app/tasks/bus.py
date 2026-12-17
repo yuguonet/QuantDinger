@@ -26,6 +26,10 @@ bus.py — 数据事件总线（设计 §13.2#4 数据驱动 push / §13.5#15「
     消费者线程做——沿用 market_cn/auto/events.py 的同款约定。
   · queue.Queue.get(timeout) 的唤醒有 OS 调度误差，兜底间隔是"至少"语义；
     测试用短间隔注入，别用真 45s。
+  · **兜底唤醒自身必须推进计时基准**（2026-12-17 修）：基准若只在 publish 时推进，
+    45s 无事件后 `wait = max(0, deadline-now)` 恒为 0 ⇒ get(timeout=0) 立即空返
+    ⇒ 再发一条 fallback …变成**无间隔热循环**，扫描线程常占 GIL（实测把同进程
+    纯 Python 重活拖慢数十倍，全量 pytest 表现为"卡在某个百分比"）。
   · 事件 payload 里的行情只当提示；scanner 求值要以 TickContext/DB 快照为准。
   · 事件顺序：同 symbol 的事件按发布序消费（单队列天然保序）；不同 symbol 间无序。
 
@@ -81,7 +85,9 @@ class DataEventBus:
         self._lock = threading.Lock()
         self._subs: List[Callable[[DataEvent], None]] = []
         self._stats = {"published": 0, "dropped": 0, "fallback_wakes": 0, "delivered": 0}
-        self._last_publish_mono = time.monotonic()
+        # 兜底唤醒计时基准：最近一次「事件到达 或 兜底唤醒」的时刻。
+        # ⚠ 两侧都要推进（旧实现只有 publish 推进 ⇒ stream 在 45s 无事件后空转）。
+        self._last_activity_mono = time.monotonic()
         self._transport = None   # 跨进程通道（集成阶段接线，见 attach_transport）
 
     # ── 发布侧（采集线程/调度线程调用；永不阻塞、永不抛）─────────────
@@ -93,7 +99,7 @@ class DataEventBus:
                        payload=dict(event.payload), seq=next(self._seq))
         with self._lock:
             self._stats["published"] += 1
-            self._last_publish_mono = time.monotonic()
+            self._last_activity_mono = time.monotonic()
             subs = list(self._subs)
         for fn in subs:
             try:
@@ -171,7 +177,7 @@ class DataEventBus:
                 handle(ev)          # ev.kind == 'fallback' 时走 DB 全量对账
         """
         while stop is None or not stop.is_set():
-            deadline = self._last_publish_mono + self.fallback_interval_sec
+            deadline = self._last_activity_mono + self.fallback_interval_sec
             wait = max(0.0, deadline - time.monotonic())
             ev = self.get(timeout=wait)
             if ev is not None:
@@ -179,6 +185,10 @@ class DataEventBus:
                 continue
             with self._lock:
                 self._stats["fallback_wakes"] += 1
+                # ★ 兜底自身推进基准（2026-12-17 空转根因）：不推进的话本分支
+                #   每轮都算出 wait=0，stream 退化成无间隔热循环 ⇒ 扫描线程常占
+                #   GIL（全量 pytest"卡死"的真因）。推进后恢复"每 interval 一次"。
+                self._last_activity_mono = time.monotonic()
                 seq = next(self._seq)
             yield DataEvent(kind=KIND_FALLBACK, ts=_utcnow(), seq=seq)
 

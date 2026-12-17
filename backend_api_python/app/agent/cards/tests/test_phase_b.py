@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Phase B 第一批：memory_loop / failure_mining / fewshot 单测。"""
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+sys.path.insert(0, str(backend_root()))
 
 from app.agent.cards.memory_loop import module as mem
 from app.agent.cards.failure_mining import module as fm
@@ -16,13 +17,12 @@ from app.agent.utils import case_memory
 
 def _events(tmp):
     rows = [
-        {"event": "run_start", "ts": 1},
-        {"event": "tool_banned", "tool": "get_kline", "error": "missing required 1", "ts": 2},
-        {"event": "tool_banned", "tool": "get_kline", "error": "missing required 2", "ts": 3},
-        {"event": "run_finish", "status": "Idle", "steps": 3, "ts": 4},
-        {"event": "run_start", "ts": 5},
-        {"event": "future_dates_fabricated", "ts": 6},
-        {"event": "run_finish", "status": "truncated", "steps": 9, "ts": 7},
+        {"event": "run_start", "ts": 1, "run_id": "r1"},
+        {"event": "tool_banned", "tool": "get_kline", "error": "missing required 1", "ts": 2, "run_id": "r1"},
+        {"event": "run_finish", "status": "Idle", "steps": 3, "ts": 3, "run_id": "r1"},
+        {"event": "run_start", "ts": 4, "run_id": "r2"},
+        {"event": "tool_banned", "tool": "get_kline", "error": "missing required 2", "ts": 5, "run_id": "r2"},
+        {"event": "run_finish", "status": "truncated", "steps": 9, "ts": 6, "run_id": "r2"},
     ]
     p = tmp / "trace.jsonl"
     p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",

@@ -102,6 +102,17 @@ EXPECTED_CHANGES = {
     # ⑪ 工具改名滞后项：agent_backtest → agent_backtest_strategy（同 ④
     #    check_domain_dict 口径，finance 域内工具合并的基线未同步项）。
     "preferred.finance",
+    # ⑫ 【2026-12-17 P1-1 对账】parse_plan 恢复 **JSON 形态容错**：模型无视
+    #    markdown 模板、直接回裸数组 / plan JSON（旧契约）时，反引号扫描捞不到
+    #    名字 ⇒ 白丢一次召回（smoke test_21 实测）。改为 body 形如 JSON 时回退
+    #    `parse_tool_names`（整体 JSON → 首个 [...]/{...}，名字仍按注册表过滤；
+    #    markdown 正文保持严格反引号口径，不在散文里乱捞）。
+    #    受影响采集面 = 以下 _RAW 场景的 `.tools`（基线记的是旧行为空表）。
+    "parse_plan.bare_array.tools",
+    "parse_plan.dict_alt_key.tools",
+    "parse_plan.fenced.tools",
+    "parse_plan.hallucinated.tools",
+    "parse_plan.json_plan.tools",
 }
 
 # 前缀豁免（见 ⑥）：preselect system 变更波及的所有消息场景键。
@@ -286,15 +297,16 @@ def test_preselect_package_reexports_call_sites():
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("帮我看看 600519 的行情", []),   # R1 域补位随 detect_domains 退役（一级域化）⇒ 不补位
-    ("今天北京天气怎么样", []),                            # 无域命中 ⇒ 宁可不补
+    ("帮我看看 600519 的行情", []),   # 不传 plan ⇒ 无声明域 ⇒ R1 不补位（域源=plan，见 ⑫/审计 §3）
+    ("今天北京天气怎么样", []),                            # 无域声明 ⇒ 宁可不补
     ("", []),
 ])
 def test_lint_never_raises(query, expected):
     """lint 的纯 fail-open 底线：任何输入都不许抛（抛了就丢工具面）。
 
-    R1 的**域补位**已随 `detect_domains` 恒 `[]`（一级域化终态，工具选择归预选 LLM）
-    退役 ⇒ `apply_lint` 不再按域补位（本用例预期 `[]`，只守 fail-open 与不误补）。
+    R1 的**域补位**只吃 plan 声明域（一级域化后 `detect_domains` 恒 []，唯一事实源
+    是预选 LLM 的 `plan["domains"]`，2026-12-17 接线）⇒ 不传 plan 时不补位
+    （本用例预期 `[]`，只守 fail-open 与不误补；带域补位的正例见 qd_smoke.test_23）。
     """
     from app.agent.plan import lint_selection, apply_lint
 

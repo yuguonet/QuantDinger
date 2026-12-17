@@ -12,8 +12,11 @@
 import ast
 import io
 import os
+from pathlib import Path
 
 import pytest
+
+from tests._repo_scan_cache import tree as _cached_tree
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENT = os.path.join(BACKEND, "app", "agent")
@@ -220,10 +223,9 @@ def test_no_star_imports():
     star = []
     for base in (AGENT, os.path.join(BACKEND, "tests"), os.path.join(BACKEND, "scripts")):
         for p in _iter_py(base):
-            src = io.open(p, encoding="utf-8-sig", errors="replace").read()
-            try:
-                tree = ast.parse(src)
-            except SyntaxError:
+            # 解析走 tests/_repo_scan_cache（进程内缓存，跨测试文件共享）
+            tree = _cached_tree(Path(p))
+            if tree is None:
                 continue
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):

@@ -268,6 +268,13 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
                 tools.append(name)
                 _seen.add(name)
     tools = tools[:max_tools]
+    # 回退②（JSON 输出容错）：模型无视 markdown 模板、直接回裸数组或 plan JSON
+    #   （旧契约）时，上面的反引号扫描捞不到名字 ⇒ 白丢一次召回。只在 body
+    #   **形如 JSON** 时交给 `parse_tool_names`（整体 JSON → 首个 [...]/{...} →
+    #   注册表校验），名字仍对照白名单过滤；markdown 正文保持严格反引号口径，
+    #   不在散文里乱捞（防"不要用 get_kline"这类否定句被当真）。
+    if not tools and body.lstrip()[:1] in ("[", "{"):
+        tools = parse_tool_names(body, valid_names, max_tools)[:max_tools]
 
     # deliverables：优先取「## 交付物」段下 `- bullet` 逐行（双模式新模板格式）；
     #   回退旧「交付物：①②同句」；再回退「适用：」。缺此 bullet 分支 → 新模式

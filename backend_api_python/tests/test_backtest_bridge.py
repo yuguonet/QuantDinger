@@ -49,11 +49,15 @@ def _tmp_root(tmp_path, monkeypatch):
 
 
 def _patch_strategy_tree(monkeypatch, tmp_path):
-    """STRATEGY_DIR 指向 tmp_path（C3：守卫/路径解析测试零污染活策略树）。"""
-    import app.market_cn.auto.core._paths as paths_mod
+    """STRATEGY_DIR 指向 tmp_path（C3：守卫/路径解析测试零污染活策略树）。
+
+    2026-12-17：桥已改为 env `QD_STRATEGY_DIR` 解析活树（不再 import 外部私有
+    `_paths.STRATEGY_DIR`）——测试接缝必须同步走 env，否则写到 tmp、实现读活树
+    （表现为 digest 哈希对不上、目录守卫不触发）。
+    """
     fake_tree = tmp_path / "strategies"
     fake_tree.mkdir(exist_ok=True)
-    monkeypatch.setattr(paths_mod, "STRATEGY_DIR", str(fake_tree))
+    monkeypatch.setenv("QD_STRATEGY_DIR", str(fake_tree))
     return fake_tree
 
 

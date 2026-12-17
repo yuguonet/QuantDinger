@@ -16,6 +16,20 @@ from app.data_sources import coord_basic as B
 from app.data_sources.dispatch import NotSupported, fanout_codes
 
 
+@pytest.fixture(autouse=True)
+def _batch_pause_zero(monkeypatch):
+    """测试里不睡生产限速（2026-12-17）：`coord_tape.BATCH_PAUSE=2.0` /
+    `coord_basic.BATCH_PAUSE=1.0` 在 `dispatch._do_serial` 的
+    `if idx and pause > 0: time.sleep(pause)` 里会真的睡 ⇒ 本文件 3 个
+    `codes=[...]` 用例白花 2+2+1s（实测）。调用时读的是模块全局，打桩到 0
+    不影响任何契约判定（只去掉限速等待）。retry_pause 同理置 0。
+    """
+    monkeypatch.setattr(T, "BATCH_PAUSE", 0.0)
+    monkeypatch.setattr(T, "BATCH_RETRY_PAUSE", 0.0)
+    monkeypatch.setattr(B, "BATCH_PAUSE", 0.0)
+    monkeypatch.setattr(B, "BATCH_RETRY_PAUSE", 0.0)
+
+
 # ── fanout_codes ──────────────────────────────────────────────
 
 def test_fanout_codes_collects_all_and_calls_once_each():

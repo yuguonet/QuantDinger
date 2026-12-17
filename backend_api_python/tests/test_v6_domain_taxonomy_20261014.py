@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from app.agent.domain_registry import DomainSpec  # noqa: F401  (导入即冒烟)
+from tests._repo_scan_cache import text as _cached_text, tree as _cached_tree
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _APP = _BACKEND / "app"
@@ -60,10 +61,13 @@ def _iter_py(root: Path):
 
 
 def _assigned_names(py: Path) -> set:
-    """源码里被**赋值**的顶层名（不含注释/docstring 里的同名字符串）。"""
-    try:
-        tree = ast.parse(py.read_text(encoding="utf-8-sig"))
-    except (SyntaxError, UnicodeDecodeError):
+    """源码里被**赋值**的顶层名（不含注释/docstring 里的同名字符串）。
+
+    AST 走 tests/_repo_scan_cache 的进程内缓存（2026-12-17）：本文件 3 个守卫
+    原来各自全仓 read_text + ast.parse，重复 ~43s（占全量 1/4）。
+    """
+    tree = _cached_tree(py)
+    if tree is None:
         return set()
     out = set()
     for node in ast.walk(tree):
@@ -78,6 +82,48 @@ def _assigned_names(py: Path) -> set:
     return out
 
 
+_CALL_SITES: dict = {}
+
+
+def _call_sites():
+    """全仓 AST 一次扫描的调用名索引：name -> ["rel:lineno", ...]（进程内缓存）。
+
+    原实现把 `test_dead_api_names_are_not_referenced_anywhere` parametrize 成
+    `_DEAD_APIS` 的 6 份，**每份各自** `_iter_py + ast.parse` 全仓一遍
+    （6×~6s）。这里一次遍历所有树聚合为索引，各参数 O(1) 查表；
+    扫描口径与原实现一致：ast.Call 的 Name.id / Attribute.attr，跳过本文件。
+    """
+    if "sites" not in _CALL_SITES:
+        sites: dict = {}
+        me = Path(__file__).name
+        dead = tuple(_DEAD_APIS)
+        for py in _iter_py(_BACKEND):
+            if py.name == me:      # 同原实现：本文件自己的说明文字不算
+                continue
+            # 文本预筛：没有字面出现任何死 API 名的文件，AST 里不可能有同名 Call
+            # （ast Name/Attribute 的 id 必然原样出现在源码里）⇒ 不解析，省解析开销。
+            src = _cached_text(py)
+            if src is None or not any(n in src for n in dead):
+                continue
+            tree = _cached_tree(py)
+            if tree is None:
+                continue
+            rel = py.relative_to(_BACKEND).as_posix()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    name = fn.id
+                elif isinstance(fn, ast.Attribute):
+                    name = fn.attr
+                else:
+                    continue
+                sites.setdefault(name, []).append(f"{rel}:{node.lineno}")
+        _CALL_SITES["sites"] = sites
+    return _CALL_SITES["sites"]
+
+
 def test_data_domain_dict_has_exactly_one_source() -> None:
     """全仓只允许**一份**数据域词典，且必须在 `plan/domain_state.py`
     （2026-11-29 P7 拆分：域表随「域与文本识别」轴迁出 tool_plan，守卫随事实走）。
@@ -87,6 +133,11 @@ def test_data_domain_dict_has_exactly_one_source() -> None:
     """
     hits = []
     for py in _iter_py(_BACKEND):
+        # 文本预筛：源码不字面出现 "DATA_DOMAINS"（含 _DATA_DOMAINS 子串）就
+        # 不可能有同名赋值 ⇒ 不解析（931 文件只剩 1-2 个真候选要 parse）。
+        src = _cached_text(py)
+        if src is None or "DATA_DOMAINS" not in src:
+            continue
         names = _assigned_names(py)
         for n in ("DATA_DOMAINS", "_DATA_DOMAINS"):
             if n in names:
@@ -200,9 +251,8 @@ def test_no_comment_references_a_nonexistent_test_file() -> None:
     for py in _iter_py(_BACKEND):
         if py.name == Path(__file__).name:      # 本文件自己的说明文字里含这些名字
             continue
-        try:
-            src = py.read_text(encoding="utf-8-sig")
-        except (UnicodeDecodeError, OSError):
+        src = _cached_text(py)
+        if src is None:
             continue
         for m in pat.finditer(src):
             target = _BACKEND / m.group(0)
@@ -220,20 +270,5 @@ def test_dead_api_names_are_not_referenced_anywhere(name: str) -> None:
     ★ 反直觉：被禁的名字会写在本测试自己的字符串常量里，也会写进
       domain_registry 的删改说明注释 ⇒ 只能匹配 `ast.Call`，不能 `in src`。
     """
-    hits = []
-    for py in _iter_py(_BACKEND):
-        if py.name == Path(__file__).name:
-            continue
-        try:
-            tree = ast.parse(py.read_text(encoding="utf-8-sig"))
-        except (SyntaxError, UnicodeDecodeError):
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = node.func
-            if isinstance(fn, ast.Name) and fn.id == name:
-                hits.append(f"{py.relative_to(_BACKEND).as_posix()}:{node.lineno}")
-            elif isinstance(fn, ast.Attribute) and fn.attr == name:
-                hits.append(f"{py.relative_to(_BACKEND).as_posix()}:{node.lineno}")
+    hits = _call_sites().get(name, [])
     assert not hits, f"死 API `{name}` 又被调用了：{hits}"

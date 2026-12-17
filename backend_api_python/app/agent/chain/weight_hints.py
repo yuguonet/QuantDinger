@@ -123,9 +123,10 @@ def hint_text(available_tools: Optional[List[str]] = None,
     ★ `query`（2026-10-17，run8 §2.6）：领域命中率提示此前**无视本轮问什么**，
     把快照里所有低命中域一并倒给每轮——run8 实测一轮普通个股分析也收到
     「finance 命中率偏低」，与本轮无关却占 token、还暗示"你的结论不可靠"。
-    给了 query 时只保留**与本轮相关**的域（域词典 = preselect.DATA_DOMAINS，
-    与 lint/域兜底同源 ⇒ 不引第二份口径）；query 为空或一个域都不命中时
-    退回旧行为（全列）——老调用方零改动。
+    给了 query 时只保留**与本轮相关**的域（口径 = `claims.classify_domain`，
+    与权重表写入侧同一函数，见 `_query_domains`）；query 为空退回旧行为（全列）。
+    ★ 2026-12-17：过滤源从已退役的 `preselect.detect_domains`（恒空）改为
+    `classify_domain`——此前该段是静默死链，域提示一条都发不出来。
     """
     parts = []
     low_tools = low_weight("tool", available_tools)
@@ -179,18 +180,20 @@ def hint_text(available_tools: Optional[List[str]] = None,
 
 
 def _query_domains(query: str) -> set:
-    """本轮问题命中的域集合（复用 preselect 的域词典，失败按"未命中"处理）。
+    """本轮问题所属的域集合，**与权重表写入侧同口径**（`claims.classify_domain`）。
 
-    域词典是 lint / 域兜底 / 预选目录共用的那一份（`preselect.detect_domains`），
-    此处**不另维护映射**——引第二份就是下一处必然漂移的地方。
-    导入失败（极早期/裁剪部署）返回空集 ⇒ 上游按"无命中"退回全列旧行为。
+    ★ 2026-12-17 死链对账（P1-1 同源第三处）：原实现调 `preselect.detect_domains`，
+      而它一级域化后恒 `[]` ⇒ `dom`/`calib` 被过滤成空 ⇒ 域命中率/校准偏差提示
+      **永远不播报**（不是"退回全列"，是"一条都没有"）。
+      权重表 `domain`/`domain_calib` 层的键由 `chain/intake.record_decision` 写入，
+      取值 = `claims.classify_domain`（finance/code/data/general）——过滤必须用
+      **同一个函数**，否则又是两套域名口径、下一次必然漂移。
+    失败（极早期/裁剪部署）返回空集 ⇒ 上游不播报域提示（fail-open 且不猜域）。
     """
     try:
-        from ..plan import detect_domains
-    except ImportError:
-        return set()
-    try:
-        return set(detect_domains(query or "") or ())
+        from .claims import classify_domain
+        dom = str(classify_domain(str(query or ""), "") or "").strip()
+        return {dom} if dom else set()
     except Exception:
         return set()
 

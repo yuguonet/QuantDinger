@@ -57,7 +57,9 @@ from typing import Callable, Dict, List, Optional, Sequence
 # 改造后两种写法都不成立也不该成立：本目录不再进 sys.path（裸名无效），
 # 而 `app.agent` 已改名指向新版骨架、那里没有这两个模块（全名恒 ImportError，
 # 而且是被 except 吞掉的静默失效）。相对导入是唯一正解，不需要兜底。
-from .tool_plan import _tokens, detect_domains, DATA_DOMAIN_TOOLS
+from .tool_plan import (  # noqa: F401
+    _core_order, _tokens, DATA_DOMAIN_TOOLS, single_target_default_tools,
+)
 from .plan_stats import pairs_path
 
 logger = logging.getLogger(__name__)
@@ -426,14 +428,46 @@ def _core_names() -> set:
 
 
 def _domain_face(query: str, k: int) -> List[str]:
-    """启发式预选面代理：域词典候选（现行 lint R1 / 域兜底同源），截断 k。"""
+    """启发式预选面代理：确定性信号拼候选面，截断 k。
+
+    ★ 2026-12-17 死链对账（P1-1 同源第三处）：原实现 `detect_domains(query)`
+      一级域化后恒 `[]` ⇒ 启发式面恒空 ⇒ 周级 held-out 的 `heuristic` 基线恒 0
+      （把 `weighted` 衬托成虚假提升）。域语义唯一事实源是在线预选 LLM，离线代理
+      只能吃确定性信号，故改用两条：
+        ① 单标的十维代表集（`single_target_default_tools`：「分析600519」类问法）；
+        ② 域词面 `claims.classify_domain`（与 `qd_agent_decisions.domain` 写入侧
+           同口径）→ 映射到工具域（`DATA_DOMAIN_TOOLS` 的 finance/code/knowledge），
+           域内先十维代表再注册表序（与 R1/域兜底的 `_core_order` 同口径）。
+      两条都空（闲聊/多标的无域词）⇒ 返回 []，`heldout_recall` 如实记 0 覆盖，
+      不伪造基线。
+    """
+    try:
+        from ..tools._base import ToolProvider      # 离线脚本可按需导入，失败即空面
+        avail = list(ToolProvider.get_or_build().get_functions())
+    except Exception:
+        return []
+    if not avail:
+        return []
     out: List[str] = []
-    for dom in detect_domains(query):
-        for t in DATA_DOMAIN_TOOLS.get(dom, ()):
+    for t in single_target_default_tools(query, avail):
+        if t not in out:
+            out.append(t)
+        if len(out) >= k:
+            return out[:k]
+    dom = ""
+    try:
+        from ..chain.claims import classify_domain
+        dom = str(classify_domain(str(query or ""), "") or "").strip()
+    except Exception:
+        dom = ""
+    if dom in DATA_DOMAIN_TOOLS:
+        avail_set = set(avail)
+        cands = [t for t in DATA_DOMAIN_TOOLS[dom] if t in avail_set]
+        for t in _core_order(dom, cands):
             if t not in out:
                 out.append(t)
             if len(out) >= k:
-                return out[:k]
+                break
     return out[:k]
 
 

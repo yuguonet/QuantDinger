@@ -140,8 +140,12 @@ def test_public_api_signatures_frozen():
 def test_prev_next_use_sorted_cache(monkeypatch, tmp_path):
     _reset(monkeypatch, tmp_path)
     dates = ["2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23"]
+    # coverage_end 必须 >= 今日+_LOOKAHEAD_DAYS(30)，否则 _needs_refresh 判 True ⇒
+    # _load() 会走 _from_akshare() → coord_basic **真去联网拉全量日历**（2026-12-17 实测
+    # 本条被这一步拖到 ~5s，还改了进程内 _cached_dates/写缓存）。本测试只验"prev/next 用
+    # 已排序缓存"，不需要刷新 ⇒ 覆盖期给足（原来写 2026-12-31，已不足 today+30）。
     _write_v2(tc._CACHE_FILE, dates, fetched_at=datetime.now().strftime("%Y-%m-%d"),
-              coverage_end="2026-12-31")
+              coverage_end="2099-12-31")
     assert tc.prev_trading_day("2026-10-22") == "2026-10-21"
     assert tc.next_trading_day("2026-10-22") == "2026-10-23"
     assert tc.trade_date_range("2026-10-20", "2026-10-22") == ["2026-10-20", "2026-10-21", "2026-10-22"]

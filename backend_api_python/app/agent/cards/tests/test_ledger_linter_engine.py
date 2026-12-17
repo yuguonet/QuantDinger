@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """A3/A3.5/A4 单测：ledger 补记/coverage、num_linter、anti_pattern engine。"""
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+sys.path.insert(0, str(backend_root()))
 
 from app.agent.cards.ledger import module as ledger
 from app.agent.cards.num_linter import module as linter

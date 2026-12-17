@@ -106,13 +106,28 @@ def _patch_registry(monkeypatch, *, states=None, recent=None):
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    """干净 env + 全新曝光状态（探索位轮换用例依赖进程内状态隔离）。"""
+    """干净 env + 全新曝光状态（探索位轮换用例依赖进程内状态隔离）。
+
+    【2026-12-17 夹具对齐 P1-1】`candidate_index._skill_states` 自 P1-1（2026-12-13）
+    起 **fail-closed**：DB 不可用 + 本地缓存未见过 ⇒ 一律按 disabled（防重激活已禁用
+    技能）。本文件原夹具没桩 registry，直接跑真实查询 ⇒ 无 DB 环境下全部技能被判
+    disabled ⇒ total=0（5 例红）。但这些用例验证的是 Top-K/指针/预算/门槛，
+    与生命周期无关 ⇒ 统一注入"全部 active"的真源桩；需要特定状态的用例在体内
+    用 `_patch_registry` 覆盖（后设优先）。
+    """
     for var in ("QD_PRESELECT_SKILL", "QD_PRESELECT_SKILL_TOPK", "QD_SKILL_TOPK",
                 "QD_SKILL_MIN_SCORE", "QD_SKILL_EXPLORE_TTL_DAYS",
                 "QD_PRESELECT_SKILL_TOOLS_MAX", "QD_PRESELECT_CATALOG_MAX",
                 "QD_PRESELECT_TIER_CHARS"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(ci, "_EXPOSURE", OrderedDict())
+    # 只桩 lifecycle/versions：`recent_published_skill_ids` 保持真实函数——探索位
+    # 用例各自 `_patch_registry(..., recent=...)` 覆盖它，registry SQL 用例
+    # （test_recent_published_*）需要真函数走 `sr._db` 桩。
+    monkeypatch.setattr(sr, "get_lifecycle_states",
+                        lambda ids: {i: "active" for i in ids})
+    monkeypatch.setattr(sr, "get_active_versions",
+                        lambda ids: {i: "v1" for i in ids})
     yield
 
 

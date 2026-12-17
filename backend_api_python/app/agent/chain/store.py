@@ -814,12 +814,15 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            # 表达式内联（_sql_chain_norm 生成的是内联 SQL 片段——非 DB 函数调用；
+            # 旧实现当 DB 函数调用 ⇒ UndefinedFunction 整段查询失败、酿造候选面静默死）。
+            # 现 Python 侧生成表达式并插值进 SQL（占位符替换，非函数调用）。
+            _chn = _sql_chain_norm("t.name")
+            cur.execute(
+                """
                 -- BUG-9 序修（2026-12-15）：GROUP BY 归一前置——变体链
-                -- （stock+analyze+600929 vs stock+analyze）在 LIMIT 前坍缩同一键，
-                -- runs 正确聚合不再被变体挤占名额（原 LIMIT 后 Python merge
-                -- 丢聚合精度）；_sql_chain_norm 与 Python 侧 _normalize_chain_name 同源。
-                SELECT _sql_chain_norm(t.name) AS chain_name,
+                -- （stock+analyze+600929 vs stock+analyze）在 LIMIT 前坍缩同一键。
+                SELECT __CHN__ AS chain_name,
                        COUNT(*) AS runs,
                        COUNT(*) FILTER (WHERE t.correct IS FALSE) AS falsified,
                        COUNT(*) FILTER (WHERE t.correct) AS verified_correct,
@@ -830,14 +833,16 @@ def query_brew_ready(min_signal: float = BREW_MIN_SIGNAL, limit: int = 5) -> lis
                 WHERE t.layer = 'chain' AND t.status = 'ok'
                   AND t.stock_code IS NOT NULL AND t.stock_code <> ''
                   AND position('unknown' in t.name) = 0
-                GROUP BY _sql_chain_norm(t.name)
+                GROUP BY __CHN__
                 HAVING COUNT(*) FILTER (WHERE t.correct) >= 1
                    AND (COUNT(*) FILTER (WHERE t.correct))::float
                        / GREATEST(COUNT(*) FILTER (WHERE t.correct IS NOT NULL), 1)
                        >= %s
                 ORDER BY runs DESC
                 LIMIT %s
-            """, (BREW_WIN_RATE_FLOOR, limit))
+                """
+                .replace("__CHN__", _chn),
+                (BREW_WIN_RATE_FLOOR, limit))
             rows = [dict(r) for r in cur.fetchall()]
             cur.close()
             rows = _merge_chain_rows(rows)   # 实体码链归一合并
