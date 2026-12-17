@@ -35,25 +35,18 @@ AGENT_ENV = os.getenv("AGENT_ENV", "development")
 # 一个"abc"会让整 agent 包 import 失败、整个后端起不来。统一走 fail-safe
 # helper:非数字/空值回落默认;不抛错。范式与 qd_config._context_window 同款。
 def _safe_int(key: str, default: int) -> int:
-    raw = (os.getenv(key) or "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        logging.getLogger(__name__).warning("[env] %s 非整数(%r),回落 %d", key, raw, default)
-        return default
+    """H·env 单源（2026-12-17 审计 C7）：委托 utils/env_helpers 统一实现——
+    本地副本与单一源漂移面消除（min_value 语义等变体以单一源为准）。"""
+    from .utils.env_helpers import _env_int as _canonical
+    # min_value=None：旧实现接受任意整数（含 0/负）——OPENAI_MAX_TOKENS=0 类
+    # 语义保真（canonical 默认 min_value=1 会把 0 回落 default，行为漂移）。
+    return _canonical(key, default, min_value=None, log=True)
 
 
 def _safe_float(key: str, default: float) -> float:
-    raw = (os.getenv(key) or "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        logging.getLogger(__name__).warning("[env] %s 非浮点(%r),回落 %f", key, raw, default)
-        return default
+    from .utils.env_helpers import _env_float as _canonical
+    # min_value=None：旧实现接受任意浮点（含负）——语义保真（同 int 口径）。
+    return _canonical(key, default, min_value=None, log=True)
 
 
 LLM_PROVIDER     = os.getenv("LLM_PROVIDER", "")
@@ -377,6 +370,13 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
         timeout: 超时秒数，0 表示不超时
     """
     session_id = normalize_session_id(session_id, source="adhoc")
+    # CR-2 修复（2026-12-17 审计）：直调路径预绑定 run_id + 登记 _active——
+    # 超时停止位此前按 session_id 翻译（_active 仅 worker 路径登记）⇒ 直调
+    # 孤儿 run 翻不出目标、全程烧 token 不自停；且会话粒度会误杀同会话邻居 run。
+    from app.agent.qd_hooks import ensure_run_id
+    from app.agent.message_queue import _register_active, _clear_active
+    _run_id = ensure_run_id(session_id)
+    _register_active(_run_id, session_id)
     import asyncio
     loop = asyncio.new_event_loop()
     try:
@@ -385,16 +385,17 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
             try:
                 resp = loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
             except asyncio.TimeoutError:
-                # P1-3（2026-12-14）：wait_for 超时只取消等待侧协程——to_thread 的
-                # worker 线程仍跑完整轮（继续烧 token）。置停止位让 run 在下一个
-                # 步边界协作自停（与 message_queue 同链路）。
-                from app.agent.message_queue import request_stop
-                request_stop(session_id)
+                # P1-3（2026-12-14）+ CR-2：wait_for 超时只取消等待侧协程——worker
+                # 线程仍跑完整轮（继续烧 token）。置**run 级**停止位让 run 在步边界
+                # 协作自停（qd_service 步边界探针读 current_run_id 查 is_stop_requested_run）。
+                from app.agent.message_queue import request_stop_run
+                request_stop_run(_run_id)
                 return "[run_error] 超过 %ss 未完成" % timeout
         else:
             resp = loop.run_until_complete(coro)
         return resp.content or ""
     finally:
+        _clear_active(_run_id)
         # 不再 close 共享 LLM 客户端（审计）：全局唯一 OpenAILLM 的 AsyncOpenAI
         # 客户端绑定创建它的 event loop，任务级 close/复用会造成跨 loop 竞态与并发误杀。
         # 连接池随进程存活，进程退出由 OS 回收； 记录的 "Event loop is closed"

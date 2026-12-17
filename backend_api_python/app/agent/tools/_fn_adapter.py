@@ -185,6 +185,13 @@ class FnToolAdapter(BaseTool):
             obs, ometa = observe(self.name, params or {}, payload)
             text = obs
             out_meta = {**metadata, **ometa}
+        # H2 修复（2026-12-17 审计）：幻觉/多余参数此前只进 metadata（不渲染）⇒
+        # 模型传错参拿正常结果、无从自纠。尾注注入观测文本——最便宜的自纠偏杠杆
+        #（单点改动全工具受益）：模型看到"哪些参数被忽略"即知参数名写错。
+        if dropped:
+            text = (text or "") + (
+                "\n[提示] 以下参数名不在本工具签名里（已忽略）："
+                + ", ".join(dropped) + "——请核对参数名后重试。")
         if getattr(self, "capture_raw", False):
             # 结构化快照（runner 专用）：脚本化取数需要机器可读产物。
             try:

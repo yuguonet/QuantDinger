@@ -10,6 +10,7 @@
 编排工作流（命中率↑、试错步↓、token↓）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import ast
 import importlib
@@ -19,7 +20,7 @@ from pathlib import Path
 
 from ..log import logger
 
-_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
+_SKILLS_DIR = AGENT_ROOT / "skills"
 
 
 def _first_doc(fn) -> str:

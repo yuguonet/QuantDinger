@@ -9,6 +9,7 @@
 - coverage 在失败行补齐前只叫 `ledger_coverage_data`，另记 tool_call_total。
 """
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 from typing import Any, Dict, List, Tuple
 import json
@@ -65,7 +66,7 @@ def _toolio_dir() -> Path:
         from ...tools import _observe
         return Path(_observe.LEDGER_DIR)
     except Exception:
-        return Path(__file__).resolve().parents[2] / "traces" / "tool_io"
+        return AGENT_ROOT / "traces" / "tool_io"
 
 
 def _safe_seg(s: str) -> str:

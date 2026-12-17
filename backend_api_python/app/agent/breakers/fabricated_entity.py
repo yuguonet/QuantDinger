@@ -8,6 +8,7 @@
 仍放行；只拦"凭空出现"的代码，无误伤风险极低）。
 """
 from __future__ import annotations
+from ..tools._provider import _SKILL_DISPATCH_TOOL
 
 import json
 import re
@@ -28,7 +29,7 @@ def user_codes_of(messages) -> set:
 def check(action: dict, user_codes: set) -> Optional[dict]:
     """run_skill 参数码不在用户消息集 ⇒ 返回短路观测体；否则 None。"""
     name = str(action.get("tool") or "")
-    if name != "run_skill":
+    if name != _SKILL_DISPATCH_TOOL:
         return None
     try:
         arg_raw = json.dumps(action.get("params") or {}, ensure_ascii=False)
@@ -46,5 +47,5 @@ def check(action: dict, user_codes: set) -> Optional[dict]:
                       "疑似编造。用户没给标的时**先向用户要代码**，"
                       "拿到真实代码再重派。"),
             "success": False,
-            "metadata": {"tool": "run_skill",
+            "metadata": {"tool": _SKILL_DISPATCH_TOOL,
                          "fabricated_entity": True, "codes": fc}}

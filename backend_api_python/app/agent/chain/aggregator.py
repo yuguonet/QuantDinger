@@ -34,6 +34,7 @@
 · fail-open 指**退回 p_base**，不是退回 0.5，也不是随便一个数。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import math
@@ -186,9 +187,9 @@ def _as_float(v: Any, default: float = 0.0) -> float:
 
 #  配对双跑留痕（Δp estimand 的原料）
 def _pair_dir() -> str:
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁；搬深搬浅都不变）
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁；搬深搬浅都不变）
     return os.getenv("QD_PAIR_DIR") or str(
-        Path(__file__).resolve().parents[1] / "data" / "pairs")
+        AGENT_ROOT / "data" / "pairs")
 
 
 def pair_path(as_of: str) -> Path:

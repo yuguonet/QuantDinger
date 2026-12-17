@@ -7,7 +7,7 @@ Sector Analysis Tools — 桥接 market_cn.china_market 到 agent 工具系统�
 """
 from __future__ import annotations
 from typing import Union
-from .._base import ToolResult
+from .._provider import ToolResult
 
 from ...log import logger
 import re

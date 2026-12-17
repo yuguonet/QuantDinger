@@ -6,7 +6,7 @@ Stock Rank Tools — 当日个股榜单（人气榜/涨跌停池/龙虎榜，单
 """
 from __future__ import annotations
 from typing import Literal, Union
-from .._base import ToolResult
+from .._provider import ToolResult
 import json
 
 from ...log import logger

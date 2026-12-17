@@ -66,6 +66,12 @@ _MUST_HAVE = {"web_search_tools"}
 #   ⇒ 工具模块导入失败再也不会被发现。
 _TOOL_MODULE_IMPORT_FAILURES: list = []
 
+# C4 收口（2026-12-17 审计·run_skill 能力标记化）：执行类技能分发工具名**单一常量**。
+# 此前 "run_skill" 字符串在框架 8 文件 ~29 处硬编码——C4 改名演练必失败（改名需同步全部点），
+# 并发审查同步漂移。统一走本常量，改名演练只需改此处一处。
+_SKILL_DISPATCH_TOOL = "run_skill"
+
+
 # （零名单纪律·AP.8）tools/ 目录（含子目录）**全部自发现**，不再有
 # 任何"模块级/函数级屏蔽名单"。旧工具归组化中被聚合工具取代的
 # 18 个实现（get_market_fund_flow→_market_fund_flow/search_stock_intel/analyze_trend 等）已降级为
@@ -504,3 +510,17 @@ class ToolProvider:
 
     def __contains__(self, name: str):
         return name in self._tools
+
+
+# ── M 批公开面（2026-12-17 审计·私有穿透清零）──────────────────────────
+# `_base` 的公开符号（ToolResult / as_code_envelope）经 `_provider` **惰性 re-export**
+# ——消费者不再穿透 `from .._base import`（私有内核模块），统一走公开 ToolProvider 面。
+# 惰性（PEP 562 `__getattr__`）而非模块级 import：`_base`↔`_provider` 互为导入
+# （_base.py:77 导 _provider）——模块级 re-export 在"某侧先加载"时触发循环
+# （_base 加载到 77 行时 _provider 尾部回导 ToolResult，其尚未定义 ⇒ ImportError）。
+# 惰性解析只在消费者 import 时触发，彼时两模块均已加载完毕。
+def __getattr__(name: str):
+    if name in ("ToolResult", "as_code_envelope"):
+        from . import _base as _b
+        return getattr(_b, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

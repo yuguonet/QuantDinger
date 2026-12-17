@@ -32,7 +32,7 @@ Task 5 / Task 8，§5.7，2026-10-15）。
 """
 from __future__ import annotations
 from typing import Union, Literal
-from .._base import ToolResult
+from .._provider import ToolResult
 
 import json
 from datetime import datetime

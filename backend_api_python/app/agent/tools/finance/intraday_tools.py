@@ -35,7 +35,7 @@
 """
 from __future__ import annotations
 from typing import Union
-from .._base import ToolResult
+from .._provider import ToolResult
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple

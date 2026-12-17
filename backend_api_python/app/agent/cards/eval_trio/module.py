@@ -4,13 +4,14 @@
 不重写评估器；只统一入口与输出摘要，便于 Phase C/仪表盘调用。
 """
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List
 
-_AGENT = Path(__file__).resolve().parents[2]
+_AGENT = AGENT_ROOT
 _SCRIPTS = _AGENT / "scripts"
 COMMANDS = {
     "bench": _SCRIPTS / "qd_bench.py",

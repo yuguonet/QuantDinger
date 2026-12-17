@@ -5,7 +5,9 @@
 已转 active：pre_plan 真正注入（env QD_CARD_MEMORY_LOOP=0 可回退）。
 """
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List
@@ -14,22 +16,30 @@ import json
 from ...log import logger
 from ..runtime import Effect
 
-_TRACE = Path(__file__).resolve().parents[2] / "traces" / "qd_agent_runs.jsonl"
+_TRACE = AGENT_ROOT / "traces" / "qd_agent_runs.jsonl"
+
+
+_NUM_RE = re.compile(r"\d+")
+
+
+def _norm_sig(text: str) -> str:
+    """签名文本数字归一（'missing required 1'/'2' 同签名——failure_mining 同口径）。"""
+    return _NUM_RE.sub("#", str(text or ""))
 
 
 def _incident_of(e: dict) -> str:
-    """事件 → 失败签名（类型+条目，去用户正文）。"""
+    """事件 → 失败签名（类型+条目，去用户正文；error 数字归一）。"""
     ev = str(e.get("event") or "")
     if ev == "tool_banned":
-        return f"熔断：{str(e.get('tool') or '?')}｜{str(e.get('error') or '')[:60]}"
+        return f"熔断：{str(e.get('tool') or '?')}｜{_norm_sig(str(e.get('error') or ''))[:60]}"
     if ev == "future_dates_fabricated":
         return "编造未来日期"
     if ev == "step_error":
-        return f"步骤错误：{str(e.get('error') or '')[:60]}"
+        return f"步骤错误：{_norm_sig(str(e.get('error') or ''))[:60]}"
     if ev == "run_exception":
-        return f"run 异常：{str(e.get('exc') or '')[:60]}"
+        return f"run 异常：{_norm_sig(str(e.get('exc') or ''))[:60]}"
     if ev == "plan_replan":
-        return f"计划回炉：{str(e.get('status') or '?')}"
+        return f"计划回炉：{_norm_sig(str(e.get('status') or '?'))}"
     return ""
 
 

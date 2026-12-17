@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 from typing import Union
-from .._base import ToolResult
+from .._provider import ToolResult
 
 from ._em_utils import em_datacenter
 from ._analysis_utils import _truncated_codes

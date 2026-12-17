@@ -245,9 +245,13 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
     names = _registry_supplement(query, names, _context)
 
     if not names:
+        # H4 修复（2026-12-17 审计）：旧信息指路 `_list_tools(domain='all')`——
+        # 该函数已并入私有 `_` 前缀（AP.7 收拢），模型按提示调用必失败（死指路）。
+        # 改为真实公开面：activate_tools 是工具发现公开入口（exec_tools 注册）。
         return (f"未找到匹配 '{query}' 的工具。"
                 f"可用域：{', '.join(p.get_domains()) or '无'}；"
-                f"也可 _list_tools(domain='all') 全量查看。")
+                f"可用 activate_tools(names='工具名') 点名激活按需工具，"
+                f"或改用具体工具名（get_kline/get_realtime_quote 等）。")
 
     agent = agent0
     activated: List[str] = []

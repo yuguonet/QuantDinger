@@ -18,6 +18,7 @@ I3 footer 与实际裁切一致；I4 框架层 max_observation_length=0（不与
 落盘/台账失败一律 fail-open：降级为纯窗口输出 + 逐字披露错误，绝不假称已存。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import hashlib
 import json
@@ -38,7 +39,7 @@ RETENTION_DAYS = int(os.getenv("QD_OBS_RETENTION_DAYS", "7"))
 # 落盘与台账基座锚定到模块位置 app/agent（与 final_answers.jsonl 同源），
 # 不随 cwd 漂移：否则从 backend_api_python/ 跑 CLI 会把台账写进 backend_api_python/traces，
 # 与对拍脚本默认读取的 app/agent/traces 错位、新样本装配不到 corpus（根因修复，非补丁）。
-_ARTIFACT_BASE = Path(__file__).resolve().parents[1]   # app/agent
+_ARTIFACT_BASE = AGENT_ROOT   # app/agent
 OBS_DIR = os.getenv("QD_OBS_DIR", str(_ARTIFACT_BASE / "tmp" / "tool_output"))
 LEDGER_DIR = os.getenv("QD_OBS_LEDGER_DIR", str(_ARTIFACT_BASE / "traces" / "tool_io"))
 
@@ -318,7 +319,7 @@ def _protected_run_segs() -> set:
     """
     try:
         fa = Path(os.getenv("QD_FINAL_ANSWERS")
-                  or (Path(__file__).resolve().parents[1] / "traces" / "final_answers.jsonl"))
+                  or (AGENT_ROOT / "traces" / "final_answers.jsonl"))
         if not fa.is_file():
             return set()
         segs = set()

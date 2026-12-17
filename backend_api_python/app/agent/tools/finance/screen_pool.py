@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.utils.logger import get_logger
 from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
-from .._base import ToolResult
+from .._provider import ToolResult
 
 def _env_int(name, default):
     return _env_int_impl(name, default, min_value=None, log=True)

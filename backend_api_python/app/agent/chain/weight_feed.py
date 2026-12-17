@@ -240,6 +240,7 @@ def feed(dry_run: bool = False) -> dict:
                     continue
                 new = round(old * (1 - _alpha(n)) + wr * _alpha(n), 4)
                 upsert_weight(
+                    cur,
                     """
                     INSERT INTO qd_agent_weights
                         (layer, name, skill_name, weight, win_rate, sample_count,

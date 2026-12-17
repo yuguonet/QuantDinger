@@ -14,6 +14,7 @@
 token=0 输出（fail-open：trace/DB 不可用时退出码 0 但 metrics 全 null+note）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import argparse
 import json
@@ -21,7 +22,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-AGENT = Path(__file__).resolve().parents[1]
+AGENT = AGENT_ROOT
 TRACE = AGENT / "traces" / "qd_agent_runs.jsonl"
 DAILY = AGENT / "tmp" / "metrics" / "daily_metrics.jsonl"
 

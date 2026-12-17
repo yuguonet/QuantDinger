@@ -35,6 +35,7 @@
 ╚════════════════════════════════════════════════════════════════════════╝
 """
 from __future__ import annotations
+from .tools._provider import _SKILL_DISPATCH_TOOL
 
 import hashlib
 import json
@@ -428,7 +429,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
     # "parameter 'arguments' must be of type string, got dict" → 参数熔断连发、
     # 烧 3 步）。dict/list ⇒ json.dumps 成 string，省掉空转。
     def _skill_args_param_fix(self, action: dict) -> Optional[dict]:
-        if action.get("tool") != "run_skill":
+        if action.get("tool") != _SKILL_DISPATCH_TOOL:
             return None
         params = action.get("params") or {}
         a = params.get("arguments")
@@ -567,7 +568,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
 
         非 run_skill：仅清零本闸计数（互不干扰）后返回 None。
         """
-        if name != "run_skill":
+        if name != _SKILL_DISPATCH_TOOL:
             _spiral_replan_check(action, self._run_ctx)
             return None
         params = action.get("params") or {}
@@ -578,7 +579,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 f"[已禁用·换参回炉] 本轮已判定 run_skill({_sk}) 换参死螺旋，禁止再调——"
                 "直接据已取结果写结论，或改走别的工具/技能；已有 full_path 请据其读明细。"),
                 "success": False,
-                "metadata": {"tool": "run_skill", "spiral_banned": True, "skill": _sk}}
+                "metadata": {"tool": _SKILL_DISPATCH_TOOL, "spiral_banned": True, "skill": _sk}}
         _sr = _spiral_replan_check(action, self._run_ctx)
         if not _sr:
             return None
@@ -589,7 +590,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._qd_spiral_banned_skills.add(_bsk)
         self._qd_force_replan = _sr.get("replan_reason") or getattr(self, "_qd_force_replan", "")
         try:
-            self._emit("spiral_replan", tool="run_skill", skill=_bsk,
+            self._emit("spiral_replan", tool=_SKILL_DISPATCH_TOOL, skill=_bsk,
                        streak=int((_sr.get("block", {}).get("metadata") or {}).get("streak", 0)),
                        step=self._steps_taken)
         except Exception:
@@ -603,7 +604,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
 
     def _capture_skill_fp(self, name: str, result) -> None:
         """记录最近一次成功 run_skill 的 full_path（回炉 hint 复用锚点，勿整段重跑）。"""
-        if name == "run_skill" and isinstance(result, dict):
+        if name == _SKILL_DISPATCH_TOOL and isinstance(result, dict):
             _fp = result.get("full_path")
             if _fp:
                 self._qd_last_skill_fp = str(_fp)
@@ -626,7 +627,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # ① 假造实体断路器——判据/文案已迁 breakers/fabricated_entity.py
         _fe = _fe_check(action, _fe_user_codes(getattr(self, "messages", None)))
         if _fe is not None:
-            self._emit("fabricated_entity", tool="run_skill",
+            self._emit("fabricated_entity", tool=_SKILL_DISPATCH_TOOL,
                         codes=_fe["metadata"]["codes"], step=self._steps_taken)
             return _fe
         # 任务类型门控（2026-12-10 架构修复）——已迁 breakers/methodology_gate.py
@@ -970,6 +971,11 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
             self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
             self._qd_plan_body_paths = []
             _cap = _plan_rounds_cap()
+            # H10 修复（2026-12-17 审计）：三成本计数器按**请求**归零（此前每回炉轮
+            # 清零 ⇒ 实际预算 = 标称 × 回炉轮数）——单请求内跨回炉轮累计，预算语义真实。
+            self._qd_run_tokens = 0
+            self._qd_run_steps_total = 0
+            self._qd_run_tool_calls = 0
             _round = 0
             status, message = "empty", ""
             while True:
@@ -1022,8 +1028,13 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 except Exception:
                     _prior_text = ""
                 self._plan_prerun = False
-                self._card_dispatch("on_replan", round=_round, status=status,
-                                    uncovered=list(_uncovered or []))
+                _rec, _rinj = self._card_dispatch("on_replan", round=_round,
+                                                     status=status,
+                                                     uncovered=list(_uncovered or []))
+                # CR-3 修复（2026-12-17 审计）：ledger 回炉台账摘要注入 replan_hint——
+                # 此前 inject_context 全丢弃（无条件 `_`），台账外置记忆断电。
+                if _rinj:
+                    self._replan_hint = (self._replan_hint or "") + "\n" + _rinj
                 if _uncovered:
                     self._replan_hint = (
                         f"第{_round}轮 Idle 但交付核对未覆盖："
@@ -1058,7 +1069,14 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                     except Exception:
                         pass
             # Phase A：交付前/后能力卡（num_linter annotate、ledger flush/metric）
-            self._card_dispatch("pre_deliver", message=message, status=status)
+            _dblock, dinj = self._card_dispatch("pre_deliver", message=message,
+                                                status=status)
+            # CR-3 修复（2026-12-17 审计）：pre_deliver 的 inject（如 ledger 台账摘要）
+            # 追加交付文本——此前 inject_context 全丢弃。
+            if _dblock:
+                message = (str(_dblock) + "\n\n" + (message or ""))
+            if dinj:
+                message = ((message or "") + "\n\n" + dinj)
             # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
             try:
                 self.trace.emit("tool_face_final", **tool_face_snapshot(self))
@@ -1100,7 +1118,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         # 且 str(e)=="" → 空结果退出。每轮 run 前归零，预算语义改为按请求。
         self._steps_taken = 0
         # Phase A：pre_plan（每轮规划前；能力卡可注入/观测）
-        self._card_dispatch("pre_plan", task=task)
+        _pblock, pinj = self._card_dispatch("pre_plan", task=task)
         # 跨轮防泄漏：先清掉**上一轮**残留的预算/步数/溯源/空回复
         # 控制消息，否则模型会把"已停止继续探索"当成对本轮的约束（002866 零调用根因）。
         # 必须在预选与 super().run 之前 —— 那时本轮的 task 还没进 messages。
@@ -1110,12 +1128,21 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
                 self.trace.emit("purge_transient_control", removed=purged)
             except Exception:
                 pass
-        # 成本累计量按**请求**归零。下面两处 `_steps_taken = 0`
-        # （空回复轻推轮 / 溯源重写轮）**故意不归零**这三个计数器 —— 详见
-        # _account_budget 的说明：重试轮归零成本 = 无限续杯。
-        self._qd_run_tokens = 0
-        self._qd_run_steps_total = 0
-        self._qd_run_tool_calls = 0
+        # CR-3 修复（2026-12-17 审计）：pre_plan 的 ledger 工作记忆 inject 在 purge 后
+        # 注入为 user 消息——本轮模型能看到外置工作记忆（此前 inject 全丢弃）。
+        if _pblock:
+            # pre_plan block（active 卡拦截规划）：注入拦截文本供本轮规划吸收
+            self.add_message("user", str(_pblock))
+        if pinj:
+            self.add_message("user",
+                "【工作记忆注入】\n" + pinj + "\n"
+                "以上为外置工作记忆参考——据当前任务选取有用条目，不重复上面已记录的探索；"
+                "以本轮工具取数为准。")
+        # H10 修复（2026-12-17 审计）：三**成本计数器**（tokens/steps_total/
+        # tool_calls）**不在此处归零**——_run_inner 每回炉轮调用，开头清零 ⇒
+        # 实际预算 = 标称 × QD_PLAN_ROUNDS（3 轮回炉 ⇒ 步数/工具上限放 3 倍）。
+        # 它们按**请求**归零（chat→run 入口，见 run() 循环前）——回炉轮内累计，
+        # 单 run 预算语义不被回炉放大。只有 `_steps_taken`（mimo 单轮预算）按轮归零。
         self._run_ctx = RunContext()   # P4-1 步0：轮内断路器状态容器（每 run 新建，
         # 回炉重置=对象生命周期；替代 _qd_* 手工清零）
         self._qd_banned_tools = {}      # 工具失败熔断（每 run 重置，run 级留 agent）

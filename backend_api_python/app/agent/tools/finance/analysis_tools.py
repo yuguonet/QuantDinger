@@ -12,7 +12,7 @@ import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ...log import logger
-from .._base import ToolResult
+from .._provider import ToolResult
 from ._analysis_utils import (
     _get_ds, _fetch_klines, _fetch_closes, _fetch_ohlcv, _safe_round, _calc_obv, _fetch_realtime_volume_ratio,
     classify_vol_price, _VPR_LABELS_INTRADAY, _VPR_LABELS_BRIEF,
@@ -1181,7 +1181,7 @@ def _calculate_ma(codes: str, periods: str = "5,10,20,60,120") -> Union[Dict[str
             return ToolResult(success=False, error=str(e))
 
     if len(code_list) == 1:
-        from .._base import as_code_envelope
+        from .._provider import as_code_envelope
         return as_code_envelope(code_list[0], _one(code_list[0]))
 
     return _batch_run(code_list, _one)

@@ -78,9 +78,16 @@ def _on_pre_action(ctx: dict) -> List[Effect]:
                                       "rules": [f["id"] for f in fired]}))
         # active 时（Phase B）才真正生效；Phase A shadow 宿主不会应用
         for f in fired:
-            if f["effect"] == "block":
-                effs.append(Effect("block", {"rule": f["id"], "message": f["message"]}, terminal=True))
-            elif f["effect"] == "advise":
+            # CR-4 修复（2026-12-17 审计）：按**阶梯 level** 决策而非 kind——
+            # bash_spiral 触发器声明 advise_gte 4/block_gte 7/disable_gte 10 阶梯，
+            # 旧实现只看 effect.kind=="block" ⇒ 4 连即 terminal block（设计意图
+            # 是 4 连仅 advise 前奏）。无阶梯规则（level 空）回落 effect.kind。
+            _lv = str(f.get("level") or "")
+            _kind = str(f.get("effect") or "")
+            if _lv == "disable" or _lv == "block" or (not _lv and _kind == "block"):
+                effs.append(Effect("block", {"rule": f["id"], "message": f["message"]},
+                                           terminal=True))
+            else:
                 effs.append(Effect("advise", f["message"]))
     return effs
 
@@ -102,7 +109,8 @@ def _on_post_action(ctx: dict) -> List[Effect]:
     pending = st.get("pending") or []
     diffs = []
     for f in pending:
-        if f.get("effect") == "block" and ok:
+        if ((f.get("level") or "") in ("block", "disable")
+                or (not f.get("level") and f.get("effect") == "block")) and ok:
             diffs.append(f.get("id"))
     st["pending"] = []
     if diffs:

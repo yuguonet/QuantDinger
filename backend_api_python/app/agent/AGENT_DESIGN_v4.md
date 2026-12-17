@@ -1,4 +1,4 @@
-﻿# QuantDinger Agent 设计文档 v4 —— 执行系统 × 条件化预测引擎
+# QuantDinger Agent 设计文档 v4 —— 执行系统 × 条件化预测引擎
 
 > **读本文前先看这三条**
 > 1. **本包就是本文描述的执行系统**，现名 `app/agent/`（`app.agent.*`）；旧 agentcore 骨架已整体退役，本文不再描述。
@@ -6,9 +6,6 @@
 > 3. **工具面一级域化 + preexec 退役**（v4 现行）：域 = `tools/<目录>` 名，零词典零声明；多工具取数走主循环 bash 脚本。详见 §3.3 / 附录 B。
 >
 > **两编分界**
-> - **上编 · 执行系统** = **现状**（代码即文档，描述今天跑着的东西）
-> - **下编 · 条件化预测引擎** = **目标态**（含已落地与未落地的部分，§21 逐项标注进度）
-> 两编的**接口**只有一处：上编产出「一次推理的留痕」，下编把它读成「一条可校准的经验」。
 > - **上编 · 执行系统** = **现状**（代码即文档，描述今天跑着的东西）
 > - **下编 · 条件化预测引擎** = **目标态**（含已落地与未落地的部分，§21 逐项标注进度）
 > 两编的**接口**只有一处：上编产出「一次推理的留痕」，下编把它读成「一条可校准的经验」。
@@ -21,6 +18,9 @@
 > **引用纪律**：*行号只作线索，函数名才是锚*。本文给出 `文件:行号` 会因后续改动漂移，施工时以函数名 / 常量名为准。
 >
 > **本地即运行、不做 git 入库**（裁定见附录 B.2）；过程记录查各模块头注与 `.workbuddy/memory/`。
+>
+> **同步记录**
+> - 2026-12-17 全面同步（署名：TeleAgent）：对照 12-14~12-16 战役代码实况更新——**P4-1 断路器 interceptor 化**（`breakers/` 七模块 + `run_context.py` RunContext 容器，`_execute_action_impl` 收敛至百行内）、**pack 层六件落地**（`domain_packs/finance/`：adapter/context_blocks/prompts/backtest_bridge/extractors/vocab，`chain/adapters.py` 已删）、**P4-4 weights 表拆分**（`qd_brew_state`/`qd_run_locks` 两新表）、**P0-2 span 级溯源**（`[tool#N]`/`[算式:…]` 标注协议 + verify_spans）、**P0-3 证据审查默认开 + verdict 结构化**（`parse_evidence_verdict`）、**watchlist 解耦**（`p_base` 冻结模型平移进 `chain/frozen_predict/`，技能去 AUC 打分）、**P1-1 钩子表 run_id 化**、**RunStatus 单源**（`chain/run_status.py`）、**观测度量骨架**（`chain/metrics.py` + `scripts/metrics_readout.py`）、**能力卡系统**（`cards/`，提智 Phase A+B 落地，详见 §3.16）。冲突处以代码为准。
 
 ---
 
@@ -195,7 +195,7 @@ backend_api_python/app/agent/
 │       **零行为变更**:注册数当时为 39,它从来没注册上。)
 │       (2026-10-18 基线同步:注册 39→40,为 admission 增长后当前实测,探针 B3。)
 │
-├── chain/        [38 py] ★ 追责 + 评估 + 权重闭环 + 条件化预测引擎(下编)
+├── chain/        [42 py] ★ 追责 + 评估 + 权重闭环 + 条件化预测引擎(下编)
 │   ├── claims.py             # 域判定 / 入库闸门 / Claim 提取(纯函数,零 LLM)
 │   ├── intake.py             # record_decision 唯一入口
 │   ├── account_store.py      # decisions/claims/resolutions 持久化
@@ -214,13 +214,50 @@ backend_api_python/app/agent/
 │   ├── calibration.py        # ★ 条件校准与层级部分池化 fit_with_pooling / coef_usable（纯算法）
 │   ├── calib_feed.py         # ★ P3 接线(2026-10-14)：pairs × resolutions → cells → β₀ → coefs
 │   │     消费方 1：chain/c3p.py::_c3p_pipeline（aggregate 的 coefs 实参）
-│   ├── backtest_bridge.py    # ★ §5.3 回测桥(2026-10-18 随 auto-backtest 落地,含预算/钳制/落盘)
-│   └── reset.py / schema.py / store.py / judge_stats.py / skill_brewer.py
+│   ├── frozen_predict/       # ★ 冻结基线模型（watchlist 解耦阶段 A，2026-12-16）：
+│   │                         #   predict.py / model.py / pred_weights.json 自包含平移，
+│   │                         #   c3p.p_base_of 走它（红线 R2：零经验信号 import）
+│   ├── run_status.py         # ★ RunStatus 枚举单源（8 终态，qd_agent 主判定点收敛）
+│   ├── metrics.py            # ★ 日更度量骨架 JSONL（aftercare 两采集点 fail-open 接线）
+│   ├── adapter.py            # DomainAdapter 协议（get_daily_bars / kline_1d_tables 最小接口）
+│   ├── domain_adapter.py     # 域 adapter 解析（pack 声明 + 默认回退）
+│   ├── run_status.py / store.py / judge_stats.py / skill_brewer.py
 │   └── skill_registry.py / skill_events.py  # ★ skill 治理改造(2026-10-19)：稳定身份+生命周期注册 / 反馈事件链(附录 AM 前置,见 §14 skill 改造系列)
 │   ├── stat_mining.py        # ★ ②统计层切片挖掘(2026-12-06,只读)：三元组切片 hit/lift/CI,数据不足自报
 │   ├── maintenance.py        # ★ 盘后维护 runner(2026-12-06)：JOBS 登记+门控,EvalWorker 每轮调一次
 │   ├── skill_forge.py        # ★ 模式F锻造发布器(2026-12-08)：门禁→原子写盘→登记→收工前 refresh
 │   └── experiment_config.json # ★ ②统计层预注册配置(approved+wired 才生效)
+│
+├── breakers/      [11 py] ★ P4-1 断路器 interceptor 化(2026-12-15)：`_execute_action_impl`
+│                           #   的 7 段判据抽成独立模块，调度体收敛至百行内
+│   ├── no_progress.py        # ② 无进展断路（同参指纹连续 N 次短路）
+│   ├── tool_fail.py          # ③⑥ 工具失败熔断两半归一（预检 ban + 失败登记）
+│   ├── bash_spiral.py        # ④ bash 螺旋三阈值阶梯（advise→block→disable）
+│   ├── swap_spiral.py        # ⑤ 换参螺旋（advise-only，每工具至多一次）
+│   ├── spiral_replan.py      # run_skill 换参回炉闸（判死禁用 + 置回炉理由）
+│   ├── fabricated_entity.py  # ① 假造实体断路（run_skill 嵌 6 位码整会话未出现）
+│   ├── format_error.py       # ⑦ 参数级熔断（首败给 schema、二偏熔断）
+│   ├── methodology_gate.py   # 方法论轮门控（任务类型=方法论时拦域内数据工具）
+│   ├── skill_deviation.py    # 技能调用语句逐字偏离检测（首偏纠正、二偏熔断）
+│   └── _env.py               # 阈值 env 读取单源
+│
+├── domain_packs/  ★ 域 pack 层（finance 六件，2026-12-15 落地）：pack.py 声明 +
+│   │                         #   adapter/context_blocks/prompts/backtest_bridge/extractors/vocab；
+│   │                         #   框架 prompts/ 无金融内容，金融居住点在 pack
+│   ├── finance/              #   adapter.py(FinanceAdapter) / context_blocks.py(五注入块)
+│   │                         #   / prompts/(market_rules.md+finance_discipline.md)
+│   │                         #   / backtest_bridge.py(954 行桥) / extractors.py(A 股词表)
+│   │                         #   / vocab.py(lhb 域词声明) / capability_scan.json
+│   ├── pack_lint.py          # ★ 体检三面：契约(声明指向真实) / 依赖(不 import 框架私有)
+│   │                         #   / manifest(pack.py 机器可读)
+│   └── wiring.py             # ★ 组合根：PACK_BINDINGS 显式函数表（换 pack=改表一处）
+│
+├── cards/         [14 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
+│                           #   runtime.py(钩子总线) / registry.py(manifest 动态装载)
+│                           #   ledger / anti_pattern / num_linter / self_check /
+│                           #   memory_loop / failure_mining / fewshot / calibration /
+│                           #   eval_trio / prediction / route / termination /
+│                           #   actionable_error / caliber
 │
 ├── skills/       [7 目录]  market-screener / strategy-debug / auto-backtest(**含 run.py,可执行**)
 │                           + market-prediction / stock-analyzer
@@ -278,10 +315,11 @@ backend_api_python/app/agent/
 │   ├── qd_preselect.py       # _maybe_preselect_tools(预选接线)
 │   ├── qd_aftercare.py       # _spawn_tail(后台收尾)/ _intake_accountability / _record_case
 │   ├── qd_budgeting.py       # _account_budget 成本记账
-│   ├── qd_grounding.py       # grounding gate 数字溯源
+│   ├── qd_grounding.py       # grounding gate 数字溯源 + 证据审查 verdict
 │   ├── qd_guards.py          # 观测型守卫
-│   ├── qd_hooks.py           # 生命周期钩子
+│   ├── qd_hooks.py           # 生命周期钩子（**run_id 主键** + session 回退；中断探针/_UserInterruptError 模块级）
 │   ├── qd_config.py          # 配置与常量(CORE_TOOL_DOMAINS / _context_window)
+│   ├── run_context.py        # ★ RunContext 容器（P4-1 步 0：run 级断路器状态收容器，跨轮污染根治）
 │   └── skills_adapter.py     # 技能加载适配
 │   ※ ⚠️ §2.3/§4.1 早期版本把这些方法一律记在 `qd_agent.py` 名下 —— 那是**拆分前**
 │     的写法。以函数名为锚、以本清单为落点;`qd_agent.py` 现只保留 `execute_action`
@@ -314,7 +352,10 @@ backend_api_python/app/agent/
 
 | 文件 | 职责 | 关键点 |
 |---|---|---|
-| `qd_agent.py` | 执行核（**P6 已拆**） | `execute_action` 分层 fail-open 留在本文件；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2） |
+| `qd_agent.py` | 执行核（**P6 已拆**） | `execute_action` 分层 fail-open 留在本文件；**P4-1 后 `_execute_action_impl` 只剩拦截器调度**（pre-gates 有序 → super 执行 → post-observers 有序，判据全在 `breakers/`，93 行内）；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2） |
+| `breakers/` | 断路器模块组（P4-1，七段判据） | 每 breaker 独立单测（构造 action 直测）；文案常量逐字锁；短路序有源码序守卫测试；`RunContext` 容器收 run 级状态 |
+| `domain_packs/finance/` | 金融 pack 六件 | adapter（取数）/ context_blocks（注入块）/ prompts（域规则 md）/ backtest_bridge（回测桥）/ extractors（A 股词表）/ vocab（域词）；`pack_lint` 体检 + `wiring` 组合根 |
+| `cards/` | 提智能力卡（§3.16） | manifest 动态装载 + CardRuntime 钩子总线；shadow 观测/active 应用二分；单测 `pytest app/agent/cards -q` |
 | `qd_tool_face.py` | 工具面 | ★ override `get_model_query_kwargs` **每轮现算**工具面 —— 整套分层的前提；工具面启动期预加载 |
 | `qd_aftercare.py` | 收尾三件 | `_spawn_tail`（后台收尾总入口，QD_TAIL_ASYNC 异步）→ `_intake_accountability`（追责入库）→ `_c3p_pipeline` → `_record_case`（经验留痕） |
 | `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过、`pubfunc + docstring` = 工具；`_domains`（工具→域）由目录扫描派生，是预选域表的唯一输入 |
@@ -372,6 +413,22 @@ backend_api_python/app/agent/
 | dataset / grader / rollout | **未用**；评测走自建 `scripts/qd_bench.py` 三尺 | §3.13 |
 
 ⚠️ 因此旧口径「只保留 mimo 单 ReAct 循环 + 一个 `update_plan`」**低估了框架**：子代理 / 压缩 / 预算感知 / 反作弊 / schema 校验都是**上游原语**，本项目是「继承 + 域增强」而非"从零搭循环"。不写清会被后人当成自研件重复造。
+
+**`execute_action` 内部结构（P4-1 interceptor 化后）**：`_execute_action_impl` 只做调度——
+
+```
+中断探针（probes，_UserInterruptError isinstance 契约）
+→ pre-gates（有序短路）: ①假造实体 → 方法论门控 → 技能偏离 → ②无进展 → ③工具失败熔断预检
+→ super() 执行（分层 fail-open：未激活直调就地激活）
+→ post-observers（有序）: ⑥失败登记/禁令 → ④bash 螺旋 → ⑤换参螺旋 → run_skill 换参回炉闸
+```
+
+- 七段判据全在 `breakers/` 独立模块（no_progress / tool_fail / bash_spiral / swap_spiral / spiral_replan /
+  fabricated_entity / format_error / methodology_gate / skill_deviation），状态收 `RunContext` 容器（`run_context.py`，
+  run 级构造、轮末销毁——顺带根治跨轮污染）；`banned_tools` 属 run 级生命周期留 agent 属性。
+- 短路序有源码序守卫测试（`tests/test_p4_1_breaker_order_20261215.py`）；每条 breaker 文案常量逐字单测。
+- 换参回炉（2026-12-17）：`run_skill` 同名换参连续 K 次 ⇒ 判死禁用该技能 + 置 `_qd_force_replan` 回炉理由，
+  已禁用技能直接拒；bash 末级 disable 同样补置回炉理由（`_note_bash_kill_replan`）——断路不止于拦，还驱动重规划。
 
 ### 3.2 工具面：三级分级 + 分层下发 + 按需降级
 
@@ -624,6 +681,20 @@ resolutions ──weight_feed.feed()──→ qd_agent_weights(layer='domain')
 skill/factor/tool/chain 由旧 `evaluator.update_weights`（traces 侧）负责。
 样本纪律在写侧（n<MIN_SAMPLES 只记账），读侧不重复校验。
 
+> **P4-4 表拆分（2026-12-15）**：`qd_agent_weights` 的 layer 取值曾复用为
+> `brew_state`（weight 列存 fail_streak）/ `run_lock`（锁行）两类**非权重语义**——
+> 已拆出 `qd_brew_state`（key/last_brew_date/fail_streak）与 `qd_run_locks`
+> （run_id/locked_at/lease_until）两专表（migration `qd_brew_run_state_20261215.sql`，
+> 存量行幂等迁移），weights 表 layer 回归权重单义（skill/factor/tool/chain/domain）。
+> store 六函数（get/set_brew_state、acquire/release_run_lock、get/set_skill_revision、
+> set_skill_low_streak）已切新表；chain/ 内 `layer='brew_state'/'run_lock'` 残留清零。
+> 裁定：chain/domain 层留表（同为权重语义）、skill 修订史不拆（无痛点）。
+
+**状态字面量单源**：`chain/run_status.py::RunStatus`（8 终态：IDLE/TRUNCATED/EMPTY/
+BUDGET_WRAPPED/GROUNDING_FAILED/LIMITS_EXCEEDED/INTERRUPTED/ERROR）——qd_agent 两处主判定点
+（回炉 `_failed`、收尾过滤）与 `qd_aftercare._ABNORMAL_RUN_STATUS` 收敛到枚举，
+不再散落字符串字面量（trace 字段写入/报告文案等展示面保留字符串，不属状态机判定点）。
+
 **判定两阶段**：阶段 A 代码算数（取真实 K 线）；阶段 B LLM judge（默认关，`QD_CLAIM_JUDGE` 开）。
 
 ### 3.6 澄清优先（`resolvers/`）
@@ -637,6 +708,30 @@ skill/factor/tool/chain 由旧 `evaluator.update_weights`（traces 侧）负责�
 
 结论中的数字必须能在本轮工具输出（`_observation_corpus()`）里溯源；无法溯源的数字改写为"未获取"并说明缺失口径。
 重试给**独立步数预算**（否则主轮耗尽后重试瞬死）。仍不过 → `status="grounding_failed"`。
+
+**span 级溯源（P0-2，2026-12-15 落地）**：检出门从"比例门"升级为"标注协议 + 检出增强"——
+
+- **协议（答案生成侧）**：拒收重写引导三落点（`utils/grounding.py` 数值段/小数段 guide +
+  `qd_grounding.py` 数字纪律文案）统一教 `[工具名#messages内该工具第N次调用]` /
+  `[算式:前收×1.059]` 标注；**无标注的数字按未溯源处理**（检出门一致）。
+- **步号锚点 = messages 侧累计序**（trace step 是观察批序、会回退重取，不可锚）；
+  `[get_kline#3]` 的 N = messages 内 role=tool 且工具名=get_kline 的第 3 条，模型可自算。
+- **verify_spans 两层**（`utils/grounding.py`）：L2a 存在性（标注格式合规）+
+  L2b 正确性（标注工具在该 step 的 trace 里确有 ok=True 的 tool_result；
+  corpus 按工具切片归因，跨工具数字落统计信号不硬拦）；概率标注豁免（claims 口径）。
+  **P1-e（2026-12-17）**：算式核验抽 `_verify_formula` 纯函数并扩展——四则（结果在等号
+  左/右）、百分比加成 `B×(1±r%)`、变化率 `(B−C)/C`、操作数须在语料、复杂表达式拒
+  （逼迫拆分引用）；算式 span 扩展 span 后首数（中文标签夹数字的场景）。黄金样本 11 例双向验证。
+- **渐进生效**：无任何标注时降级回比例门（采纳率=0 不硬拦，无回归）；标注出现后 span 级短路比例门。
+  黄金样本双向验证（编造价格/比率/跨轮拦、标注真数据过）。
+
+**证据审查（自审轮，默认开）**：grounding gate 之后一次独立 LLM 调用（`qd_grounding._run_evidence_review_call`，
+`QD_EVIDENCE_REVIEW` 默认开）按四段式（①列证据 ②指最弱 ③「暂不判断:理由」④「结论可交付」）自审证据强度。
+**verdict 结构化消费**（`parse_evidence_verdict` → pass/hold/unknown）：pass/unknown 不动交付（消除纯增 token）；
+hold 追加固定文案标注（`【证据强度提示】本轮部分结论证据偏弱`，无数字不可误读为新证据）；
+有界重写（`QD_EVIDENCE_REVIEW_REWRITE`，默认关，等离线对拍）复用 gate 重写形态、自带收敛预算。
+每次自审落 `evidence_review` trace 事件（verdict/reason_head/rewrote）。实测存量答案 85% 判 hold——
+审查对弱结论拦截信号强，但也提示存量答案证据面普遍偏弱。
 
 ### 3.8 计划质量轻校验（`_plan_lint`）
 
@@ -655,6 +750,13 @@ skill/factor/tool/chain 由旧 `evaluator.update_weights`（traces 侧）负责�
 设计约束：只观测，不自动改判定行为；原因标签走 `_empty_route()` **稳定归类**（gate/no_pick/lint_void/call_error/unknown），不许存 `reason` 原文（改文案会断统计）；空域日志 keyword **`preselect-empty-face`**。
 
 ⚠️ 计数器是**进程内**的，重启归零（D-8）。
+
+**日更度量骨架（2026-12-15 落地）**：`chain/metrics.py` 把关键观测落 `tmp/` 日更 JSONL
+（aftercare 两采集点 fail-open 接线），`scripts/metrics_readout.py` 出五指标读数——
+候选管线命中率 / grounding 拦截率 / 案例命中率 / claim 丢弃率 / Brier 覆盖率。
+**度量先行已兑现**：改动前基线已可读（候选管线 0.744 / grounding 0.0015 / 案例 0.169），
+后续提智改动有对照读数。卡片指标（`card_metric` trace 事件 + `tmp/card_metrics.jsonl`）
+同格式双写，读数兼容。
 
 ### 3.10 其余组件
 
@@ -782,6 +884,33 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 
 **与评估闭环层的分工**：本方案管抽取契约层（`claim_extract_llm`/`claims`/`intake` profile 化）；评估闭环层（`evaluator`/`store`/`sampler`）+ DDL 双源 + 执行核巨类属另一层，不重叠。耦合点 = `qd_agent_claims.domain` 列：claim 级域归属判出后要入库，但 `migrations/agent_v4_trace.sql:52` 建表 + `account_store.py:119` INSERT 均无该列——须 additive 补列（agent 内 additive DDL 惯例，复用 `cached_tokens` 先例，不碰 `migrations/`），闭环层按域统计/调权重依赖此列。
 
+### 3.16 能力卡系统（`cards/`：提智卡的宿主钩子总线）
+
+> 与 `domain_profiles/` 的「域卡片」不是一套东西：域卡片管**领域数据**（词表/判据），能力卡管**通用提智机制**（怎么拦/怎么记/怎么评）。设计蓝本《Agent提智能力体系_统一实施文档》（仓库根），落地记录 `cards/README.md`。
+
+**宿主契约**（`cards/runtime.py`）：卡片对宿主唯一作用方式 = `Effect`（六型：
+`inject_context / block / advise / rewrite / annotate / metric`，terminal 短路语义）；
+manifest（`card.yaml`）缺必填字段拒绝加载；状态单源 `effective_status = env 开关 > manifest.status`；
+`kind`（online/prompt/offline/asset）决定挂哪些 hook；`fail_mode` 决定卡片异常时 fail-open/fail-closed；
+全局预算 `QD_CARD_CTX_BUDGET`（inject_context token）/ `QD_CARD_CALLS_BUDGET`（LLM 调用数），超预算低优先丢弃记 `dropped`。
+**shadow 卡照常执行但不应用 Effect（只落 card_shadow 观测）**；active 才应用——每卡可独立上线/回滚/验证。
+
+**hook 点**（宿主各一行 emit）：`pre_plan / plan_lint / pre_action / post_action / pre_deliver /
+post_deliver / on_compact / on_replan / on_trace`。与 `qd_hooks.py`（session 级外部钩子面：
+SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 CardRuntime（双份执行/双份终止）。
+
+**落地卡（14 张）**：`ledger`（分析台账：只读现役 tool_io + 补记失败/非数据调用，coverage 双指标
+`ledger_coverage_data`+`tool_call_total`）/ `anti_pattern`（护栏 DSL 影子双跑，StreakStore 新建）/
+`num_linter`（散文 vs 表格数字确定性交叉）/ `self_check`（prompt 卡，A/B 实测回归后 disabled）/
+`memory_loop`（近期教训 pre_plan 注入）/ `failure_mining`（trace 事故签名聚类 → 失败分布报告）/
+`fewshot`（检索命中改名 `fewshot_retrieved`）/ `calibration`（离线报告）/ `eval_trio`（评估入口归一）/
+`prediction`（契约快照）/ `route`（forge_key 指纹路由）/ `termination`（收尾提醒）/
+`actionable_error`（失败附正确参数形状）/ `caliber`（口径显式化，adapter 卡）。
+
+**trace 快照**：`run_finish` 落 `cards_active`/`cards_injected`（本 run 实际生效/注入卡 id）——
+卡级对照基线（`card_baseline.py --split-by`）的原料，准入判定（kill_criteria）的对照面。
+单测：`pytest app/agent/cards -q`（26 passed）；指标 JSONL `tmp/card_metrics.jsonl`。
+
 ---
 
 ## 4 执行流程
@@ -803,7 +932,9 @@ QDAgentService.chat()  (外部经 agent.run_agent 同步入口进入)
   │       └ skill_hint 覆盖关键词 top-1(非法名回落),执行型卡片点名的工具进 skill_force_tools
   ▼
 QDAgent._run_inner()
+  ├── _card_dispatch("pre_plan")   ← 能力卡 pre_plan（route/memory_loop/fewshot 等注入/观测，§3.16）
   ├── _steps_taken = 0 / current_plan = None     (per-run,不跨请求累积)
+  ├── 跨轮防泄漏:_purge_transient_control + 预算/断路器状态按 run 重置(含 _qd_deviation_count)
   ├── 1 _preselect_prerun_done()? → 已预跑则跳过(否则 reset + _maybe_preselect_tools)
   ├── 2 prefetch_force_tools 激活(技能卡片点名的 run_skill 等)
   ├── 3 注入 now / tool_map / tool_availability
@@ -939,7 +1070,7 @@ decisions/claims ──T+N到期──→ resolver.resolve_due_claims()
 | 校准只用 `p_base` | pairs 进 samples 只取 p_base | p_final 已含 β₀，二次代入 = 自我强化循环 |
 | `n_samples=0` / `Δp≡0` | **冷启动设计行为**，不是故障 | 簇 < `QD_CALIB_MIN_CLUSTERS`(30) 只出先验，`coefs_for()` 返回 None；**不要**为看非零 Δp 去编系数。观测入口 `calib_feed.build_report()` |
 | `due=0` | 正常 | T+1 claim 要下一个交易日才到期；exp_grind 快照行的 resolutions/n_samples 计数是观测面 |
-| **horizon 主口径** | **T+1 为主**（2026-12-07 用户拍板）；T+3 待真实 ck 样本成熟再评估 | T+3 需 3 个交易日，近期带真实 ck 的已判 outcome 全是 T+1 |
+| **horizon 主口径** | **T+1 为主**（2026-12-07 用户拍板）；T+3/T+5 horizon 链已建（2026-12-16）：`build_samples(horizon)`/`recalibrate(horizon)`/`predict_next_day(horizon)`/`p_base_of(code,horizon)` 系数穿参各自重标，质量门未过权重不写盘（诚实）；回评调度按 horizon 算 T+N 个交易日 due_date | T+3 需 3 个交易日；horizon≠1 跳过 apply_weights（防覆盖 T+1 基键） |
 | `stat_mining` 数据不足 | `status=insufficient` 自报（不崩不编造），EvalWorker 只记日志跳过 | 硬凑切片 = 新一代空转 |
 | `resolved_at` 回填 | 前向根因修复：`sync_outcome_from_resolution` 在 resolved_at 空时取 `actual_as_of`；存量 1813 行已一次性回填（data_as_of 推导，非编造 PIT） | 曾自 ~10-28 起恒 NULL；stat_mining 已弃用该条件、改以 verdict 判定 |
 
@@ -1072,7 +1203,7 @@ auto 侧唯一允许的薄钩子（原则①的「不破坏」边界——加法
 
 JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overlay_digest / scope(codes|all) / days / stats{n,winrate,pl_ratio} / meta{git_sha,effective_params} / pid / conclusion_ref`。
 
-实现落点见同目录 `backtest_bridge_plan.md`（TDD 先行）。代码落点：`app/agent/chain/backtest_bridge.py` ＋ `app/agent/tools/finance/auto_bt_tools.py`（**不**塞进现有 `backtest_tools.py`）＋ `skills/auto-backtest/` ＋ overlay 三行钩子 ＋ 守卫（桥不 import auto 写者、不碰四张表、作业目录不得位于 `strategies/`）。
+实现落点见同目录 `backtest_bridge_plan.md`（TDD 先行）。代码落点：`app/agent/domain_packs/finance/backtest_bridge.py`（**pack 层六件之一**，2026-12-15 迁移；迁移前后对拍行为冻结）＋ `app/agent/tools/finance/auto_bt_tools.py`（**不**塞进现有 `backtest_tools.py`）＋ `skills/auto-backtest/` ＋ overlay 三行钩子 ＋ 守卫（桥不 import auto 写者、不碰四张表、作业目录不得位于 `strategies/`）。
 
 > **施工回填（2026-10-15，双泳道已建成；署名：Trae agent / backtest_bridge_plan·Task 9 批次F）**：
 > 上面的设计与缺口分析已全部落地（9 任务，批次A-E；施工中的计划修订 v2-v6 见 `backtest_bridge_plan.md` 文末；改进 A~N 逐条锚点见 `backtest_bridge_plan.md` §0）。设计者只需知道以下**与计划初稿不同的终态结构与不变量**：
@@ -1185,16 +1316,16 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 
 **待优化项（按投入产出比）**：
 
-| # | 项 | 级别 | 落点 |
-|---|---|---|---|
-| 1 | JSONL 原子写（tmp+replace+文件锁，aggregator/context_frame/evaluator 收口） | 修 | `chain/` |
-| 2 | 可观测性 fail-open 分级（trace.emit except 至少 warning 一次；fail-open 链结构化 error 事件进 trace） | 修 | `qd_agent`/`utils/` |
-| 3 | **闭环断层决策**：calibration→p_final 止于 JSONL，未接回模型选择/技能排序——明确补通路或承认离线研究降级文档承诺 | 决策 | `chain/calibration`/`weight_feed` |
-| 4 | RAG pg_vector_store：异常路径 close、向量落维度、zip 对齐 assert、DashScope api_key 函数注入 | 修 | `rag/` |
-| 5 | 权重反馈口径统一（weight_feed vs calib_feed T+N 窗口、去重单一函数；evaluator 外层 except 拆 per-layer） | 修 | `chain/` |
-| 6 | skill 装载脆弱（裸名模块导入改包内相对导入/注册表名映射） | 加固 | `skills_adapter` |
-| 7 | OpenAI FC 单格式（以嵌套为准，Tool ABC 扁平格式加 shim 或删） | 清理 | `tools/_base` |
-| 8 | 回测并发（manifest 计数升级文件锁） | 加固 | `chain/backtest_bridge` |
+| # | 项 | 级别 | 落点 | 状态 |
+|---|---|---|---|---|
+| 1 | JSONL 原子写（tmp+replace+文件锁，aggregator/context_frame/evaluator 收口） | 修 | `chain/` | ✅ 已收口（`utils/jsonl_io.append_jsonl` 跨进程锁+fsync+原子追加，trace/metrics/卡片指标全走它） |
+| 2 | 可观测性 fail-open 分级（trace.emit except 至少 warning 一次；fail-open 链结构化 error 事件进 trace） | 修 | `qd_agent`/`utils/` | ✅ trace_adapter warn-once 去重已落地 |
+| 3 | **闭环断层决策**：calibration→p_final 止于 JSONL，未接回模型选择/技能排序——明确补通路或承认离线研究降级文档承诺 | 决策 | `chain/calibration`/`weight_feed` | 🟡 P3 接线已通（§21.2）；行为反哺通路（权重→预选/技能排序）仍只到 domain 粒度——按 O-6 裁定"限展示" |
+| 4 | RAG pg_vector_store：异常路径 close、向量落维度、zip 对齐 assert、DashScope api_key 函数注入 | 修 | `rag/` | 待专项 |
+| 5 | 权重反馈口径统一（weight_feed vs calib_feed T+N 窗口、去重单一函数；evaluator 外层 except 拆 per-layer） | 修 | `chain/` | 🟡 P4-4 表拆分已落地（口径单义）；窗口/去重统一待专项 |
+| 6 | skill 装载脆弱（裸名模块导入改包内相对导入/注册表名映射） | 加固 | `skills_adapter` | 待专项 |
+| 7 | OpenAI FC 单格式（以嵌套为准，Tool ABC 扁平格式加 shim 或删） | 清理 | `tools/_base` | 待专项 |
+| 8 | 回测并发（manifest 计数升级文件锁） | 加固 | `chain/backtest_bridge` | 迁 pack 后仍待专项（`domain_packs/finance/backtest_bridge.py`） |
 
 **与本方案的关系**：#1~#5 属评估闭环层/健壮性（`evaluator`/`store`/`sampler` + DDL + 执行核，同域分开立项）；#6~#8 属工具/skill 装载面。域拔插化（§3.15）管抽取契约层，与上述不重叠。**共享前置 = `qd_agent_claims.domain` 列**（claim 级域归属落库 + 闭环层按域统计均依赖，additive 补列见 §3.15）。
 
@@ -1227,6 +1358,9 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | **`QD_BENCH_MAX_ROLLOUTS`** | 5 | ★ **F19**（2026-10-18）：`qd_bench run --num-rollouts N` 的 N 上限（预算闸门，防误触烧钱）；未设/0/负/非法 ⇒ 告警回落 5。N 超上限 ⇒ 触服务前拒绝（exit 2）。每轮仍受 `AGENT_RUN_TOKEN_BUDGET` 约束 ⇒ N 轮总成本 ≈ N × 单轮 |
 | `QD_WEIGHT_TTL` / `QD_FEED_MIN_SAMPLES` | 600 / 5 | 权重快照 / 慢调最小样本 |
 | `QD_RESOLVER` / `QD_RESOLVER_CLARIFY` | 1 / 1 | 实体解析总开关 / 只反问 vs 只解析 |
+| `QD_EVIDENCE_REVIEW` / `_REWRITE` / `_RETRIES` | 1 / 0 / 1 | 证据自审总开关（默认开）/ 有界重写（默认关等对拍）/ 重写次数上限 |
+| **`QD_CARD_*`** | shadow | 能力卡单卡开关（`QD_CARD_LEDGER` 等，值 shadow/active/off；`QD_CARD_CTX_BUDGET`=4000 token、`QD_CARD_CALLS_BUDGET`=4 为全局预算，见 §3.16） |
+| `QD_POST_MARKET_BATCH_EVENT` | post_market_batch | 盘后批次事件名（env 可覆盖，scheduler 门控收敛常量） |
 | `QD_PROVIDER_MAP` / `QD_CODE_VERSION` | - / unknown | 供应商映射 / 版本标识 |
 | `QD_PRESELECT_PAIRS_FILE` / `_COOC_FILE` / `_MIN_PAIRS` | - / - / 50 | K：配对落盘 / 共现权重 / 加权生效最小样本 |
 | `QD_BENCH_DIR` | - | 评测与对照报告存档目录 |
@@ -1268,7 +1402,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | `qd_bench` | 25 题；真实端点首跑 **71.7**（coverage 81.5 / grounding 86.8 / claims 38.0 / structure 62.6） |
 | `qd_dispatch_ab` | 首跑成本比 **0.889**（未达 0.40，见 D-18）、质量Δ +0.5 |
 | v5 单测（pytest） | **162 passed / 1 skipped**（**14 个** `test_v5_*.py`） |
-| 全量 `tests/` | ✅ **1627 passed / 4 skipped / 0 failed**（**2026-10-22 实测**，`pytest tests/ -q`；pytest.ini 已钉 `testpaths = tests`，裸 `pytest` 不会再递归进 `del/` 归档）。口径演变：716（2026-10-14 O-11）→ 1000+（2026-10-16 O1/O2）→ 1021（T7 接线 +21）→ 1045（skill 进预选 +16、契约修复 +8）→ 1102（批3 第一轮 F9/F10/F12/F13/F14/F17）→ 1135（批 4a/4b）→ 1169（批 4c F15/F16 +32、4c 收红 +2）→ 1184（批 4d F26 +15）→ 1241（批 4e：F18 qd_smoke 壳 44 + F19 qd_bench CLI 13）→ 1255（批 4f F21 blackbox 对照臂 +14）→ 1274（F22 A 口径对照 T1–T8 +19，见附录 AH）→ **1301**（EvalWorker 停摆自愈 B+C +27，见附录 AJ）→ **1374**（skill 阶段 3 Top-K，见附录 AK）→ **1408**（skill 阶段 4 反馈事件链，见附录 AL）→ **1423**（skill 阶段 5 软重排，见附录 AM）→ **1627**（v52 统一发现口 + 死代码清理/冗余收敛 + format_utils 移出同期增量，见附录 AP/AP.4）→ **1628**（旧 5 发现动词摘除后的守卫更新，见附录 AP.5）→ **1628**（工具三模块合并：执行层动词归并 + 旧 5 发现动词收拢为内部接口，见附录 AP.7；数字不变，结构收敛）→ **1627**（零名单改造：`test_v6_tools_base_split` 的 re-export 参数化用例移除 `_SUPERSEDED_BY_MERGE`，−1；见附录 AP.8） |
+| 全量 `tests/` | ✅ **1627 passed / 4 skipped / 0 failed**（**2026-10-22 实测**，`pytest tests/ -q`；pytest.ini 已钉 `testpaths = tests`，裸 `pytest` 不会再递归进 `del/` 归档）。口径演变：716（2026-10-14 O-11）→ 1000+（2026-10-16 O1/O2）→ 1021（T7 接线 +21）→ 1045（skill 进预选 +16、契约修复 +8）→ 1102（批3 第一轮 F9/F10/F12/F13/F14/F17）→ 1135（批 4a/4b）→ 1169（批 4c F15/F16 +32、4c 收红 +2）→ 1184（批 4d F26 +15）→ 1241（批 4e：F18 qd_smoke 壳 44 + F19 qd_bench CLI 13）→ 1255（批 4f F21 blackbox 对照臂 +14）→ 1274（F22 A 口径对照 T1–T8 +19，见附录 AH）→ **1301**（EvalWorker 停摆自愈 B+C +27，见附录 AJ）→ **1374**（skill 阶段 3 Top-K，见附录 AK）→ **1408**（skill 阶段 4 反馈事件链，见附录 AL）→ **1423**（skill 阶段 5 软重排，见附录 AM）→ **1627**（v52 统一发现口 + 死代码清理/冗余收敛 + format_utils 移出同期增量，见附录 AP/AP.4）→ **1628**（旧 5 发现动词摘除后的守卫更新，见附录 AP.5）→ **1628**（工具三模块合并：执行层动词归并 + 旧 5 发现动词收拢为内部接口，见附录 AP.7；数字不变，结构收敛）→ **1627**（零名单改造：`test_v6_tools_base_split` 的 re-export 参数化用例移除 `_SUPERSEDED_BY_MERGE`，−1；见附录 AP.8）**。⚠️ **12-14~16 战役后口径注记**：本机 dev 环境缺 `mimoagent`/`apscheduler`/`psycopg2`/`lightgbm` 等依赖（requirements 未列 pytest/部分运行期依赖），全量套件存在**环境类收集 ERROR 与 failed**，非回归——定向回归（`pytest app/agent/cards -q` 26 passed、`test_v6_qd_agent_split` 18 passed、breakers/pack/label_spec 等战役批 100+ passed）为验收口径；全量绿需先补齐运行期依赖（venv 就绪环境以实测为准） |
 | 工具面 | 注册表 **93**（窄口径：工具 **53** + 能力层 **40**；宽口径叠加 mimo 原生为 10-17 快照 **101**）；必注入 **8** / 按需 **85**。⚠️ 10-19 的 89 → 95 为附录 AN 无记录恢复事件（2026-10-19 用户裁定：保留恢复、正式登记）；**10-21 的 95 → 96 为附录 AO 用户补丁（新增 `get_price_stats`，有记录）；10-22 的 96 → 98 为 v52 统一发现口新增两个 common 工具（附录 AP2）；10-22 的 98 → 93 为旧 5 发现动词摘除（附录 AP.5）；10-22 的 AP.8 零名单改造不改数字（18 个旧工具函数 `_` 前缀私有化，本就不在注册表）** |
 | 技能 | **7** 个目录，其中可执行 **3** 个（`market-screener`/`strategy-debug`/`auto-backtest`） |
 | `formatters/` | 不在生产包内（已归档 `del/agent_formatters_20261001/`） |
@@ -1379,7 +1513,7 @@ max_cells = floor(独立簇数 / 每格最小簇数) = floor(361 / 30) = 12 格�
 ### 11.2 新 estimand：Δp 的符号正确性
 
 ```
-p_base  = 冻结基线模型的概率（不用经验）        # app/watchlist/predict.predict_next_day
+p_base  = 冻结基线模型的概率（不用经验）        # chain/frozen_predict/predict.predict_next_day
 p_final = p_base ⊕ 经验校准项                  # 定量聚合层，见 §15
 Δp      = p_final − p_base                     # 经验带来的概率位移（连续、可正可负）
 ```
@@ -1558,7 +1692,9 @@ logit(p_final) = logit(p_base)                     # 冻结基线
 
 ### 15.2 为什么基线必须是冻结模型
 
-`p_base` 来自 `app/watchlist/predict.py::predict_next_day` —— 手写 logistic，系数由离线脚本拟合后冻结（样本 3200、AUC 0.6126、`SCORE_VERSION=3`）。
+`p_base` 来自 `chain/frozen_predict/predict.py::predict_next_day`（watchlist 解耦阶段 A，2026-12-16：
+`predict.py`/`model.py`/`pred_weights.json` 三件自包含平移进 agent，只改 import 路径，模型/AUC/SCORE_VERSION
+原样——**换路径不换模型**） —— 手写 logistic，系数由离线脚本拟合后冻结（样本 3200、AUC 0.6126、`SCORE_VERSION=3`）。
 
 三个理由：
 1. **确定性**：同一输入永远同一输出 ⇒ `p_base` 可以事后补算，`Δp` 可复现；
@@ -1567,7 +1703,8 @@ logit(p_final) = logit(p_base)                     # 冻结基线
 
 > **红线 R2：`p_base` 路径禁止接入任何来自 `qd_agent_weights` / `exp_*` 的信号。**
 > 若有人把 `qd_agent_weights` 接进 `pred_weights.json`，基线就不再独立，`Δp` 会退化成自证。
-> 守卫：静态扫描断言 `app/watchlist/` 不得 import `app.agent.chain`。
+> 守卫：静态扫描断言 `chain/frozen_predict/` 不得 import 任何 `qd_agent_weights` / `exp_*` 符号
+> （解耦后 watchlist 原 predict 路径仍保留观察一轮，全链路确认无其他消费方后再走 del/ 流程）。
 
 ### 15.3 `p_final` 不做什么
 
@@ -1836,6 +1973,31 @@ U = w1·格子样本缺口(max(0, 1 − n_eff/30))
 > 本阶段在**攒数据**，不是看效果 —— 别为了"看到非零 Δp"去凭空编系数。
 > ⇒ 判别「接线有没有真生效」不看 Δp，看 `build_report()` 的格子与簇数，
 > 以及 smoke/单测的接线守卫（详见 §21.4）。
+
+### 21.2b 12-14~16 战役进度（工程整理 + 数据诚实性 + 解耦）
+
+| 项 | 状态 | 落点 |
+|---|---|---|
+| **P4-1 断路器 interceptor 化** | ✅ 七模块 + RunContext + 调度收敛（93 行） | `breakers/`、`run_context.py`、短路序守卫测试 |
+| **P4-4 weights 表拆分** | ✅ brew_state/run_lock 拆出两专表 | `qd_brew_state`/`qd_run_locks` migration + store 六函数 |
+| **pack 层六件** | ✅ adapter/context_blocks/prompts/backtest_bridge/extractors/vocab 全落 + pack_lint + wiring 组合根 | `domain_packs/finance/` |
+| **P0-1 语义基线** | ✅ v9 语义层三断言 + bash 规则合并 + planner 改名 | `tests/test_v9_*` |
+| **P0-2 span 级溯源** | ✅ 协议三落点 + verify_spans + 比例门降级（渐进） | `utils/grounding.py`、`qd_grounding.py` |
+| **P0-3 证据审查** | ✅ 默认开 + verdict 结构化消费（重写默认关） | `qd_grounding.py`、`parse_evidence_verdict` |
+| **P0-4 教训反哺 + T3** | ✅ weight_hints 追加 failure_modes / 指代追问检索改写 / 意图门控死代码核已退役 | `weight_hints.py`、`qd_service.py` |
+| **P1-5 数据诚实性** | ✅ 超容淘汰显式告知 / 曝光 kind 索引修正 / claim 丢弃率落盘 | `_search_tools`、`qd_service`、`claim_extract_llm` |
+| **P1-6 标定扩面** | ✅ A 档（同条件历史命中率 + 多标的循环）；B2 档 T+3/T+5 horizon 链已建 | `context_blocks`、`qd_service`、`calibrate(horizon)` |
+| **P1-7 因子权重反向校准** | ✅ A 档（根因修：Brier 数据面打通 + brier_coverage_rate 读数）；B 档（权重公式）留专项 | `condition_eval`、`metrics_readout` |
+| **P1-8 结论自评** | ✅ E 链路双断修（save_resolution 触发 outcome sync）+ 自评置信注入 | `chain/resolver.py`、`qd_agent` |
+| **P1-1 钩子表 run_id 化** | ✅ _HOOKS 键 run_id 主键 + session 回退；worker 补 bind_run_id | `qd_hooks.py`、`message_queue.py` |
+| **watchlist 解耦** | ✅ 阶段 A（frozen_predict 平移，对拍逐键一致）+ 阶段 B/C（技能去 AUC 打分改 LLM 判断） | `chain/frozen_predict/`、`skills/*` |
+| **能力卡系统** | ✅ Phase A（宿主+四样板卡）+ Phase B 三批 11 卡 + Phase C failure_report 裁决 | `cards/`（§3.16） |
+| **P0-e domain_calib 死代码** | ✅ 消费侧统一 float 消费（形状契约修复） | `qd_agent.py` |
+| **P1-f 卡对照基线** | ✅ 阶段 A 落地：`card_baseline.py --split-by cards_active --card-id <卡>` 出 A/B 两组对照指标 + kill_criteria 裁决输出；**实测裁决：A 组样本 0**（卡 active 后进程未重启、cards_active 尚无 active 记录）→ 基线不可判定，继续影子运行积累。trace 全量 982 runs：B 组 success_rate 0.8187 / steps_mean 2.14 | `scripts/card_baseline.py`、`trace_adapter.py` |
+| **P1-e 算式重算** | ✅ 已落地：`_verify_formula` 纯函数（四则结果在等号左/右、百分比加成 `B×(1±r%)`、变化率 `(B−C)/C`、操作数须在语料、复杂表达式拒）；算式 span 扩展 span 后首数（中文标签夹数字）；黄金样本 11 例双向验证全绿 + 变异自检有 bite | `utils/grounding.py`、`tests/test_p1_e_formula_recompute_20261217.py` |
+| **P2-d 规划器延迟对拍** | 🟨 离线分布已出（近 7 日 746 runs）：**preselect 耗时 trace 不可测**（tool_plan 与 run_start 同刻落盘，需 plan_stats 落盘或真实对拍）；grounding 段 p50 0.12s / **p90 25.5s**（证据审查 LLM 调用是长尾主因）。真实对拍（双模型同 query）成本待用户裁定 | `tmp/planner_latency_profile.py`（复跑工具） |
+
+**剩余欠账（诚实清单）**：fewshot/memory_loop 卡准入对照基线（重启进程积累 active 卡样本后按 `--split-by` 裁决）；P2-d 真实对拍成本确认后执行；`[工具输出改造规则]` 与 span 协议采纳率的月度读数。
 
 ### 21.3 分层配额（v5 §19.2 拍板，已落代码）
 

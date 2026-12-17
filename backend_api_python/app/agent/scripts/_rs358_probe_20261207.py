@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """_rs358_probe_20261207 —— 358 条 resolved_at::date<>data_as_of 的根因核对（只读）。"""
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 import json
 from pathlib import Path
 try:
     from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parents[3] / ".env", override=False)
+    load_dotenv(backend_root() / ".env", override=False)
 except Exception:
     pass
 

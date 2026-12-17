@@ -244,6 +244,17 @@ TRANSIENT_CONTROL_MARKERS = (
     "【数字溯源拦截】",             # qd_agent._run_inner 溯源重写 prompt
     "【结论合规拦截】",             # qd_grounding._run_grounding_gate 合规重写 prompt
     "Empty assistant response",     # mimo BaseAgent.query 空响应字面量
+    # H13 修复（2026-12-17 审计·002866 同类污染复发面）：本会话新增的系统注入
+    # 前缀全部登记——此前逐轮累积外来前缀（跨轮残留污染同类复发）。
+    "【工作记忆注入】",           # qd_agent._run_inner pre_plan ledger 工作记忆
+    "【工作记忆（压缩保全）】",   # qd_budgeting on_compact ledger 压缩保全
+    "【近期教训（跨 run 统计",  # cards/memory_loop 教训注入
+    "【bash 螺旋断路】",         # breakers/bash_spiral 断路引导
+    "（步数将尽）",             # anti_pattern step_wrapup / breaker 步数将尽
+    "（日期溯源核对）",         # _future_mmdd 纠偏注入
+    "【技能·本轮】",           # qd_agent 技能本轮注入（两类变体均已登记）
+    "【技能·本轮·大规划分节披露】",  # 同上：大规划分节披露变体
+    "（技能·本轮）",           # 同上：全角括号变体（qd_agent 实测）
 )
 
 

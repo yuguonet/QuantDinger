@@ -30,6 +30,7 @@ QDSkillAdapter 自动发现技能目录下的 run.py 并导出公开函数。本
 通过 PEP 562 `__getattr__` 懒导出 `EXECUTABLE_SKILLS` 兼容旧消费者。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import inspect
 import json
@@ -57,7 +58,7 @@ def _find_backend() -> Path:
         if p.parent == p:
             break
         p = p.parent
-    return Path(__file__).resolve().parents[3]  # 兜底：app/agent/scripts → backend
+    return backend_root()  # 兜底：app/agent/scripts → backend
 
 
 def _executable_skills_registry() -> dict[str, tuple[str, tuple[str, ...], str]]:
@@ -112,10 +113,10 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# 产物根锚 agent 子项目根（parents[1]=app/agent），随 agent 搬迁 —— agent 目录可迁移。
+# 产物根锚 agent 子项目根（AGENT_ROOT=app/agent），随 agent 搬迁 —— agent 目录可迁移。
 #   （早前一度迁到 backend/tmp，与「app/agent 为子项目根、产物自带」原则冲突，已改回）
 #   parents: 0=scripts 1=agent
-_OUT_DIR = Path(__file__).resolve().parents[1] / "tmp" / "skill_output"
+_OUT_DIR = AGENT_ROOT / "tmp" / "skill_output"
 # 预览裁剪（结构化裁剪替代字符盲切）
 # 预算推导（test_skill_run_preview.py ① 号契约锁定）：技能 run() 交付 =
 # rank 全量（45 行 × ~603 字符）+ 满卡 N 张（~2,017 字符/张）+ 顶层信封 ⇒

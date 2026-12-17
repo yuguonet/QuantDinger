@@ -509,21 +509,25 @@ def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     """
     sess, _pooled = _acquire(name, cfg)
     _SESSIONS.get(name, {}).update(in_flight=1)   # #14：RPC 在途——sweep 视为活跃
+    # H1 修复（2026-12-17 审计）：in_flight 复位必须**函数级 finally**——旧实现
+    # finally 只挂第二个 try：第一个 try 成功 return 时直接退出函数、绕过它 ⇒
+    # 成功路径（最常见）in_flight 永卡 1，sweep 视会话活跃永不 TTL 回收 ⇒ 进程泄漏。
     try:
-        with sess.rpc_lock:
-            return fn(sess)
-    except _McpError as e:
-        _evict(name, sess)
-        if e.code != -32000:
+        try:
+            with sess.rpc_lock:
+                return fn(sess)
+        except _McpError as e:
+            _evict(name, sess)
+            if e.code != -32000:
+                raise
+            logger.warning("[mcp] 会话 %s 中断（%s），重建后重试一次", name, e.message)
+        sess2, _ = _acquire(name, cfg)
+        try:
+            with sess2.rpc_lock:
+                return fn(sess2)
+        except _McpError:
+            _evict(name, sess2)
             raise
-        logger.warning("[mcp] 会话 %s 中断（%s），重建后重试一次", name, e.message)
-    sess2, _ = _acquire(name, cfg)
-    try:
-        with sess2.rpc_lock:
-            return fn(sess2)
-    except _McpError:
-        _evict(name, sess2)
-        raise
     finally:
         _SESSIONS.get(name, {}).update(in_flight=0)
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, Union
 
-from .._base import ToolResult
+from .._provider import ToolResult
 from ...log import logger
 
 from ._analysis_utils import kline_scope, _truncated_codes

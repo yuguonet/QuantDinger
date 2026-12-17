@@ -12,6 +12,7 @@
 都从 agent.py 拿 `agent` 对象调 chat()/run_agent()。
 """
 from __future__ import annotations
+from .tools._provider import _SKILL_DISPATCH_TOOL
 
 import asyncio
 import logging
@@ -1243,7 +1244,7 @@ class QDAgentService:
                     if _skill_name in seen:
                         _exec_spec = _executable_skills().get(_best_canon)
                         if _exec_spec is not None:
-                            force_tools.append("run_skill")
+                            force_tools.append(_SKILL_DISPATCH_TOOL)
                         _ptr_tail = ("（执行型技能：重活直接派 run_skill，别读正文硬跑）"
                                      if _exec_spec is not None else "")
                         _route = ("" if _exec_spec is not None else
@@ -1269,7 +1270,7 @@ class QDAgentService:
                         capture_items.append({"kind": "skill", "text": blk,
                                               "chars": len(blk),
                                               "source_ref": f"skill:{_skill_name}:dispatch"})
-                        force_tools.append("run_skill")
+                        force_tools.append(_SKILL_DISPATCH_TOOL)
                         seen.add(_skill_name)
                         _injected_names.append(_skill_name)
                         hit = True

@@ -7,6 +7,7 @@ Phase B 第一版只做确定性聚类：
 输出 JSON 供 Phase C 排期裁决。
 """
 from __future__ import annotations
+from ...paths import AGENT_ROOT, backend_root
 
 import json
 import re
@@ -15,7 +16,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List
 
-_TRACE = Path(__file__).resolve().parents[2] / "traces" / "qd_agent_runs.jsonl"
+_TRACE = AGENT_ROOT / "traces" / "qd_agent_runs.jsonl"
 _EVENTS = {"tool_banned", "step_error", "run_exception",
            "future_dates_fabricated", "plan_replan", "delivery_check"}
 
@@ -88,7 +89,7 @@ def analyze(trace_path: str | None = None, top_n: int = 20) -> Dict[str, Any]:
 
 def write_report(out: str | None = None, trace_path: str | None = None) -> Path:
     data = analyze(trace_path)
-    p = Path(out) if out else Path(__file__).resolve().parents[2] / "tmp" / "failure_report.json"
+    p = Path(out) if out else AGENT_ROOT / "tmp" / "failure_report.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return p

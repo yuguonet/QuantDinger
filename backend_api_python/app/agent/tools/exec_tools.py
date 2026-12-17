@@ -13,6 +13,7 @@
 依赖方向：resource_catalog（统一发现口）→ 本模块（无反向 import，防环）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import os
@@ -134,7 +135,7 @@ def _skill_run_timeout() -> int:
 
 def _jobs_root() -> Path:
     """技能作业根：<app/agent>/tmp/skill_output/jobs（agent 子项目根，随 agent 搬迁）。"""
-    return Path(__file__).resolve().parents[1] / "tmp" / "skill_output" / "jobs"
+    return AGENT_ROOT / "tmp" / "skill_output" / "jobs"
 
 
 def _new_job_dir(name: str) -> Path:

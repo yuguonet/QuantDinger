@@ -13,7 +13,7 @@ stale，本地数据时间有效性由 _freshness 核验（缺失维度不猜、
 """
 from __future__ import annotations
 from typing import Union
-from .._base import ToolResult
+from .._provider import ToolResult
 import json
 
 from datetime import datetime, time as _dtime

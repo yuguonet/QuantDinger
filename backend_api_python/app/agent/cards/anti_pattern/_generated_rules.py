@@ -3,7 +3,7 @@
 RULES = {'common': [{'id': 'bash_spiral',
              'priority': 60,
              'trigger': {'kind': 'bash_streak', 'advise_gte': 4, 'block_gte': 7, 'disable_gte': 10},
-             'effect': {'kind': 'block', True: 'block'},
+             'effect': {'kind': 'block', 'reach': 'block'},
              'message': 'bash 连续调用且无收敛——停止新探索，基于已取数据交付；缺维度如实标注「未获取」。'},
             {'id': 'tool_fail_ban',
              'priority': 50,

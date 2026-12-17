@@ -36,6 +36,7 @@
      这正是对照臂想要的：没有通道，也没有"发现这个通道"的开销。
 """
 from __future__ import annotations
+from ..tools._provider import _SKILL_DISPATCH_TOOL
 
 import argparse
 import json
@@ -122,7 +123,7 @@ def arm_whitelist(arm: str, names: Optional[List[str]] = None) -> List[str]:
     """实验臂工具白名单：dispatch=全量；inline=全量-{run_skill}（无分发方案）。"""
     names = names if names is not None else _all_tool_names()
     if arm == "inline":
-        return [n for n in names if n != "run_skill"]
+        return [n for n in names if n != _SKILL_DISPATCH_TOOL]
     return list(names)
 
 

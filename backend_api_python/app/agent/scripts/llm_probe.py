@@ -59,10 +59,11 @@ import os
 import sys
 import time
 from pathlib import Path
+from ..paths import backend_root
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent# app/agent/scripts
-_PROJECT = _HERE.parents[2]           # backend_api_python
+_PROJECT = backend_root()           # backend_api_python（锚点单一源）
 _REPO = _PROJECT.parent                # D:/QuantDinger
 if str(_PROJECT) not in sys.path:
     sys.path.insert(0, str(_PROJECT))

@@ -278,25 +278,25 @@ def _verdict_by_rank(pred_dir: str, pct: float,
     p_hi, p_mid, p_lo = rank["p_hi"], rank["p_mid"], rank["p_lo"]
     if pred_dir == "bullish":
         if pct >= p_hi:
-            return {"verdict": "hit", "verdict_score": 0.75,
+            return {"verdict": "hit", "verdict_score": 1.0,
                     "attribution": "",
                     "note": "入选当日横截面 top decile（相对强弱）"}
         if pct >= p_mid:
             return {"verdict": "partial", "verdict_score": 0.5,
                     "attribution": "timing",
                     "note": "超额为正但未进 top decile"}
-        return {"verdict": "miss", "verdict_score": 0.2,
+        return {"verdict": "miss", "verdict_score": 0.0,
                 "attribution": "logic_error", "note": "跑输市场中位数"}
     if pred_dir == "bearish":
         if pct <= p_lo:
-            return {"verdict": "hit", "verdict_score": 0.75,
+            return {"verdict": "hit", "verdict_score": 1.0,
                     "attribution": "",
                     "note": "落于当日横截面 bottom decile（相对弱势兑现）"}
         if pct <= p_mid:
             return {"verdict": "partial", "verdict_score": 0.5,
                     "attribution": "timing",
                     "note": "弱势但未垫底"}
-        return {"verdict": "miss", "verdict_score": 0.2,
+        return {"verdict": "miss", "verdict_score": 0.0,
                 "attribution": "logic_error", "note": "跑赢市场中位数（预测落空）"}
     return {"verdict": "undecidable", "verdict_score": None,
             "attribution": "caliber", "note": "预测方向无法解析"}
@@ -324,13 +324,13 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
                 pass  # pct 不可解析 ⇒ 回退方向口径（不因排序基建故障丢判定）
         d = dev.get("direction") or {}
         if d.get("hit"):
-            return {"verdict": "hit", "verdict_score": 0.75,
+            return {"verdict": "hit", "verdict_score": 1.0,
                     "attribution": "", "note": "方向一致"}
         if d.get("act") == "neutral":
             return {"verdict": "partial", "verdict_score": 0.5,
                     "attribution": "noise",
                     "note": "实际横盘（±0.3% 内），方向既未兑现也未证伪"}
-        return {"verdict": "miss", "verdict_score": 0.2,
+        return {"verdict": "miss", "verdict_score": 0.0,
                 "attribution": "logic_error", "note": "方向相反"}
 
     if ctype == "magnitude":
@@ -340,12 +340,12 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
             return {"verdict": "undecidable", "verdict_score": None,
                     "attribution": "caliber", "note": "预测幅度无法解析"}
         if not m.get("sign_match"):
-            return {"verdict": "miss", "verdict_score": 0.2,
+            return {"verdict": "miss", "verdict_score": 0.0,
                     "attribution": "logic_error", "note": "涨跌方向即相反"}
         if rel <= _MAG_TOL:
-            return {"verdict": "hit", "verdict_score": 0.8,
+            return {"verdict": "hit", "verdict_score": 1.0,
                     "attribution": "", "note": f"幅度误差 {rel:.2f} 在容差内"}
-        return {"verdict": "partial", "verdict_score": 0.55,
+        return {"verdict": "partial", "verdict_score": 0.5,
                 "attribution": "timing", "note": f"幅度误差 {rel:.2f} 偏大但方向对"}
 
     if ctype == "level":
@@ -354,7 +354,7 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
         if t is None:
             return {"verdict": "undecidable", "verdict_score": None,
                     "attribution": "caliber", "note": "点位无法解析"}
-        return ({"verdict": "hit", "verdict_score": 0.8, "attribution": "",
+        return ({"verdict": "hit", "verdict_score": 1.0, "attribution": "",
                  "note": "窗口内触及该价位"} if t else
                 {"verdict": "miss", "verdict_score": 0.3,
                  "attribution": "timing", "note": "窗口内未触及"})

@@ -17,11 +17,12 @@ JSONL（`tmp/metrics/daily_metrics.jsonl`），五指标由 `scripts/metrics_rea
 五指标均可从 trace + 本 JSONL 计算——无采集点改行为（fail-open，绝不阻断主链）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import time
 from pathlib import Path
 
-_METRICS_DIR = Path(__file__).resolve().parents[1] / "tmp" / "metrics"
+_METRICS_DIR = AGENT_ROOT / "tmp" / "metrics"
 _DAILY = _METRICS_DIR / "daily_metrics.jsonl"
 
 

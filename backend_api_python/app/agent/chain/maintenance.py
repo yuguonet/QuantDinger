@@ -20,6 +20,7 @@ cadence：
 fail-soft：每个 job 独立 try，互不影响；返回 {job_name: result}。job 失败不抛。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import os
@@ -31,9 +32,9 @@ from ..log import logger
 from ..qd_config import _safe_env_int as _safe_env_int
 
 # 周幂等状态（app/agent/traces/ 下，与 _observe 台账 / trace_adapter / final_answers
-# 同域）。根锚 **app/agent**（parents[1]），不随 cwd、也不用 backend 根 —— 与 agent
+# 同域）。根锚 **app/agent**（AGENT_ROOT），不随 cwd、也不用 backend 根 —— 与 agent
 # 子项目其它运行产物一致（app/agent 是子项目根）。
-_STATE_PATH = Path(__file__).resolve().parents[1] / "traces" / "maintenance_state.json"
+_STATE_PATH = AGENT_ROOT / "traces" / "maintenance_state.json"
 
 
 def _iso_week(d: date) -> str:

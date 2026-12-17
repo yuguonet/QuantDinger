@@ -56,8 +56,16 @@ class BudgetMixin:
             if pre < thr:
                 return 0
             # Phase A：on_compact（ledger 等卡可在压缩时提供摘要；shadow 只观测）
+            # CR-3 修复（2026-12-17 审计）：先取 inject 再压缩——台账摘要须**先注入
+            # 进 messages 再压缩**（压掉旧的工具结果，保留外置工作记忆）。
             try:
-                self._card_dispatch("on_compact", pre_tokens=int(pre), messages=len(msgs))
+                _cblock, _cinj = self._card_dispatch("on_compact",
+                                                      pre_tokens=int(pre),
+                                                      messages=len(msgs))
+                if _cinj:
+                    self.add_message("user",
+                        "【工作记忆（压缩保全）】\n" + _cinj + "\n"
+                        "以上为压缩前积累的外置工作记忆——继续任务时参考，不重复上面已记录的探索。")
             except Exception:
                 pass
             # F15b：经 upstream_compat 调用 —— `_do_compact` 缺失时显式告警（F12 静默失效 → 可见）

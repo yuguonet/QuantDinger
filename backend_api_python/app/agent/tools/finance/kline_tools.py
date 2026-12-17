@@ -10,7 +10,7 @@ get_kline  — OHLCV K 线序列（1m~1W 全周期，含均线/高低点/量能�
 from __future__ import annotations
 
 from typing import Union, Literal
-from .._base import ToolResult
+from .._provider import ToolResult
 
 from typing import Any, Dict
 
@@ -351,8 +351,33 @@ def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
 
     results: Dict[str, Any] = {}
     summaries: Dict[str, Any] = {}
+    # 多代码取数：原为逐只串行 `for: _fetch(code)`（N 只 = N 次排队取数）。
+    # 改为**有界并发**——每只仍走同一个 _fetch（CNStockDataSource.get_kline，
+    # qfq/今日bar/远端回落 口径完全不变），只是并发而非排队；1 只直接取不走线程池。
+    # 不换 kline_batch 的原因（口径不等价，会静默损数据）：①只读本地无远端回落；
+    # ②qfq 取自因子缓存（无因子票留原价）；③今日 bar 补 snapshot 时 open/high/low=None，
+    # 会让 _kline_summary 的 low_20d 被 None→0 污染、位置判读失真。
+    _klines_by_code: Dict[str, list] = {}
+    if len(code_list) > 1:
+        import os as _os
+        import concurrent.futures as _cf
+        try:
+            _cap = int(_os.getenv("QD_KLINE_MAX_WORKERS", "4") or 4)
+            _workers = max(1, min(len(code_list), _cap))
+            with _cf.ThreadPoolExecutor(max_workers=_workers) as _ex:
+                _outs = list(_ex.map(_fetch, code_list))   # _fetch 内部自吞异常→[]，不抛
+            _klines_by_code = dict(zip(code_list, _outs))
+        except Exception as _pe:
+            # 线程池本身失败（极罕见）→ 回退串行，保证结果完整
+            logger.warning("[get_kline] 并发取数失败，回退串行: %s: %s",
+                           type(_pe).__name__, _pe)
+            _klines_by_code = {c: _fetch(c) for c in code_list}
+    elif code_list:
+        _klines_by_code = {code_list[0]: _fetch(code_list[0])}
+
+    from ._analysis_utils import _kline_summary
     for raw, code in zip(raw_codes, code_list):
-        klines = _fetch(code)
+        klines = _klines_by_code.get(code) or []
         rows = [{
             "t": k.get("date") or _ts_to_date(k.get("time", 0)),
             "o": round(k.get("open", 0), 2),
@@ -362,13 +387,9 @@ def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
             "v": k.get("volume", 0),
         } for k in klines]
         results[raw] = rows
-        # ★  聚合摘要：均线 / 关键高低点 / 量能 —— 模型不必再从
-        #   明细表逐行自己算（实测"剔除某日后合计 -2.40 亿（算式：-1.01-0.33…）"
-        #   就是把明细当账本翻）。窗口不足的档位**不给键**（不回落 0）。
+        # ★  聚合摘要：均线 / 关键高低点 / 量能 —— 模型不必再从明细表逐行自己算；
+        #   窗口不足的档位**不给键**（不回落 0）。
         try:
-            from ._analysis_utils import _kline_summary
-            # 透传 timeframe/末根时间戳 —— 量比盘中归一化只对日线生效，
-            # 且要判「末根是否今天」（分钟线/周线语义不同，见 volume_ratio_summary）。
             summaries[raw] = _kline_summary(
                 rows, timeframe=timeframe,
                 last_bar_ts=(klines[-1].get("time") if klines else None))

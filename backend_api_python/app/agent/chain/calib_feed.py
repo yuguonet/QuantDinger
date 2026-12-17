@@ -53,6 +53,7 @@
     calib_feed.build_report()             # -> 每格的簇数/胜率/来源层，供人工审计
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import math
@@ -313,9 +314,9 @@ def load_samples() -> List[Dict[str, Any]]:
 
 #  系数：带缓存 + 落盘（τ 才有意义）
 def coef_dir() -> Path:
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁）
     return Path(os.getenv("QD_CALIB_DIR") or str(
-        Path(__file__).resolve().parents[1] / "data" / "calib"))
+        AGENT_ROOT / "data" / "calib"))
 
 
 def coef_path() -> Path:

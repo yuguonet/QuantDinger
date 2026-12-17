@@ -22,6 +22,7 @@
 产物：tmp/statmining/slice_evidence_{horizon}_{run_date}.jsonl
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import math
@@ -38,8 +39,8 @@ def _cfg_path() -> Path:
 
 
 def _default_cfg_path() -> Path:
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
-    return Path(__file__).resolve().parents[1] / "tmp" / "statmining"
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁）
+    return AGENT_ROOT / "tmp" / "statmining"
 
 
 def _load_config() -> Dict[str, Any]:
@@ -215,7 +216,7 @@ def _write(report: Dict[str, Any], sm: Dict[str, Any], horizon: str, rd: str) ->
     """落盘（JSONL）：ok ⇒ 每切片一行；insufficient/error ⇒ 一条状态行。原子 .tmp。"""
     tpl = str((sm.get("output") or {}).get("path") or "tmp/statmining/slice_evidence_{horizon}_{run_date}.jsonl")
     rel = tpl.replace("{horizon}", horizon).replace("{run_date}", rd)
-    path = Path(__file__).resolve().parents[1] / rel
+    path = AGENT_ROOT / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: List[Dict[str, Any]] = []
     if report.get("status") == "ok" and report.get("slices"):

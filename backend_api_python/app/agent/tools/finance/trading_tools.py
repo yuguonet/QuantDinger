@@ -8,7 +8,7 @@ Wraps TradingExecutor and StrategyService into Agent-callable tool.
 from __future__ import annotations
 
 from ...log import logger
-from .._base import ToolResult
+from .._provider import ToolResult
 from typing import Any, Dict, Literal
 
 # 显式依赖检查

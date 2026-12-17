@@ -26,6 +26,7 @@
   - 超时线程不可杀: 放弃等待后线程自然结束（只读函数, 可接受）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 from typing import FrozenSet
 
 import functools
@@ -143,8 +144,8 @@ def _is_hard_denied(name: str) -> bool:
 
 
 def _output_dir() -> Path:
-    # 大结果产物落 agent 子项目根下 tmp/（parents[1]=app/agent，随 agent 搬迁）
-    return Path(__file__).resolve().parents[1] / "tmp" / "capability_output"
+    # 大结果产物落 agent 子项目根下 tmp/（AGENT_ROOT=app/agent，随 agent 搬迁）
+    return AGENT_ROOT / "tmp" / "capability_output"
 
 
 def load_admitted(admission_path=None):

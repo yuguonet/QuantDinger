@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from ...log import logger
-from .._base import ToolResult
+from .._provider import ToolResult
 from ._analysis_utils import _truncated_codes
 from typing import Any, Dict, List, Literal, Optional
 

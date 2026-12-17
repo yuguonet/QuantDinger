@@ -35,6 +35,7 @@ T+3 口径年独立簇 361 ⇒ `max_cells = floor(361/30) = 12` 格。
 `_strip_llm_probability()` 是唯一的执行点。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import os
@@ -201,9 +202,9 @@ def build_evidence(*, subject: Optional[str] = None,
 
 # 落盘（JSONL，先落盘后进统计）
 def _ev_dir() -> str:
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁）
     return os.getenv("QD_EV_DIR") or str(
-        Path(__file__).resolve().parents[1] / "data" / "evidence")
+        AGENT_ROOT / "data" / "evidence")
 
 
 def evidence_path(as_of: str) -> Path:

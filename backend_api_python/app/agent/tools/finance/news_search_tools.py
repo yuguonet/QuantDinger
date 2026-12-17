@@ -13,7 +13,7 @@ import json
 from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
-from .._base import ToolResult
+from .._provider import ToolResult
 from ._analysis_utils import _truncated_codes
 # 工具层短时缓存: 同一 symbol 60s 内直接返回
 _search_cache: Dict[str, tuple] = {}  # key → (timestamp, result)
@@ -129,7 +129,7 @@ def _search_stock_intel(codes: str, name: str = "") -> Union[dict, ToolResult]:
         return _build_result(items, f"个股:{stock_code}")
 
     if len(code_list) == 1:
-        from .._base import as_code_envelope
+        from .._provider import as_code_envelope
         return as_code_envelope(code_list[0], _one(code_list[0]))
 
     results = {}

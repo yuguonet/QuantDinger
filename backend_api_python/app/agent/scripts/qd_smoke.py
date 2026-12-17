@@ -39,6 +39,7 @@
     环境齐时照旧 FAIL（默认模式任何时候都兜底）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import os
 import sys
@@ -2556,7 +2557,7 @@ def test_40_c3p_wiring_and_r2_guard():
     print("\n[test_40] C3P 接线 + 红线 R2 守卫（v5 P2）")
     from pathlib import Path as _P
 
-    _agent = _P(__file__).resolve().parents[1]
+    _agent = AGENT_ROOT
 
     # ① c3p 存在且可导入
     try:
@@ -2601,7 +2602,7 @@ def test_40_c3p_wiring_and_r2_guard():
               f"{type(e).__name__}: {e}")
 
     # ④ 红线 R2：p_base 路径禁止反向依赖 agent 的 chain
-    _wl = _P(__file__).resolve().parents[3] / "app" / "watchlist"
+    _wl = backend_root() / "app" / "watchlist"
     _bad = []
     for _f in sorted(_wl.glob("*.py")):
         try:
@@ -2643,7 +2644,7 @@ def test_42_env_keys_conservative_audit():
     import os as _os
     from pathlib import Path as _P2
 
-    _agent = _P2(__file__).resolve().parents[1]
+    _agent = AGENT_ROOT
 
     # ① OPENAI_* 双源重读(本只验 OPENAI_,EMBEDDING_ 在 qd_service 以 wrapper 形式读,
     #    裸 grep 抓不到,加进来会假阳性)
@@ -2724,7 +2725,7 @@ def test_43_prefetch_blocks_externalized():
     print("\n[test_43] _prefetch 四块外置守卫(2026-12-03)")
     from pathlib import Path as _P3
 
-    _agent = _P3(__file__).resolve().parents[1]
+    _agent = AGENT_ROOT
     _src = (_agent / "qd_service.py").read_text(encoding="utf-8")
 
     # ① 四块模块函数定义存在
@@ -2773,7 +2774,7 @@ def test_44_p1_7_prompt_cache_wiring():
     from pathlib import Path as _P4
     from importlib import util as _util
 
-    _agent = _P4(__file__).resolve().parents[1]
+    _agent = AGENT_ROOT
     _src = (_agent / "llm.py").read_text(encoding="utf-8")
 
     # ① env 开关函数定义存在 + 默认开分支
@@ -2847,7 +2848,7 @@ def test_45_p1_6_evidence_review():
     from pathlib import Path as _P5
     import os as _os
 
-    _agent = _P5(__file__).resolve().parents[1]
+    _agent = AGENT_ROOT
     _src_g = (_agent / "qd_grounding.py").read_text(encoding="utf-8")
     _src_a = (_agent / "qd_agent.py").read_text(encoding="utf-8")
 
@@ -2989,9 +2990,9 @@ def test_47_skill_discovery_and_bm25():
 
     # ① 发现根:工具根 + (可能存在的).agents/skills
     _dirs = QDSkillAdapter._default_dirs()
-    _tool_root = str(_P47(__file__).resolve().parents[1] / "skills")
+    _tool_root = str(AGENT_ROOT / "skills")
     check("① 工具根在发现列表", _tool_root in _dirs, str(_dirs))
-    _open_std = _P47(__file__).resolve().parents[3] / ".agents" / "skills"
+    _open_std = backend_root() / ".agents" / "skills"
     if _open_std.is_dir():
         check("① 开放标准根被发现(.agents/skills)", str(_open_std) in _dirs, str(_dirs))
     else:

@@ -37,10 +37,11 @@ def load_rules() -> Dict[str, List[dict]]:
 
 
 def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except Exception:
-        return default
+    """H·env 单源（2026-12-17 审计 C7）：委托 utils/env_helpers 统一实现——
+    本地副本（int(os.getenv(...)) 裸解析）与单一源行为漂移面消除。"""
+    from ...utils.env_helpers import _env_int as _canonical
+    # min_value=None：旧实现接受任意整数（gte 阈值 0/负无意义但保真）。
+    return _canonical(name, default, min_value=None)
 
 
 def evaluate(rules: List[dict], store: Any, ctx: dict) -> List[dict]:

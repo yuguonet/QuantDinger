@@ -10,6 +10,7 @@
   固定模板骨架），单向无环。
 """
 from __future__ import annotations
+from ..tools._provider import _SKILL_DISPATCH_TOOL
 
 import json
 import logging
@@ -383,7 +384,7 @@ def _fmt_declared_tools(tools: List[str]) -> str:
     if not tools:
         return "（未声明）"
     s = ",".join(tools)
-    if "run_skill" in set(tools):
+    if _SKILL_DISPATCH_TOOL in set(tools):
         s += _EXEC_SKILL_MARK
     return s
 

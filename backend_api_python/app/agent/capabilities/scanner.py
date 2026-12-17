@@ -26,6 +26,7 @@
   默认输出到 <repo>/tmp/capability_scan_<ts>.{json,md}
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import importlib
 
@@ -56,7 +57,7 @@ def _bootstrap_path():
             break
         p = p.parent
     if base is None:
-        base = Path(__file__).resolve().parents[3]
+        base = backend_root()
     if str(base) not in sys.path:
         sys.path.insert(0, str(base))
 
@@ -99,8 +100,8 @@ def is_write_name(name: str) -> bool:
 
 
 def _tmp_dir() -> Path:
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
-    return Path(__file__).resolve().parents[1] / "tmp"
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁）
+    return AGENT_ROOT / "tmp"
 
 
 def _admission_keys():
@@ -126,7 +127,7 @@ def _pack_scan_targets() -> list:
     try:
         import json as _json
         from pathlib import Path as _P
-        p = _P(__file__).resolve().parents[1] / "domain_packs" / "finance" / "capability_scan.json"
+        p = AGENT_ROOT / "domain_packs" / "finance" / "capability_scan.json"
         data = _json.loads(p.read_text(encoding="utf-8"))
         tg = data.get("scan_targets") or []
         if tg:

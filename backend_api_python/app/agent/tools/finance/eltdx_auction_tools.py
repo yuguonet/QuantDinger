@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 from typing import Union, Literal
-from .._base import ToolResult
+from .._provider import ToolResult
 
 import os
 from datetime import datetime

@@ -38,6 +38,7 @@ v5 §19.3 / v4 §21.2：市场 L0、板块 L1 L2 只能按天积累，**不能�
 · 同日重跑会**覆盖**同 as_of 的旧帧，不是追加 —— 盘后任务会被重跑/补跑。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import math
@@ -53,9 +54,9 @@ SCHEMA_VER = "cf1"
 
 # 落盘目录：默认 <app/agent>/data/context_frames（agent 子项目根，随 agent 搬迁；不用 tmp/）
 # ★ parents 级数：context_frame.py 在 app/agent/chain/ 下 ⇒ [0]=chain [1]=agent。
-#   用 parents[1]=agent 根（内部结构固定 ⇒ 与 agent 搬迁到的位置无关）。
+#   用 AGENT_ROOT=agent 根（内部结构固定 ⇒ 与 agent 搬迁到的位置无关）。
 FRAMES_DIR = os.getenv("QD_CF_DIR") or str(
-    Path(__file__).resolve().parents[1] / "data" / "context_frames")
+    AGENT_ROOT / "data" / "context_frames")
 
 # 必需字段（缺一个就少一个条件维度）
 REQUIRED_FIELDS: Tuple[str, ...] = (

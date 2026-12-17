@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Union
 
-from .._base import as_code_envelope, ToolResult
+from .._provider import as_code_envelope, ToolResult
 from ...log import logger
 
 

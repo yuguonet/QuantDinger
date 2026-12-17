@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any, Dict, List, Union
 
-from .._base import ToolResult
+from .._provider import ToolResult
 
 # ── 表达式求值白名单（禁 exec/属性/下标/导入）──────────────────────────────
 _BIN_OPS = {

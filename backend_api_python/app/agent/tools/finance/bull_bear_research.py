@@ -2,7 +2,7 @@
 """多空研究员 — 同时构建多头和空头论据，综合判断方向。"""
 from typing import Any, Dict, List
 from typing import Union
-from .._base import ToolResult
+from .._provider import ToolResult
 
 #  修复：本模块的 4 个内部分析函数（_analyze_trend/_get_volume_analysis/
 # _analyze_pattern/_get_indicator_snapshot）由 analysis_tools.py 内联而来，但内联时

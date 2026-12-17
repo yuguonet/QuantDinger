@@ -16,6 +16,27 @@ from ..run_context import RunContext
 from ._env import breaker_env
 
 
+def _yaml_thresholds() -> tuple:
+    """H12：YAML 声明阈值单一源（advise, block, disable）——读 common.yaml
+    bash_spiral rule 的 trigger；读失败回落 (4, 7, 10)（与声明默认一致）。
+
+    ⚠ 必须定义在 `check` **之外且之前**：2026-12-17 曾把它插进 `check` 体内，
+    Python 缩进使 `check` 后半段归入本函数 ⇒ `check` 的 bash 分支无 return，
+    调用点 `_bs["block"]` 抛 TypeError（bash 全挂）。改动本文件请保留此结构。
+    """
+    try:
+        from ..cards.anti_pattern import _generated_rules as _gr
+        for r in _gr.RULES.get("common") or []:
+            if str(r.get("id")) == "bash_spiral":
+                tg = r.get("trigger") or {}
+                return (int(tg.get("advise_gte") or 4),
+                        int(tg.get("block_gte") or 7),
+                        int(tg.get("disable_gte") or 10))
+    except Exception:
+        pass
+    return (4, 7, 10)
+
+
 def check(action: dict, ctx: RunContext,
           disabled_names: Optional[List[str]]) -> Dict[str, Any]:
     """递进阶梯——返回 {"block": dict|None, "advise": str|None, "kill": bool}。
@@ -30,11 +51,16 @@ def check(action: dict, ctx: RunContext,
     if name != "bash":
         ctx.bash_streak = 0
         return {"block": None, "advise": None, "kill": False}
+
     streak = ctx.bash_streak + 1
     ctx.bash_streak = streak
-    _kill = breaker_env("QD_BASH_DISABLE_STREAK", 10)
-    _block = breaker_env("QD_BASH_BLOCK_STREAK", 7)
-    _advise = breaker_env("QD_BASH_ADVISE_STREAK", 4)
+    # H12 修复（2026-12-17 审计）：阈值**单一源**——YAML 声明（anti_pattern
+    # common.yaml bash_spiral trigger 的 advise_gte/block_gte/disable_gte）
+    # 为默认，env QD_BASH_* 仅作覆盖。此前 YAML（4/7/10）与 breaker env
+    # 双阈值并存 ⇒ 调参漂移（改一边另一边静默不同步）。声明即默认，覆写走 env。
+    _kill = breaker_env("QD_BASH_DISABLE_STREAK", _yaml_thresholds()[2])
+    _block = breaker_env("QD_BASH_BLOCK_STREAK", _yaml_thresholds()[1])
+    _advise = breaker_env("QD_BASH_ADVISE_STREAK", _yaml_thresholds()[0])
     if streak >= _kill:
         if isinstance(disabled_names, list) and "bash" not in disabled_names:
             disabled_names.append("bash")
@@ -46,7 +72,7 @@ def check(action: dict, ctx: RunContext,
                            "metadata": {"tool": "bash", "bash_spiral_blocked": True}},
                 "advise": None, "kill": True}
     if streak >= _block:
-        return {"block": {"output": (f"[bash 已熔断] 连续 {_block} 次 bash 调用且无收敛——"
+        return {"block": {"output": (f"[bash 已熔断] 连续 {streak} 次 bash 调用且无收敛——"
                                    "本轮停止执行 bash。用**已取到的数据**直接给出"
                                    "结论交付；数据不够就在结论里如实标注"
                                    "「该维度未获取」，不要再开新的探索。"),

@@ -51,18 +51,15 @@ def predict_market() -> Dict[str, Any]:
         
     except Exception as e:
         logger.error("[market-prediction] predict_market 失败: %s", e, exc_info=True)
+        # P3 修复（2026-12-17 审计·空结果三态语义化）：失败路径**不再返回
+        # score:50/direction:neutral**——那是"故障伪装成结论"（agent 拿到看起来像
+        # 有效中性预测的完整报告形，无法区分真预测 vs 模块失败）。改为显式错误形：
+        # 无 score/direction/confidence（不像有效预测），error + analysis 明确告知失败。
         return SkillResult({
             "error": str(e),
-            "score": 50,
-            "confidence": 0.0,
-            "direction": "neutral",
-            "factors": {},
-            "position_sizing": {"current_tier": "light", "tiers": []},
-            "horizons": {},
-            "model_health": {"drift_alert": True, "signal_decay": True},
+            "ok": False,
+            "reason": "预测模块异常",
             "analysis": f"预测失败: {e}",
-            "key_levels": {"resistance": [], "support": []},
-            "risk_flags": ["预测模块异常"],
         })
 
 

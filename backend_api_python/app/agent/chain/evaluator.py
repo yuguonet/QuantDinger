@@ -583,7 +583,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                         info = adapter.get(name)
                         # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
                         default_w = 1.0
-                        store.upsert_weight("""
+                        store.upsert_weight(
+                    cur,
+                    """
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('skill', %s, NULL, %s, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
@@ -617,7 +619,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'tool'")
                     existing_tools = {row["name"] for row in cur.fetchall()}
                     for name in sorted(live_tools - existing_tools):
-                        store.upsert_weight("""
+                        store.upsert_weight(
+                    cur,
+                    """
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('tool', %s, NULL, 1.0, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
@@ -730,7 +734,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 # ③ UPSERT skill 权重
                 for skill_name, trades in skill_trades.items():
                     result = _calc_skill_weight_from_trades(trades)
-                    store.upsert_weight("""
+                    store.upsert_weight(
+                    cur,
+                    """
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate,
                              avg_pnl_pct, avg_hold_days, return_per_day,
@@ -766,7 +772,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     accuracy = round(s["weighted_correct"] / total, 4)
                     weight = max(0.5, min(2.0, accuracy * 2))
     
-                    store.upsert_weight("""
+                    store.upsert_weight(
+                    cur,
+                    """
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate,
                              sample_count, decay_half_life, last_updated)
@@ -817,7 +825,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     tname, n, wr = row["tool_name"], int(row["n"]), float(row["win_rate"])
                     # 权重：0.5~2.0 夹紧（与 factor 层同幅度）；低样本不改权重
                     weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                    store.upsert_weight("""
+                    store.upsert_weight(
+                    cur,
+                    """
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
                         VALUES ('tool', %s, NULL, %s, %s, %s, NOW())
@@ -855,7 +865,9 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 for row in cur.fetchall():
                     cname, n, wr = row["chain_name"], int(row["n"]), float(row["win_rate"])
                     weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                    store.upsert_weight("""
+                    store.upsert_weight(
+                    cur,
+                    """
                         INSERT INTO qd_agent_weights
                             (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
                         VALUES ('chain', %s, NULL, %s, %s, %s, NOW())

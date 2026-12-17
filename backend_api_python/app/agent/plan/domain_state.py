@@ -15,6 +15,7 @@ domain_state 是纯叶子）。
   `init_domain_tables` docstring。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import re
 from pathlib import Path
@@ -75,7 +76,7 @@ def init_domain_labels(tools_root: Optional[str] = None,
     ⚠ 原地更新（容器对象身份不变）：消费方（tool_plan.PRESELECT_DOMAIN_CN
     别名、tool_groups.init_group_desc）在导入期绑定本字典。
     """
-    root = Path(tools_root) if tools_root else (Path(__file__).resolve().parents[1] / "tools")
+    root = Path(tools_root) if tools_root else (AGENT_ROOT / "tools")
     names = list(domains if domains is not None else DATA_DOMAIN_TOOLS)
     out: Dict[str, str] = {}
     for dom in names:

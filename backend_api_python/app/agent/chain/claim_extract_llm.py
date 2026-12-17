@@ -52,6 +52,7 @@ LLM 调用，因此不能并入；规则抽取器保留为解析失败时的兜�
     默认 3；不裁掉归属，只降级执行）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import os
@@ -517,7 +518,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
         import time as _t
         from pathlib import Path as _P
         from ..utils.jsonl_io import append_jsonl as _app
-        _app(_P(__file__).resolve().parents[1] / "tmp" / "card_metrics.jsonl", [{
+        _app(AGENT_ROOT / "tmp" / "card_metrics.jsonl", [{
             "ts": _t.strftime("%Y-%m-%dT%H:%M:%S"),
             "card_id": "claim_extract", "card_version": 1,
             "metric": "claim_dropped", "value": dropped, "window": "run"}])

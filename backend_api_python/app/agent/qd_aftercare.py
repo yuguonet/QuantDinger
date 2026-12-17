@@ -41,8 +41,23 @@ from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
-_DUMPED_FINAL: "set" = set()   # P5-2（2026-12-14）：键 (run_id, hash(answer)) 无界增长——长跑进程泄漏；
-# run 收尾时按 run_id 前缀批量清（见 _dump_final_answer 调用方 run 结束时）
+_DUMPED_FINAL: "set" = set()   # P5-2（2026-12-14）+ H11 修复（2026-12-17 审计）：
+# 键 (run_id, hash(answer)) 无界增长——长跑进程泄漏。**H11**：旧注释声称"run 收尾时
+# 按 run_id 前缀批量清"实际清理代码全仓不存在（集合只增不减）——现真实现：容量有界
+# （_DUMPED_FINAL_MAX），溢出时清一半（dedup 语义保留近期窗口，去无界增长）。
+_DUMPED_FINAL_MAX = 4096
+
+
+def _prune_dumped_final() -> None:
+    """H11：_DUMPED_FINAL 有界化——溢出清一半（set 无序，取一半近似最旧）。"""
+    try:
+        if len(_DUMPED_FINAL) > _DUMPED_FINAL_MAX:
+            _items = list(_DUMPED_FINAL)[: _DUMPED_FINAL_MAX // 2]
+            _DUMPED_FINAL.difference_update(_items)
+    except Exception:
+        pass
+
+
 _FINAL_ANSWERS = os.getenv("QD_FINAL_ANSWERS", "")
 
 
@@ -63,6 +78,7 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
     if key in _DUMPED_FINAL:
         return
     _DUMPED_FINAL.add(key)
+    _prune_dumped_final()   # H11：每次写入后有界化（旧注释声称的"批量清"真实现）
     try:
         import json as _json
         from pathlib import Path as _Path
@@ -81,7 +97,8 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
 # collector。故以「run_skill 调用点」作为 skill 层信号——每次 run_skill 开一个 skill
 # 节点，其后的 on_tool_call（本次即 run_skill 自身）归入该节点，让「Chain→Skill→Tool」
 # 三层树真正生效（plan_digest / 案例聚类的 step 维度不再恒为 _orphan）。
-_SKILL_DISPATCH_TOOLS = ("run_skill",)
+from .tools._provider import _SKILL_DISPATCH_TOOL
+_SKILL_DISPATCH_TOOLS = (_SKILL_DISPATCH_TOOL,)
 
 
 def _skill_dispatch_name(action: dict) -> str:

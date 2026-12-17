@@ -21,6 +21,7 @@ D1（`context_frame`，情境帧）与 D2（`sampler`，分层配额）只提供
    （tmp 会被清理，而 C 类不可重建 ⇒ 放会被清的地方等于白记）。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import json
 import os
@@ -51,9 +52,9 @@ def _collect_n() -> int:
 
 def _universe_dir() -> str:
     """样本落盘目录。**每次读 env**（便于测试与运维覆盖），不缓存成模块常量。"""
-    # parents[1]=app/agent（agent 子项目根，随 agent 搬迁）
+    # AGENT_ROOT=app/agent（agent 子项目根，随 agent 搬迁）
     return os.getenv("QD_COLLECT_UNIVERSE_DIR") or str(
-        Path(__file__).resolve().parents[1] / "data" / "daily_universe")
+        AGENT_ROOT / "data" / "daily_universe")
 
 
 def universe_path(as_of: str) -> Path:

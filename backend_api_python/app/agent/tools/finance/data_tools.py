@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from ._analysis_utils import _get_ds, _truncated_codes
 from ...utils.md_format import _batch_execute, _to_md
-from .._base import ToolResult
+from .._provider import ToolResult
 from datetime import datetime
 
 # 指数行情 / 市场概览
@@ -99,14 +99,22 @@ def resolve_stock(keyword: str, market: str = "CNStock", limit: int = 0) -> Unio
     keyword = (keyword or "").strip()
     if not keyword:
         return ToolResult(success=False, error="搜索关键词不能为空", metadata={"retriable": False})
-
+    # H3 修复（2026-12-17 审计）：market 参数诚实化——底层 search_stocks 只查 A 股
+    # stock_basic_info 表，market=HK/US 等并无对应检索能力。旧实现 market 只进返回
+    # 项的显示兜底（m.get("market_cn", market)）⇒ 参数撒谎：传 market="HK" 实际仍搜
+    # A 股。非 CNStock 明确报错（本工具仅支持 A 股），不再静默返回 CNStock 数据。
+    if str(market or "CNStock").strip() not in ("", "CNStock", "cnstock", "CN", "A股"):
+        return ToolResult(success=False,
+                          error=f"resolve_stock 仅支持 A 股（stock_basic_info 表）；"
+                               f"market={market!r} 无检索能力。请用 A 股代码/名称查询。",
+                          metadata={"retriable": False})
     if limit and limit > 0:      # R9：0=全量，只对显式正数做 [1,50] 钳制
         limit = min(max(limit, 1), 50)
     try:
         from app.utils.basicinfo_db import get_stock_basic_db
         matches = get_stock_basic_db().search_stocks(keyword, limit=limit)
         items = [
-            {"code": m["symbol"], "name": m.get("name", ""), "market": m.get("market_cn", market)}
+            {"code": m["symbol"], "name": m.get("name", ""), "market": "CNStock"}
             for m in matches
         ]
         if len(items) == 1:
@@ -336,7 +344,7 @@ def _stock_info(codes: str, detail: bool = True) -> Union[Dict[str, Any], ToolRe
         return result
 
     if len(code_list) == 1:
-        from .._base import as_code_envelope
+        from .._provider import as_code_envelope
         one = _filter_stock_info(_one(code_list[0]), detail)
         _NUM_KEYS = ("pe_ratio", "pb_ratio", "market_cn", "mcap_yi", "float_mcap_yi",
                      "roe", "price", "change_pct", "pe_ttm", "pe_static", "turnover_pct",

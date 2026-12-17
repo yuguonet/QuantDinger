@@ -13,6 +13,7 @@
 只针对 run_skill；bash 走既有 `bash_spiral`（末级 kill=disable，调用方另接回炉）。
 """
 from __future__ import annotations
+from ..tools._provider import _SKILL_DISPATCH_TOOL
 
 from typing import Any, Dict, Optional
 
@@ -26,7 +27,7 @@ def check(action: dict, ctx: RunContext) -> Optional[Dict[str, Any]]:
     非 run_skill：清零本断路器计数（互不干扰），返回 None。
     """
     name = str(action.get("tool") or "")
-    if name != "run_skill":
+    if name != _SKILL_DISPATCH_TOOL:
         ctx.spiral_replan_streak = 0
         ctx.spiral_replan_last = ""
         return None
@@ -45,7 +46,7 @@ def check(action: dict, ctx: RunContext) -> Optional[Dict[str, Any]]:
         return None
     params = action.get("params") or {}
     skill = str(params.get("name") or params.get("skill") or "").strip()
-    label = f"run_skill({skill})" if skill else "run_skill"
+    label = f"run_skill({skill})" if skill else _SKILL_DISPATCH_TOOL
     reason = (
         f"{label} 本轮已连续 {streak} 次（同名换参）仍未收敛——判定为换参死螺旋："
         "本轮**禁用该技能**，请改路（换技能/换工具/或直接用已取到的结果收尾写结论）")
@@ -56,7 +57,7 @@ def check(action: dict, ctx: RunContext) -> Optional[Dict[str, Any]]:
             "若已有落盘 full_path，据其读明细，不要整段重跑技能；"
             "确需补维度就改走别的工具/技能。"),
         "success": False,
-        "metadata": {"tool": "run_skill", "spiral_replan": True,
+        "metadata": {"tool": _SKILL_DISPATCH_TOOL, "spiral_replan": True,
                      "skill": skill, "streak": streak},
     }
     return {"block": block, "ban_skill": skill, "replan_reason": reason}

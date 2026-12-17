@@ -11,7 +11,7 @@ from ...log import logger
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
 from ...utils.md_format import _to_md
-from .._base import ToolResult
+from .._provider import ToolResult
 # 显式依赖检查
 try:
     from app.services.strategy import StrategyService

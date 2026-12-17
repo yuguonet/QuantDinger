@@ -21,6 +21,7 @@
   - 任何异常都不影响主对话：所有写函数返回 None/False，不向上抛。
 """
 from __future__ import annotations
+from ..paths import AGENT_ROOT, backend_root
 
 import hashlib
 import json
@@ -905,7 +906,7 @@ def _has_falsifiers(r: dict, dec_date) -> bool:
         if not dec_date:
             return False
         _asof = str(dec_date)[:7]
-        _edir = Path(__file__).resolve().parents[1] / "data" / "evidence"
+        _edir = AGENT_ROOT / "data" / "evidence"
         _epaths = sorted(_edir.glob(f"evidence_{_asof}*.jsonl"))
         for _ep in _epaths:
             try:

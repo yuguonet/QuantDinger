@@ -10,7 +10,8 @@ rules:
       disable_gte: 10
     effect:
       kind: block
-      on: block
+      reach: block   # 阶梯决策键（engine 按 level 决策；"reach" 非 YAML 保留字，
+                     # 旧 on: 被解析成布尔键 True——限定符双重死亡，2026-12-17 修）
     message: "bash 连续调用且无收敛——停止新探索，基于已取数据交付；缺维度如实标注「未获取」。"
   - id: tool_fail_ban
     priority: 50
