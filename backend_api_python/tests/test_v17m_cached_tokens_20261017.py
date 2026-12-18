@@ -154,15 +154,15 @@ def test_collector_signature_is_backward_compatible():
 
 
 def test_aftercare_passes_cache_read_tokens():
-    """三条 cost 快照路径都必须透传 cached（F15b 后改经 upstream_compat）。
+    """三条 cost 快照路径都必须透传 cached（2026-12-18 起经 kernel.model）。
 
     F15b（2026-10-17）：`getattr(stats, "cache_read_tokens", 0)` 形态被
     `read_cache_tokens(self.model) or 0` 取代（上游契约收口）——
     这里同步改断言，但**意图不变**：三处快照都要带 cached。
     """
     src = AFTERCARE.read_text(encoding="utf-8")
-    assert "from .upstream_compat import read_cache_tokens" in src, \
-        "qd_aftercare 必须经 upstream_compat 读 cached（F15b 收口）"
+    assert "from .kernel.model import read_cache_tokens" in src, \
+        "qd_aftercare 必须经 kernel.model 读 cached（契约同址，2026-12-18 桥接清理）"
     n = src.count("read_cache_tokens(self.model) or 0")
     assert n >= 3, f"qd_aftercare 应有 3 处 token 快照透传 cached，实际 {n}"
     assert 'cached_tokens=_snap["cached"]' in src, "同步路径必须带 cached_tokens"

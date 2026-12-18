@@ -15,8 +15,8 @@ r"""mimo_boot 必须把 mimoagent 的 stdout 日志 handler 收口到 stderr（2
   是执行核装配时才挂上的（`import mimoagent` → `utils/log` 模块级副作用），
   **永远扫不到** ⇒ 污染取决于 import 顺序的玄学。
 
-修复：`mimo_boot.py`（所有入口解析执行核的共享引导）在 `ensure_mimoagent()`
-之后补一次 `ensure_console_on_stderr()`：第三方朝 stdout 的输出，在共享引导层
+修复：`mimo_boot.py`（所有入口的共享引导）在导入内核后补一次
+`ensure_console_on_stderr()`：第三方朝 stdout 的输出，在共享引导层
 统一收口，覆盖每一个入口。
 
 ★ 本测试的现场构造（踩过的坑，2026-10-15）：
@@ -60,7 +60,7 @@ def _stdout_polluted_handler():
     """
     import app.agent.log  # noqa: F401 — 先导入：其 import 时收口已跑完
     from rich.console import Console
-    import mimoagent  # noqa: F401 — 确保 utils/log 的 _setup_root_logger 已跑过
+    import app.agent.kernel.log  # noqa: F401 — 确保 kernel 的 _setup_root_logger 已跑过
     lg = logging.getLogger("mimoagent")
     targets = _console_handlers()
     assert targets, "mimoagent logger 上没有 console handler（现场构造失败？）"
@@ -70,7 +70,7 @@ def _stdout_polluted_handler():
             h.console = Console(file=sys.stdout)
         yield
     finally:
-        import mimoagent.utils.log as mlog
+        import app.agent.kernel.log as mlog
         mlog._setup_root_logger()      # 重建原生 handler（全局 console）
 
 
@@ -84,7 +84,7 @@ def test_boot_redirects_mimoagent_console_to_stderr(_stdout_polluted_handler):
         )
 
     import app.agent.mimo_boot as boot
-    importlib.reload(boot)          # 重跑顶层：ensure_mimoagent + 收口
+    importlib.reload(boot)          # 重跑顶层：导入内核 + 收口 + 提示词注入
 
     after = _console_handlers()
     assert after, "reload 后 console handler 不见了"
@@ -109,7 +109,7 @@ def test_boot_keeps_file_handlers_untouched(_stdout_polluted_handler):
     `add_file_handler()` 挂的 FileHandler 是 run 级日志的关键路径，
     收口若误删它 ⇒ mimoagent 的运行日志丢失（静默）。
     """
-    import mimoagent.utils.log as mlog
+    import app.agent.kernel.log as mlog
     fh = logging.FileHandler("NUL", delay=True)   # Windows 空设备；delay=True 不真建文件
     mlog.logger.addHandler(fh)
     try:

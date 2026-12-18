@@ -113,6 +113,11 @@ EXPECTED_CHANGES = {
     "parse_plan.fenced.tools",
     "parse_plan.hallucinated.tools",
     "parse_plan.json_plan.tools",
+    # ⑬ 【2026-12-18 code 域落卡】`DATA_DOMAIN_TOOLS` 新增 `code` 域：编码 BaseTool
+    #    （bash/write/edit/glob/grep）由装配层按类 `.domain` 补进域表，供组展开 /
+    #    域兜底 / 组描述三通道使用（删 `coding` 私有组的前提）。
+    #    `_PREFERRED`（域→首选工具）因此多出 `code: bash` 一条——其余键不变。
+    "preferred.code",
 }
 
 # 前缀豁免（见 ⑥）：preselect system 变更波及的所有消息场景键。

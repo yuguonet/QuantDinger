@@ -121,7 +121,7 @@ def run_tool(name: str, params: Optional[Dict[str, Any]] = None, *,
 def _batch_view(obs: str) -> str:
     """批模式压缩观测：只保留 <path> 指针行 + footer（不含 content 窗口，K8）。
 
-    批模式一次调用多个工具，stdout 经 bash `bound_output` 会二次裁切；整段观测
+    批模式一次调用多个工具，stdout 经 bash `_bound_output` 会二次裁切；整段观测
     会被拦腰截断。此处只回「指针行 + footer」，让模型凭指针去 read 落盘原件。
     """
     lines = (obs or "").splitlines()

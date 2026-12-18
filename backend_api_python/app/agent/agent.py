@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-统一 Agent 入口
+组合根 / 对外单例入口（不是 Flask 蓝图——蓝图在 flask_app.py）。
 
-提供 Flask Blueprint 端点，也可作为 CLI 入口。
+职责：加载 .env 与配置 → 构造 memory / skills / RAG retriever → 持有进程级
+`agent = QDAgentService(...)` 单例，并提供同步入口 `run_agent()`。
+调用方：flask_app.py（web 路由）、cli.py、message_queue.py、cron/脚本。
 """
 from __future__ import annotations
 

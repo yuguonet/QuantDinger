@@ -34,7 +34,7 @@ from typing import List, Optional
 
 from .qd_hooks import current_session_id
 from .utils.jsonl_io import append_jsonl
-from .upstream_compat import read_cache_tokens, read_token_stats
+from .kernel.model import read_cache_tokens, read_token_stats
 from .qd_config import _safe_env_float as _safe_env_float
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -330,7 +330,7 @@ class AftercareMixin:
             "tokens": int(getattr(stats, "total_tokens", 0) or 0),
             # F10：网关回填的前缀缓存 input token（含在 tokens 内）。
             # 缺省 0=网关未上报，写库侧据此落 NULL，不与"真实 0"混淆。
-            # F15b：改经 upstream_compat —— 上游改名时告警而非静默恒 NULL。
+            # F15b：经 kernel.model 读（契约同址）——未上报时 None 落 NULL，不失真为 0。
             "cached": read_cache_tokens(self.model) or 0,
             "model": str(getattr(getattr(self.model, "config", None),
                                 "model_name", "") or ""),

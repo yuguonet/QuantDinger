@@ -1,0 +1,19 @@
+# -*- coding: utf-8 -*-
+"""code 域卡片（2026-12-18；方案 B1-3：编码域补「三处同名对齐」的第一处）。
+
+【为什么需要这张卡】`tools/code/` 的 BaseTool 工具（bash/write/edit/glob/grep）
+此前只靠 `plan/tool_groups` 的 `coding` 组特判参与组开关与工具地图——域表里没有
+code 域，于是「域级 `QD_TOOL_CONNECT` / 预选域兜底 / 组描述派生」三条通道都绕开
+它，且 qd_tool_face 要维护第二份名字表。补卡后：
+  · 域知识 = `tools/code/` 目录 + 本卡（与 finance 同构）；
+  · 组展开走 `DATA_DOMAIN_TOOLS["code"]`（装配层按类 `.domain` 补入，见
+    `plan/__init__._assemble_domain_tables`）；
+  · 组描述由 `tools/code/__init__` docstring 派生（`DOMAIN_LABELS["code"]`）。
+
+【为什么没有 subject / resolver】code 域不做标的实体解析（无标的/时间口径），
+固定段 subject/time 一律 `None` = 不挂载；因此也不需要
+`resolvers/domain_resolvers/code`——「三处同名对齐」只对**产实体**的域成立。
+"""
+from . import DomainProfile
+
+PROFILE = DomainProfile(name="code")

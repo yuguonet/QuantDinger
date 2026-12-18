@@ -76,9 +76,9 @@ from time import perf_counter as _perf_counter
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
-from mimoagent.models import get_model as _mimo_get_model
+from .runtime.model import get_model as _mimo_get_model
 
-from .upstream_compat import read_cache_tokens, read_token_stats
+from .kernel.model import read_cache_tokens, read_token_stats
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +373,7 @@ _SEQ_LOCK = threading.Lock()   # P1-9（2026-12-14）：_LLM_CALL_SEQ += 1 多 w
 def _snap_tokens(model: Any) -> tuple[int, int, Optional[int]]:
     """token_stats 快照 (input, output, cache_read)；cache 未上报 → None。
 
-    经 upstream_compat 读（F15 收口）；字段漂移时 None/0 + 告警，不静默假 0。
+    经 kernel.model 读（契约同址）；cache 未上报 → None，不静默假 0。
     """
     st = read_token_stats(model)
     inp = int(getattr(st, "input_tokens", 0) or 0) if st is not None else 0

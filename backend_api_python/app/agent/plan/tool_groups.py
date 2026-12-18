@@ -12,10 +12,10 @@ group 单位此前**没有注册表**——`tool_connect("finance")` 恒 residen
 组描述（检索面）与 `qd_tool_face._DEFERRED_DOMAIN_HINTS` 语义同向
 （地图侧按 domain 查描述，组表侧按组名查；两侧文案若漂移由守卫测试发现）。
 
-【三类成员】
-  · data 域（15 个）：quote/kline/trend/… —— 来自 DATA_DOMAIN_TOOLS；
-  · coding（8 个）：mimo 原生编码工具（task/bash/edit/write/read/glob/
-    grep/compact），与 `qd_tool_face._DEFERRED_NATIVE_LABELS` 同源；
+【成员来源（两类，2026-12-18 去 coding 特判后）】
+  · data 域：来自 `DATA_DOMAIN_TOOLS`（域 = `tools/<域>/` 目录名）。**code 域也在
+    其中**：它的 BaseTool 成员（bash/write/edit/glob/grep）由装配层按类 `.domain`
+    补进域表（`plan/__init__._assemble_domain_tables`），不再单独维护名字表；
   · capability（动态）：注册表里 domain==capability_domain() 的工具。
 
 【展开规则】`expand_overrides`：组级条目展开到成员；**单项条目优先于组**；
@@ -36,9 +36,7 @@ from .tool_plan import DATA_DOMAIN_TOOLS, capability_domain
 #   细粒度域已并入一级域：新域
 #   finance/knowledge 无描述 ⇒ 组展开 KeyError（test_v17i 红的根因）。
 GROUP_DESC: Dict[str, str] = {
-    "coding": "读写改文件/跑 shell/派子任务（编码与调试）",
     "capability": "外部能力包（域内无覆盖时的兜底）",
-    "native": "agent 原生工具",
 }
 
 
@@ -53,13 +51,6 @@ def init_group_desc(members: Optional[Dict[str, List[str]]] = None) -> None:
     for dom in (members or DATA_DOMAIN_TOOLS):
         GROUP_DESC.setdefault(dom, DOMAIN_LABELS.get(dom, f"{dom} 域工具"))
 
-# 编码组（mimo 原生，不在 DATA_DOMAIN_TOOLS 里）——名字集由
-# `constants.CODING_NATIVE_TOOL_LABELS`（单一事实源）派生；qd_tool_face 的
-# 系统提示地图用同一张表（两份常量合并，无同步义务）。
-from ..constants import CODING_NATIVE_TOOL_LABELS as _CODING_NATIVE_TOOL_LABELS
-
-CODING_NATIVE_TOOLS = tuple(_CODING_NATIVE_TOOL_LABELS)
-
 # 状态严格度（组间冲突裁决）：disabled 最严格胜出
 _STATE_RANK = {"resident": 0, "deferred": 1, "capability": 1, "disabled": 2}
 
@@ -72,7 +63,7 @@ def _domain_of(registry, name: str) -> str:
 
 
 def group_members(registry) -> Dict[str, List[str]]:
-    """组 → 成员名（只收**已注册**的工具；data 静态 + coding 原生 + capability 动态）。
+    """组 → 成员名（只收**已注册**的工具；data 域 + capability 动态）。
 
     未注册的域不进组表——不能禁用不存在的东西（`check_domain_dict`
     另守词典-注册表漂移，这里只做存在性过滤）。
@@ -83,9 +74,6 @@ def group_members(registry) -> Dict[str, List[str]]:
         members = [t for t in tools if t in registered]
         if members:
             out[dom] = members
-    coding = [n for n in CODING_NATIVE_TOOLS if n in registered]
-    if coding:
-        out["coding"] = coding
     cap_dom = capability_domain()
     caps = [n for n in registry.list_tools() if _domain_of(registry, n) == cap_dom]
     if caps:

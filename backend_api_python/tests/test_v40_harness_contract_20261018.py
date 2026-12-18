@@ -34,11 +34,11 @@ import pytest
 # ── T1 cached ≤ total（"含在 total 内"，不是可叠加增量）────────────────
 
 def test_t1_cached_within_total_gateway_shape():
-    """网关回填形状（v17m 实测 9357/20000）经 upstream_compat 落 EvalNode。"""
+    """网关回填形状（v17m 实测 9357/20000）经 kernel.model 读取后落 EvalNode。"""
     from types import SimpleNamespace
 
     from app.agent.chain.schema import EvalNode
-    from app.agent.upstream_compat import read_cache_tokens, read_total_tokens
+    from app.agent.kernel.model import read_cache_tokens, read_total_tokens
 
     model = SimpleNamespace(token_stats=SimpleNamespace(
         total_tokens=20000, cache_read_tokens=9357))
@@ -100,7 +100,7 @@ def test_t3_recorded_values_non_negative():
     """网关 usage 非负 ⇒ read_* 原值透传（不裁切、不加料、不变号）。"""
     from types import SimpleNamespace
 
-    from app.agent.upstream_compat import read_cache_tokens, read_total_tokens
+    from app.agent.kernel.model import read_cache_tokens, read_total_tokens
 
     hit = SimpleNamespace(token_stats=SimpleNamespace(
         total_tokens=20000, cache_read_tokens=9357))

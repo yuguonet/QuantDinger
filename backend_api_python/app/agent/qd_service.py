@@ -24,12 +24,13 @@ from typing import Any, Optional
 
 from . import mimo_boot
 
-from mimoagent.environments import get_environment
+from .runtime.env import get_environment
 
-try:
-    from .qd_agent import QDAgent, QDAgentConfig, bind_run_session, register_run_hooks, unregister_run_hooks, _hooks_now
-except ImportError:
-    from .qd_agent import QDAgent, QDAgentConfig, bind_run_session, register_run_hooks, unregister_run_hooks, _hooks_now
+from .qd_agent import QDAgent, QDAgentConfig
+# 钩子符号的归属是 qd_hooks；此前经 qd_agent 转出，且 try/except 两侧是同一句
+# 相对导入（永不可达的兼容分支）—— 直连单一源。
+from .qd_hooks import (bind_run_session, register_run_hooks, unregister_run_hooks,
+                       _hooks_now)
 from .qd_config import is_transient_control, _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
 from .prompts import load_prompt as _load_prompt
 from .session_names import normalize_session_id
@@ -90,37 +91,6 @@ def _mask_excerpt(text: str) -> str:
     except (TypeError, ValueError):
         limit = 240
     return mask_text(str(text or ""))[:limit]
-
-
-def _pup_inject_block(entity_code: str) -> str:
-    """P(T+1涨) 注入块 wrapper（实现已迁 domain_packs/finance/context_blocks.py，
-    P2-8 pack 化落地 2026-12-15，行为冻结）。"""
-    from .domain_packs.finance.context_blocks import _pup_inject_block as _impl
-    return _impl(entity_code)
-
-
-def _market_today_facts_block() -> str:
-    """今日市场事实 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
-    from .domain_packs.finance.context_blocks import _market_today_facts_block as _impl
-    return _impl()
-
-
-def _market_rules_block(domain: str = "", date: str = "") -> str:
-    """制度宪法层 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
-    from .domain_packs.finance.context_blocks import _market_rules_block as _impl
-    return _impl(domain, date)
-
-
-def _finance_discipline_block(domain: str = "") -> str:
-    """域纪律层 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
-    from .domain_packs.finance.context_blocks import _finance_discipline_block as _impl
-    return _impl(domain)
-
-
-def _prob_contract_block() -> tuple[str, dict]:
-    """概率契约 wrapper（实现已迁 pack context_blocks，行为冻结）。"""
-    from .domain_packs.finance.context_blocks import _prob_contract_block as _impl
-    return _impl()
 
 
 def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dict]:
@@ -350,6 +320,8 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
         except Exception:
             _dom = ""
     if _dom == "finance" or (resolve_info or {}).get("entity_code"):
+        # 域块实现在 pack（P2-8 pack 化，2026-12-15）；此处直连、不再经本模块转发。
+        from .domain_packs.finance.context_blocks import _finance_discipline_block
         _fd = _finance_discipline_block(_dom)
         if _fd:
             parts.append("[PLANNER_ONLY]\n" + _fd)
@@ -1078,6 +1050,9 @@ class QDAgentService:
         #      拆分:四块全部已是模块函数(单入单出+block_dict+fail-open),
         #    这里只剩"调用+append+记录"的薄编排,可独立重试/单测。
         if _dom == "finance" or (resolve_info or {}).get("entity_code"):
+            # 域块实现在 pack（P2-8 pack 化）；此处直连、不再经本模块转发。
+            from .domain_packs.finance.context_blocks import (
+                _market_rules_block, _prob_contract_block, _pup_inject_block)
             _mr = _market_rules_block(_dom)
             if _mr:
                 parts.append(_mr)

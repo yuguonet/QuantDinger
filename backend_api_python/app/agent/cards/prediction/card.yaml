@@ -17,3 +17,4 @@ anti_pattern:
   strongest_objection: 资产卡没有行为，容易变成摆设；必须被 calibration/evaluator 消费
   kill_criteria: 连续两季无消费 → 降级为文档
   review_anchor: contract_version / 概率源一致性
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

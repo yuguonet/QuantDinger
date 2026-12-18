@@ -63,7 +63,7 @@ from .plan_stats import (
     stats_path, snapshot, load_snapshots, aggregate_snapshots,
 )
 from .tool_groups import (
-    CODING_NATIVE_TOOLS, GROUP_DESC, expand_overrides, group_members,
+    GROUP_DESC, expand_overrides, group_members,
 )
 
 __all__ = [
@@ -89,7 +89,7 @@ __all__ = [
     # 预选补充域中文标签（迁入）
     "PRESELECT_DOMAIN_CN", "preselect_additions",
     # 组注册表（T7 group 单位唯一事实源）
-    "CODING_NATIVE_TOOLS", "GROUP_DESC", "expand_overrides", "group_members",
+    "GROUP_DESC", "expand_overrides", "group_members",
     # 共现权重
     "build_weights", "build_and_save_weights", "get_weights", "heldout_recall", "load_pairs",
     "load_pairs_from_db", "load_weights", "rank_candidates",
@@ -116,9 +116,21 @@ def _assemble_domain_tables() -> None:
         from . import tool_groups as _tg
         from ..tools._provider import ToolProvider as _TP
         provider = _TP.get_or_build()
-        _tp.init_domain_tables(
-            {n: provider.get_domain(n) for n in provider.get_functions()},
-        )
+        tool_domain_map = {n: provider.get_domain(n) for n in provider.get_functions()}
+        # BaseTool 域工具不在 provider 的函数扫描面（类经 extra_tool_classes DI 装配）：
+        # 按类 `.domain` 补进域表，否则 code 域在组展开/域兜底/组描述三条通道里缺席，
+        # 只能继续靠 `coding` 私有组特判（2026-12-18 删除特判的前提）。
+        try:
+            from ..tools.code._discovery import discover_code_tool_classes
+            for _name, _cls in discover_code_tool_classes().items():
+                _dom = str(getattr(_cls, "domain", "") or "")
+                if _dom and _dom != "common":
+                    tool_domain_map.setdefault(_name, _dom)
+        except Exception:  # noqa: BLE001 —— 域补充失败不阻断主装配（fail-open）
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "[preselect] 域工具类补充失败（fail-open，仅函数工具进域表）", exc_info=True)
+        _tp.init_domain_tables(tool_domain_map)
         #  约束清理：域中文标签唯一事实源 = tools/<域>/__init__ docstring
         # （约束第 5 条：拔插 + 扫描+docstring）；同一批装配，避免消费方读到空标签。
         _tp.init_domain_labels()

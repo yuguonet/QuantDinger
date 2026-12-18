@@ -32,9 +32,8 @@ import time as _time
 from datetime import datetime
 from typing import Any, Callable, List, Optional
 
-from mimoagent.tools.mimocode import MimocodeToolRegistry
+from .kernel.tools import MimocodeToolRegistry
 from .tools._fn_adapter import FnToolAdapter
-from .constants import CODING_NATIVE_TOOL_LABELS
 from .plan import capability_domain, expand_overrides, group_members
 from .qd_config import (
     CORE_TOOL_DOMAINS,
@@ -57,6 +56,12 @@ _ACTIVATION_SOURCE_RANK = {
     "declared": 3,   # 技能卡片声明的 force 工具
     "named": 4,      # 模型显式点名（activate_tools / fail-open 直调）
 }
+
+# 工具地图的名单呈现口径（2026-12-18 去 coding 特判后推广到所有组）：
+#   · 成员 ≤ N ⇒ 全列并带参数签名（按需层 schema 不在上下文里，名字+形状必须在）；
+#   · 成员 > N ⇒ "例：前 6 个"（大域省 token，精确检索交给 search_resources）。
+_DEFERRED_FULL_LIST_MAX = 8
+_DEFERRED_EXAMPLE_MAX = 6
 
 #  工具面预加载—— 复刻旧系统「启动时筛一次，消息路径不扫」
 # 工具面预加载由 `QDAgent._build_tool_registry` 在
@@ -172,7 +177,8 @@ class ToolFaceMixin:
                      expand_overrides 展开到成员**，单项优先、组间冲突
                      disabled 最严格胜出；再赢过 base）
           cap_off  = domain==capability 且 QD_CAPABILITIES=0 ⇒ disabled
-          之后     = resident 走既有规则（extra_core→core / 非 FnToolAdapter→core /
+          之后     = resident 走既有规则（extra_core→core / BaseTool 按 domain
+                     （""/common/meta→core，业务域→on_demand）/
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
         ★ 默认 env 下与改造前逐位一致——v6 分层测试 + p9 基线是判据。
         """
@@ -222,7 +228,16 @@ class ToolFaceMixin:
             if name in (self.config.extra_core_tools or []):
                 core.append(name)
             elif not isinstance(tool, FnToolAdapter):
-                core.append(name)          # mimo 原生 / update_plan
+                # BaseTool（mimo 原生 / 内核 caps / 上层注入的域工具）按 `domain` 分：
+                #   ""（通用：read/task/update_plan/compact/actor）、common、meta ⇒ 必注入；
+                #   业务域（如 code 的 bash/edit/write/glob/grep）⇒ 按需层。
+                # ★ 这是有意行为变更（第 2 步 DI）：域工具不再因"非 FnToolAdapter"
+                #   而无条件核心化；默认 env 下结果不变（它们本就在 on_demand 名册），
+                #   只有显式 on_demand_tools=[] 时才会生效为按需。
+                if domain in ("", "common", "meta"):
+                    core.append(name)
+                else:
+                    on_demand.append(name)
             elif domain in CORE_TOOL_DOMAINS:
                 core.append(name)
             else:
@@ -232,7 +247,8 @@ class ToolFaceMixin:
     def _sync_tool_tiers(self) -> None:
         """快照工具定义并按域切分必注入层 / 按需层 / 禁用层。
 
-        【必注入层的判定】非 FnToolAdapter（mimo 原生 + update_plan）恒必注入；
+        【必注入层的判定】非 FnToolAdapter（BaseTool：mimo 原生 + 内核 caps +
+        上层注入的域工具）看 `domain`：""/common/meta 必注入，业务域（code…）按需；
         FnToolAdapter 看 domain：common（tools/ 顶层）与 meta（元工具：web_search /
         format_result）必注入，子域（finance/knowledge…）按需。
         【三分组来源】`_apply_tool_connect()`（T7 覆盖在其内叠加）。
@@ -352,19 +368,20 @@ class ToolFaceMixin:
     #  ★ 组描述是检索面：模型主要靠它决定"要不要加载这一组" ⇒ 每组的
     #    "适配场景"必须写清用途，而不是罗列工具名。
     #  ★ 名单在加载时刻生成，不硬编码任何文件名/命令。
-    #  ⚠ 名单长度：原生 coding 组仅 8 个，全列；大域（finance 37 / capability 40）
-    #    沿用"例：…"口径省 token，精确检索交给 search_resources。
-    # 与 tool_groups.CODING_NATIVE_TOOLS 合并为单一事实源
-    # （constants.CODING_NATIVE_TOOL_LABELS）——本属性是**同对象引用**，勿重建。
-    _DEFERRED_NATIVE_LABELS = CODING_NATIVE_TOOL_LABELS
+    #  ⚠ 名单长度：小组（≤ `_DEFERRED_FULL_LIST_MAX`）全列并带参数签名；大域
+    #    （finance 37 / capability 40）沿用"例：…"口径省 token，精确检索交给
+    #    search_resources。
+    #  ★ 2026-12-18 去 coding 特判：编码工具已归入 code 域（`tools/code/` +
+    #    `domain_profiles/code.py` + `DATA_DOMAIN_TOOLS["code"]`），地图按工具自身
+    #    `domain` 分组即可，不再维护第二份名字表（原 constants.CODING_NATIVE_TOOL_LABELS）。
     # 框架组描述（非领域知识，约束第 3 条允许字面）：data 域的描述**不在此维护**
     # ——查 plan.domain_state.DOMAIN_LABELS（派生自 tools/<域>/__init__ docstring，
     # 约束第 5 条）。旧版此处硬编码 finance/knowledge 两句领域文案， 清理。
     _DEFERRED_DOMAIN_HINTS = {
         "common": "通用技能执行入口",
         "capability": "外部能力包",
+        "kernel": "内核机制工具（读文件/子任务/压缩/计划）",
         "other": "其他未分域工具",
-        "native": "agent 原生能力（文件/shell/子任务）",
     }
 
     def _deferred_names(self) -> List[str]:
@@ -383,13 +400,7 @@ class ToolFaceMixin:
             return []
 
     def _deferred_group_desc(self, group: str) -> str:
-        """组描述（检索面）：coding 用贴合量化场景的自述；data 域查派生标签；
-        框架组（common/capability/native）走本类字面表。"""
-        if group == "coding":
-            return ("读写改文件 / 跑 shell 命令 / 派子任务，"
-                    "用于写分析脚本、调试回测、查代码")
-        if group.startswith("native"):
-            return "agent 原生能力（文件/shell/子任务）"
+        """组描述（检索面）：域查派生标签（DOMAIN_LABELS）；框架组走字面表。"""
         try:
             from .plan.domain_state import DOMAIN_LABELS
             if group in DOMAIN_LABELS:
@@ -434,11 +445,19 @@ class ToolFaceMixin:
 
     # 工具注册：mimo 原版 lowercase 目录 + FnToolAdapter 函数工具
     def _build_tool_registry(self) -> MimocodeToolRegistry:
-        registry = super()._build_tool_registry()  # bash/read/write/edit/grep/glob/task/compact
+        # 编码域工具（tools/code 的 BaseTool 子类）不在内核目录里 —— 由本层发现
+        # 后经 config.extra_tool_classes 注入（DI）。每 agent 构造时一次，无全局
+        # 注册表、内核零 code 认知；新增/删除 tools/code 下的工具文件即时生效。
+        from .tools.code._discovery import discover_code_tool_classes
+        self.config.extra_tool_classes = {
+            **(getattr(self.config, "extra_tool_classes", None) or {}),
+            **discover_code_tool_classes(),
+        }
+        registry = super()._build_tool_registry()  # read/task/compact + 注入的编码工具
 
-        # 注：Windows 兼容性由 **mimoagent 源码补丁**统一解决
-        # （patches/mimoagent_windows.patch：paths/local/ripgrep 三件），qd_agent 不再
-        # 挂任何执行层 shim；此处不替换任何工具实例 —— 保持 mimoagent 原版工具
+        # 注：Windows 兼容性由**已并入内核代码的 QD 补丁**统一解决（原
+        # patches/mimoagent_windows.patch 的 paths/local/ripgrep 三件），qd_agent 不再
+        # 挂任何执行层 shim；此处不替换任何工具实例 —— 保持内核原版工具
         # 逐字节生效，避免重写工具契约（上游升级即漂移）。
         for fn, domain in self._collect_tool_functions():
             tool = FnToolAdapter(fn, domain=domain)
@@ -449,7 +468,7 @@ class ToolFaceMixin:
             registry.register(tool)
         # 提智点 B：update_plan 计划清单工具（codex 目录，跨目录注册）
         try:
-            from mimoagent.tools.codex.update_plan import UpdatePlanTool
+            from .kernel.caps.plan_tool import UpdatePlanTool
             if "update_plan" not in registry.list_tools():
                 registry.register(UpdatePlanTool({}))
         except Exception:
@@ -539,7 +558,9 @@ class ToolFaceMixin:
             groups: dict = {}
             for name in getattr(self, "_on_demand_names", []):
                 tool = self.tool_registry.get(name)
-                domain = getattr(tool, "domain", "") or "other"
+                # 分组键 = 工具自身 domain；内核机制工具（read/task/compact/actor/
+                # update_plan）domain="" ⇒ "kernel"（不再有 native/other 特判）。
+                domain = getattr(tool, "domain", "") or "kernel"
                 groups.setdefault(domain, []).append(name)
             lines = ["[必注入·每轮可直接调用]",
                      "  " + ", ".join(self._core_names)]
@@ -576,35 +597,23 @@ class ToolFaceMixin:
             lines.append("[延迟·需先 activate_tools 点名激活；不确定名字用 search_resources 检索]")
             if groups:
                 cap_domain = capability_domain()
-                coding_names = sorted(n for n in self._deferred_names()
-                                      if n in self._DEFERRED_NATIVE_LABELS)
-                if coding_names:
-                    # ★  参数签名进地图（write 螺旋根因修复）：按需层
-                    #   工具的 schema 不在上下文里，模型凭训练先验编造参数名
-                    #   （实测 filePath 驼峰 / bash 缺 description，连发 60+ 次
-                    #   烧穿步数；失败后注入 schema 也教不会——必须调用前可见）。
-                    #   签名只取参数名+类型（≈40 字符/工具），不注入完整 schema。
-                    lines.append(f"  - coding（{len(coding_names)} 个）"
-                                 f"{self._deferred_group_desc('coding')}："
-                                 f"{', '.join(self._deferred_with_sigs(coding_names))}")
                 for dom, names in sorted(groups.items()):
-                    if dom == "native":
-                        continue                 # 原生工具已并入 coding 组
-                    if dom == "other":
-                        # 已并入 coding 组的原生工具不再在 other 里重复出现
-                        names = [n for n in names if n not in self._DEFERRED_NATIVE_LABELS]
-                        if not names:
-                            continue
+                    names = sorted(names)
                     desc = self._deferred_group_desc(dom)
                     low = "，低优先级" if dom == cap_domain else ""
-                    lines.append(f"  - {dom}（{len(names)} 个{low}）{desc} —— 例："
-                                 f"{', '.join(sorted(names)[:6])}")
-                other_native = sorted(n for n in self._deferred_names()
-                                      if n not in self._DEFERRED_NATIVE_LABELS
-                                      and self._tool_domain(n) in ("", "native"))
-                if other_native:
-                    lines.append("  - native-其他: "
-                                 + ", ".join(self._deferred_with_sigs(other_native)))
+                    if len(names) <= _DEFERRED_FULL_LIST_MAX:
+                        # ★ 参数签名进地图（write 螺旋根因修复）：按需层工具的
+                        #   schema 不在上下文里，模型凭训练先验编造参数名（实测
+                        #   filePath 驼峰 / bash 缺 description，连发 60+ 次烧穿
+                        #   步数；失败后注入 schema 也教不会——必须调用前可见）。
+                        #   签名只取参数名+类型（≈40 字符/工具），不注入完整 schema。
+                        #   ★ 2026-12-18：口径从"仅 coding 组"推广到所有小组
+                        #   （code=5 个 / kernel ≤5 个），大域仍用"例：…"省 token。
+                        lines.append(f"  - {dom}（{len(names)} 个{low}）{desc}："
+                                     f"{', '.join(self._deferred_with_sigs(names))}")
+                    else:
+                        lines.append(f"  - {dom}（{len(names)} 个{low}）{desc} —— 例："
+                                     f"{', '.join(names[:_DEFERRED_EXAMPLE_MAX])}")
             else:
                 lines.append("（本会话无按需层工具）")
             return "\n".join(lines)

@@ -420,9 +420,9 @@ def _core_names() -> set:
     except Exception as e:
         logger.debug("[plan-cooc] core(common/meta) 取失败: %s: %s",
                      type(e).__name__, e)
-    # F15b：经 upstream_compat —— 上游改名时显式告警（原 try/except pass 会静默丢核心工具）
-    from ..upstream_compat import core_tool_names
-    core |= set(core_tool_names())
+    # 内核核心工具名直接取常量（K1 压平后无"上游改名"面；导入失败即启动期炸）
+    from ..kernel.tools import MIMOCODE_CORE_TOOL_NAMES
+    core |= set(MIMOCODE_CORE_TOOL_NAMES)
     core.add("update_plan")      # qd_agent 跨目录注册的计划工具，同样每轮在场
     return core
 

@@ -18,3 +18,4 @@ anti_pattern:
   strongest_objection: 标签抽取是启发式，可能误报；先 shadow 统计命中/误报
   kill_criteria: 误报率 >20% 且无标签词表可收敛 → 回退
   review_anchor: 人工抽检 30 条交付
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

@@ -45,7 +45,6 @@ import os
 import re
 import time as _time
 from typing import Any, Callable, Optional
-from abc import ABCMeta
 
 # ⚠ 本模块**没有**沿用项目 `from log import logger` 的写法：cli 直跑与单元测试两种
 # 入口下 `log` 不一定在 sys.path，一旦缺失就是 NameError（ 实测：新增的
@@ -55,9 +54,9 @@ logger = logging.getLogger(__name__)
 
 from . import mimo_boot
 
-from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
-from mimoagent.agents.base import FormatError
-from mimoagent.tools.base import ToolOutput
+from .kernel.agent import MimocodeAgent
+from .kernel.errors import FormatError
+from .kernel.tool import ToolOutput
 from .audit.trace_adapter import TraceAdapter
 # 工具面快照（T1/T2 埋点）：纯计算函数，写 trace 仍走 trace.emit
 from .trace_collector import tool_face_snapshot
@@ -201,50 +200,30 @@ def _plan_rounds_cap() -> int:
         return 3
 
 
-class _CapabilityMeta(ABCMeta):
-    """P2-9 能力注入表 metaclass。
+class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
+              AftercareMixin, GroundingMixin, MimocodeAgent):
+    """QuantDinger 执行核：内核 MimocodeAgent + 金融域增强。
 
-    显式能力表(_CAPABILITY_MIXINS)取代"mixin 顺序隐式契约":class 创建时
-    把表内 mixin 拼到 bases 前面(MimocodeAgent 仍是末位 base)——MRO 链
-    与旧写法完全等价,但 mixin 顺序由表驱动,单文件可查、可单测。
-
-    ★ 必须继承 ABCMeta,不能只继承 type——MimocodeAgent(BaseAgent(ABC))
-    是 ABCMeta 后代;Python 3.10+ 派生类 metaclass 必须是 base metaclass 的
-    非严格子类,type 不是 ABCMeta 的子类 ⇒ 直接继承 type 会触发
-    `TypeError: metaclass conflict`(P2-9 落地时静态 lint 漏掉的真实运行期 bug)
-    —— 真跑 import 时才暴露。
-
-    红线:ToolFaceMixin._build_tool_registry 的 super() 必须可达
-    MimocodeAgent 原版(否则工具面静默空掉)—— metaclass 拼 bases 时刻
-    即把 caps 拼在 MimocodeAgent 之前, 该红线由表序 + metaclass 联合保证。
+    ★ 组装方式（2026-12-18 去 metaclass）：**显式 bases**——六个职责 mixin 在前、
+      `MimocodeAgent` 末位。原先由 `_CapabilityMeta` 在 class 创建时拼 bases，现在
+      直接写在类定义里：少一层间接，IDE/反思/`__mro__` 所见即所得。
+    ★ 唯一事实源 = **类定义 bases**（2026-12-18 去 metaclass 后再去表）：原先
+      `_CAPABILITY_MIXINS` / `_CapabilityMeta` 都是 bases 的第二份副本，改一处
+      忘另一处即静默漂移；现在 bases 可见即所得，守卫测试直接断言
+      「bases 前 N 项是 Mixin 且序 == MRO mixin 序、末位是 MimocodeAgent」。
+      六个能力类仍以类属性（TOOLS_FACE / …）暴露，便于单文件查阅与单测。
+    ★ 红线：所有 mixin 必须排在 `MimocodeAgent` **之前**，否则
+      `ToolFaceMixin._build_tool_registry` 的 `super()` 碰不到内核原版 ⇒
+      工具面空掉且不报错。
     """
 
-    def __new__(mcs, name, bases, ns):
-        caps = tuple(ns.get("_CAPABILITY_MIXINS", ()) or ())
-        if caps:
-            bases = (*caps, *bases)
-        return super().__new__(mcs, name, bases, ns)
-
-
-class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
-    """QuantDinger 执行核:mimoagent MimocodeAgent(MiMo Desktop 引擎)+ 金融域增强。
-
-    ★ P2-9(2026-12-03):mixin 顺序从"class 定义参数隐式契约"改为"显式能力表
-       _CAPABILITY_MIXINS" + metaclass 拼 bases, 链等价。本表每行一一对应一个
-       职责 mixin, 调整顺序只动此表一处;tests/test_v6_qd_agent_split.py
-       新守卫 test_capability_tables_* 锁序。
-    """
-
-    # 能力注入表():每张表一一对应一个 mixin 类
-    # 顺序与原 mixin 继承完全一致:ToolFace → Preselect → Guard → Budget →
-    # Aftercare → Grounding → (MimocodeAgent 在 metaclass 拼 bases 末位)。
+    # 能力类（单文件可查/可单测；装配输入是上面的 bases，不是这张表）
     TOOLS_FACE = ToolFaceMixin
     PRESELECT = PlanMixin
     GUARDS = GuardMixin
     BUDGET = BudgetMixin
     AFTERCARE = AftercareMixin
     GROUNDING = GroundingMixin
-    _CAPABILITY_MIXINS = (TOOLS_FACE, PRESELECT, GUARDS, BUDGET, AFTERCARE, GROUNDING)
 
     def __init__(self, model, env, *, config_class: Callable = QDAgentConfig,
                  config=None, **kwargs):
@@ -264,7 +243,7 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         if config is not None:
             self.config = config
             try:
-                from mimoagent.agents.antihack import AntiHackGuard
+                from .kernel.antihack import AntiHackGuard
                 old = getattr(self, "antihack", None)
                 if old is not None:
                     try:

@@ -18,3 +18,4 @@ anti_pattern:
   strongest_objection: 相似案例可能误导；只给骨架/坑、不照搬结构，先 shadow 对照
   kill_criteria: 示例命中后错误率上升 → 回退
   review_anchor: 示例命中率、解析成功率
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

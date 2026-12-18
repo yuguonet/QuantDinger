@@ -73,9 +73,9 @@ def test_all_split_sources_exist() -> None:
 
 def _ancestor_callables() -> dict[str, str]:
     """mimoagent 祖先类（Base→Default→Mimocode）中可被实例属性遮蔽的成员。"""
-    from mimoagent.agents.base import BaseAgent
-    from mimoagent.agents.default import DefaultAgent
-    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    from app.agent.kernel.loop import BaseAgent
+    from app.agent.kernel.step import DefaultAgent
+    from app.agent.kernel.agent import MimocodeAgent
 
     out: dict[str, str] = {}
     for cls in (BaseAgent, DefaultAgent, MimocodeAgent):
@@ -108,7 +108,7 @@ def test_own_attributes_do_not_shadow_ancestor_methods():
 
 def test_ancestors_still_expose_expected_method():
     """正向锚：确认框架侧 `_run_tool_calls` 仍是方法（守卫本身的探测有效）。"""
-    from mimoagent.agents.default import DefaultAgent
+    from app.agent.kernel.step import DefaultAgent
 
     member = vars(DefaultAgent).get("_run_tool_calls")
     assert member is not None, "框架改动后 _run_tool_calls 不见了，本守卫需重新对齐"

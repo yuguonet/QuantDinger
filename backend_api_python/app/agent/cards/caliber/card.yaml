@@ -18,3 +18,4 @@ anti_pattern:
   strongest_objection: 口径提醒可能被模型当教条；只在命中关键词时注入，先 shadow
   kill_criteria: 注入后口径类失败不降 → 回退
   review_anchor: 日期格式错误率、口径缺失率
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

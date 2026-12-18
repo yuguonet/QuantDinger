@@ -542,16 +542,22 @@ def guess_horizon(text: str, default: str = "T+3", domain: Optional[str] = None,
         except ProfileCoverageError:
             rule_sets = []
     else:
+        # 2026-12-18 code 域落卡后：只把**定义了 horizon 规则**的域当候选——
+        # 纯工具域（code：无 subject/time/rules，不产 claim）不参与顺序探测，
+        # 也不触发"多域"告警（否则每次未传 domain 都刷一条假歧义）。
         rule_sets = []
-        _doms = registered_domains()
-        if len(_doms) > 1:
-            logger.warning("[claims] guess_horizon 未传 domain 且存在多域 %s ⇒ 按注册序探测"
-                           "（顺序敏感，调用方应显式传 domain）", _doms)
-        for d in _doms:
+        _doms = []
+        for d in registered_domains():
             try:
-                rule_sets.append(_rules_for(d))
+                rs = _rules_for(d)
             except ProfileCoverageError:
                 continue
+            if rs.get("horizon_rules"):
+                rule_sets.append(rs)
+                _doms.append(d)
+        if len(rule_sets) > 1:
+            logger.warning("[claims] guess_horizon 未传 domain 且存在多域 %s ⇒ 按注册序探测"
+                           "（顺序敏感，调用方应显式传 domain）", _doms)
     for rules in rule_sets:
         hits: List[tuple] = []
         explicit_re = rules.get("explicit_horizon")

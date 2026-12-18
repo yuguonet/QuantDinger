@@ -9,7 +9,7 @@ import pytest
 
 
 def _agent_with_responses(monkeypatch, responses):
-    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    from app.agent.kernel.agent import MimocodeAgent
     from app.agent.qd_agent import QDAgent
 
     agent = QDAgent.__new__(QDAgent)

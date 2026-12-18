@@ -62,6 +62,32 @@ def _prev_trading_days(end: str, n: int) -> List[str]:
     return [(d - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
 
 
+def _settled_day(day: str = "") -> str:
+    """数据日归一：盘中（未到 15:00）不把"正在形成"的当日当数据日。
+
+    【根因】涨停/炸板池与日线都在**收盘后**才定稿，而 `current_data_day()` 在
+    09:15 之后就把锚点翻到"今天"。此时向 `limit_pool` 要今天的池 → 库内必然空
+    → 回落远端 akshare → 超时（实测 8s×三池）→ `limit_pool` 按纪律抛 RuntimeError
+    → 整条 screen_pool 失败（2026-12-18 09:30 实测：候选池全空）。
+    盘中要选股，正确锚点就是**上一个已完结交易日**（当日池还在变）。
+    15:00 之后不再改锚——那时当日的池/日线开始落库。
+    """
+    d = str(day or "").strip()[:10]
+    today = datetime.now().strftime("%Y-%m-%d")
+    if d and d != today:
+        return d
+    try:
+        from app.utils.trading_calendar import is_trading_day_today, prev_trading_day
+        from app.utils.trading_calendar import current_data_day
+        d = d or str(current_data_day())[:10]
+        if (d == today and datetime.now().strftime("%H:%M") < "15:00"
+                and is_trading_day_today()):
+            return str(prev_trading_day(d, 1) or d)[:10]
+    except Exception:
+        return d
+    return d
+
+
 def _load_lhb(day: str) -> Dict[str, Dict[str, Any]]:
     """a 龙虎榜：按日取，保留 buy/sell_amount 与 buy/sell_seat_count。
 
@@ -539,6 +565,9 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     """
     import json as _json
     import time as _t
+    day = _settled_day(day)
+    if not day:
+        return ToolResult(success=False, error="无法解析数据日（交易日历不可用）")
     collected = _collect(day, with_lhb=with_lhb)
     filtered = _apply_filter(collected["universe"], day)
     _p = ""

@@ -41,7 +41,7 @@ import pytest
 
 # 【2026-10-13·P5】原本靠 sys.path 注入拿 legacy 的顶层 `utils` 包。
 # 改造后 mimoagent 是 site-packages 里的独立包，与本仓库 utils 无关，无需注入。
-from mimoagent.compaction.surgery import (  # noqa: E402
+from app.agent.kernel.context import (  # noqa: E402
     COMPACT_ORIGINAL_USER_ISSUE_PREFIX as ANCHOR_PREFIX,
 )
 
@@ -56,7 +56,7 @@ def _msg(role: str, content: str) -> dict:
 
 def _rebuild(messages: list, summary: str = "（模拟摘要：这里什么都留不下）"):
     """复刻 mimocode_agent.py:227-237 的重建顺序 —— 不 import agent（避免拉起模型/工具）。"""
-    from mimoagent.compaction.surgery import (
+    from app.agent.kernel.context import (
         create_compact_boundary_message,
         create_compact_summary_message,
         original_user_issue_anchor_message,

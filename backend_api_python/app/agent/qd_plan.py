@@ -375,7 +375,8 @@ class PlanMixin:
             # 纯文本回合（不带 tools），与 mimo 压缩摘要同范式：
             # 防止模型在"选工具"这一步又去调工具，死循环。
             # ★  用户裁定（方案 A）：本层**不再注入**编码工具线索。
-            #   T6 曾按 `_DEFERRED_NATIVE_LABELS`（全网合法点名集 ⇒ 恒非空）注入，
+            #   T6 曾按 `_DEFERRED_NATIVE_LABELS`（该常量已随 coding 组于 2026-12-18 删除；
+            #   当时的口径是全网合法点名集 ⇒ 恒非空）注入，
             #   cli 模式每轮都带，实测（tmp/seq1_payload_dump.txt 第 59-60 行）
             #   纯噪声且把模板末行「用户"{query}" →」顶断 ⇒ 撤回。
             #   能力未删（`build_plan_messages(coding_hint=...)` 仍在，见

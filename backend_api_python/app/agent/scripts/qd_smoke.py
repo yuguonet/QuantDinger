@@ -68,8 +68,8 @@ if _mimo_src and _mimo_src not in sys.path:
 
 from app.agent import mimo_boot
 
-from mimoagent.models import TokenStats  # noqa: E402
-from mimoagent.environments import get_environment  # noqa: E402
+from ..kernel.model import TokenStats  # noqa: E402
+from ..runtime.env import get_environment  # noqa: E402
 
 from app.agent.qd_agent import QDAgent
 
@@ -261,7 +261,7 @@ def _probe_posix_shell() -> tuple[bool, str]:
     """test_6 bash 断言的数据前提：与工具同通道（LocalEnvironment.execute）跑得动 cat。"""
     try:
         import tempfile
-        from mimoagent.environments import get_environment
+        from ..runtime.env import get_environment
         d = tempfile.mkdtemp(prefix="qdsmoke_probe_")
         p = os.path.join(d, "probe.txt")
         with open(p, "w", encoding="utf-8") as f:
@@ -928,6 +928,14 @@ def test_23_preselect_lint():
         defs[n] = {"function": {
             "name": n, "description": ((getattr(fn, "__doc__", "") or n)[:120]),
             "parameters": {"properties": {}}}}
+    # 2026-12-18 code 域落表：BaseTool 域工具（bash/write/edit/glob/grep）不在
+    # provider 函数扫描面，但已在 DATA_DOMAIN_TOOLS['code'] —— 可用名单按
+    # 「注册表口径 = provider ∪ 域类」补齐，否则词典自检会把它们误报为陈旧。
+    try:
+        from app.agent.tools.code._discovery import discover_code_tool_classes
+        names += [n for n in discover_code_tool_classes() if n not in names]
+    except Exception:
+        pass
     idx = get_tool_index(defs)
 
     # 词典自检：词典引用的工具名必须逐字存在于注册表
@@ -2798,14 +2806,20 @@ def test_43_prefetch_blocks_externalized():
 
     _agent = AGENT_ROOT
     _src = (_agent / "qd_service.py").read_text(encoding="utf-8")
+    # 2026-12-18：prob_contract 块实现在 pack（P2-8 pack 化后 qd_service 不再转发），
+    # 契约面改在 pack context_blocks 上校验；其余三块仍在 qd_service。
+    _pack_src = (_agent / "domain_packs" / "finance" / "context_blocks.py").read_text(
+        encoding="utf-8")
 
     # ① 四块模块函数定义存在
-    for _fn in ("prob_contract_block", "memory_block", "rag_block", "case_block"):
+    for _fn in ("memory_block", "rag_block", "case_block"):
         check(f"① _prefetch 四块外置:{_fn} 函数存在",
               f"def _{_fn}" in _src, "")
+    check("① _prefetch 四块外置:prob_contract_block 函数存在(pack)",
+          "def _prob_contract_block" in _pack_src, "")
     # ② 返回契约:每块返回 tuple 一块(_prob_contract_block 单出,其他三出)
     check("② _prob_contract_block 单入两出 (text, block_dict)",
-          "def _prob_contract_block() -> tuple[str, dict]:" in _src, "")
+          "def _prob_contract_block() -> Tuple[str, dict]:" in _pack_src, "")
     for _fn in ("memory_block", "rag_block", "case_block"):
         check(f"② _{_fn} 三出 (text, block_dict, capture_item)",
               f"def _{_fn}" in _src and "->" in _src.split(f"def _{_fn}")[1][:200],
@@ -2882,7 +2896,7 @@ def test_44_p1_7_prompt_cache_wiring():
           "effective_proto)" in _src or ", effective_proto)" in _src, "")
 
     # ⑤ 动态:env 开关真正改变 _prompt_cache_enabled + _looks_anthropic 行为
-    #    llm.py 内部有 from .upstream_compat import ... 相对导入,file-based
+    #    llm.py 内部有相对导入（from .kernel.model import ...）,file-based
     #    spec_from_file_location 加载会 ImportError ⇒ 走真实包导入路径。
     try:
         _saved = os.environ.get("QD_LLM_PROMPT_CACHE")

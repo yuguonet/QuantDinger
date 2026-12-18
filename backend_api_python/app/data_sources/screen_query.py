@@ -73,8 +73,22 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# ── snapshot 扫描窗口（自然日）：够盖 6 个交易日 + 长假余量 ──
-_SNAP_WINDOW_DAYS = 30
+# ── snapshot 扫描窗口（自然日）：由请求的**交易日数**推导，不设固定地板 ──
+# 【根因】旧实现 `start = end - max(30, days*2+14)` ⇒ days=1 也扫 30 天，而
+#   realtime_snapshot 只保留约 28 天（6.2GB / 2100 万行）⇒ 时间范围覆盖整张表，
+#   规划器放弃 (symbol,time) 索引改走 Parallel Seq Scan，实测 229 只：30 天 3.5s
+#   （冷读 20~30s）、2 天 0.83s、77 只 2 天 0.18s。
+# 【口径】days 个交易日 → `days*2+6` 个自然日（双倍冗余盖周末 + 连续假期），
+#   下限 8 天（days=1 时仍要跨过周末）。days=6 只扫 18 天而不是 30 天。
+_SNAP_WINDOW_EXTRA_DAYS = 6
+_SNAP_WINDOW_MIN_DAYS = 8
+
+
+def _snap_window_days(days: int) -> int:
+    """交易日数 → snapshot 扫描的自然日跨度（见 `_SNAP_WINDOW_EXTRA_DAYS`）。"""
+    return max(int(days) * 2 + _SNAP_WINDOW_EXTRA_DAYS, _SNAP_WINDOW_MIN_DAYS)
+
+
 # 进程内被动缓存（非物化表）：as_of 精确到分钟，同分钟内复用
 _CACHE_TTL_S = float(os.getenv("QD_SCREEN_QUERY_TTL", "60") or 0)
 _CACHE: Dict[str, Any] = {}
@@ -117,14 +131,24 @@ def warm_pool(workers: int = 8) -> int:
         return -1
 
 
-def resolve_as_of(as_of: Optional[str] = None) -> str:
+def resolve_as_of(as_of: Optional[str] = None, end_day: Optional[str] = None) -> str:
     """分时截断时刻 HH:MM：交易时段内取当前时刻，否则取收盘 15:00。
 
     非交易时段一律 15:00 —— 盘前当日无 tick，用当前时刻会把「上一交易日收盘」
     截成「上一交易日同一时刻」；非交易日同理只有 15:00 才代表整日。
+
+    end_day 给**历史日**时一律 15:00（那一天的终值）：否则盘中跑历史日回看会拿
+    "当前时刻"去截历史日 —— 实测 09:15 跑 12-17 的换手率只统计到 09:15，
+    229 只里只剩 39 只有 tick，筛选结论整体失真。
     """
     if as_of:
         return str(as_of)[:5]
+    if end_day:
+        try:
+            if str(end_day)[:10] < datetime.now().strftime("%Y-%m-%d"):
+                return "15:00"
+        except Exception:
+            pass
     try:
         from app.utils.trading_calendar import is_trading_day_today
         if not is_trading_day_today():
@@ -238,7 +262,7 @@ def snap_panel(as_of: Optional[str] = None, codes: Optional[Iterable[str]] = Non
         {as_of, days:[...], caliber, rows:{code:{day:{vol,net,amt,last,prev_close}}},
          missing:[{code,reason}], meta}
     """
-    t = resolve_as_of(as_of)
+    t = resolve_as_of(as_of, end_day=end_day)
     cls = _codes_key(codes)
     day_key = str(end_day)[:10] if end_day else "-"
     key = (f"snap:{t}:{cls}:{days}:{int(with_net)}:{net_days}:"
@@ -262,7 +286,7 @@ def snap_panel(as_of: Optional[str] = None, codes: Optional[Iterable[str]] = Non
     rows: Dict[str, Dict[str, Dict[str, Any]]] = {}
     try:
         with _pool().cursor() as c:
-            start = end - timedelta(days=max(_SNAP_WINDOW_DAYS, int(days * 2) + 14))
+            start = end - timedelta(days=_snap_window_days(days))
             # full_net 走「单条净额 SQL 覆盖整窗」：该 SQL 已同时产出 max(volume)/prev_close/
             # 末拍价，再跑一次量能查询纯属浪费（实测 24.6s → 32.0s 的那 7.4s 就是它）。
             net_covers_vol = with_net and full_net
@@ -632,7 +656,12 @@ def cross_section(as_of: Optional[str] = None, features: Optional[List[str]] = N
         order_by: 特征名，前缀 "-" 表示降序。
     """
     feats = [f for f in (features or ["change_pct"]) if str(f).strip()]
-    panel = snap_panel(as_of=as_of, codes=codes, days=6, end_day=end_day)
+    # 量能回溯只为 vol_ratio 服务（它要前 5 日同时段均值）；turnover_pct /
+    # change_pct / fund_* 都只用当日一拍 ⇒ days=1 让扫描窗口从 30 天降到 8 天
+    # （实测 229 只 3.5s → 0.83s，且不再退化成全表并行扫描）。
+    need_hist = "vol_ratio" in feats
+    panel = snap_panel(as_of=as_of, codes=codes, days=6 if need_hist else 1,
+                       end_day=end_day)
     rows_in = panel.get("rows") or {}
     days = panel.get("days") or []
     today = days[-1] if days else None

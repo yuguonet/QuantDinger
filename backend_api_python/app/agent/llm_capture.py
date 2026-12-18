@@ -178,7 +178,7 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
 
     # Level 1：逻辑级（OpenAIChatModel.query）
     if "1" in level:
-        from mimoagent.models.openai_chat import OpenAIChatModel
+        from .models.openai_chat import OpenAIChatModel
         _orig_query = OpenAIChatModel.query
 
         def patched_query(self, messages, **kwargs):

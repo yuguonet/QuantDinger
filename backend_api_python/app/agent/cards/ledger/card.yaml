@@ -18,3 +18,4 @@ anti_pattern:
   strongest_objection: fail-open 登记导致覆盖率未知，对账 100% 是幸存者样本
   kill_criteria: 上线 2 周 ledger_coverage_data <80% 且无提升趋势 → 回退
   review_anchor: 压缩后数字保真率、重写轮误杀率
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

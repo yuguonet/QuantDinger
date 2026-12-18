@@ -433,7 +433,7 @@ def _wrap_os_exit() -> None:
 def install() -> None:
     if _installed["done"]:
         return
-    from mimoagent.models.openai_chat import OpenAIChatModel
+    from ..models.openai_chat import OpenAIChatModel
     _wrap_internal(OpenAIChatModel)     # 先内后外，保证 attempt 已被记录
     _wrap_query(OpenAIChatModel)
     _wrap_os_exit()

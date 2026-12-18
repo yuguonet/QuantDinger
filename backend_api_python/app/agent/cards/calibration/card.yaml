@@ -17,3 +17,4 @@ anti_pattern:
   strongest_objection: 报告只统计不生效；必须把 β/覆盖反馈到 prediction 输出
   kill_criteria: 连续季度无可更新格 → 降级为季度审计
   review_anchor: Brier、措辞桶偏差
+domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

@@ -1,0 +1,6 @@
+repo: https://github.com/XiaomiMiMo/mimoagent
+version: 0.1.0
+commit: 467f0a19016f0ac4d63b8d17a1f0da9ba07f232c
+license: MIT
+vendored: 2026-12-18 (K1 压平；只搬/改名/import 改写，未改逻辑)
+note: Windows 补丁(paths/local/ripgrep/prompts)已随本轮直接进仓。

@@ -3,7 +3,7 @@
 
 对应 `tmp/t7_improvement_gaps_20261017.md` G3/G7/G8/G9 与
 `tmp/t7_wiring_plan_20261017.md` P1:
-  1 组注册表三类成员(data 域静态 / coding 原生 / capability 动态);
+  1 组注册表两类成员(data 域（含 code）/ capability 动态；coding 特判 2026-12-18 已删);
   2 组级覆盖展开:单项优先、组间冲突 disabled 最严格胜出;
   3 第四态 capability 合法(方案 §8.3 示例第 4 行)且走按需路径;
   4 能力层目录折叠保 P14 不变量(代表名可见 + 检索指针可行动),
@@ -78,33 +78,39 @@ def _clean_env(monkeypatch):
 
 # ── 1 组注册表 ────────────────────────────────────────────────────────
 
-def test_group_members_covers_three_kinds():
-    """三类成员齐了:data 域(DATA_DOMAIN_TOOLS 派生)/ coding 原生 / capability 动态。"""
+def test_group_members_covers_domains_and_capability():
+    """两类成员齐了：data 域（DATA_DOMAIN_TOOLS 派生，含 code 域）/ capability 动态。
+
+    2026-12-18：原「coding 原生」私有组删除——编码工具归 code 域
+    （`DATA_DOMAIN_TOOLS["code"]` 由装配层按 BaseTool 类 `.domain` 补入）。
+    """
     from app.agent.plan.tool_groups import group_members
     from app.agent.plan import capability_domain
 
     reg = _Reg(_fn_tools(("get_realtime_quote", "finance"),
-                         ("bash", None), ("edit", None),
+                         ("bash", "code"), ("edit", "code"),
                          ("cap_fn", capability_domain())))
     members = group_members(reg)
     # 2026-12-04 一级域化：组名 = 目录派生域名（finance），不再有 quote 等子域组
     assert members.get("finance") == ["get_realtime_quote"], members.get("finance")
-    assert set(members.get("coding", [])) == {"bash", "edit"}, members.get("coding")
+    assert set(members.get("code", [])) == {"bash", "edit"}, members.get("code")
     assert members.get("capability") == ["cap_fn"], members.get("capability")
     # 未注册的域不出现在组表里(不能禁用不存在的东西)
     assert "dragon" not in members, members
 
 
 def test_group_members_source_is_data_domain_tools():
-    """★ 单一事实源:data 组成员必须从 DATA_DOMAIN_TOOLS 派生,不另维护名单。
+    """★ 单一事实源:所有组成员必须从 DATA_DOMAIN_TOOLS 派生,不另维护名单。
 
     O2 锤实的病根就是两套域口径(_tool_domain 粗粒度 vs DATA_DOMAIN_TOOLS
-    细粒度)--组表只准一个来源。
+    细粒度)--组表只准一个来源。code 域同理：BaseTool 成员由装配层按类
+    `.domain` 补进 DATA_DOMAIN_TOOLS（2026-12-18 去 coding 名字表）。
     """
     from app.agent.plan.tool_groups import group_members, GROUP_DESC
     from app.agent.plan.tool_plan import DATA_DOMAIN_TOOLS
 
-    # 造一个"全注册"表:所有域工具 + 编码原生
+    # 造一个"全注册"表：DATA_DOMAIN_TOOLS 里的全部工具（已含 code 域）
+    # + 内核机制工具名（不在 DATA_DOMAIN_TOOLS，不应产生任何组）
     from app.agent.tools._fn_adapter import FnToolAdapter
 
     def _f() -> str:
@@ -113,7 +119,7 @@ def test_group_members_source_is_data_domain_tools():
 
     tools = {n: FnToolAdapter(_f, domain="finance") for tools in DATA_DOMAIN_TOOLS.values()
              for n in tools}
-    for n in ("bash", "edit", "read", "write", "glob", "grep", "task", "compact"):
+    for n in ("read", "task", "compact"):
         tools[n] = object()
     members = group_members(_Reg(tools))
     for dom, names in DATA_DOMAIN_TOOLS.items():
@@ -121,29 +127,13 @@ def test_group_members_source_is_data_domain_tools():
         assert dom in GROUP_DESC, f"组 {dom} 缺描述(检索面)"
 
 
-def test_deferred_native_labels_keys_match_coding_group():
-    """coding 组两个消费方必须同源（P3，2026-11-28 常量合并后）：
-    组展开用 `CODING_NATIVE_TOOLS`、系统提示地图用 `_DEFERRED_NATIVE_LABELS`，
-    两者都来自 `constants.CODING_NATIVE_TOOL_LABELS`——本测试锁**同对象引用**，
-    谁重建/复制一份谁破坏单一事实源。"""
-    from app.agent.constants import CODING_NATIVE_TOOL_LABELS
-    from app.agent.plan.tool_groups import CODING_NATIVE_TOOLS
-    from app.agent.qd_tool_face import ToolFaceMixin
-
-    labels = ToolFaceMixin._DEFERRED_NATIVE_LABELS
-    assert labels is CODING_NATIVE_TOOL_LABELS, \
-        "_DEFERRED_NATIVE_LABELS 不再是 constants 同对象（重建=破坏单源）"
-    assert set(labels) == set(CODING_NATIVE_TOOLS), (
-        f"漂移：labels={sorted(labels)} vs group={sorted(CODING_NATIVE_TOOLS)}")
-
-
 # ── 2 组级覆盖展开 ────────────────────────────────────────────────────
 
 def test_expand_overrides_group_to_members():
     from app.agent.plan.tool_groups import expand_overrides
 
-    out = expand_overrides({"coding": "disabled"},
-                           {"coding": ["bash", "edit"], "quote": ["get_realtime_quote"]})
+    out = expand_overrides({"code": "disabled"},
+                           {"code": ["bash", "edit"], "quote": ["get_realtime_quote"]})
     assert out == {"bash": "disabled", "edit": "disabled"}, out
 
 
@@ -151,8 +141,8 @@ def test_per_name_wins_over_group():
     """单项条目优先于组级(显式 > 批量)。"""
     from app.agent.plan.tool_groups import expand_overrides
 
-    out = expand_overrides({"coding": "disabled", "edit": "resident"},
-                           {"coding": ["bash", "edit"]})
+    out = expand_overrides({"code": "disabled", "edit": "resident"},
+                           {"code": ["bash", "edit"]})
     assert out.get("bash") == "disabled" and out.get("edit") == "resident", out
 
 

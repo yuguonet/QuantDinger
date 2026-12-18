@@ -29,7 +29,7 @@ from typing import Any, Callable
 from ._base import ToolResult, func_to_openai_schema
 from ._observe import observe, save_artifact
 
-from mimoagent.tools.base import BaseTool, ToolOutput
+from ..kernel.tool import BaseTool, ToolOutput
 
 # K6 过渡垫（取优 mimo/opencode 契约后）：结果级失败判据——
 # 真值 `error` 键即使与数据键同存也算失败（工具违反「成功/失败二元」契约，整条丢弃、不落盘）；

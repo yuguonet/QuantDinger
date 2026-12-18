@@ -33,7 +33,6 @@ _SKIP_DIRS = {"tmp", "traces", "__pycache__", "data", "prompts", "__pycache__"}
 _ENTRY_SCRIPTS = {"cli.py"}
 
 _SYSPATH_ALLOWED = {
-    "mimo_boot.py": "MIMOAGENT_SRC 环境变量指向 mimo 源码目录时临时前置（boot 脚本）",
     "cli.py": "CLI 入口需将 project_root 插入 sys.path 以解析 app.*（按 -m 方式使用为首选）",
 }
 

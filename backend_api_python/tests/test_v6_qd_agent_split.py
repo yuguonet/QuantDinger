@@ -109,7 +109,7 @@ def test_qd_agent_exposes_required_members() -> None:
     守的是运行时契约：`tools/tool_discovery.py` 调 `agent.activate_tools()`、
     `qd_service` 调 `agent.trace_prefetch()` —— getattr 不到就是当场崩。
     """
-    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
     agent_cls = qd_agent.QDAgent
 
@@ -149,7 +149,7 @@ def test_mro_places_mixins_before_mimo_core() -> None:
     这个 super() 就再也碰不到 mimo 原版实现 ⇒ 工具注册表里一个工具都没有，
     而且**不报错**、只是模型说什么都做不了 —— 属于最难受的那类静默故障。
     """
-    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
     mro = qd_agent.QDAgent.__mro__
     names = [c.__name__ for c in mro]
@@ -164,29 +164,34 @@ def test_mro_places_mixins_before_mimo_core() -> None:
     assert names[0] == "QDAgent"
 
 
-def test_capability_tables_are_nonempty_and_match_mro() -> None:
-    """P2-9 能力表(2026-12-03):显式能力表 _CAPABILITY_MIXINS 须与 MRO mixin 序一致。
+def test_capability_bases_explicit_and_match_mro() -> None:
+    """能力装配（2026-12-18 去 metaclass / 去 `_CAPABILITY_MIXINS` 后）。
 
-    metaclass 已在 class 创建时把表内 mixin 拼到 bases 之前 ⇒ 表序 == MRO mixin 序。
-    守卫两条:①表非空、表内每张表一一对应一个 Mixin 类;②表序与 QDAgent.__mro__
-    中 MimocodeAgent 之前出现的 mixin 序完全一致(防"改了表忘了 metaclass 同步" /
-    "改了 metaclass 忘改表")。
+    唯一事实源 = **类定义 bases**。三条判据：
+    ① bases 前 N 项全是 Mixin 且非空；
+    ② 其名字序 == `__mro__` 中 MimocodeAgent 之前的 mixin 序；
+    ③ 末位 base 必须是 MimocodeAgent（MRO 红线：mixin 的 super() 要能碰到内核）。
+    原先的 `_CAPABILITY_MIXINS` 表是 bases 的第二份副本，改一处忘另一处即静默
+    漂移——已删除，不再需要「表序 vs bases 序」对拍。
     """
-    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgent
+    from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
     agent_cls = qd_agent.QDAgent
 
-    caps = getattr(agent_cls, "_CAPABILITY_MIXINS", ())
+    bases = agent_cls.__bases__
+    assert bases and bases[-1] is MimocodeAgent, (
+        f"MimocodeAgent 必须是末位 base（实际 bases={[c.__name__ for c in bases]}）")
+    caps = bases[:-1]
     caps_names = [c.__name__ for c in caps]
-    assert caps, "QDAgent._CAPABILITY_MIXINS 为空 —— 能力表被抹掉,退化为隐式 mixin 顺序"
+    assert caps, "QDAgent 的 bases 里没有任何能力 Mixin —— 能力层被抹掉"
     for c in caps:
-        assert c.__name__.endswith("Mixin"), f"表内 {c.__name__} 不是 Mixin 类"
+        assert c.__name__.endswith("Mixin"), f"base 内 {c.__name__} 不是 Mixin 类"
 
     mro_names = [c.__name__ for c in agent_cls.__mro__]
     core_at = mro_names.index("MimocodeAgent")
     mro_mixins = [n for n in mro_names[:core_at] if n.endswith("Mixin")]
     assert mro_mixins == caps_names, (
-        f"能力表序 {caps_names} 与 MRO mixin 序 {mro_mixins} 不一致")
+        f"bases mixin 序 {caps_names} 与 MRO mixin 序 {mro_mixins} 不一致")
 
 
 def test_capability_tables_explicit_attributes() -> None:
@@ -430,7 +435,7 @@ def test_budget_accumulates_across_steps() -> None:
     # 累计到超预算必须熔断（软收尾：LimitsExceeded，不硬崩）。
     # 2026-12-04 单 run token 熔断线删除后，改用仍活着的工具调用线自证
     #（默认预算 60；_qd_run_tokens 记账保留但不再构成闸）。
-    from mimoagent.agents.base import LimitsExceeded
+    from app.agent.kernel.errors import LimitsExceeded
     s.messages = [{"role": "assistant", "content": "",
                    "tool_calls": [{} for _ in range(5)]}]
     s._last_request_tokens = 1000

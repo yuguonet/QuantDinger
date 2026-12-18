@@ -22,9 +22,7 @@ from __future__ import annotations
 
 import logging
 
-from mimoagent.agents.base import LimitsExceeded
-
-from .upstream_compat import invoke_compaction
+from .kernel.errors import LimitsExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +49,7 @@ class BudgetMixin:
             has_prior_round = any(m.get("role") in ("assistant", "tool") for m in msgs)
             if not has_prior_round:
                 return 0
-            from mimoagent.utils.cal_token import rough_token_count_estimation_for_messages
+            from .kernel.context import rough_token_count_estimation_for_messages
             pre = rough_token_count_estimation_for_messages(msgs)
             if pre < thr:
                 return 0
@@ -68,8 +66,9 @@ class BudgetMixin:
                         "以上为压缩前积累的外置工作记忆——继续任务时参考，不重复上面已记录的探索。")
             except Exception:
                 pass
-            # F15b：经 upstream_compat 调用 —— `_do_compact` 缺失时显式告警（F12 静默失效 → 可见）
-            invoke_compaction(self)
+            # 轮界压缩：内核 agent 原生方法（K1 压平后无"上游可能缺失"面）；
+            # 失败由外层 except 记 warn，不静默吞。
+            self._do_compact()
             return int(pre)
         except Exception as e:
             logger.warning("[turn_compact] 主动压缩失败(fail-open): %s", e)

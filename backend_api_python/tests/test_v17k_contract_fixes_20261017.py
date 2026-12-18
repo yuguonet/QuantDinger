@@ -39,7 +39,7 @@ def _registry_names() -> set:
          与注册时序无关，是"能力层有哪些名字"的权威。
       只有"三个来源都没有"的名字才算死名 ⇒ 守卫不会因执行顺序误报。
     """
-    from mimoagent.environments import get_environment
+    from app.agent.runtime.env import get_environment
     from app.agent.qd_agent import QDAgent
     from app.agent.tools._base import ToolProvider
 
@@ -190,7 +190,7 @@ def test_system_prompt_has_no_per_turn_vars():
 
 
 def _make_face():
-    from mimoagent.environments import get_environment
+    from app.agent.runtime.env import get_environment
     from app.agent.qd_agent import QDAgent
     return QDAgent(object(), get_environment({"environment_class": "local"}),
                    trace_enabled=False)

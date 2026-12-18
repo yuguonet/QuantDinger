@@ -105,9 +105,7 @@ def _pin_mimo_log_to_stderr():
       与 `log.py` import 期的收口都管不到；而 ripgrep / Git 工具链模块是
       **import 当场**就往 stdout 打就绪日志 —— 晚一步那几行就追不回来。
     """
-    from app.agent import mimo_boot
-    mimo_boot.ensure_mimoagent()  # noqa: F401  # 解析链：pip → MIMOAGENT_SRC → 源码候选；
-    # 裸 import 会绕过解析链，环境差时只有裸 ModuleNotFoundError（2026-12-11 实测）
+    import app.agent.mimo_boot  # noqa: F401  # 引导：内核日志收口 + 子 agent 提示词注入
     from app.agent.log import ensure_console_on_stderr
     return ensure_console_on_stderr()
 

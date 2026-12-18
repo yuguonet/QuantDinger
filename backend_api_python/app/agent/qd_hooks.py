@@ -29,7 +29,7 @@ import contextvars
 import threading
 from typing import Optional
 
-from mimoagent.agents.base import TerminatingException
+from .kernel.errors import TerminatingException
 
 
 class _UserInterruptError(RuntimeError):

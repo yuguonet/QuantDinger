@@ -1,8 +1,22 @@
 # -*- coding: utf-8 -*-
-"""code — 编程辅助小工具（Python 表达式安全计算 / 正则测试）。
+"""code —— 编码域（两条通道同居本目录）。
 
+【通道 1：BaseTool 编码工具（本目录顶层 `bash/write/edit/glob/grep`）】
+它们是 `BaseTool` 子类（`domain = "code"`），**不走** `tools/_provider.py` 的函数
+扫描面（provider 只注册模块级公开函数，类不注册），而由装配层
+`qd_tool_face._build_tool_registry` 经 `_discovery.discover_code_tool_classes()`
+发现后，填进 `MimocodeAgentConfig.extra_tool_classes` → 内核
+`MimocodeToolRegistry.from_config(..., extra_classes=)` 装配（DI）。
+→ 内核不认识任何 code 工具、无全局注册表、无 bootstrap 注入；依赖方向 app → kernel。
+新增编码工具 = 本目录加一个文件（文件名不以 `_` 开头），无需改内核。
+
+【通道 2：函数工具（`code_tools.py`）】
 域 = 本子目录名 `code`（`ToolProvider` 扫描 `tools/code/*.py` 的公共函数自动注册）。
-这是**数据域工具**（可被预选/工具地图按需注入），与 mimo 原生 `coding` 组
-（bash/read/edit… 走 mimo 原生注册表，`tool_groups` 的框架组）是两回事，互不重叠。
-域名词 `code` 与 `claims.classify_domain` 的编程域口径一致。
+python_calc / regex_test 这类纯函数工具走这里。
+★ 通道 1 的模块里，**实现细节函数必须 `_` 前缀**——本目录是 provider 自发现目录，
+公开函数会被注册成函数工具（`keep_tail` 之类会污染工具面）。
+
+【支撑模块】`paths`（Windows 路径）/ `prompts`（txt 加载）仍在内核
+`kernel/tools/`；`_ripgrep.py`（rg 定位）/ `_edit_cc_impl.py`（edit 的 CC 实现，
+类名 EditTool 会与小写 `edit` 撞名）以 `_` 前缀放在本目录，两条扫描通道都会跳过。
 """

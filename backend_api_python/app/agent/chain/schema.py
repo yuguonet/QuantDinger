@@ -154,8 +154,8 @@ class SkillReport:
 #   schema_version    = to_dict **形状版本**，不兼容变更时 +1（不是数据版本；
 #     同一进程所有节点共享同一形状 ⇒ 格式级常量而非实例字段）。
 # from_dict 兼容策略：缺键 = T8 以前的 dump，按当前版解析；外来 format /
-# 更高 version / 非 int version 一律 ValueError fail-loud（禁兜底，与
-# upstream_compat 同款纪律：探测+上报 ≠ 兜底，不静默错读）。
+# 更高 version / 非 int version 一律 ValueError fail-loud（禁兜底：探测+上报 ≠
+# 静默错读，缺键/坏格式必须当场炸而不是回落默认）。
 TRAJECTORY_FORMAT: str = "quantdinger-evalnode"
 SCHEMA_VERSION: int = 1
 

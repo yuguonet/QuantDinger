@@ -24,10 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from mimoagent.agents.antihack import AntiHackConfig
-from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgentConfig
-
-from .upstream_compat import core_tool_names
+from .kernel.antihack import AntiHackConfig
+from .kernel.agent import MimocodeAgentConfig
+from .kernel.tools import MIMOCODE_CORE_TOOL_NAMES
+# env 解析单一源（2026-12-18 C7 收口）：本模块只做语义包装（min_value=None），
+# 解析实现不在这里复制第二份。
+from .utils.env_helpers import _env_int as _env_int_src, _env_float as _env_float_src
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +220,13 @@ _QD_COMPACT_NOTES = (
 # （DefaultAgent.get_model_query_kwargs 返回 registry 全量定义）⇒ 多轮即 token 爆炸。
 CORE_TOOL_DOMAINS = ("common", "meta")
 
+# 编码域 BaseTool 工具名（域 = code）—— 内核目录只管 read/task 这类通用工具，
+# 编码工具装配在 `app/agent/tools/code/`（类经 extra_tool_classes 注入）。
+# ★ 依赖方向 app → kernel：名字由本层显式点名，内核不认识它们。
+# 名单与 tools/code 下实际类保持同步；漏登记 ⇒ config 解析期报
+# Unknown tool type（fail-loud，不会静默少工具）。
+QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob")
+
 
 # 瞬态控制消息（跨轮防泄漏口径）
 # 【实测事故·002866】会话内上一轮「现在买什么股?」烧穿 per-run token 预算
@@ -288,29 +297,21 @@ def is_budget_wrapup(text: Any) -> bool:
 
 
 def _safe_env_int(key: str, default: int) -> int:
-    """【fail-safe 2026-12-03】env 数字解析无 ValueError 兜底时,一笔误写会让配置
-    构造期直接抛错、整个 agent 包 import 失败。统一走本 helper(与 _context_window
-    同款):非数字/空值回落默认,不抛错。"""
-    raw = (os.getenv(key) or "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        logger.warning("[env] %s 非整数(%r),回落 %d", key, raw, default)
-        return default
+    """【fail-safe】env 整数解析 —— 实现**委托** `utils.env_helpers._env_int`
+    单一源（C7 口径，2026-12-18 收口；本模块不再持有第二份解析实现）。
+
+    min_value=None 保本源历史语义：接受任意整数（含 0/负，`QD_STEP_LIMIT=0`
+    这类"关闭"值不得被回落）；非法/空 ⇒ 回落默认，不抛错。
+    """
+    return _env_int_src(key, default, min_value=None, log=True)
 
 
 def _safe_env_float(key: str, default: float) -> float:
-    """【fail-safe 2026-12-03】env 浮点解析的 fail-safe 版本(同 _safe_env_int)。"""
-    raw = (os.getenv(key) or "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        logger.warning("[env] %s 非浮点(%r),回落 %f", key, raw, default)
-        return default
+    """env 浮点解析（fail-safe）—— 同 `_safe_env_int`，委托单一源。
+
+    min_value=None：接受任意浮点（含 0/负），语义保真。
+    """
+    return _env_float_src(key, default, min_value=None, log=True)
 
 
 def compute_run_step_cap(step_limit: int, grace: int, explicit: int = 0) -> int:
@@ -410,7 +411,10 @@ class QDAgentConfig(MimocodeAgentConfig):
     system_template: str = field(default_factory=_load_system_template)
     instance_template: str = "Your task: {{task}}"
     # 原版核心 7 件 + compact（模型自主上下文压缩，长程任务关键）
-    # F15b：核心工具名经 upstream_compat 取（上游改名 → 告警，不再静默空表）
+    # F15b：核心工具名直接取内核常量（K1 压平后无"上游改名"面，导入失败即启动期炸）
+    # ★ 第 2 步 DI（2026-12-18）：内核核心集只剩通用工具（read/task + compact），
+    #   编码域 5 件由本层显式点名（QD_CODE_TOOL_NAMES）；类由 qd_tool_face 发现
+    #   tools/code 后经 config.extra_tool_classes 注入 → 注册集合与改造前一致。
     # ★ bash 超时余量（2026-12-06）：mimo 默认 timeout=30s / max_timeout=300s，
     #   而 runner 批执行（`python -m ..._runner @<batch>`）冷启动 ≈5s + 多工具取数，
     #   30s 上限偏紧；且模型常自行压小 timeout 把批执行打断（2.txt exit 124）。
@@ -420,7 +424,7 @@ class QDAgentConfig(MimocodeAgentConfig):
         default_factory=lambda: [
             ({"tool": n, "config": {"timeout": 120, "max_timeout": 900}}
              if n == "bash" else {"tool": n})
-            for n in core_tool_names()
+            for n in (*MIMOCODE_CORE_TOOL_NAMES, *QD_CODE_TOOL_NAMES)
         ] + [{"tool": "compact"}])
     # AntiHackGuard 默认开启（上线安全；误杀时可临时 enabled=False 回退）
     antihack: Any = field(default_factory=lambda: AntiHackConfig(enabled=True))
@@ -513,7 +517,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   明写"禁止在技能内二次调用"。21 个必注入工具实测 12,486 tokens/轮，原生
     #   agentic 家族占 9,673（77.5%）⇒ 移出后每轮 ≈5.6k。
     #   【不是删能力】工具仍在注册表、仍由执行器执行；地图（tool_map）用中文列出
-    #   "coding（N 个）… 组内名单"，点名即 activate；直调走 execute_action 的
+    #   "code（N 个）… 组内名单"，点名即 activate；直调走 execute_action 的
     #   fail-open 就地激活。三入口（地图/list_tools/search_tools）均已补可见性（T1）。
     #   （F11：bash 也降级）原此处置「bash 是"能跑命令"的兜底通路
     #   （技能脚本调试），单独一步待定」。实测 bash schema 4,280 字符 = 核心面

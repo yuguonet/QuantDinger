@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from mimoagent.tools.base import ToolOutput
+from .kernel.tool import ToolOutput
 from .tools._fn_adapter import FnToolAdapter
 
 
