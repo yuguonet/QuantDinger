@@ -75,10 +75,10 @@ from app.agent.qd_agent import QDAgent
 
 # 【确定性】证据审查（自审轮，QD_EVIDENCE_REVIEW 默认开）**真的调一次 LLM** 判
 # 交付强弱：同一份脚本化答复在不同网络/模型下会得到 pass/hold 不同结论，hold 还会
-# 触发 `_rewrite_held_answer` 再吃一条脚本响应 ⇒ StopIteration/结论被隐藏
-# （2026-12-17 实测：test_7/8/9/10/13 一族随机红）。smoke 要的是"管线可复现"，
-# 故默认关；要验审查分级的用例（test_44）自行临时开，A/B 需要开时 shell 里显式
-# `QD_EVIDENCE_REVIEW=1` 即可（setdefault 尊重显式设置）。
+# 多吃一条脚本响应（2026-12-17 实测：test_7/8/9/10/13 一族随机红；2026-12-18 起
+# hold 只加标注、不再二次重写，但多出的那次审查调用仍会消耗脚本响应）。
+# smoke 要的是"管线可复现"，故默认关；要验审查分级的用例（test_44）自行临时开，
+# A/B 需要开时 shell 里显式 `QD_EVIDENCE_REVIEW=1` 即可（setdefault 尊重显式设置）。
 os.environ.setdefault("QD_EVIDENCE_REVIEW", "0")
 
 
@@ -2934,8 +2934,12 @@ def test_45_p1_6_evidence_review():
 
     # ② GroundingMixin 内实例方法存在（§12 A：返回结构化 verdict dict）
     check("② _run_evidence_review_call 方法定义存在",
-          "def _run_evidence_review_call(self, answer: str, corpus: str) -> dict:" in _src_g,
+          "def _run_evidence_review_call(self, answer: str, evidence: str) -> dict:" in _src_g,
           "")
+    # ②b 证据摘要按条目选取（2026-12-18 根因修复：禁止再盲切 1500 字）
+    check("②b _evidence_digest 按条目选取存在",
+          "def _evidence_digest(parts: List[str]" in _src_g
+          and "QD_EVIDENCE_CORPUS_CHARS" in _src_g, "")
 
     # ③ _run_inner 调用点 + 状态白名单
     # 2026-12-17：固定 +6000 字符窗口已短于函数体 ⇒ 调用点/白名单被截在窗口外误报；
@@ -2944,7 +2948,10 @@ def test_45_p1_6_evidence_review():
     _ri_end = _src_a.find("\n    def ", _ri + 1) if _ri >= 0 else -1
     _ri_body = _src_a[_ri:_ri_end] if (_ri >= 0 and _ri_end > 0) else ""
     check("③ _run_inner 调用 _run_evidence_review_call",
-          "_run_evidence_review_call(message, _corpus)" in _ri_body, "")
+          "_run_evidence_review_call(message, _evidence)" in _ri_body, "")
+    check("③ hold 走标注交付（不再隐藏原结论）",
+          "_label_hold(message" in _ri_body
+          and "_rewrite_held_answer" not in _src_g, "")
     check("③ 状态白名单排除异常状态（RunStatus 单源）",
           "_RunStatus.TRUNCATED.value" in _ri_body
           and "_RunStatus.GROUNDING_FAILED.value" in _ri_body,

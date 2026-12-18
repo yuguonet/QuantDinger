@@ -88,7 +88,7 @@ from .qd_plan import PlanMixin
 from .qd_guards import GuardMixin
 from .qd_budgeting import BudgetMixin
 from .qd_aftercare import AftercareMixin
-from .qd_grounding import GroundingMixin
+from .qd_grounding import GroundingMixin, _label_hold
 
 def _purge_transient_control(messages: list) -> int:
     """从会话消息里清除**上一轮遗留**的瞬态控制消息（防跨轮污染，2026-10-14）。
@@ -1509,25 +1509,27 @@ class QDAgent(MimocodeAgent, metaclass=_CapabilityMeta):
         status, message = self._run_grounding_gate(status, message)
 
         #  证据审查回合()
-        # grounding 通过后追加一次轻量反问(不重写 message,只用问答段追加到末尾;
-        # 异常状态(truncated/empty/budget_wrapped/grounding_failed)不做——那些
-        # 已经在主链处理过,再加自审无意义)。默认开,env QD_EVIDENCE_REVIEW=0/off/false/no 才关。
+        # grounding 通过后追加一次轻量反问（只审证据强度，不改写正文；异常状态
+        # truncated/empty/budget_wrapped/grounding_failed 不做——主链已处理）。
+        # 默认开，env QD_EVIDENCE_REVIEW=0/off/false/no 才关。
+        # 2026-12-18 用户裁定：hold **只加标注**（`_label_hold`），不再二次重写/隐藏
+        # ——旧重写链只看到 corpus[:1500] 且成功率 24%，让 97 次交付退化成固定文案。
         # P1-2：状态字面量收敛 RunStatus 单源
         if status not in (_RunStatus.TRUNCATED.value, _RunStatus.EMPTY.value,
                          _RunStatus.BUDGET_WRAPPED.value, _RunStatus.GROUNDING_FAILED.value):
-            _corpus = self._observation_corpus()
-            # §12 A+C（2026-12-16）：消费结构化 verdict；hold 必须改写或隐藏原结论。
-            _review = self._run_evidence_review_call(message, _corpus)
+            # §12 A+C（2026-12-16）：消费结构化 verdict；证据摘要按条目+数值行选取。
+            _evidence = self._evidence_digest()
+            _review = self._run_evidence_review_call(message, _evidence)
             _verdict = _review.get("verdict") if isinstance(_review, dict) else "unknown"
-            _rewrote = False
             if _verdict == "hold":
-                message, _rewrote = self._rewrite_held_answer(message, _corpus)
+                message = _label_hold(message, str(_review.get("reason") or ""))
             # 埋点：每次自审落 evidence_review trace 事件。
             try:
                 self.trace.emit("evidence_review", **{
                     "verdict": _verdict,
                     "reason_head": str(_review.get("reason") or "")[:80],
-                    "rewrote": _rewrote,
+                    "delivered": "labeled" if _verdict == "hold" else "skipped",
+                    "digest_chars": len(_evidence),
                 })
             except Exception:
                 pass

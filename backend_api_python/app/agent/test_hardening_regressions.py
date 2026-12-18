@@ -15,7 +15,7 @@ sys.path.insert(0, str(backend_root()))
 from app.agent.cards.memory_loop import module as memory_loop
 from app.agent import qd_plan
 from app.agent.qd_plan import PlanMixin
-from app.agent.qd_grounding import GroundingMixin
+from app.agent.qd_grounding import _evidence_digest, _label_hold
 from app.agent.utils.grounding import verify_spans
 
 
@@ -122,52 +122,37 @@ def test_calibration_requires_a_domain_from_the_plan():
     assert '_dc.get(_dom) if _dom else None' in source[calibration_start:execution_start]
 
 
-class _FakeModel:
-    def __init__(self, content):
-        self.content = content
-        self.query_kwargs = None
+def test_hold_answer_is_labeled_not_rewritten():
+    """hold 交付 = 原结论前加标注（2026-12-18 用户裁定：不重写、不隐藏）。
 
-    def query(self, messages, **kwargs):
-        self.query_kwargs = kwargs
-        return {"content": self.content}
-
-
-class _GroundingProbe(GroundingMixin):
-    def __init__(self, content):
-        self.model = _FakeModel(content)
-        self.checked = []
-
-    def _grounding_violation_timed(self, text, corpus):
-        self.checked.append((text, corpus))
-        return "unsupported" if "未核实数字" in text else None
-
-    def _banned_violation(self, text):
-        return "unsupported claim" if "必然上涨" in text else None
+    旧行为（二次 LLM 重写，失败即把原结论换成固定文案）让 97/127 次 hold 用户
+    拿不到答案，这里必须保证原文一字不少。
+    """
+    answer = "必然上涨 999"
+    out = _label_hold(answer, "证据链不足，资金项缺失")
+    assert out.startswith("【未通过证据自审·证据链不足，资金项缺失】")
+    assert out.endswith(answer)
+    assert "结论暂缓" not in out
 
 
-def test_held_answer_is_rewritten_without_tools_and_rechecked():
-    probe = _GroundingProbe("基于现有证据，暂不作方向判断。")
-    answer, rewritten = probe._rewrite_held_answer("必然上涨 999", "close=10")
-    assert rewritten
-    assert answer == "基于现有证据，暂不作方向判断。"
-    assert probe.model.query_kwargs == {}
-    assert probe.checked == [(answer, "close=10")]
+def test_hold_label_falls_back_when_reason_blank():
+    out = _label_hold("原始结论", "   ")
+    assert "证据链不足" in out
+    assert out.endswith("原始结论")
 
 
-def test_held_answer_with_invalid_rewrite_is_withheld():
-    probe = _GroundingProbe("结论含未核实数字")
-    answer, rewritten = probe._rewrite_held_answer("原始结论", "close=10")
-    assert not rewritten
-    assert "原始结论" not in answer
-    assert "结论暂缓" in answer
+def test_evidence_digest_keeps_later_tool_evidence():
+    """回归：旧实现 corpus[:1500] 盲切 ⇒ 审查员只看得到最早的几条工具。
 
-
-def test_held_answer_is_withheld_if_rewrite_changes_nothing():
-    original = "基于现有证据，暂不作方向判断。"
-    probe = _GroundingProbe(original)
-    answer, rewritten = probe._rewrite_held_answer(original, "close=10")
-    assert not rewritten
-    assert answer != original
+    新摘要按条目均分预算，后面的工具（含关键数字）必须能进摘要。
+    """
+    filler = "\n".join("无关描述行 %d" % i for i in range(300))   # 无数字噪声
+    key = "深亏阈值 15.0% 位置分位 95.0 乖离 12.3 换手 4.8"
+    digest = _evidence_digest([filler, key], budget=1200)
+    assert "深亏阈值 15.0%" in digest, "后段工具的数值证据被丢掉"
+    assert "[证据1" in digest and "[证据2" in digest, "每条工具都要露脸"
+    assert "本条省略" in digest, "截断必须显式标注"
+    assert len(digest) < 2000
 
 
 def _load_queue_modules(monkeypatch):

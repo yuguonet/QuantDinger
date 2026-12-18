@@ -21,6 +21,7 @@
 >
 > **同步记录**
 > - 2026-12-17 全面同步（署名：TeleAgent）：对照 12-14~12-16 战役代码实况更新——**P4-1 断路器 interceptor 化**（`breakers/` 七模块 + `run_context.py` RunContext 容器，`_execute_action_impl` 收敛至百行内）、**pack 层六件落地**（`domain_packs/finance/`：adapter/context_blocks/prompts/backtest_bridge/extractors/vocab，`chain/adapters.py` 已删）、**P4-4 weights 表拆分**（`qd_brew_state`/`qd_run_locks` 两新表）、**P0-2 span 级溯源**（`[tool#N]`/`[算式:…]` 标注协议 + verify_spans）、**P0-3 证据审查默认开 + verdict 结构化**（`parse_evidence_verdict`）、**watchlist 解耦**（`p_base` 冻结模型平移进 `chain/frozen_predict/`，技能去 AUC 打分）、**P1-1 钩子表 run_id 化**、**RunStatus 单源**（`chain/run_status.py`）、**观测度量骨架**（`chain/metrics.py` + `scripts/metrics_readout.py`）、**能力卡系统**（`cards/`，提智 Phase A+B 落地，详见 §3.16）。冲突处以代码为准。
+> - 2026-12-18 同步（署名：TeleAgent）：对照 12-17 两份审计报告 + 12-18 优化方案（v3 代码核对版）更新——**四项 Critical 全修复**：CR-1 `store.upsert_weight` 签名统一（7 处调用补 `cur`，四层权重回写链复活）、CR-2 `run_agent` 直调路径登记 `_active` + `request_stop_run(run_id)` 精确自停（agent.py:377-392）、CR-3 `inject_context` 消费落地（pre_plan/pre_deliver 两口注入，qd_agent.py:1087-1094/1164-1174）、CR-4 anti_pattern 阶梯 level 决策（4 连 advise / 7 block / 10 disable，module.py:81-91）+ **H10 预算口径**（成本计数器按请求归零，回炉轮不放大 3 倍）；**证据审查 hold 改纯标注**（2026-12-18 用户裁定移除重写链，成功率 24% 的旧链已删）；**域门两路信号**（`_evidence_review_applies`：域词面 ∪ 工具域）；**技能检索别名+BM25 已落地**（skills_adapter.py:911，P1-4b 修别名硬编码）；**preselect/ 目录已并 plan/**（空域观测在 `plan/plan_stats.py`）；**QD_TOOL_CONNECT 四态单位**（tool/group/skill/capability，`plan/tool_groups.py`）。后续排期锚点见 `app_agent优化方案_20261218.md`（A1 快照/M7 轨迹库/G1 域包合同化优先）。冲突处以代码为准。
 
 ---
 
@@ -726,12 +727,15 @@ BUDGET_WRAPPED/GROUNDING_FAILED/LIMITS_EXCEEDED/INTERRUPTED/ERROR）——qd_age
   黄金样本双向验证（编造价格/比率/跨轮拦、标注真数据过）。
 
 **证据审查（自审轮，默认开）**：grounding gate 之后一次独立 LLM 调用（`qd_grounding._run_evidence_review_call`，
-`QD_EVIDENCE_REVIEW` 默认开）按四段式（①列证据 ②指最弱 ③「暂不判断:理由」④「结论可交付」）自审证据强度。
+`QD_EVIDENCE_REVIEW` 默认开）按四段式（①列证据 ②指最弱 ③「暂不判断：理由」④「结论可交付」）自审证据强度。
+**域门**（2026-12-17，`_evidence_review_applies`）：域词面（`review_applies`，卡 domain_keywords）∪ **本轮实际调用的
+工具域**两路信号——仅 finance/data 跑审查；「6700xx 今天涨了吗」这类只有标的无域词的问法靠工具域兜底命中；
+代码/方法论交付直接 unknown 放行（不花 LLM 不误拦）。
 **verdict 结构化消费**（`parse_evidence_verdict` → pass/hold/unknown）：pass/unknown 不动交付（消除纯增 token）；
-hold 追加固定文案标注（`【证据强度提示】本轮部分结论证据偏弱`，无数字不可误读为新证据）；
-有界重写（`QD_EVIDENCE_REVIEW_REWRITE`，默认关，等离线对拍）复用 gate 重写形态、自带收敛预算。
-每次自审落 `evidence_review` trace 事件（verdict/reason_head/rewrote）。实测存量答案 85% 判 hold——
-审查对弱结论拦截信号强，但也提示存量答案证据面普遍偏弱。
+hold 只加标注（`_label_hold`：`【证据强度提示】本轮部分结论证据偏弱`，无数字不可误读为新证据）。
+**2026-12-18 用户裁定：移除二次重写链**——旧 `_rewrite_held_answer`（hold → 二次 LLM 重写正文）实测成功率仅 24%，
+97 次交付退化成固定文案，已删；`QD_EVIDENCE_REVIEW_REWRITE/_RETRIES` 旋钮随之退役。
+每次自审落 `evidence_review` trace 事件（verdict/reason_head/delivered=labeled|skipped/digest_chars）。
 
 ### 3.8 计划质量轻校验（`_plan_lint`）
 
@@ -744,7 +748,7 @@ hold 追加固定文案标注（`【证据强度提示】本轮部分结论证�
 
 | 模块 | 观测 | 阈值（写死在 docstring） |
 |---|---|---|
-| `preselect/preselect_stats.py` | 空域占比 | >2% 补域词典 → >5% 放宽 GATE → >10% 查 prompt/模型（P9 已从 `tools/` 迁出） |
+| `plan/plan_stats.py`（空域观测已并入；`qd_plan.py:_empty_route` 稳定归类） | 空域占比 | >2% 补域词典 → >5% 放宽 GATE → >10% 查 prompt/模型（⚠️ preselect/ 目录已不存在，词表/共现/统计全在 plan/；P9 迁移终点是 plan/ 不是 preselect/） |
 | `chain/judge_stats.py` | judge vs 规则锚点分歧率 | <10% 且样本>100 ⇒ 永远别开；>20% ⇒ 建人工校准集 |
 
 设计约束：只观测，不自动改判定行为；原因标签走 `_empty_route()` **稳定归类**（gate/no_pick/lint_void/call_error/unknown），不许存 `reason` 原文（改文案会断统计）；空域日志 keyword **`preselect-empty-face`**。
@@ -898,6 +902,12 @@ manifest（`card.yaml`）缺必填字段拒绝加载；状态单源 `effective_s
 **hook 点**（宿主各一行 emit）：`pre_plan / plan_lint / pre_action / post_action / pre_deliver /
 post_deliver / on_compact / on_replan / on_trace`。与 `qd_hooks.py`（session 级外部钩子面：
 SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 CardRuntime（双份执行/双份终止）。
+
+> **inject 消费（CR-3 修复，2026-12-17 审计）**：`inject_context`/`rewrite` 效果此前 8 处调用点全丢弃，
+> 现两口真实进上下文——**pre_plan**（ledger 工作记忆：purge 后注入 user 消息【工作记忆注入】带使用指引，
+> qd_agent.py:1164-1174）与 **pre_deliver**（台账摘要追加交付文本，qd_agent.py:1087-1094）；
+> 其余 hook 的 inject 仍不消费（on_compact 等消费属优化方案 A1 范畴）。
+> **on_replan（回炉）**：1046 行 `_rec, _rinj`（记录/注入双返回）。
 
 **落地卡（14 张）**：`ledger`（分析台账：只读现役 tool_io + 补记失败/非数据调用，coverage 双指标
 `ledger_coverage_data`+`tool_call_total`）/ `anti_pattern`（护栏 DSL 影子双跑，StreakStore 新建）/
@@ -1320,7 +1330,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 |---|---|---|---|---|
 | 1 | JSONL 原子写（tmp+replace+文件锁，aggregator/context_frame/evaluator 收口） | 修 | `chain/` | ✅ 已收口（`utils/jsonl_io.append_jsonl` 跨进程锁+fsync+原子追加，trace/metrics/卡片指标全走它） |
 | 2 | 可观测性 fail-open 分级（trace.emit except 至少 warning 一次；fail-open 链结构化 error 事件进 trace） | 修 | `qd_agent`/`utils/` | ✅ trace_adapter warn-once 去重已落地 |
-| 3 | **闭环断层决策**：calibration→p_final 止于 JSONL，未接回模型选择/技能排序——明确补通路或承认离线研究降级文档承诺 | 决策 | `chain/calibration`/`weight_feed` | 🟡 P3 接线已通（§21.2）；行为反哺通路（权重→预选/技能排序）仍只到 domain 粒度——按 O-6 裁定"限展示" |
+| 3 | **闭环断层决策**：calibration→p_final 止于 JSONL，未接回模型选择/技能排序——明确补通路或承认离线研究降级文档承诺 | 决策 | `chain/calibration`/`weight_feed` | ✅ CR-1 已修（upsert_weight 签名统一，四层权重回写链复活）；P3 接线已通（§21.2）；行为反哺通路（权重→预选/技能排序）仍只到 domain 粒度——按 O-6 裁定"限展示"；后续按 `app_agent优化方案_20261218.md` B1（教训反哺双口）推进 |
 | 4 | RAG pg_vector_store：异常路径 close、向量落维度、zip 对齐 assert、DashScope api_key 函数注入 | 修 | `rag/` | 待专项 |
 | 5 | 权重反馈口径统一（weight_feed vs calib_feed T+N 窗口、去重单一函数；evaluator 外层 except 拆 per-layer） | 修 | `chain/` | 🟡 P4-4 表拆分已落地（口径单义）；窗口/去重统一待专项 |
 | 6 | skill 装载脆弱（裸名模块导入改包内相对导入/注册表名映射） | 加固 | `skills_adapter` | 待专项 |
@@ -1358,7 +1368,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | **`QD_BENCH_MAX_ROLLOUTS`** | 5 | ★ **F19**（2026-10-18）：`qd_bench run --num-rollouts N` 的 N 上限（预算闸门，防误触烧钱）；未设/0/负/非法 ⇒ 告警回落 5。N 超上限 ⇒ 触服务前拒绝（exit 2）。每轮仍受 `AGENT_RUN_TOKEN_BUDGET` 约束 ⇒ N 轮总成本 ≈ N × 单轮 |
 | `QD_WEIGHT_TTL` / `QD_FEED_MIN_SAMPLES` | 600 / 5 | 权重快照 / 慢调最小样本 |
 | `QD_RESOLVER` / `QD_RESOLVER_CLARIFY` | 1 / 1 | 实体解析总开关 / 只反问 vs 只解析 |
-| `QD_EVIDENCE_REVIEW` / `_REWRITE` / `_RETRIES` | 1 / 0 / 1 | 证据自审总开关（默认开）/ 有界重写（默认关等对拍）/ 重写次数上限 |
+| `QD_EVIDENCE_REVIEW` | 1 | 证据自审总开关（默认开；`_REWRITE`/`_RETRIES` 已随 2026-12-18 重写链移除而退役） |
 | **`QD_CARD_*`** | shadow | 能力卡单卡开关（`QD_CARD_LEDGER` 等，值 shadow/active/off；`QD_CARD_CTX_BUDGET`=4000 token、`QD_CARD_CALLS_BUDGET`=4 为全局预算，见 §3.16） |
 | `QD_POST_MARKET_BATCH_EVENT` | post_market_batch | 盘后批次事件名（env 可覆盖，scheduler 门控收敛常量） |
 | `QD_PROVIDER_MAP` / `QD_CODE_VERSION` | - / unknown | 供应商映射 / 版本标识 |
@@ -1996,8 +2006,11 @@ U = w1·格子样本缺口(max(0, 1 − n_eff/30))
 | **P1-f 卡对照基线** | ✅ 阶段 A 落地：`card_baseline.py --split-by cards_active --card-id <卡>` 出 A/B 两组对照指标 + kill_criteria 裁决输出；**实测裁决：A 组样本 0**（卡 active 后进程未重启、cards_active 尚无 active 记录）→ 基线不可判定，继续影子运行积累。trace 全量 982 runs：B 组 success_rate 0.8187 / steps_mean 2.14 | `scripts/card_baseline.py`、`trace_adapter.py` |
 | **P1-e 算式重算** | ✅ 已落地：`_verify_formula` 纯函数（四则结果在等号左/右、百分比加成 `B×(1±r%)`、变化率 `(B−C)/C`、操作数须在语料、复杂表达式拒）；算式 span 扩展 span 后首数（中文标签夹数字）；黄金样本 11 例双向验证全绿 + 变异自检有 bite | `utils/grounding.py`、`tests/test_p1_e_formula_recompute_20261217.py` |
 | **P2-d 规划器延迟对拍** | 🟨 离线分布已出（近 7 日 746 runs）：**preselect 耗时 trace 不可测**（tool_plan 与 run_start 同刻落盘，需 plan_stats 落盘或真实对拍）；grounding 段 p50 0.12s / **p90 25.5s**（证据审查 LLM 调用是长尾主因）。真实对拍（双模型同 query）成本待用户裁定 | `tmp/planner_latency_profile.py`（复跑工具） |
+| **12-17 审计四 Critical 修复** | ✅ CR-1 upsert_weight 签名统一（7 处调用补 cur，四层权重回写复活）；CR-2 直调路径登记 `_active` + `request_stop_run(run_id)` 精确自停；CR-3 inject_context 两口消费（pre_plan 工作记忆/pre_deliver 台账摘要）；CR-4 anti_pattern 阶梯 level 决策（4 advise/7 block/10 disable）；附 H10 预算口径（成本计数器按请求归零） | `chain/store.py`、`agent.py`、`qd_agent.py`、`cards/anti_pattern/module.py`（详见 `app_agent审计报告_20261217.md`） |
+| **12-18 证据审查降级** | ✅ hold 改纯标注 `_label_hold`（用户裁定移除重写链：旧链成功率 24%，97 次交付退化固定文案）；域门两路信号 `_evidence_review_applies`；`QD_EVIDENCE_REVIEW_REWRITE/_RETRIES` 退役 | `qd_agent.py:1510-1535`、`qd_grounding.py:376-440` |
+| **技能检索别名+BM25** | ✅ 精确名+别名+BM25（语义对齐 MiMo-Code）；P1-4b 修复 metadata.aliases 硬编码永不生效 | `skills_adapter.py:911-919,65-67` |
 
-**剩余欠账（诚实清单）**：fewshot/memory_loop 卡准入对照基线（重启进程积累 active 卡样本后按 `--split-by` 裁决）；P2-d 真实对拍成本确认后执行；`[工具输出改造规则]` 与 span 协议采纳率的月度读数。
+**剩余欠账（诚实清单）**：fewshot/memory_loop 卡准入对照基线（重启进程积累 active 卡样本后按 `--split-by` 裁决）；P2-d 真实对拍成本确认后执行；`[工具输出改造规则]` 与 span 协议采纳率的月度读数；12-17 审计 High 级 12 项（H1 MCP in_flight 泄漏 / H5 系数覆盖无锁 / H6 租约无属主校验 / H7 verdict 三套标度等，见 `app_agent审计报告_20261217.md`）；后续排期以 `app_agent优化方案_20261218.md` 为锚（优先级：D2 pin+冒烟 / C1 读数 / M7 轨迹库 → A1 快照 / A2 预算 → B1 教训双口 → G1 域包合同化）。
 
 ### 21.3 分层配额（v5 §19.2 拍板，已落代码）
 

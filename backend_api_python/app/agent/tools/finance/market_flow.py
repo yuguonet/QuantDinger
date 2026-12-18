@@ -110,11 +110,19 @@ def _slope(timestamp: Any, net_yi: Optional[float],
     """同进程多时点累计净额的流出斜率；窗口不足明确不可用，不外推。"""
     if net_yi is None:
         return {"usable": False, "reason": "当日净额不可用"}
-    ts = str(timestamp or "")
-    try:
-        cur = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return {"usable": False, "reason": "快照时间戳无法解析"}
+    ts = str(timestamp or "").replace("T", " ").strip()
+    # 时间戳格式不统一（上游有的给到秒、有的只到分钟、有的用 ISO 'T'）：
+    # 实测 "2026-12-18 10:26" 会让 %H:%M:%S 解析失败，斜率整块变成"不可用"。
+    cur = None
+    for fmt, cut in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16),
+                     ("%Y-%m-%d", 10)):
+        try:
+            cur = datetime.strptime(ts[:cut], fmt)
+            break
+        except ValueError:
+            cur = None
+    if cur is None:
+        return {"usable": False, "reason": f"快照时间戳无法解析({ts!r})"}
     _SLOPE_POINTS.append((cur, net_yi))
     pts = [p for p in _SLOPE_POINTS if (cur - p[0]).days == 0 and p[0] <= cur]
     if len(pts) < 2:

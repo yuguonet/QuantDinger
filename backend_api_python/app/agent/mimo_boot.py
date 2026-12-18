@@ -8,7 +8,8 @@
   4. 都没有 → 报错并给出确切安装命令（不再抛裸 ModuleNotFoundError）
 
 mimoagent 取码注意：XiaomiMiMo/mimoagent 的 **mimo-oss 分支**才是完整框架
-（main 是上游 miniswe-agent 基线）。
+（main 是上游 miniswe-agent 基线）；且必须按下方 `MIMOAGENT_PIN` 的 commit 取，
+不能用分支名（分支会移动，装到的版本不可复现）。
 
 ★ 本模块还负责一件「第三方朝 stdout 输出」的收口（契约：stdout = 结果通道）：
   mimoagent 日志 handler 收口 stderr（下方 ensure_console_on_stderr）——
@@ -26,20 +27,36 @@ from pathlib import Path
 # （历史调试产物：裸 print 摘要 + CWD 落 llm_inputs.log）已从包内根除 ——
 # 原「默认关」策略随之撤销，无需也不应再设该环境变量。
 
-_INSTALL_HINT = """\
+# ── 依赖 pin（2026-12-18 D2）─────────────────────────────────────────────
+# 【为什么必须 pin】上游 `mimo-oss` 是**浮动分支**：此前安装提示直接指向
+#   `refs/heads/mimo-oss.tar.gz`，容器重建/换机重装会静默换版本，而我们对上游
+#   内部契约（_do_compact / _parse_tool_call / token_stats / MIMOCODE_CORE_TOOL_NAMES）
+#   是 getattr 式访问——改了名不会报错，只会静默降级（见 upstream_compat.py 头注释）。
+# 【口径】按 **commit** 取，不按分支、也不 pin tarball 哈希（GitHub 重新打包会变，
+#   实测同一 commit 两次下载 sha256 不一致）。当前 pin = 本地已验证运行的版本基线
+#   （mimoagent 0.1.0 @ 2026-10-15 分支头）。
+# 【升级流程】改 MIMOAGENT_PIN → 重装 → 跑 tests/test_v9_mimo_upstream_contract_*.py。
+#   本常量是 pin 的唯一真源，不另建 requirements 清单（避免两处漂移）。
+# 【Windows 兼容补丁】上游四个文件假设 POSIX（路径/shell/rg/prompt），本机装好后需
+#   一次性打 `backend_api_python/patches/mimoagent_windows.patch`——那是一次性的**环境
+#   动作**，不并入本仓运行链路（agent 运行时既不检测也不自动补打）；补丁已在位时
+#   四个文件带「QD 补丁」标记，可据此自查。
+MIMOAGENT_PIN = "467f0a19016f0ac4d63b8d17a1f0da9ba07f232c"
+MIMOAGENT_SPEC = ("mimoagent @ https://github.com/XiaomiMiMo/mimoagent/archive/"
+                  f"{MIMOAGENT_PIN}.tar.gz")
+
+_INSTALL_HINT = f"""\
 未找到 mimoagent（QuantDinger agent 执行核）。请任选其一：
 
   A. 直接安装（推荐，无需 git；要求 Python 3.12.x）：
-     pip install "mimoagent @ https://github.com/XiaomiMiMo/mimoagent/archive/refs/heads/mimo-oss.tar.gz"
+     pip install "{MIMOAGENT_SPEC}"
 
-  B. git 方式：
-     pip install "mimoagent @ git+https://github.com/XiaomiMiMo/mimoagent.git@mimo-oss"
+  B. git 方式（同样钉住 commit，禁止用分支名）：
+     pip install "mimoagent @ git+https://github.com/XiaomiMiMo/mimoagent.git@{MIMOAGENT_PIN}"
 
-  C. 源码方式（不安装包）：克隆 mimo-oss 分支后把 src/ 路径给环境变量：
+  C. 源码方式（不安装包）：取同 commit 的源码后把 src/ 路径给环境变量：
      set MIMOAGENT_SRC=D:\\path\\to\\mimoagent\\src      (Windows)
      export MIMOAGENT_SRC=/path/to/mimoagent/src        (Linux/macOS)
-
-注意：分支是 mimo-oss（main 是上游基线，缺 QDAgent 所需的完整框架）。
 """
 
 

@@ -26,6 +26,7 @@ from pathlib import Path
 
 # 【2026-10-13·P5】legacy 目录**不再进 sys.path**，包内一律相对导入，
 # 因此测试也改用绝对导入 `app.agent.*`（与包外生产代码同款）。
+from app.agent.qd_grounding import GroundingMixin
 from app.agent.qd_guards import GuardMixin
 from app.agent.qd_plan import PlanMixin
 from app.agent.qd_tool_face import ToolFaceMixin
@@ -235,7 +236,7 @@ def test_deny_output_shape() -> None:
     assert out["metadata"]["danger_denied"] is True
 
 
-class _FakeSelf(GuardMixin, PlanMixin):
+class _FakeSelf(GuardMixin, PlanMixin, GroundingMixin):
     """替身：**继承**被测 mixin，只补它们真正读到的那几个属性。
 
     用替身而不是真造 QDAgent（真造要 model + env + 工具面冷启动 3s），
