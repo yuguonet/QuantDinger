@@ -155,6 +155,39 @@ def test_executable_skills_creates_no_duplicate_module(_reset_cache):
     assert not shadows, f"出现影子模块实例（应按包路径导入）: {shadows}"
 
 
+def test_executable_skills_recovers_after_discovery_exception(_reset_cache, monkeypatch):
+    """D14：发现异常只对本轮 fail-open，下一轮允许恢复。"""
+    from app.agent import skills_adapter as sa
+    calls = {"n": 0}
+
+    def _flaky(self):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("temporary discovery failure")
+        return {"recovered": {"run": "run"}}
+
+    monkeypatch.setattr(sa.QDSkillAdapter, "_build_executable_skills_map", _flaky)
+    assert qs._executable_skills() == {}
+    assert qs._EXECUTABLE_SKILLS_CACHE is None
+    assert qs._executable_skills() == {"recovered": {"run": "run"}}
+    assert calls["n"] == 2
+
+
+def test_executable_skills_valid_empty_map_still_cached(_reset_cache, monkeypatch):
+    """D14：合法空表不是异常，保持缓存，避免每轮重复扫描。"""
+    from app.agent import skills_adapter as sa
+    calls = {"n": 0}
+
+    def _empty(self):
+        calls["n"] += 1
+        return {}
+
+    monkeypatch.setattr(sa.QDSkillAdapter, "_build_executable_skills_map", _empty)
+    assert qs._executable_skills() == {}
+    assert qs._executable_skills() == {}
+    assert calls["n"] == 1
+
+
 def test_no_spec_from_file_location_in_qd_service():
     """源码守卫：不许回退到按文件路径加载。
 

@@ -7,14 +7,18 @@
   ② **依赖面**：pack 内文件不 import 框架私有符号（_OD 开头下划线模块）、
      不 import 'core'/'framework' 等价名——依赖铁律（约束 C1）；
   ③ **manifest 面**：pack.py 是机器可读 manifest（key 值声明，非散落注释）——
-     拔插对拍基线（换域=复制 pack 改名）。
+     拔插对拍基线（换域=复制 pack 改名）；
+  ④ **组合根面**（2026-12-19 批次4）：`wiring.PACK_BINDINGS` 声明的每个绑定都能
+     解析到 pack 内真实文件（模块可见、属性存在、scan_targets 文件在）——
+     绑定表是唯一允许写域名的位置，必须与 pack 实体对得上。
 
 用法：python -m app.agent.domain_packs.pack_lint [--pack-dir X]
-输出：体检报告（✓ 通过 / ✗ FAIL 项 + 退出码 0/1）。不依赖外部——纯静态，
+输出：体检报告（[OK] 通过 / [FAIL] FAIL 项 + 退出码 0/1）。不依赖外部——纯静态，
 fail-open 报告自身异常（体检工具挂了标 report_error 让调用方看见）。
 """
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import sys
@@ -22,8 +26,88 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 _PACKS = Path(__file__).resolve().parent
+_AGENT_ROOT = _PACKS.parent       # app/agent —— 相对导入还原的基准
 
-_REQUIRED_KEYS = ("name", "adapter", "context_blocks", "prompts", "extractors", "vocab")
+_REQUIRED_KEYS = ("name", "adapter", "context_blocks", "prompts",
+                  "backtest_bridge", "extractors", "vocab")
+
+# 依赖面判据（约束 C1 / 拔插化，2026-12-19 P1-7）：
+#   · pack 是 PLUGIN——不许 import 任何 `_` 私有模块（框架私有实现）；
+#   · 不许 core/framework 等价名；
+#   · 不许反向 import 消费层（chain/plan/capabilities/qd_*）——那是装配 pack 的框架侧；
+#   · 相对导入不得越出 agent 目录。
+# 判据按 **AST 解析后的模块前缀** 做：字符串包含法识别不了 `from ...log` /
+# `from app...` 这类本仓真实形态（删/改目标后 lint 全绿 = 硬规则没有守卫）。
+_CONSUMER_LAYERS = ("chain", "plan", "capabilities")
+_CONSUMER_PREFIXES = ("qd_",)
+_FORBIDDEN_TOPS = ("core", "framework")
+
+
+def _package_parts(py: Path) -> List[str]:
+    """文件所在包相对 app/agent 的段（domain_packs/finance/x.py -> [domain_packs, finance]）。"""
+    try:
+        rel = py.resolve().relative_to(_AGENT_ROOT)
+    except Exception:
+        return []
+    return list(rel.with_suffix("").parts[:-1])
+
+
+def _strip_host_prefix(segs: List[str]) -> List[str]:
+    """绝对导入剥掉宿主前缀（app.agent./backend_api_python.app.agent.），只留 agent 内段。"""
+    if "agent" in segs:
+        return segs[segs.index("agent") + 1:]
+    return segs
+
+
+def _import_targets(py: Path, tree: ast.AST):
+    """产出 (模块段列表 | None, 原文标签)；None = 相对导入越出 agent 目录。"""
+    pkg = _package_parts(py)
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                out.append((_strip_host_prefix(alias.name.split(".")), alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            mod = [s for s in (node.module or "").split(".") if s]
+            label = "." * node.level + (node.module or "")
+            if not node.level:
+                out.append((_strip_host_prefix(mod), label))
+                continue
+            up = node.level - 1
+            if up > len(pkg):
+                out.append((None, label))
+                continue
+            base = pkg[:len(pkg) - up] if up else list(pkg)
+            out.append((base + mod, label))
+    return out
+
+
+def _deps_issues(py: Path) -> List[str]:
+    """单个 pack 文件的依赖面问题（AST 模块前缀判定）。"""
+    try:
+        src = py.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [f"{py.name}: import 面无法解析（{type(e).__name__}: {e}）"]
+    issues: List[str] = []
+    for segs, label in _import_targets(py, tree):
+        if segs is None:
+            issues.append(f"{py.name}: {label} 越出 agent 目录")
+            continue
+        if not segs:
+            continue
+        if any(s.startswith("_") and not s.startswith("__") for s in segs):
+            issues.append(f"{py.name}: {label} 引入 `_` 私有模块")
+            continue
+        if segs[0] in _FORBIDDEN_TOPS:
+            issues.append(f"{py.name}: {label} 依赖 core/framework 等价名")
+            continue
+        if segs[0] in _CONSUMER_LAYERS or str(segs[0]).startswith(_CONSUMER_PREFIXES):
+            issues.append(f"{py.name}: {label} 反向 import 消费层 {segs[0]}")
+    return issues
 
 
 def lint_pack(pack_dir: Path) -> Dict[str, List[str]]:
@@ -56,22 +140,64 @@ def lint_pack(pack_dir: Path) -> Dict[str, List[str]]:
                     out["contract"].append(f"PACK[{k}]={v} 文件不存在（声明=契约断裂）")
                 elif v and k == "prompts" and not tgt.is_dir():
                     out["contract"].append(f"PACK[prompts]={v} 非目录（声明=契约断裂）")
-        # ② 依赖面：pack 内文件不 import 框架私有（_开头模块名）或 core/framework
+        # ② 依赖面：pack 是 PLUGIN——import 目标按 AST 解析后的模块前缀判定
+        #    （字符串包含法识别不了 `from ...log` / `from app...` 等真实形态）。
         for py in sorted(pack_dir.rglob("*.py")):
-            try:
-                src = py.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                continue
-            for line in src.splitlines():
-                s = line.strip()
-                if s.startswith("from ") or s.startswith("import "):
-                    # 框架私有：from .._x / import _x（相对或绝对下划线模块）；
-                    # 'core'/'framework' 等价名兜底（拔插对拍语义）
-                    if "from ._" in s or "from .._." in s or "import _core" in s \
-                            or "import core" in s or "import framework" in s:
-                        out["deps"].append(f"{py.name}: {s[:60]}")
+            out["deps"].extend(_deps_issues(py))
     except Exception as e:
         out["manifest"].append(f"体检异常（fail-open）: {type(e).__name__}: {e}")
+    return out
+
+
+def lint_bindings() -> Dict[str, List[str]]:
+    """组合根体检：`PACK_BINDINGS` 每个绑定都能解析到 pack 内真实文件。
+
+    判据（比"文件存在"更严）：模块可见 + 属性存在（`wiring.require`）、
+    context_blocks 每个块名可装载、scan_targets 的 json 在盘上。
+    返回 {"bindings": [问题行]}；空 = 全绿。
+    """
+    out: Dict[str, List[str]] = {"bindings": []}
+    try:
+        from . import wiring
+    except Exception as e:      # noqa: BLE001 —— 体检自身异常要让调用方看见
+        out["bindings"].append(f"wiring 不可导入: {type(e).__name__}: {e}")
+        return out
+    for domain, spec in sorted(wiring.PACK_BINDINGS.items()):
+        spec = spec if isinstance(spec, dict) else {}
+        pd = _PACKS / domain
+        if not pd.is_dir():
+            out["bindings"].append(f"{domain}: pack 目录不存在 {pd}")
+            continue
+        # ① context_blocks：声明名 vs 实际可装载名
+        declared = spec.get("context_blocks") or {}
+        loaded = wiring.blocks(domain)
+        missing = [n for n in declared if n not in loaded]
+        for name in missing:
+            out["bindings"].append(f"{domain}.context_blocks[{name}] 装载失败")
+        # ② 其余绑定点：require（严格解析）+ 文件落位（模块文件在 pack 内）
+        for key in spec:
+            if key == "context_blocks":
+                continue
+            if key == "scan_targets":
+                p = _PACKS / str(spec[key])
+                if not p.is_file():
+                    out["bindings"].append(f"{domain}.scan_targets={spec[key]} 文件不存在")
+                continue
+            ref = spec[key]
+            if isinstance(ref, str):
+                mod_path = ref.partition(":")[0].split(".")
+                if len(mod_path) < 2 or mod_path[0] != domain:
+                    out["bindings"].append(
+                        f"{domain}.{key}={ref} 引用不在本 pack 内（组合根只绑本域）")
+                    continue
+                f = pd / ("/".join(mod_path[1:]) + ".py")
+                if not f.is_file():
+                    out["bindings"].append(f"{domain}.{key}={ref} 目标文件不存在 {f}")
+                    continue
+            try:
+                wiring.require(domain, key)
+            except Exception as e:  # noqa: BLE001 —— 收集全部问题，不首错即停
+                out["bindings"].append(f"{domain}.{key} 解析失败: {type(e).__name__}: {e}")
     return out
 
 
@@ -91,11 +217,20 @@ def main(argv=None) -> int:
             if issues:
                 failed = True
                 for i in issues:
-                    print(f"  ✗ [{face}] {i}")
+                    print(f"  [FAIL] [{face}] {i}")
             else:
-                print(f"  ✓ [{face}] 通过")
+                print(f"  [OK] [{face}] 通过")
         if not any(res.values()):
-            print("  ✓ pack 体检全绿")
+            print("  [OK] pack 体检全绿")
+    print("── 组合根 PACK_BINDINGS ──")
+    bind_res = lint_bindings()
+    issues = bind_res.get("bindings") or []
+    if issues:
+        failed = True
+        for i in issues:
+            print(f"  [FAIL] [bindings] {i}")
+    else:
+        print("  [OK] [bindings] 通过")
     return 1 if failed else 0
 
 

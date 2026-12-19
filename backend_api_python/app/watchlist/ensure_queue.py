@@ -16,7 +16,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from app.utils.logger import get_logger
 
@@ -92,11 +92,3 @@ def _loop() -> None:
             logger.info("[label.queue] 后台补算完成: %s", stats)
         except Exception as e:
             logger.warning("[label.queue] 后台补算失败 n=%d: %s", len(batch), e)
-
-
-def shutdown(timeout: float = 1.0) -> None:
-    """进程退出前可调用；daemon 线程通常无需显式停。"""
-    _q.put(None)
-    t = _worker
-    if t is not None:
-        t.join(timeout=timeout)

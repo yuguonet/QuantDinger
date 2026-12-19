@@ -79,6 +79,11 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             logger.warning("[card] %s id=%s 与目录名不一致，拒绝加载", card_yaml, card_id)
             continue
         sw = data.get("switch") or {}
+        # K4（2026-12-19）：域标注进 CardSpec，供 CardRuntime 按 run 域装配；
+        # 空列表 = 全域通用。字符串写法（`domains: finance`）同样接受。
+        _doms = data.get("domains") or []
+        if isinstance(_doms, str):
+            _doms = [_doms]
         card = CardSpec(
             id=card_id,
             name=str(data.get("name") or card_id),
@@ -94,6 +99,7 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             switch_env=str(sw.get("env") or ""),
             switch_default=str(sw.get("default") or ""),
             path=str(card_yaml.parent),
+            domains=[str(d).strip() for d in _doms if str(d).strip()],
         )
         # 动态 import module（包内相对导入可用）
         mod = None
@@ -106,14 +112,16 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
                 logger.warning("[card] %s module 导入失败，跳过: %s", card_id, e)
                 continue
         card.module = mod
-        rt.add_card(card)
         reg = getattr(mod, "register", None) if mod is not None else None
         if callable(reg):
             try:
                 reg(rt, card)
             except Exception as e:
+                # P3-12（2026-12-19）：先注册 hook 再入表——原先 add_card 在前，
+                # register 抛错会留下"可见但无 hook"的半注册卡片。
                 logger.warning("[card] %s register 失败，跳过: %s", card_id, e)
                 continue
+        rt.add_card(card)   # 幂等；prompt/asset 卡无 register 时也需入表供 prompt_text 读取
         loaded.append(card)
         logger.info("[card] loaded %s (%s/%s)", card_id, card.kind, card.status)
     _LOADED = True

@@ -11,7 +11,7 @@
 且保持三个既有 API 不变（`_plan_prerun` 属性 / `_plan_prerun_done()`），
 ⇒ 调用点零改动、`qd_agent.py` 零增行。
 
-stand：`PlanMixin + ToolFaceMixin`，不建真 agent（`_plan_prerun_done`
+stand：`PlanService + 最小宿主`，不建真 agent（`_plan_prerun_done`
 只读 phase，无需 config/model）。
 """
 from __future__ import annotations
@@ -22,13 +22,12 @@ import pytest
 
 
 def _stand() -> object:
-    from app.agent.qd_plan import PlanMixin
-    from app.agent.qd_tool_face import ToolFaceMixin
+    from app.agent.qd_plan import PlanService
 
-    class _S(PlanMixin, ToolFaceMixin):
+    class _S:
         pass
 
-    return _S()
+    return PlanService(_S())
 
 
 # ── ① 完整迁移链 ────────────────────────────────────────────────────────

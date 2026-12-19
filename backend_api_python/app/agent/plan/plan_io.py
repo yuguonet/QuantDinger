@@ -24,7 +24,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..log import logger
-from .domain_state import DATA_DOMAIN_TOOLS
+from .domain_state import DATA_DOMAIN_TOOLS, DOMAIN_LABELS
 
 __all__ = [
     "PLAN_SYSTEM", "PLAN_PROMPT",
@@ -45,6 +45,37 @@ PLAN_PROMPT = _preselect_prompts["user"]
 #那一轮输入"里与目录无关的固定部分；口径单一可复现（同模板同值）。
 _PLAN_FIXED_CHARS = len(PLAN_SYSTEM) + len(PLAN_PROMPT.format(
     query="", already="", catalog="", max_tools=0, history="", skills=""))
+
+def _plan_domain_names() -> List[str]:
+    """可选任务域 = 已装配域卡片（拔插事实源）；卡片为空时回退工具域表。
+
+    只认"有卡片的域"，不把 `knowledge/sysctl` 这类工具分组当任务域推给模型。
+    """
+    try:
+        from ..domain_profiles import registered_domains
+        names = list(registered_domains())
+    except Exception:  # noqa: BLE001 —— 注册表不可用按域表回退（fail-open）
+        names = []
+    return names or sorted(DATA_DOMAIN_TOOLS)
+
+
+def _domain_values_line() -> str:
+    """可用领域值（强制枚举；唯一来源 = 域卡片注册表）。
+
+    用户口径（2026-12-19）：**提示词强制从枚举里选**，不做 `software→code`
+    这类同义归一——归一会把"模型没按要求输出"藏起来。可多选，逗号分隔；
+    无专属域填 chat（等价于不声明）。
+    """
+    try:
+        names = _plan_domain_names()
+    except Exception:  # noqa: BLE001 —— 提示词增强失败不得阻断规划
+        return ""
+    if not names:
+        return ""
+    items = " | ".join(f"{n}（{DOMAIN_LABELS.get(n) or n}）" for n in names)
+    return ("【领域取值】「领域」只能填：chat（通用/无专属域） | " + items
+            + "；可多选，用「,」分隔（如 code, finance）。不得自造域名。")
+
 
 def parse_skill_field(parsed, body: str, valid_skills: Sequence[str]) -> str:
     """从 plan JSON 里取技能名（2026-10-17 skill 进预选）。
@@ -141,6 +172,12 @@ def build_plan_messages(
     if coding_hint:
         body = body + "\n" + coding_hint
     system_content = PLAN_SYSTEM
+    # 域值自动注册（2026-12-19）：可用域 = 域表（工具目录派生），换域/加卡片
+    # 自动出现在提示词里。此前只有示例里的 finance，模型对 code 任务写
+    # `领域：software` ⇒ parse_plan 丢弃 ⇒ 工具面跑空（实测事故链）。
+    _dom_line = _domain_values_line()
+    if _dom_line:
+        system_content = system_content + "\n\n" + _dom_line
     if planner_context:
         system_content = system_content + "\n\n" + planner_context
     return [
@@ -237,16 +274,14 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     - tools：反引号包裹的 `工具名` 比对白名单
     - deliverables：从"交付要求"/"使用场景"段提取
     - domains/skill：从"## 规划元信息"段提取
-    - plan_text：全文（供 qd_agent 注入执行器）
+    - plan_text：去除事实底稿后的正文（供 qd_agent 注入执行器）
     """
     body = _strip_fence(text)
     valid = set(valid_names or ())
-    _valid_doms = set(DATA_DOMAIN_TOOLS)
+    _valid_doms = set(_plan_domain_names())
 
-    # 工具名提取：优先「## 工具清单」段（纯名列），回退调用语句（取括号前）
-    # 规划文本新增「## 工具清单」段（仿 SKILL.md frontmatter tools 字段），
-    #   机器提取的可靠来源；调用语句（`工具名(参数="值",...)`）仍保留供
-    #   执行器照抄（防改入参），但提取工具名用清单段优先。
+    # 工具名提取：优先「## 工具清单」段（纯名列），回退旧版调用语句（取括号前）。
+    # 工具清单是机器提取的可靠来源；旧版调用语句仅作兼容回退，新 G 模式只产高层阶段。
     tools = []
     _seen = set()
     _sec = re.search(r'##\s*工具清单\s*\n(.+?)(?:\n##|\Z)', body, re.S)
@@ -304,6 +339,7 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
 
     # domains/skill/task_mode：从"## 规划元信息"段提取
     domains = []
+    invalid_domains: List[str] = []   # 违反枚举的原始 token（显性观测，不做同义归一）
     skill = ""
     task_mode = "数据"   # 默认数据（安全默认：保留既有执行面；方法论由规划器显式声明）
     # P1-2（2026-12-13）：容错 `## 标题[:：]?[\\s\\n]*`——单行示例（`## 规划元信息：领域=X`）
@@ -317,9 +353,24 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
         _tm = re.search(r'任务类型[：:]\s*\**\s*(方法论|数据)\s*\**', _meta_text)
         if _tm:
             task_mode = _tm.group(1)
-        _dm = re.search(r'领域\s*[：:=]\s*([A-Za-z0-9_\-]+)', _meta_text)
-        if _dm and _dm.group(1) in _valid_doms:
-            domains = [_dm.group(1)]
+        _dm = re.search(r'领域\s*[：:=]\s*([^\n]*)', _meta_text)
+        if _dm:
+            # 强制枚举 + 可多选：只收注册域；chat/空/无 = 不声明域。
+            # 不做同义归一（software→code 会掩盖模型没按枚举输出的事实）。
+            _doms: List[str] = []
+            for _tok in re.split(r"[,，、/|]\s*", _dm.group(1)):
+                _m = re.match(r"[A-Za-z0-9_\-]+", _tok.strip().strip("`*_ "))
+                if not _m:
+                    continue
+                _d = _m.group(0).lower()
+                if _d in ("chat", "general", "none", "无", "空"):
+                    continue
+                if _d in _valid_doms:
+                    if _d not in _doms:
+                        _doms.append(_d)
+                elif _d not in invalid_domains:
+                    invalid_domains.append(_d)
+            domains = _doms
         _sm = re.search(r'引用技能[：:]\s*([A-Za-z0-9_-]+)', _meta_text)   # 只取技能名 token，遇全角/括注等非名符号即停（防「…（与上面一致）」括注污染）
         if _sm:
             skill = _sm.group(1)
@@ -365,12 +416,18 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     else:
         plan_mode = "G"
 
+    # G 模式的 facts survey 是规划底稿，不是执行 Skill；只在注入执行器的正文剥离，
+    # goal/tools/deliverables 仍从完整 body 解析，避免事实段干扰既有字段契约。
+    plan_text = re.sub(
+        r"(?ms)^##[ \t]*(?:已知事实|待核事实|待推导(?:结果)?)[ \t]*\r?\n.*?(?=^##[ \t]|\Z)",
+        "", body,
+    ).strip()
     out = {
         "goal": goal,
         "deliverables": deliverables,
         "domains": domains,
         "tools": tools,
-        "plan_text": body.strip(),
+        "plan_text": plan_text,
         # parsed（P0-2，2026-12-13）：语义从"JSON 解析成功"改为"结构解析出可用规划"——
         # goal 非空即 True（goal = R4 零相关裁剪的语义基准；body 恒非空不可用），
         # 下游 lint_selection(parsed=...) 的 R4/R4b/低置信告警链复活（此前恒 False 死代码）。
@@ -381,5 +438,9 @@ def parse_plan(text: str, valid_names: Sequence[str], max_tools: int,
     }
     if valid_skills:
         out["skill"] = skill
+    if invalid_domains:
+        # 显性化：模型没按枚举输出（如 software）时不静默归一，交给观测/日志
+        # 暴露违规率；域按"未声明"处理（fail-open，不猜）。
+        out["invalid_domains"] = invalid_domains
     return out
 

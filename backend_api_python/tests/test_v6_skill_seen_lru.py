@@ -165,3 +165,19 @@ def test_evicted_session_gets_fresh_set(monkeypatch):
     s._skill_seen_for("b")            # a 被淘汰
     again = s._skill_seen_for("a")
     assert again == set(), "被淘汰的会话应拿到全新空集（重注正文），而不是残留旧状态"
+
+
+def test_session_eviction_also_clears_plan_flags(monkeypatch):
+    """D18：plan 控制状态与 agent/lock/skill_seen 同键同点淘汰。"""
+    import threading
+    monkeypatch.setenv("QD_SESSION_MAX", "1")
+    s = _svc()
+    s._sessions.update({"old": object(), "new": object()})
+    s._session_locks.update({"old": threading.Lock(), "new": threading.Lock()})
+    s._skill_seen.update({"old": {"old-skill"}, "new": {"new-skill"}})
+    s._qd_plan_flags.update({"old": {"G": True}, "new": {"G": True}})
+    with s._lock:
+        s._evict_sessions_locked()
+    for table in (s._sessions, s._session_locks, s._skill_seen, s._qd_plan_flags):
+        assert "old" not in table
+        assert "new" in table

@@ -193,6 +193,9 @@ def submit(
     Returns:
         Future[str]，调用 .result(timeout) 阻塞等待结果
     """
+    if timeout <= 0:
+        raise ValueError("timeout 必须为正数")
+
     if not _workers_started:
         init_workers()
 

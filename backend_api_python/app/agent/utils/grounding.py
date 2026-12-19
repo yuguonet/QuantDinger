@@ -26,9 +26,9 @@ observations 已被 _truncate_observations 截到 400 字符，拿它当语料�
   不经本函数据；本函数仅服务"从 state 采语料"的现役 final_answer 闸门。
 
 易错点：
-- 数值匹配是**原样子串**匹配：语料里是 `12.50` 而结论写 `12.5` 不命中、千分位/百分号
-  变体不归一——衍生值与格式变体靠阈值容忍；提智方案 E2 的 match_value 变体白名单
-  落地时在本模块扩展（`_NUM_RE`/匹配函数），勿在调用方各自补丁；
+- 数值词法**只有一套**：`_NUM_FULL_RE`（P1-3，2026-12-19 收敛；此前结论侧另有一套
+  纯小数正则，不认千分位 ⇒ `12,345.6` 被拆成 `345.6` 与语料 `12345.6`
+  不匹配，真数据被判编造）。新增变体只改这里，勿在调用方各自补丁；
 - 改阈值/触发条件前先看 check_grounding 两条规则的注释（0.3 / 0.5 各有出处）。
 """
 
@@ -36,7 +36,6 @@ import math
 import re
 from typing import Tuple
 
-_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 _NEXT_VALUE_RE = re.compile(r"[ \t]*(?:[:：=][ \t]*)?(\d+(?:\.\d+)?)")
 
 # 代码示例剥离（2026-12-17）：数值溯源只针对**交付正文**，代码块里的演示数字
@@ -52,7 +51,7 @@ def _strip_code(text: str) -> str:
     """剥掉代码示例（fenced 块 + 纯数字/符号行内代码），返回交付正文。
 
     【为什么必须有·2026-12-17 真实链路实测】纯代码任务（"写个去重函数"）的答复里
-    `[1, 2, 2, 3]` 被 `_NUM_RE` 当结论数值要求溯源 ⇒ 3 轮重写后整条答复被拒交付
+    `[1, 2, 2, 3]` 被数值词法当结论数值要求溯源 ⇒ 3 轮重写后整条答复被拒交付
     （130s、bash×3，最终不交付）。提示词本就允许"示例数字标注即可"，实现层却
     对代码示例无豁免——本函数补上这条豁免。
     """
@@ -170,8 +169,9 @@ def check_illegal_sources(text: str) -> list:
 
 
 def _to_float(s: str) -> float:
+    """原始数字串 → float（认千分位：`12,345.6` 与结论词法同口径）。"""
     try:
-        return float(s)
+        return float(str(s).replace(",", ""))
     except Exception:
         return 0.0
 
@@ -201,11 +201,15 @@ _NUM_FULL_RE = re.compile(
 )
 
 
-def extract_numbers(text: str) -> list:
-    """抽取文本中的数值并归一（去千分位、化亿/万、百分号保留为原值）。"""
+def _number_tokens(text: str) -> list:
+    """按唯一数字词法抽取 `(原始数字串, 归一浮点)`。
+
+    原始串保留千分位（供 span 展示 / 锚定），归一浮点做变体匹配。
+    结论侧与语料侧都走这里——两套词法会把 `12,345.6` 拆成 `345.6`（P1-3）。
+    """
     out: list = []
     for m in _NUM_FULL_RE.finditer(text or ""):
-        sign, raw, unit, pct = m.group(1), m.group(2), m.group(3), m.group(4)
+        sign, raw, unit, _pct = m.group(1), m.group(2), m.group(3), m.group(4)
         try:
             v = float(raw.replace(",", ""))
         except Exception:
@@ -214,8 +218,13 @@ def extract_numbers(text: str) -> list:
             v *= _UNIT_SCALE.get(unit, 1.0)
         if sign == "-":
             v = -v
-        out.append(v)
+        out.append((raw, v))
     return out
+
+
+def extract_numbers(text: str) -> list:
+    """抽取文本中的数值并归一（去千分位、化亿/万、百分号保留为原值）。"""
+    return [v for _raw, v in _number_tokens(text)]
 
 
 def numbers_match(a: float, b: float, *, tol_rel: float = _MATCH_TOL_REL,
@@ -312,8 +321,9 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
             if _next_value:
                 _span_ranges.append((_span_match.end() + _next_value.start(1),
                                      _span_match.end() + _next_value.end(1)))
-    for m in _NUM_RE.finditer(text or ""):
-        n = m.group(0)
+    for m in _NUM_FULL_RE.finditer(text or ""):
+        # 唯一词法：group(2) 是原始数字串（group(1)=符号, group(3)=亿/万/千, group(4)=%）
+        n = m.group(2)
         if len(n.lstrip("0.")) < 2:
             continue
         ctx = (text or "")[max(0, m.start() - 30): m.end() + 10]
@@ -420,8 +430,10 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
         return True, ""
     # 数值核验基准 = 交付正文（剥掉代码示例，见 `_strip_code`）
     scan_text = _strip_code(text)
-    # 忽略 0/1/2 这类噪音数值（两位有效字符以下）
-    nums = [n for n in _NUM_RE.findall(scan_text) if len(n.lstrip("0.")) >= 2]
+    # 唯一数字词法（P1-3，2026-12-19）：`12,345.6` 是一个数，不再被拆成 `345.6`。
+    # 忽略 0/1/2 这类噪音数值（两位有效字符以下）。
+    nums = [raw for raw, _v in _number_tokens(scan_text)
+            if len(raw.lstrip("0.")) >= 2]
     # P0-4a（2026-12-13）：空语料加严分支——本轮零工具输出、答复却含 ≥2 个
     # ≥2 位有效数字 ⇒ 无来源可溯源，拦下逼删/改"未获取"（此前 corpus 空直接
     # return True 整门跳过，实测编造数字的根因之一）。

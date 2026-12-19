@@ -13,9 +13,8 @@ would lose a test run's first traceback for good. ``MimocodeAgentConfig`` sets
 ``max_observation_length`` to 0 so this is the only cut.
 
 【OS/shell 判断归本工具】`_detect_os_shell()` 从加载方（实际执行环境）判断
-`${os}`/`${shell}` 的渲染值，再传给内核的 `load_bash_prompt` —— 原来这段内联在
-`kernel/tools/prompts.py`（并惰性 import `runtime.env`），会让内核反向依赖运行期
-实现。判断放这里后，内核 loader 是纯函数（零 →runtime）。
+`${os}`/`${shell}` 的渲染值，再由本模块的 `_load_bash_prompt` 渲染 —— P3-10
+（2026-12-19）后渲染与 txt 资源都归本插件，内核 loader 只做"按名找文件"。
 
 【本模块的辅助函数一律 `_` 前缀】本文件住在 `app/agent/tools/code/`（ToolProvider
 的自发现目录）——公开函数会被 `_is_tool_function` 注册成函数工具
@@ -26,10 +25,13 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+from functools import cache
+from pathlib import Path
+
 from ...kernel.env import TransportError
 from ...kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
 from ...kernel.tools.paths import resolve_path, session_cwd
-from ...kernel.tools.prompts import load_bash_prompt
+from ...kernel.tools.prompts import load_tool_prompt
 
 TRUNCATION_PREFIX = "...output truncated...\n"
 
@@ -68,6 +70,31 @@ def _detect_os_shell() -> tuple[str, str]:
     except Exception:  # 导入失败不致命：至少 OS 要报真
         pass
     return "windows", shell
+
+
+@cache
+def _load_bash_prompt(
+    default_timeout_s: int,
+    max_timeout_s: int,
+    max_output_lines: int,
+    max_output_bytes: int,
+    os_name: str,
+    shell_name: str,
+) -> str:
+    """渲染本工具 prompt 的动态字段（P3-10：资源与渲染随插件走，内核零 bash 知识）。
+
+    上游资源写死 120000ms 默认值：模型看到"两分钟"就不会显式传 timeout，
+    再把 kill 误读成测试失败；输出预算同理——prompt 必须描述工具真实的截断。
+    """
+    return (
+        load_tool_prompt("bash", root=Path(__file__).parent)
+        .replace("${os}", os_name)
+        .replace("${shell}", shell_name)
+        .replace("${default_timeout_ms}", str(default_timeout_s * 1000))
+        .replace("${max_timeout_ms}", str(max_timeout_s * 1000))
+        .replace("${max_output_lines}", str(max_output_lines))
+        .replace("${max_output_bytes}", str(max_output_bytes))
+    )
 
 
 def _keep_tail(text: str, max_lines: int, max_bytes: int) -> tuple[str, bool]:
@@ -158,7 +185,7 @@ class BashTool(BaseTool):
     @property
     def description(self) -> str:
         os_name, shell_name = _detect_os_shell()
-        return load_bash_prompt(
+        return _load_bash_prompt(
             self.config.timeout,
             self.config.max_timeout,
             self.config.max_output_lines,

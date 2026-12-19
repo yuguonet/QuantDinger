@@ -13,7 +13,7 @@
 
 【它不是什么】★ 不写任何合成数据 ★
   pairs / claims / resolutions 全部由**生产链路自己**产出，本脚本只是驱动器：
-    run_agent → QDAgent.run → _finish_collector（qd_aftercare）
+    run_agent → QDAgent.run → _spawn_tail（qd_aftercare）
       → _intake_accountability   （decisions / claims 落 PG）
       → _c3p_pipeline            （pairs JSONL：p_base / condition_key / claim_id）
       → _record_case             （案例记忆，label=pending 待 T+N 回填）

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""app/watchlist/api.py — label 对外**唯一接口层**（3 个符号，方案 §5.4）
+"""app/watchlist/api.py — label 对外**接口层**（3 个核心接口 + `attach_labels` 挂载助手，方案 §5.4）
 
 | 符号 | 调用方 | 说明 |
 |---|---|---|
@@ -38,20 +38,20 @@ def _today(ref: Optional[str] = None) -> str:
 # 读路径（唯一入口）
 # ═══════════════════════════════════════════════════════════════════
 
-def get_labels(user_id: int, *, group_name: Optional[str] = None,
-               with_overlay: bool = True, asof: Optional[str] = None) -> List[Dict[str, Any]]:
-    """读路径唯一入口：关系 + 候选 + 接管 + 覆盖 + 渲染 → 每票一条（含 4 段）。
+def _labels_from_relations(relations: List[Dict[str, Any]], *,
+                           with_overlay: bool = True,
+                           asof: Optional[str] = None) -> List[Dict[str, Any]]:
+    """关系的 label 装配（内部）：关系行 → 候选 + 接管 + 覆盖 + 渲染 → 每票一条。
 
-    1. 关系：`qd_watchlist`（可选分组）
+    1. 关系：入参关系行（可选分组已由调用方完成）
     2. 候选：一次取全部行（已按 grade DESC, created_at DESC 排好）
     3. 接管：Python 侧按票遍历，取第一个未失效的；失效记录进 `stale`
     4. 覆盖：实时快照（可选）
     5. 渲染：4 段
     """
-    asof = asof or _today()
-    relations = store.list_user_rows(user_id, group_name)
     if not relations:
         return []
+    asof = asof or _today()
 
     pairs = list({(r["market"], r["symbol"]) for r in relations})
     cands = store.fetch_candidates(pairs, asof)
@@ -76,6 +76,15 @@ def get_labels(user_id: int, *, group_name: Optional[str] = None,
         out.append(render_one(pick, rel, quotes.get(key), parts=parts,
                               taken_over=taken_over, stale=stale))
     return out
+
+
+def get_labels(user_id: int, *, group_name: Optional[str] = None,
+               with_overlay: bool = True, asof: Optional[str] = None) -> List[Dict[str, Any]]:
+    """读路径唯一入口：关系 + 候选 + 接管 + 覆盖 + 渲染 → 每票一条（含 4 段）。"""
+    relations = store.list_user_rows(user_id, group_name)
+    if not relations:
+        return []
+    return _labels_from_relations(relations, with_overlay=with_overlay, asof=asof)
 
 
 def _fill_parts(rows: List[Dict[str, Any]], pick: Optional[Dict[str, Any]]
@@ -127,7 +136,9 @@ def attach_labels(rows: List[Dict[str, Any]], user_id: int,
     **非轮询**的消费者按需开启（`get_labels(..., with_overlay=True)`）。
     """
     try:
-        label_rows = {r["id"]: r for r in get_labels(user_id, with_overlay=with_overlay)}
+        # 直接复用已取到的自选行（不必再查一次 list_user_rows；轮询接口少一轮 DB）
+        label_rows = {r["id"]: r for r in _labels_from_relations(
+            rows, with_overlay=with_overlay)}
     except Exception:
         logger.error("[label] 统一出口失败，自选列表降级为空白标签")
         logger.error(traceback.format_exc())
@@ -164,8 +175,6 @@ def _pick(rows: List[Dict[str, Any]]):
     Returns:
         (pick | None, stale: {source: "N 个交易日未更新"})
     """
-    from datetime import timedelta
-
     now = datetime.now()
     pick: Optional[Dict[str, Any]] = None
     stale: Dict[str, str] = {}
@@ -207,13 +216,17 @@ def write_system_facts(asof: Optional[str] = None,
     failures: List[str] = []
     skipped: List[str] = []
 
-    # 大盘只拉一次，供全部个股的 beta/反向/庄-抗跌共用
-    market_klines = load_market_klines(120)
-
     if pairs is not None:
         pairs = [(m, s) for m, s in pairs if m and s]
     else:
         pairs = store.list_watchlist_symbols()
+
+    # 大盘只拉一次，供全部 CN 个股的 beta/反向/庄-抗跌共用；仅 CNStock 使用
+    has_cn = any(m == "CNStock" for m, _ in pairs)
+    market_klines = load_market_klines(120) if has_cn else []
+    if has_cn and not market_klines:
+        logger.warning("[label] 大盘指数日K为空，CN 票走无市场特征降级（大盘基础分显示 —）")
+
     for market, symbol in pairs:
         try:
             klines = ks.get_kline(market=market, symbol=symbol, timeframe="1D",
@@ -269,7 +282,12 @@ def submit(source: str, market: str, symbol: str, payload: Dict[str, Any], *,
 
     clean = model.validate_payload(payload, source=source)
     grade = model.GRADE_TABLE[source]
-    tdate = trade_date or _today()
+    raw_tdate = trade_date or _today()
+    try:
+        tdate_dt = datetime.strptime(str(raw_tdate), "%Y-%m-%d")
+    except Exception:
+        raise ValueError(f"trade_date 必须是 YYYY-MM-DD，得到 {raw_tdate!r}")
+    tdate = tdate_dt.strftime("%Y-%m-%d")
 
     expires_at = None
     if ttl_days is not None:
@@ -283,5 +301,5 @@ def submit(source: str, market: str, symbol: str, payload: Dict[str, Any], *,
         source=source, market=market, symbol=symbol, trade_date=tdate, grade=grade,
         score=clean["score"], score_version=clean["score_version"],
         supports=clean["supports"], resistances=clean["resistances"], extras=clean["extras"],
-        facts_asof=datetime.now(), expires_at=expires_at,
+        facts_asof=datetime.combine(tdate_dt.date(), dtime.min), expires_at=expires_at,
     )

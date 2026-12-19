@@ -55,14 +55,22 @@ def validate(domain: str, schema_version: Any, cfg: Dict[str, Any], *,
         return {"ok": False, "reason": "schema_mismatch", "coverage_gap": ["config_schema_mismatch"]}
     spec = (cfg.get("adapters") or {}).get(str(domain or ""))
     if not isinstance(spec, dict):
-        # P1-7 根因修（2026-12-15）：finance adapter 代码内建（domain_profiles +
-        # chain 取数/判定 Friedman 已接线）——配置文件是**可选能力声明**，缺失/空
-        # ≠适配器不可用。空 adapters 回退"默认 finance adapter"（ok=True +
-        # coverage 显式 adapter_default——可审计），否则 Brier/learning 数据面被
-        # P1-4 空模板静默阻断（实测 brier_score 0/2901）。
-        if str(domain or "") == "finance":
+        # P1-7 根因修（2026-12-15）：adapter 代码内建（domain_profiles + chain 取数/
+        # 判定已接线）——配置文件是**可选能力声明**，缺失/空 ≠适配器不可用。空
+        # adapters 回退"内建 adapter"（ok=True + coverage 显式 adapter_default——可
+        # 审计），否则 Brier/learning 数据面被 P1-4 空模板静默阻断（实测 brier 0/2901）。
+        # A7（2026-12-19 去域字面量）："该域是否内建 adapter"由组合根绑定表声明
+        # （PACK_BINDINGS[...]["adapter"]），框架不再写 `== "finance"`；未声明域
+        # ⇒ unsupported_domain（域缺席语义与拔插一致）。
+        builtin_adapter = False
+        try:
+            from ..domain_packs import wiring
+            builtin_adapter = wiring.resolve(domain, "adapter") is not None
+        except Exception:
+            builtin_adapter = False
+        if builtin_adapter:
             return {"ok": True, "reason": "adapter_default",
-                    "domain": "finance",
+                    "domain": str(domain or ""),
                     "domain_schema_version": str(schema_version or ""),
                     "retrieval_policy": {}, "capabilities": [],
                     "coverage_gap": ["adapter_default"]}

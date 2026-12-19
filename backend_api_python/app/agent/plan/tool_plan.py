@@ -128,22 +128,26 @@ def _plan_domains(plan: Optional[dict]) -> List[str]:
 
 
 def _core_order(dom: str, cands: Sequence[str]) -> List[str]:
-    """域内核心子集排序：**十维代表工具优先**，其余按注册表序。
+    """域内核心子集排序：域声明的 `core_order` 钩子优先，未声明保持注册表序。
 
-    【为什么不能直接用注册表序】`data_domain_tools` 的派生序是字典序——finance
-    域首个是 `agent_backtest_strategy`、兜底补出来的前 4 个全是回测工具，对
-    "空手补面/补位"毫无语义。十维代表表（`_SINGLE_STOCK_DIM_TOOLS`）才是个股/
-    行情任务的真实取数入口（行情/K线/技术面/资金流…），故排前；不在表内的域
-    （knowledge/sysctl/code）保持注册表序（各自只有 1~5 个工具，字典序无歧义）。
+    A3（2026-12-19 域硬编码收敛）：原 `if dom != "finance": return cands` 特判与
+    十维代表表已迁 `domain_packs/finance/core_order.py`；框架只问组合根
+    （`wiring.resolve(dom, "core_order")`），不认域名。钩子异常 ⇒ 保持原序（fail-open）。
     """
     cands = list(cands)
-    if dom != "finance":
+    try:
+        from ..domain_packs import wiring
+        fn = wiring.resolve(dom, "core_order")
+    except Exception:
+        fn = None
+    if fn is None:
         return cands
-    cset = set(cands)
-    first = [t for t in _SINGLE_STOCK_DIM_TOOLS.values() if t in cset]
-    if not first:
+    try:
+        return list(fn(cands)) or cands
+    except Exception as exc:
+        logger.debug("[preselect] core_order 钩子失败(保持原序): %s: %s",
+                     type(exc).__name__, exc)
         return cands
-    return list(dict.fromkeys(first)) + [t for t in cands if t not in set(first)]
 
 
 def fallback_domain_tools(available_names: Iterable[str],
@@ -165,7 +169,9 @@ def fallback_domain_tools(available_names: Iterable[str],
 
     【为什么不整域注入】旧系统是 CodeAgent（注入函数名 + Returns 契约文本）；
     本系统 tool-calling 下整域（finance 60+）≈ 15k tokens/轮，抄不起。故只补
-    **核心子集**（默认 4 个，排序见 `_core_order`）：关键链路不断，代价可控。
+    **核心子集**（每域默认 4 个，排序见 `_core_order`）：关键链路不断，代价可控。
+    多域时 `limit` 是**每域**配额（2026-12-19）：否则第一个域吃满后，第二个域
+    会 0 工具——单轮涉及两域的任务必断。
 
     【克制】零 LLM 调用；plan 没声明域就一个不补（"天气"不会被硬塞股票工具）。
 
@@ -182,14 +188,15 @@ def fallback_domain_tools(available_names: Iterable[str],
         if not cands:              # 域内无可用工具（缺依赖/域表空）⇒ 不算命中
             continue
         hit.append(dom)
+        _n = 0
         for t in _core_order(dom, cands):
-            if t not in out:
-                out.append(t)
-            if len(out) >= limit:
+            if t in out:
+                continue
+            out.append(t)
+            _n += 1
+            if _n >= limit:        # 每域各补 limit 个：多域不互相挤占
                 break
-        if len(out) >= limit:
-            break
-    return out[:limit], hit
+    return out, hit
 
 #  二·补 确定性拦截名单退役登记（清理）
 # 旧「确定性快路由」（_FAST_ROUTE_DOMAINS / fast_route_tools）已删除：一级域化后
@@ -215,27 +222,36 @@ def _near_dup(a: str, b: str) -> bool:
 # 估值/筹码/量能/龙虎/情报/资本面）；不含 market/sector/screen/strategy/
 # knowledge——那些是多标的或非取数语境（"分析大盘"不会走单标的路径）。
 # 可用 QD_PRESELECT_SINGLE_DOMAINS 覆盖（逗号分隔）。
-_SINGLE_STOCK_DOMAINS: Tuple[str, ...] = (
-    "finance",   #  一级域化：原 10 个子域整体并入 finance
-)
+# ★ 2026-12-19（A4 域硬编码收敛）：原 `("finance",)` 字面量改为读组合根声明
+#   `PACK_BINDINGS[*]["single_target"]`——"面向单标的"是域属性，不是框架知识。
+def _single_target_domains() -> Tuple[str, ...]:
+    """声明 `single_target=True` 的域名清单（组合根；缺席为空表）。"""
+    try:
+        from ..domain_packs import wiring
+        return tuple(d for d, spec in wiring.PACK_BINDINGS.items()
+                     if isinstance(spec, dict) and spec.get("single_target"))
+    except Exception:
+        return ()
 
 
-# 单股任务书十维 → 显式代表工具表（P0-3，2026-12-13）——**finance 域居住点**
-# （方案 P2-4，2026-12-14）：十维→代表工具的聚合规则是领域知识，框架本表为
-# 回退路径。渐进基建：工具 docstring 自述 `dimension:`（见 _schema_gen.tool_dimensions），
-# pack 化时装配层读自述、删本表。工具改名后自述仍绑定（不断链），本表需人工同步。
-# smoke 断言表内工具均在注册表（tests/）。
-_SINGLE_STOCK_DIM_TOOLS: Dict[str, str] = {
-    "quote": "get_realtime_quote",       # 行情
-    "kline": "get_kline",               # K线（原 agent_get_kline 已并入 get_kline）
-    "tech": "stock_daily_analysis",      # 技术面（原 technical_analysis 并入日线族六份）
-    "fund": "get_fund_flow",             # 资金流
-    "chip": "stock_daily_analysis",      # 筹码（日线族六份之一，与 tech 同工具、自动去重）
-    "val": "stock_profile",              # 估值/基本面（原 batch_valuation_compare 并入个股档案）
-    "lhb": "stock_rank",                 # 龙虎/榜单（view=dragon_tiger）
-    "intel": "search_intel",             # 情报
-    "capital": "get_lockup_expiry",      # 资本面（解禁；原表无此维，补足 8 个代表工具）
-}
+_SINGLE_STOCK_DOMAINS: Tuple[str, ...] = _single_target_domains()
+
+
+def _single_stock_dim_tools() -> Dict[str, str]:
+    """单标的十维代表表（域声明经组合根取；空表 = 无自述时按注册表序原样跳过）。
+
+    A5（2026-12-19）：表已迁 `domain_packs/finance/core_order.py`，框架不再持有
+    A 股工具名；单标的域按 `_SINGLE_STOCK_DOMAINS` 逐个问绑定，首个声明者胜。
+    """
+    for dom in _SINGLE_STOCK_DOMAINS:
+        try:
+            from ..domain_packs import wiring
+            table = wiring.resolve(dom, "dim_tools")
+        except Exception:
+            table = None
+        if table:
+            return dict(table)
+    return {}
 
 
 def single_target_default_tools(text: str, available_names: Iterable[str]) -> List[str]:
@@ -254,6 +270,7 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
         return []
     avail = set(available_names or ())
     out: List[str] = []
+    dim_tools = _single_stock_dim_tools()
     # P2-10 装配层（2026-12-15 工具维度自述接线）：维度信息由工具 docstring 自述
     # （`dimension:` 标记，见 _schema_gen.tool_dimensions）——按维度确定性聚合（同义词组
     # 由自述归同维度），主表退为回退；docstring 覆盖十维的精确组装规则仍由主表保
@@ -264,7 +281,9 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
         import inspect
         from .. import tools as _tools_pkg
         _reg = getattr(_tools_pkg, "_TOOL_REGISTRY", None) or {}
-        for _tname in avail:
+        # 迭代顺序必须确定：set 迭代随 PYTHONHASHSEED 漂移 ⇒ 同维度代表工具
+        # （_tools[0]）逐进程不同，「分析600519」的预选目录会变（P2-1，2026-12-20）。
+        for _tname in sorted(avail):
             try:
                 _fn = _reg.get(_tname) or getattr(_tools_pkg, _tname, None)
             except Exception:
@@ -282,16 +301,15 @@ def single_target_default_tools(text: str, available_names: Iterable[str]) -> Li
             _t = _tools[0] if _tools else ""
             if _t and _t in avail and _t not in out:
                 out.append(_t)
-        # 工具自述不全（装配未全量）⇒ 表补齐缺维度
-        for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
-            if _tool in avail and _t not in out and _tool not in out:
-                for _tdim, _ttools in _dims.items():
-                    if _tool in _ttools:
-                        break
-                else:
-                    out.append(_tool)
+        # 工具自述不全（装配未全量）⇒ 表补齐 out 尚未覆盖的维度。
+        # `_dims` 只表示已发现维度，不代表 out 已覆盖；更不能复用上一循环的 `_t`。
+        _covered = {_dim for _dim, _tools in _dims.items()
+                    if any(_name in out for _name in _tools)}
+        for _dim, _tool in dim_tools.items():
+            if _dim not in _covered and _tool in avail and _tool not in out:
+                out.append(_tool)
     else:
-        for _dim, _tool in _SINGLE_STOCK_DIM_TOOLS.items():
+        for _dim, _tool in dim_tools.items():
             if _tool in avail and _tool not in out:
                 out.append(_tool)
     # 覆盖 Env（回滚面）：QD_PRESELECT_SINGLE_DOMAINS 非空时退回旧每域首选口径

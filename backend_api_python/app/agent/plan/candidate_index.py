@@ -40,7 +40,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..chain import skill_registry as sr
+from ..skill_state import skill_registry as sr
 from ..log import logger
 
 # 配置（阈值走 env，工程红线）
@@ -194,13 +194,18 @@ def filter_available(cands: Sequence[Candidate]) -> List[Candidate]:
 
     fail-closed（P1-1，2026-12-13）：DB 不可用时 `_skill_states` 用本地缓存上次状态、
     从未见过按 disabled，不再全量放行（此前 fail-open 会重激活已 disabled 技能）。
-    故 `states` 现**恒为 dict**（`if states is None` 仅留作防御式兜底）。
+
+    注册行缺省（2026-12-19 修）：DB 查询**成功**但该技能没有注册行 ⇒ 视为
+    `active`。文件型技能（skills/<name>/SKILL.md）从不走 brew/forge，注册表里
+    本就没有行；旧实现把"无行"和"显式 disabled"混为一谈，导致 P1-1 之后除
+    auto-agent 外全部技能不可预选（技能链静默断掉）。有行且 disabled 仍然禁用，
+    DB 故障分支仍由 `_skill_states` 填满（缓存/disabled），不受此默认值影响。
     """
     skills = [c for c in cands if c.kind == "skill"]
     tools = [c for c in cands if c.kind == "tool"]
     states = _skill_states([c.id for c in skills])
     if states is None:
-        kept_skills = list(skills)      # fail-open：不过滤
+        kept_skills = list(skills)      # fail-open：不过滤（防御式兜底，当前不会走到）
     else:
         kept_skills = [c for c in skills
                        if states.get(c.id, "active") == "active"]
@@ -296,7 +301,7 @@ def apply_feedback_rerank(eligible: List[Candidate], *,
     """
     if enabled is None:
         enabled = feedback_rank_enabled()
-    from ..chain import skill_events as _se
+    from ..skill_state import skill_events as _se
 
     weights: Dict[str, float] = {}
     for c in eligible:

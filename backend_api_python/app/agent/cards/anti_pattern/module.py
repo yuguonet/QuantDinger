@@ -88,7 +88,7 @@ def _on_pre_action(ctx: dict) -> List[Effect]:
                 effs.append(Effect("block", {"rule": f["id"], "message": f["message"]},
                                            terminal=True))
             else:
-                effs.append(Effect("advise", f["message"]))
+                effs.append(Effect("advise", f"【反模式·本轮】{f['message']}"))
     return effs
 
 

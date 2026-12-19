@@ -21,8 +21,10 @@ r"""V17c：预选补充工具**带原因进工具地图**守卫（2026-10-17，�
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from app.agent.plan import preselect_additions, PRESELECT_DOMAIN_CN  # noqa: E402
-from app.agent.qd_tool_face import ToolFaceMixin  # noqa: E402
+from app.agent.qd_tool_face import ToolFaceService  # noqa: E402
 
 # 中文标签 → 域键（测试夹具用，避免把域键写死在用例里）
 _REVERSE_CN = {v: k for k, v in PRESELECT_DOMAIN_CN.items()}
@@ -74,17 +76,14 @@ def test_additions_unknown_domain_falls_back():
 
 
 def _make_face(activated, additions):
-    """造一个最小 ToolFaceMixin 实例：activated = 已激活工具，
-    additions 以 last_plan_report 形式喂入（与生产同路径）。"""
-    face = ToolFaceMixin.__new__(ToolFaceMixin)
-    face._on_demand_names = []
-    face._core_names = ["bash"]
-    face._activated = list(activated)
+    """造最小宿主 + ToolFaceService；additions 以 last_plan_report 喂入。"""
+    host = SimpleNamespace(
+        _on_demand_names=[], _core_names=["bash"], _activated=list(activated))
     coverage = [{"domain": _REVERSE_CN.get(reason, reason), "tool": tool,
                  "auto_added": True}
                 for tool, reason in (additions or {}).items()]
-    face.last_plan_report = {"lint": {"coverage": coverage}} if coverage else {}
-    return face
+    host.last_plan_report = {"lint": {"coverage": coverage}} if coverage else {}
+    return ToolFaceService(host)
 
 
 def test_tool_map_annotates_additions():

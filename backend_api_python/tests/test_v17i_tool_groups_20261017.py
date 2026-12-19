@@ -52,9 +52,9 @@ def _fn_tools(*specs):
 
 
 def _face_stand(tools: dict, *, on_demand=(), extra_core=()) -> object:
-    from app.agent.qd_tool_face import ToolFaceMixin
+    from app.agent.qd_tool_face import ToolFaceService
 
-    class _S(ToolFaceMixin):
+    class _S:
         pass
 
     s = _S()
@@ -63,6 +63,7 @@ def _face_stand(tools: dict, *, on_demand=(), extra_core=()) -> object:
         on_demand_tools=list(on_demand), extra_core_tools=list(extra_core),
         tool_tier_mode="tiered", max_active_domain_tools=12)
     s._activated = []
+    s._tool_face = ToolFaceService(s)
     return s
 
 
@@ -175,7 +176,7 @@ def test_partition_capability_state_goes_on_demand():
     s = _face_stand(_fn_tools(("meta_tool", "meta"), ("cap_tool", "finance")))
     os.environ["QD_TOOL_CONNECT"] = "cap_tool=capability"
     try:
-        s._sync_tool_tiers()
+        s._tool_face._sync_tool_tiers()
     finally:
         os.environ.pop("QD_TOOL_CONNECT", None)
     assert "cap_tool" in s._on_demand_names, s._on_demand_names

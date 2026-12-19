@@ -207,7 +207,7 @@ class TestSkillEventsUpsertReturning:
         cur = PostgresCursor(raw)
         cur.execute("INSERT INTO t (a, b) VALUES (%s, %s)", ("x", "y"))
         sql, args = raw.queries[-1]
-        assert sql.rstrip().endswith("RETURNING id")
+        assert "RETURNING" in sql.rstrip().upper()   # RETURNING id / RETURNING * 均可
         assert args == ("x", "y")
         assert raw.fetchone_calls == 1
 

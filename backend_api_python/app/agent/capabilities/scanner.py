@@ -119,22 +119,18 @@ def _admission_keys():
 
 
 def _pack_scan_targets() -> list:
-    """P2-2（2026-12-15）：**finance 域居住点**——18 个 A 股模块清单是域判据，
-    外置 `domain_packs/finance/capability_scan.json`（pack 声明）。scanner 优先读 pack，
-    缺失/损坏回退框架默认 `SCAN_TARGETS`（行为冻结——pack 内容与默认一致）。
-    换域 = 新 pack 声明，框架 scanner 零改动。
+    """扫描目标由域 pack 声明（P2-2 / B3，2026-12-19 收敛到组合根）。
+
+    清单本身是**域判据**，住 `domain_packs/finance/capability_scan.json`；
+    框架经 `domain_packs/wiring.scan_targets` 取（不在本模块硬编码 pack 路径），
+    声明缺失/损坏回退框架默认 `SCAN_TARGETS`（行为冻结——pack 内容与默认一致）。
+    换域 = 新 pack 声明 + 绑定表一条，框架 scanner 零改动。
     """
     try:
-        import json as _json
-        from pathlib import Path as _P
-        p = AGENT_ROOT / "domain_packs" / "finance" / "capability_scan.json"
-        data = _json.loads(p.read_text(encoding="utf-8"))
-        tg = data.get("scan_targets") or []
-        if tg:
-            return list(tg)
+        from ..domain_packs import wiring
+        return list(wiring.scan_targets("finance", default=SCAN_TARGETS))
     except Exception:
-        pass
-    return list(SCAN_TARGETS)
+        return list(SCAN_TARGETS)
 
 
 def scan(targets=None):

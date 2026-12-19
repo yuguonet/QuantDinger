@@ -16,6 +16,7 @@ PACK = {
     "context_blocks": "context_blocks",  # 五注入块（pup/facts/rules/discipline/prob）
     "prompts": "prompts",          # 域提示词两两 md（框架 prompts/ 已无金融内容）
     "backtest_bridge": "backtest_bridge",  # agent × 双回测链域桥（954 行）
-    "extractors": "extractors",      # 词表+代码抽取（trace_collector 指 pack）
+    "extractors": "extractors",      # 词表+代码抽取（trace_collector 走组合根绑定）
     "vocab": "vocab",                # 词汇声明（让位判定词表，P2-3）
+    "core_order": "core_order",      # 核心子集排序 + 单标的十维代表表（A3/A5 迁入）
 }

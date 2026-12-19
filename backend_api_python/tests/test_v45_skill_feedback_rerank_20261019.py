@@ -38,8 +38,8 @@ QD_SERVICE = BACKEND / "app" / "agent" / "qd_service.py"
 # 2026-11-29 P7 拆分：build_skill_catalog_topk 迁往 catalog.py（守卫跟函数走）。
 TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "catalog.py"
 
-from app.agent.chain import skill_events as se
-from app.agent.chain import skill_registry as sr
+from app.agent.skill_state import skill_events as se
+from app.agent.skill_state import skill_registry as sr
 from app.agent.plan import candidate_index as ci
 
 # 与 v43 同款查询：含 6 位代码过域闸门、无域词不过快路由、词面高相关。

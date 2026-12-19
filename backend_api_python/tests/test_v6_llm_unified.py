@@ -395,15 +395,35 @@ def test_instrument_create_counter_counts_http_attempts():
 
     m = _M()
     st = unified._instrument_create_counter(m)
-    assert st["n"] == 0
+    assert st.n == 0   # P1-9：threading.local 属性访问（不可下标）
     for _ in range(3):
         try:
             m.client.chat.completions.create()
         except Exception:
             pass
-    assert st["n"] == 3, "三次 create（含 2 次异常）都要计数"
-    assert st["errors"] == 2
+    assert st.n == 3, "三次 create（含 2 次异常）都要计数"
+    assert st.errors == 2
     # 幂等：再 instrument 不包第二层
     st2 = unified._instrument_create_counter(m)
     m.client.chat.completions.create()
-    assert st["n"] == 4 and st2["n"] == 0
+    assert st.n == 4 and st2.n == 0
+
+
+def test_complete_direct_does_not_retry_keyboard_interrupt(monkeypatch):
+    """D6：控制流异常必须立即上抛，不能进入重试或退避。"""
+    from types import SimpleNamespace
+    import requests
+
+    spec = SimpleNamespace(base_url="http://offline.invalid", model="m", api_key="k")
+    monkeypatch.setattr(unified, "resolve_provider", lambda **_kwargs: spec)
+    monkeypatch.setattr(unified, "_log_direct_call", lambda *args, **kwargs: None)
+    calls = {"n": 0}
+
+    def _interrupt(*args, **kwargs):
+        calls["n"] += 1
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(requests, "post", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        unified.complete_direct([], attempts=3, gap_s=0)
+    assert calls["n"] == 1

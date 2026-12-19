@@ -624,7 +624,7 @@ def _rollout_preds(svc, tasks: List[dict], model: str, tag: str) -> List[dict]:
             resp = asyncio.run(svc.chat(str(t.get("query")), session_id=sid))
             ans = resp if isinstance(resp, str) else (getattr(resp, "content", None) or "")
             agent = svc._get_agent(sid)
-            corpus = agent._observation_corpus() if hasattr(agent, "_observation_corpus") else ""
+            corpus = agent.observation_corpus()
             print(f"  [{t['id']}] {time.time() - t0:.1f}s len={len(ans)}")
         except Exception as e:
             ans, corpus = f"(run error: {type(e).__name__}: {e})", ""
@@ -684,9 +684,14 @@ def cmd_run(args) -> int:
         tag = f"r{i}" if n_roll > 1 else ""
         if n_roll > 1:
             print(f"\n-- rollout {i + 1}/{n_roll} --")
+        preds_path = (Path(_rollout_suffix(args.save_preds, tag))
+                      if args.save_preds else None)
+        if preds_path is not None:
+            # 路径问题必须在昂贵 rollout 之前暴露，不能跑完才丢 predictions。
+            preds_path.parent.mkdir(parents=True, exist_ok=True)
         preds = _rollout_preds(svc, tasks, args.model, tag)
-        if args.save_preds:
-            Path(_rollout_suffix(args.save_preds, tag)).write_text(
+        if preds_path is not None:
+            preds_path.write_text(
                 "\n".join(json.dumps(p, ensure_ascii=False) for p in preds) + "\n",
                 encoding="utf-8")
         summary = score_batch(load_tasks(), preds, ann)

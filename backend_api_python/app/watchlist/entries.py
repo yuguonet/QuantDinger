@@ -8,9 +8,8 @@
 裸调路由报 `Working outside of request context`），需要一个与 HTTP 无关的写入口。
 
 为什么单独成文件、不并进 store.py：
-  store.py 的模块 docstring 已声明它是 `qd_watchlist_label` 的唯一读写出口，且有一条
-  常驻 grep 闸门「字符串 qd_watchlist_label 只允许出现在本文件」。把 `qd_watchlist` 的
-  写 SQL 塞进同一文件，会让两张表的"唯一出口"声明互相污染。读路径**不重复实现**——
+  store.py 是 `qd_watchlist_label` 的唯一 SQL 出口（该表不直连用户关系）。把 `qd_watchlist`
+  的写 SQL 塞进同一文件会让两张表的"唯一出口"声明互相污染。读路径**不重复实现**——
   `list_entries` 直接转调 `store.list_user_rows`（既有实现），本文件只补"写"这一半。
 
 职责边界：
@@ -18,12 +17,16 @@
   - 不做 HTTP 语义：不读 `g.user_id`、不返回 jsonify，`user_id` 由调用方给
   - 不 import `app.agent.*` / `app.market_cn.auto.*`（沿用 api.py 禁令 1，防反向依赖；
     qd_smoke 的 R2 红线也查这条）
-  - **不是全仓唯一写者**（2026-10-29 现状）：另有三类写点并存，收口需单独评估——
+  - **不是全仓唯一写者**（2026-10-29 现状）：另有多类写点并存，收口需单独评估——
     ① `market_cn/auto/store.sync_watchlist_group`（auto 活跃信号的单向投影，独立域，不动）；
     ② `routes/market.py` 的 add / remove / rename-group / remove-group（HTTP 侧全套原地保留）；
-    ③ `routes/xuangu.py:324`、`services/indicator_review.py:701` 的直插——两者 INSERT 的
-    列名（industry/concept/new_price/change_rate）与现表结构不符，疑似历史遗留死代码，
-    未在本轮改动
+    ③ `routes/xuangu.py:324` —— 直插列含 `industry/concept/new_price/change_rate`（`init.sql`
+       `qd_watchlist` 无这些列）且 `ON CONFLICT (user_id, market, symbol)` 不匹配现行 4 列
+       唯一约束，属**坏写点**（待下线/修表，不在本包范围）；
+    ④ `services/indicator_review.py:701` 的 `_add_to_watchlist` —— **活跃调用**（`:1202`
+       回测通过自动加自选；插入列与 4 列 ON CONFLICT 均与现表匹配），不是死代码；
+    ⑤ `services/user_service.py:45` 与 `agent/tools/finance/watchlist_tools.py` add 模式的
+       直插 —— **未走本文件**（工具 add 直接内联 SQL，绕过 `upsert_entry` 的 CN 解析/校验）
   - 与 ② 的**已知行为差异**（刻意保留，勿“对齐”掉）：本文件的 `resolve_cn_target` 在
     `get_stock()` 按名称命中后会以库内 symbol 为准，② 沿用入参 ⇒ 传中文名时 ② 会把中文
     写进 symbol 列（实测产生过脏行 id=658）；本文件的 `remove_entry` 仅在有删到行时清孤儿
@@ -59,6 +62,10 @@ DEFAULT_GROUP = "默认自选"
 #: 与 routes/market.py:_valid_group_name 的 50 字符上限同源
 _GROUP_MAXLEN = 50
 
+#: 系统自动管理的分组名（与 routes/market.py 的 STRATEGY_GROUP_NAME 同值）：
+#: 写入/删除校验拒绝，防止 agent 等外部写者改坏引擎投影组
+_SYSTEM_GROUP = "自动策略组"
+
 
 class EntryError(ValueError):
     """自选写入的可预期失败。`code` 供调用方映射成不同的用户提示。
@@ -83,12 +90,14 @@ def normalize_symbol(symbol: str) -> str:
 
 
 def validate_group(name: Optional[str]) -> str:
-    """分组名校验（非空 + 不超长）。非法抛 `EntryError`。"""
+    """分组名校验（非空 + 不超长 + 不得是系统独占组）。非法抛 `EntryError`。"""
     norm = (name or "").strip()
     if not norm:
         raise EntryError("分组名称不能为空")
     if len(norm) > _GROUP_MAXLEN:
         raise EntryError(f"分组名称不能超过{_GROUP_MAXLEN}个字符")
+    if norm == _SYSTEM_GROUP:
+        raise EntryError(f"分组「{norm}」由系统自动管理，不可写入")
     return norm
 
 
@@ -160,6 +169,9 @@ def upsert_entry(*, market: str, symbol: str, name: str = "",
 
     Raises:
         EntryError: 参数非法、代码不存在、模糊匹配多候选/零命中。
+
+    注：当前 agent 工具 add 模式仍内联 SQL（未调用本函数，见模块 docstring ⑤），
+    本函数作为语义正确的统一写入口保留待收口。
     """
     mkt = (market or "").strip()
     code = normalize_symbol(symbol)

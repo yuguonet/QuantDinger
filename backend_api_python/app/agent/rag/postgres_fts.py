@@ -60,10 +60,10 @@ class PostgresFTSRetriever:
         self.table = table
         self._initialized = False
 
-    def _ensure_schema(self, conn):
-        """确保 tsvector 列和索引存在。"""
+    def _ensure_schema(self, conn) -> bool:
+        """确保 tsvector 列和索引存在；失败回滚并返回 False（调用方不再查询）。"""
         if self._initialized:
-            return
+            return True
         try:
             cur = conn.cursor()
             # 添加 tsvector 列（如果不存在）
@@ -101,9 +101,14 @@ class PostgresFTSRetriever:
             conn.commit()
             self._initialized = True
             logger.info("[PostgresFTS] schema 初始化完成")
+            return True
         except Exception as e:
             logger.warning("[PostgresFTS] schema 初始化失败: %s", e)
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
 
     async def retrieve(self, query: str, top_k: Optional[int] = None, filter: Optional[dict] = None,
                        intent: str = "") -> list[dict]:   # （拔插化）与 ChatHistoryRetriever/MultiRouteRetriever 同签名
@@ -113,10 +118,12 @@ class PostgresFTSRetriever:
         if not tokens:
             return []
 
+        conn = None
         try:
             import psycopg2
             conn = psycopg2.connect(self.dsn, connect_timeout=5)
-            self._ensure_schema(conn)
+            if not self._ensure_schema(conn):
+                return []
 
             cur = conn.cursor()
 
@@ -148,7 +155,6 @@ class PostgresFTSRetriever:
                                      retrieval_route="postgres_fts"))
 
             cur.close()
-            conn.close()
 
             logger.info("[PostgresFTS] 查询 '%s' → %d 条结果", query[:30], len(docs))
             return docs
@@ -156,3 +162,10 @@ class PostgresFTSRetriever:
         except Exception as e:
             logger.warning("[PostgresFTS] 检索失败: %s", e)
             return []
+        finally:
+            # 异常路径也必须关连接（P2-11，2026-12-20）。
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass

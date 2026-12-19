@@ -1,27 +1,31 @@
 # -*- coding: utf-8 -*-
-"""CardRuntime —— 提智能力卡的宿主钩子总线（Phase A 最小实现）。
+"""CardRuntime —— 执行核内部能力的统一宿主钩子总线。
 
 设计边界（与 qd_hooks.py 不互通）：
 - qd_hooks = session 级外部请求钩子（SSE/停止/step_checks）；
-- CardRuntime = 执行核内部能力卡钩子（数据/护栏/校验）。
+- CardRuntime = 卡片与原生执行能力的内部钩子，共用 HookRegistry 排序和幂等。
 禁止把 step_checks/probes/event_cb 注册进来。
 
 Phase A 语义：
 - 卡片按 manifest.status（env 可覆盖）分 draft/shadow/active/disabled；
 - shadow 卡照常执行，但宿主**不应用**其 Effect（只落 card_shadow 观测）；
 - active 卡才应用；disabled 卡直接跳过；
-- 全局预算 QD_CARD_CTX_BUDGET（inject_context token 估算）与
-  QD_CARD_CALLS_BUDGET（LLM 调用数），超预算低优先丢弃并记 dropped。
+- 注入额度：QD_CARD_CTX_BUDGET（`rough_token_count_estimation` 估算）按 run 累计，
+  **仅作调试/运行观测，不拦截注入**——估算不精确，不得因 token 大小导致功能缺失；
+  超阈值只记 `over` 计数。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence
 import os
 import threading
 import time
 
+from ..kernel.hook import HookExecutionError, HookRegistry
+from ..kernel.context import rough_token_count_estimation
 from ..log import logger
+from .scope import card_applies
 
 
 @dataclass
@@ -49,6 +53,8 @@ class CardSpec:
     switch_default: str = ""
     path: str = ""
     module: Any = None
+    # K4 域装配（2026-12-19）：manifest `domains`；空 = 全域通用（恒执行）。
+    domains: List[str] = field(default_factory=list)
 
     def effective_status(self) -> str:
         raw = (os.getenv(self.switch_env, "") if self.switch_env else "").strip().lower()
@@ -73,7 +79,7 @@ class Emission:
 
 class CardRuntime:
     def __init__(self) -> None:
-        self._handlers: List[Tuple[int, CardSpec, str, Callable[[dict], Sequence[Effect]]]] = []
+        self._hooks = HookRegistry()
         self._cards: Dict[str, CardSpec] = {}
         self._lock = threading.RLock()
         self._turn_usage: Dict[str, Dict[str, float]] = {}
@@ -83,8 +89,14 @@ class CardRuntime:
     def register(self, card: CardSpec, hook: str, fn: Callable[[dict], Sequence[Effect]],
                  priority: int = 50) -> None:
         with self._lock:
-            self._handlers.append((int(priority), card, hook, fn))
+            self._hooks.register(f"card:{card.id}", hook, fn,
+                                 priority=priority, owner=card)
             self._cards[card.id] = card
+
+    def register_native(self, subscriber: str, hook: str, fn: Callable[[dict], Any],
+                        priority: int = 50) -> None:
+        """注册主链原生能力；异常用信封上抛，不套卡片的 fail-open。"""
+        self._hooks.register(f"native:{subscriber}", hook, fn, priority=priority)
 
     def add_card(self, card: CardSpec) -> None:
         with self._lock:
@@ -102,7 +114,7 @@ class CardRuntime:
         if not run_id:
             return
         with self._lock:
-            self._turn_usage[run_id] = {"tokens": 0.0, "dropped": 0.0}
+            self._turn_usage[run_id] = {"tokens": 0.0, "over": 0.0}
             self._calls[run_id] = {}
 
     def end_turn(self, run_id: str) -> None:
@@ -147,13 +159,28 @@ class CardRuntime:
         run_id = str((ctx or {}).get("run_id") or "")
         budget = self._ctx_budget()
         out: List[Emission] = []
-        with self._lock:
-            handlers = sorted(
-                [h for h in self._handlers if h[2] == hook],
-                key=lambda h: (-h[0], h[1].id))
-        for _pri, card, _hook, fn in handlers:
+        # K4（2026-12-19）：按 run 域装配。域列表为空 = 未知（plan 前）⇒ 通用执行；
+        # 非空时仅执行 manifest `domains` 与之相交（或未声明域）的卡片——金融卡
+        # 不再串进 code/control 轮。判定函数单一真源 = `cards/scope.card_applies`。
+        _doms = (ctx or {}).get("domains")
+        run_domains = ([str(d) for d in _doms]
+                       if isinstance(_doms, (list, tuple, set, frozenset)) else [])
+        handlers = self._hooks.subscriptions(hook)
+        for subscription in handlers:
+            card = subscription.owner
+            fn = subscription.fn
+            if card is None:
+                try:
+                    fn(dict(ctx or {}))
+                except Exception as e:
+                    raise HookExecutionError(subscription, e) from e
+                continue
             status = card.effective_status()
             if status == "disabled":
+                continue
+            if run_domains and card.domains and not card_applies(card.domains, run_domains):
+                logger.debug("[card] %s 跳过（域不匹配: %s ∉ %s）",
+                             card.id, list(card.domains), run_domains)
                 continue
             effects: List[Effect] = []
             try:
@@ -171,21 +198,20 @@ class CardRuntime:
                 if str(card.fail_mode) == "fail-closed" and hook in ("pre_action", "pre_deliver"):
                     effects = [Effect("block", {"error": f"card {card.id} failed"},
                                       terminal=True)]
-            # 预算只对 active 卡的 inject_context 生效（shadow 不影响宿主）
+            # 注入额度只做运行观测：口径统一走 rough_token_count_estimation（UTF-8 字节/4，
+# 与上下文压缩同源）；**不因超阈值丢弃注入**（2026-12-20 用户裁定：估算不精确，
+# 不得因 token 大小导致功能缺失）。
             if status == "active" and run_id:
+                usage = self._turn_usage.setdefault(
+                    run_id, {"tokens": 0.0, "over": 0.0})
                 for e in effects:
-                    if e.kind == "inject_context":
-                        cost = max(1.0, len(str(e.payload or "")) / 2.0)
-                        usage = self._turn_usage.setdefault(run_id, {"tokens": 0.0, "dropped": 0.0})
-                        if usage["tokens"] + cost > budget:
-                            usage["dropped"] += 1
-                            effects = [x for x in effects if x is not e]
+                    if e.kind != "inject_context":
+                        continue
+                    usage["tokens"] += max(
+                        1.0, float(rough_token_count_estimation(str(e.payload or ""))))
+                if usage["tokens"] > budget:
+                    usage["over"] += 1
             out.append(Emission(card=card, status=status, effects=effects))
-            if status == "active" and run_id:
-                usage = self._turn_usage.setdefault(run_id, {"tokens": 0.0, "dropped": 0.0})
-                usage["tokens"] += sum(
-                    max(1.0, len(str(e.payload or "")) / 2.0)
-                    for e in effects if e.kind == "inject_context")
         return out
 
     def prompt_text(self) -> str:

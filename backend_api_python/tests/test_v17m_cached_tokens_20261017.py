@@ -111,12 +111,26 @@ def test_app_side_ensure_runs_and_is_once_per_process():
     try:
         c1 = _Cur()
         store._ensure_trace_columns(c1)
-        assert len(c1.sqls) == 1 and "ADD COLUMN IF NOT EXISTS cached_tokens" in c1.sqls[0], \
-            c1.sqls
+        # P2-2（2026-12-20）：ALTER 包 SAVEPOINT，失败只回滚局部、不中止事务。
+        assert len(c1.sqls) == 3, c1.sqls
+        assert c1.sqls[0] == "SAVEPOINT qd_trace_add_cached_tokens"
+        assert "ADD COLUMN IF NOT EXISTS cached_tokens" in c1.sqls[1]
+        assert c1.sqls[2] == "RELEASE SAVEPOINT qd_trace_add_cached_tokens"
 
         c2 = _Cur()
         store._ensure_trace_columns(c2)
         assert c2.sqls == [], "进程级 flag 必须保证只补一次（避免每次写库都 ALTER）"
+
+        class _AlterBad(_Cur):
+            def execute(self, sql):
+                super().execute(sql)
+                if "ADD COLUMN" in sql:
+                    raise RuntimeError("alter failed")
+
+        store._TRACE_COLUMNS_ENSURED = False
+        c3 = _AlterBad()
+        store._ensure_trace_columns(c3)   # 必须回滚 savepoint、不抛
+        assert "ROLLBACK TO SAVEPOINT qd_trace_add_cached_tokens" in c3.sqls
 
         class _Bad:
             def execute(self, sql):
@@ -154,19 +168,16 @@ def test_collector_signature_is_backward_compatible():
 
 
 def test_aftercare_passes_cache_read_tokens():
-    """三条 cost 快照路径都必须透传 cached（2026-12-18 起经 kernel.model）。
+    """提交时只取一次 cached，trace 与案例共同消费同一轮快照。
 
-    F15b（2026-10-17）：`getattr(stats, "cache_read_tokens", 0)` 形态被
-    `read_cache_tokens(self.model) or 0` 取代（上游契约收口）——
-    这里同步改断言，但**意图不变**：三处快照都要带 cached。
+    旧守卫按三处重复读取计数，会反向鼓励后台重读实时 model；K2 退役重复
+    `_finish_collector` 后，契约应钉住单一来源，而非恢复冗余调用点。
     """
     src = AFTERCARE.read_text(encoding="utf-8")
     assert "from .kernel.model import read_cache_tokens" in src, \
         "qd_aftercare 必须经 kernel.model 读 cached（契约同址，2026-12-18 桥接清理）"
-    n = src.count("read_cache_tokens(self.model) or 0")
-    assert n >= 3, f"qd_aftercare 应有 3 处 token 快照透传 cached，实际 {n}"
-    assert 'cached_tokens=_snap["cached"]' in src, "同步路径必须带 cached_tokens"
-    assert "cached_tokens=read_cache_tokens(self.model) or 0" in src, \
-        "异步/直呼路径也要带"
-    assert '"cached": read_cache_tokens(self.model) or 0' in src, \
-        "案例成本载荷（经验库闭环）必须含 cached"
+    n = src.count("read_cache_tokens(self._host.model) or 0")
+    assert n == 1, f"qd_aftercare 只能在提交时读取一次 cached，实际 {n}"
+    assert 'cached_tokens=_snap["cached"]' in src, "trace 落库必须带本轮 cached"
+    assert '"cached": snapshot["cached"]' in src, \
+        "案例成本必须复用同一轮 cached，不得后台重读 model"

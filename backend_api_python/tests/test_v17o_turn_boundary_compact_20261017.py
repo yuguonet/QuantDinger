@@ -59,10 +59,10 @@ def _prior_round(big: bool = True) -> list:
 
 
 def _stand(messages, *, raise_on_compact: bool = False):
-    """BudgetMixin 的最小 stand：只提供 messages / _do_compact / trace。"""
-    from app.agent.qd_budgeting import BudgetMixin
+    """BudgetService 的最小宿主：只提供 messages / _do_compact / trace。"""
+    from app.agent.qd_budgeting import BudgetService
 
-    class _S(BudgetMixin):
+    class _S:
         def _do_compact(self):  # 替身：计数 + 可选抛错
             self.compact_calls += 1
             if self._raise:
@@ -73,7 +73,7 @@ def _stand(messages, *, raise_on_compact: bool = False):
     s.compact_calls = 0
     s._raise = raise_on_compact
     s.trace = None
-    return s
+    return BudgetService(s)
 
 
 # ── ① 阈值口径 ────────────────────────────────────────────────────────
@@ -98,7 +98,7 @@ def test_fires_on_large_prior_history(monkeypatch):
     s = _stand(_prior_round(big=True))
     pre = s._maybe_turn_compact()
     assert pre > 0, "超过阈值时应返回压缩前 token 估算（>0）"
-    assert s.compact_calls == 1, "应恰好调用一次 _do_compact"
+    assert s._host.compact_calls == 1, "应恰好调用一次 _do_compact"
 
 
 def test_skips_first_turn(monkeypatch):
@@ -106,7 +106,7 @@ def test_skips_first_turn(monkeypatch):
     monkeypatch.setenv("QD_TURN_COMPACT_THRESHOLD", "1")
     s = _stand([_msg("system", "s"), _msg("user", "分析600519" + "x" * 5000)])
     assert s._maybe_turn_compact() == 0
-    assert s.compact_calls == 0
+    assert s._host.compact_calls == 0
 
 
 def test_skips_when_below_threshold(monkeypatch):
@@ -114,7 +114,7 @@ def test_skips_when_below_threshold(monkeypatch):
     monkeypatch.setenv("QD_TURN_COMPACT_THRESHOLD", "100000")
     s = _stand(_prior_round(big=False))
     assert s._maybe_turn_compact() == 0
-    assert s.compact_calls == 0
+    assert s._host.compact_calls == 0
 
 
 def test_disabled_by_env(monkeypatch):
@@ -122,7 +122,7 @@ def test_disabled_by_env(monkeypatch):
     monkeypatch.setenv("QD_TURN_COMPACT", "0")
     s = _stand(_prior_round(big=True))
     assert s._maybe_turn_compact() == 0
-    assert s.compact_calls == 0
+    assert s._host.compact_calls == 0
 
 
 def test_fail_open_on_compact_error(monkeypatch, caplog):
@@ -130,7 +130,7 @@ def test_fail_open_on_compact_error(monkeypatch, caplog):
     monkeypatch.setenv("QD_TURN_COMPACT_THRESHOLD", "50")
     s = _stand(_prior_round(big=True), raise_on_compact=True)
     assert s._maybe_turn_compact() == 0
-    assert s.compact_calls == 1, "既然尝试了就该记到调用（然后被 fail-open 吞掉）"
+    assert s._host.compact_calls == 1, "既然尝试了就该记到调用（然后被 fail-open 吞掉）"
     assert "主动压缩失败" in caplog.text
 
 

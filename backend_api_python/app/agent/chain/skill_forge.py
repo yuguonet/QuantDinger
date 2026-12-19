@@ -45,7 +45,7 @@ def publish_forged_skill(
     if _sb:                      # 沙箱：独立进程经 env 把锻造写到指定目录并关 DB 登记（默认关，生产零影响）
         skills_root = _sb
         register = False
-    from .skill_registry import (
+    from ..skill_state.skill_registry import (
         validate_gates, publish_skill_doc, register_version, frontmatter_semver,
     )
     sid = str(skill_id or "").strip()
@@ -170,7 +170,7 @@ def _ensure_forge_table() -> None:
     if _FORGE_TABLE_READY:
         return
     try:
-        from .skill_registry import _db
+        from ..skill_state.skill_registry import _db
         with _db() as conn:
             cur = conn.cursor()
             cur.execute("""
@@ -208,7 +208,7 @@ def lookup_forge(key: str) -> Optional[Dict[str, Any]]:
         return None
     _ensure_forge_table()
     try:
-        from .skill_registry import _db
+        from ..skill_state.skill_registry import _db
         with _db() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -228,7 +228,7 @@ def record_forge(key: str, skill_name: str, *, provenance: str = "forged",
         return False
     _ensure_forge_table()
     try:
-        from .skill_registry import _db
+        from ..skill_state.skill_registry import _db
         _refs = ",".join(sorted({str(r).strip() for r in (reference_skills or ()) if str(r).strip()}))
         with _db() as conn:
             cur = conn.cursor()

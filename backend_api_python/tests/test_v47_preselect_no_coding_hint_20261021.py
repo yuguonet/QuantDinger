@@ -149,16 +149,14 @@ def test_prompt_tail_keeps_example_and_planning_blocks() -> None:
     assert body.index(_EXAMPLE_MARK) < body.index("【待规划】"), (
         "【示例】应在【待规划】之前（模板结构被打乱）")
     # 示例块必须完整收尾（不被 hint 半句截断）。
-    # 2026-12-05 示例重写为多场景（扁平/个股/选股/跨域/abort）——不再锁具体技能名，
-    # 改锁"示例体现 next 契约"（载体换了，守卫目标不变：示例段完整且与 schema 同步）。
-    # 2026-12-07 锚点同步（plan 层架构裁定：选/生成 skill，示例改为 SKILL.md 结构，
-    # 用户批准）：JSON next 契约随旧 schema 退役，守卫目标不变——示例必须完整
-    # 体现 skill 章节骨架与可照抄调用语句。
+    # 2026-12-19 G 模式精简：锚点从逐参数调用改为事实底稿 + 高层执行阶段；
+    # 继续守示例与当前 schema 同步，且不得把旧执行手册带回来。
     assert ("## 使用场景" in body and "## 工具清单" in body
-            and "## 执行流程" in body), (
+            and "## 执行阶段" in body), (
         "示例未体现 skill 章节骨架（示例段可能被截断或与 schema 脱节）")
-    assert '工具名(参数="值"' in body or '`get_realtime_quote(' in body, (
-        "示例未给出可照抄的调用语句")
+    assert all(mark in body for mark in ("## 已知事实", "## 待核事实", "## 待推导"))
+    assert "get_realtime_quote(" not in body and "bash(" not in body, (
+        "G 示例不应包含逐参数工具调用或 shell 命令")
 
 
 

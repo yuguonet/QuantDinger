@@ -75,7 +75,7 @@ def _iter_py(root: Path):
 
 def _imported_abs_modules(py_file: Path, pkg_root: Path, base_pkg: str) -> set:
     """解析一个文件 import 到的**绝对模块名**（三形式：绝对 / from-import / 相对）。"""
-    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    tree = ast.parse(py_file.read_text(encoding="utf-8").lstrip("﻿"))
     rel_parts = list(py_file.relative_to(pkg_root).parts[:-1])
     pkg_parts = base_pkg.split(".") + rel_parts
     out = set()
@@ -146,7 +146,7 @@ def test_registered_consumers_still_import_tasks():
 # ── ⑤ 契约必须写在代码里（D-2 的根因：以前没记录）────────────────
 def test_tasks_package_docstring_records_the_contract():
     init = _TASKS_DIR / "__init__.py"
-    doc = ast.get_docstring(ast.parse(init.read_text(encoding="utf-8"))) or ""
+    doc = ast.get_docstring(ast.parse(init.read_text(encoding="utf-8").lstrip("\\ufeff"))) or ""   # K1：self_check/__init__.py 带 BOM，ast.parse 前剥
     for marker in ("依赖方向", "app/__init__.py", "app/routes/cron.py",
                    "app/routes/health.py", "components"):
         assert marker in doc, (

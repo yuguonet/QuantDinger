@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .kernel.antihack import AntiHackConfig
+from .runtime.antihack import QDAntiHackConfig
 from .kernel.agent import MimocodeAgentConfig
 from .kernel.tools import MIMOCODE_CORE_TOOL_NAMES
 # env 解析单一源（2026-12-18 C7 收口）：本模块只做语义包装（min_value=None），
@@ -74,7 +74,7 @@ def _tool_connect_defaults() -> "list":
     """
     return [w.strip() for w in
             (os.getenv("QD_ON_DEMAND_TOOLS")
-             or "run_skill,task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
+             or "run_skill,task,edit,read,write,glob,grep,bash,actor").split(",") if w.strip()]
 
 
 def _flag_tool_connect_invalid(item: str) -> None:
@@ -225,7 +225,7 @@ CORE_TOOL_DOMAINS = ("common", "meta")
 # ★ 依赖方向 app → kernel：名字由本层显式点名，内核不认识它们。
 # 名单与 tools/code 下实际类保持同步；漏登记 ⇒ config 解析期报
 # Unknown tool type（fail-loud，不会静默少工具）。
-QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob")
+QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob", "code_call")
 
 
 # 瞬态控制消息（跨轮防泄漏口径）
@@ -259,12 +259,25 @@ TRANSIENT_CONTROL_MARKERS = (
     "【工作记忆（压缩保全）】",   # qd_budgeting on_compact ledger 压缩保全
     "【近期教训（跨 run 统计",  # cards/memory_loop 教训注入
     "【fewshot·骨架",           # cards/fewshot 案例骨架注入（2026-12-17 复核：此前漏登记 ⇒ 跨请求累积）
-    "【bash 螺旋断路】",         # breakers/bash_spiral 断路引导
+    "（bash 螺旋断路）",         # breakers/bash_spiral 断路引导（全角括号与产出一致）
     "（步数将尽）",             # anti_pattern step_wrapup / breaker 步数将尽
     "（日期溯源核对）",         # _future_mmdd 纠偏注入
     "【技能·本轮】",           # qd_agent 技能本轮注入（两类变体均已登记）
     "【技能·本轮·大规划分节披露】",  # 同上：大规划分节披露变体
     "（技能·本轮）",           # 同上：全角括号变体（qd_agent 实测）
+    # D2：以下为实际会进入 user/assistant 历史、下一轮前必须撤回的控制消息。
+    # tool 角色的阻断输出属于本轮证据，不在该登记表中。
+    "（参数熔断）",             # breakers/format_error 首偏/二偏纠正
+    "（参数可修正）",           # breakers/tool_fail 可修正参数错误
+    "（换参螺旋断路）",         # breakers/swap_spiral
+    "（技能调用语句核对）",     # breakers/skill_deviation
+    "（可行动失败）",           # cards/actionable_error（启用时）
+    "【路由·已知形状】",       # cards/route（启用时）
+    "【A股口径（先声明再比较）】",  # cards/caliber（启用时）
+    "【反模式·本轮】",         # cards/anti_pattern 统一 advise 前缀
+    "（续跑第",                # qd_agent.run 回炉任务（含禁用/改路指令）
+    "【内核工具调用纠正】",     # kernel/loop NonTerminatingException
+    "【内核工具调用终止】",     # kernel/loop TerminatingException
 )
 
 
@@ -410,10 +423,10 @@ class QDAgentConfig(MimocodeAgentConfig):
     """mimo 原版 MimocodeAgentConfig 之上只加增强项。"""
     system_template: str = field(default_factory=_load_system_template)
     instance_template: str = "Your task: {{task}}"
-    # 原版核心 7 件 + compact（模型自主上下文压缩，长程任务关键）
+    # 内核核心 + compact + 按需 actor（默认注册但不下发 schema，点名后启用）
     # F15b：核心工具名直接取内核常量（K1 压平后无"上游改名"面，导入失败即启动期炸）
     # ★ 第 2 步 DI（2026-12-18）：内核核心集只剩通用工具（read/task + compact），
-    #   编码域 5 件由本层显式点名（QD_CODE_TOOL_NAMES）；类由 qd_tool_face 发现
+    #   编码/混合执行 BaseTool 由本层显式点名（QD_CODE_TOOL_NAMES）；类由 qd_tool_face 发现
     #   tools/code 后经 config.extra_tool_classes 注入 → 注册集合与改造前一致。
     # ★ bash 超时余量（2026-12-06）：mimo 默认 timeout=30s / max_timeout=300s，
     #   而 runner 批执行（`python -m ..._runner @<batch>`）冷启动 ≈5s + 多工具取数，
@@ -425,9 +438,9 @@ class QDAgentConfig(MimocodeAgentConfig):
             ({"tool": n, "config": {"timeout": 120, "max_timeout": 900}}
              if n == "bash" else {"tool": n})
             for n in (*MIMOCODE_CORE_TOOL_NAMES, *QD_CODE_TOOL_NAMES)
-        ] + [{"tool": "compact"}])
-    # AntiHackGuard 默认开启（上线安全；误杀时可临时 enabled=False 回退）
-    antihack: Any = field(default_factory=lambda: AntiHackConfig(enabled=True))
+        ] + [{"tool": "compact"}, {"tool": "actor"}])
+    # 通用拦截机制在内核；QD 默认规则与开启策略由运行层显式注入。
+    antihack: Any = field(default_factory=QDAntiHackConfig)
     # 提智点 D：压缩摘要金融化（保数字/来源/结论/未完事项）
     compaction_summary_prompt: Optional[str] = field(default_factory=lambda: _QD_COMPACT_NOTES)
     # FnToolAdapter 挂载源：显式函数列表（测试/单挂）；None → 扫描 ToolProvider（生产）
@@ -578,3 +591,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     accountability: bool = field(
         default_factory=lambda: os.getenv("QD_ACCOUNTABILITY", "1").strip().lower()
         not in ("0", "false", "no", "off"))
+
+    def __post_init__(self):
+        # dict 配置同样补 QD 默认规则；显式空列表由 from_obj 原样保留。
+        self.antihack = QDAntiHackConfig.from_obj(self.antihack)

@@ -55,9 +55,11 @@ def fingerprint_inventory(domain_tools: List[Dict[str, str]],
     """工具面指纹：任一名字/文档变化 → 缓存失效。"""
     h = hashlib.sha1()
     for item in sorted(domain_tools, key=lambda x: x["name"]):
-        h.update(f"D|{item['name']}|{item.get('doc', '')}\n".encode("utf-8", "replace"))
+        h.update(f"D|{item['name']}|{item.get('doc', '')}|"
+                 f"{item.get('superseded_by', '')}\n".encode("utf-8", "replace"))
     for item in sorted(cap_entries, key=lambda x: (x["module"], x["name"])):
-        h.update(f"C|{item['module']}|{item['name']}|{item.get('doc', '')}\n".encode("utf-8", "replace"))
+        h.update(f"C|{item['module']}|{item['name']}|{item.get('doc', '')}|"
+                 f"{item.get('superseded_by', '')}\n".encode("utf-8", "replace"))
     return h.hexdigest()
 
 
@@ -312,7 +314,10 @@ def load_or_build(provider, admitted, use_llm: bool = True, force: bool = False)
 
     if not force:
         cached = load_cache()
-        if cached and cached.get("fingerprint") == fp:
+        # 命中还必须同口径：历史 LLM 判定在 FUNC_OVERLAP_LLM=0 下不可复用，
+        # 反之纯代码判定也不能冒充 LLM 结果（P2-10，2026-12-20）。
+        if (cached and cached.get("fingerprint") == fp
+                and bool(cached.get("used_llm")) == bool(use_llm)):
             logger.info("[func_overlap] 缓存命中（%s…），跳过重扫", fp[:8])
             return cached["report"]
 

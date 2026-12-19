@@ -44,7 +44,7 @@
 | grounding | `qd_grounding` + `utils/grounding` | adapter |
 | prediction / calibration | `chain/evaluator` / `chain/calib_feed` / claims | 包装 |
 | trade_gate | `qd_guards` 交易确认闸 | 包装（安全闸不迁 DSL） |
-| dim_tools | `plan/tool_plan._SINGLE_STOCK_DIM_TOOLS` | 包装 |
+| dim_tools | `domain_packs/finance/core_order.SINGLE_STOCK_DIM_TOOLS`（2026-12-19 自 tool_plan 迁入 pack） | 包装 |
 | 其余卡 | 逐张盘点后再定 | 无现役基础才新建 |
 
 ## 运行事实

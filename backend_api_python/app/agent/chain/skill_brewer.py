@@ -37,7 +37,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from . import skill_registry as sr   # 阶段 1：身份/门禁/发布/登记单一真源
+from ..skill_state import skill_registry as sr   # 阶段 1：身份/门禁/发布/登记单一真源
 
 _SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 _PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "skill_brew.txt"
@@ -749,7 +749,7 @@ def maybe_revise(skill_rows: dict, skill_adapter=None) -> list:
                 # low_streak（brew_state 停在旧值）重新进修订循环（淘汰闭环断）。
                 _ssl(name, REVISE_MAX_STREAK)   # 判定事件写终值
                 try:
-                    from .skill_registry import normalize_skill_id, set_lifecycle
+                    from ..skill_state.skill_registry import normalize_skill_id, set_lifecycle
                     set_lifecycle(normalize_skill_id(name), "disabled")
                 except Exception as _e:
                     logger.warning("[Brewer] give_up lifecycle 写入失败（fail-open）: %s", _e)

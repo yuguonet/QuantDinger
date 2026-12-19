@@ -11,16 +11,29 @@ import pytest
 def _agent_with_responses(monkeypatch, responses):
     from app.agent.kernel.agent import MimocodeAgent
     from app.agent.qd_agent import QDAgent
+    from app.agent.qd_grounding import GroundingService
+    from app.agent.qd_config import QDAgentConfig
 
     agent = QDAgent.__new__(QDAgent)
     agent.messages = []
+    agent.model = None
     agent.trace = None
-    agent.config = SimpleNamespace(grounding_gate=True, grounding_max_retries=1)
-    agent._maybe_turn_compact = lambda: 0
-    agent._plan_prerun_done = lambda: True
-    agent._make_collector = lambda task: None
-    agent._dynamic_context_text = lambda task: task
-    agent._spawn_tail = lambda message, status, trace: None
+    agent.msg_path = None
+    agent.extra_template_vars = {}
+    agent._card_ctx = {}
+    agent.env = SimpleNamespace(get_template_vars=lambda: {})
+    agent.config = QDAgentConfig()
+    agent.config.system_template = ""
+    agent.config.grounding_gate = True
+    agent.config.grounding_max_retries = 1
+    agent._qd_budget = SimpleNamespace(_maybe_turn_compact=lambda: 0)
+    agent._plan = SimpleNamespace(_plan_prerun_done=lambda: True)
+    agent._tool_face = SimpleNamespace(
+        _tool_availability_text=lambda: "", _dynamic_context_text=lambda task: task)
+    agent._aftercare = SimpleNamespace(
+        _make_collector=lambda task: None,
+        _spawn_tail=lambda message, status, trace: None)
+    agent._grounding = GroundingService(agent)
     agent.last_plan_report = None   # __new__ 绕过 __init__，补 _run_inner 所需属性
     answers = iter(responses)
     prompts = []

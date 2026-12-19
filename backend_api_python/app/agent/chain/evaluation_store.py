@@ -728,7 +728,7 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                    subject_kind: str = "", horizon: str = "",
                    prediction_target: str = "", target_event: str = "",
                    label_rule_version: str = "", experiment_arm: str = "",
-                   domain: str = "finance", domain_schema_version: str = "",
+                   domain: str = "", domain_schema_version: str = "",
                    as_of: Optional[date] = None, data_as_of: Optional[date] = None,
                    outcome_available_at: Optional[datetime] = None,
                    resolved_at: Optional[datetime] = None,
@@ -1016,8 +1016,15 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
         # P1-4（2026-12-14）：缺配置文件（FileNotFoundError）单独分发 config_missing，
         # 不冒充 adapter_unavailable——adapter 提供能力但无配置 = 能力缺失，配置缺失是另一回事。
         try:
-            adapt = _da.validate(str(r.get("domain") or "finance"),
-                                 resolver_ver, _da.load_config(), snapshot=snap)
+            # A8 延伸（2026-12-19 用户裁定）：空域 = 未知，不冒充 finance——
+            # 空域 claim 由 adapter 判定为 unsupported_domain（coverage 可审计），
+            # 不再静默按 A 股口径进 verdict/Brier 学习层。
+            # P2-5（2026-12-20）：adapter 的 `schema_versions` 声明的是 **snapshot
+            # 契约版本**，不是 judge 提示词版本。此前拿 `resolver_ver`（JUDGE_VER=
+            # v1.1）去比，一旦按模板填 adapters 就恒 schema_incompatible ⇒ verdict
+            # 全空、Brier 全 None。judge 版本只留在 outcome_policy_version_of。
+            adapt = _da.validate(str(r.get("domain") or ""),
+                                 SNAPSHOT_VERSION, _da.load_config(), snapshot=snap)
         except FileNotFoundError as e:
             adapt = {"ok": False, "reason": "config_missing:%s" % type(e).__name__,
                      "coverage_gap": ["config_missing"]}
@@ -1061,8 +1068,10 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
             resolution_id=resolution_id, subject=str(r.get("subject") or ""),
             subject_kind=str(r.get("subject_kind") or ""),
             horizon=str(r.get("horizon") or ""),
-            prediction_target="direction", domain=str(r.get("domain") or "finance"),
-            domain_schema_version=_s(resolver_ver, 32),
+            prediction_target="direction", domain=str(r.get("domain") or ""),
+            # P2-5：域 schema 版本取 adapter 自报值，缺省回 snapshot 契约版本；
+            # 不再把 judge 版本写进 domain_schema_version 列。
+            domain_schema_version=_s(adapt.get("domain_schema_version") or SNAPSHOT_VERSION, 32),
             as_of=dec_date,
             data_as_of=actual_as_of, resolved_at=resolved_at,
             outcome_available_at=resolved_at,
@@ -1132,7 +1141,7 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
         if oid:
             save_decision_snapshot(
                 decision_id=int(r.get("decision_id") or 0), snapshot=snap,
-                domain=str(r.get("domain") or "finance"), scope="outcome",
+                domain=str(r.get("domain") or ""), scope="outcome",
                 ref_id=oid, claim_id=claim_id,
                 contract_version=_CONTRACT_VERSION)
             for eid in linked_experience_ids(oid):

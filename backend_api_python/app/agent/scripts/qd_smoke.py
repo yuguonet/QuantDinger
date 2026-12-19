@@ -8,7 +8,7 @@
   4. 闭环② 数字溯源门：编造数字 → 拦截重写；重写后放行
   5. 审计轨迹：qd_agent_runs.jsonl 事件齐全（run_start/tool_call/tool_result/run_finish）
 
-运行（需 mimoagent 已安装，或 MIMOAGENT_SRC 指向其 src/）：
+运行（内核已随仓提供，无需安装外部 mimoagent）：
   python app/agent/scripts/qd_smoke.py              # 默认 = CI 模式：缺件也 FAIL，行为与历史一致
   python app/agent/scripts/qd_smoke.py --with-env   # 本地/发布前：缺件断言 fail→SKIP，退出码只反映真实回归
   python app/agent/scripts/qd_smoke.py --help
@@ -62,14 +62,10 @@ if str(BACKEND_ROOT) not in sys.path:
 #   with no known parent package" ⇒ 文档化的 `python scripts/qd_smoke.py` 全废。
 from app.agent.paths import AGENT_ROOT, backend_root  # noqa: E402
 
-_mimo_src = os.getenv("MIMOAGENT_SRC", "")
-if _mimo_src and _mimo_src not in sys.path:
-    sys.path.insert(0, _mimo_src)
-
 from app.agent import mimo_boot
 
-from ..kernel.model import TokenStats  # noqa: E402
-from ..runtime.env import get_environment  # noqa: E402
+from app.agent.kernel.model import TokenStats  # noqa: E402
+from app.agent.runtime.env import get_environment  # noqa: E402
 
 from app.agent.qd_agent import QDAgent
 
@@ -261,7 +257,7 @@ def _probe_posix_shell() -> tuple[bool, str]:
     """test_6 bash 断言的数据前提：与工具同通道（LocalEnvironment.execute）跑得动 cat。"""
     try:
         import tempfile
-        from ..runtime.env import get_environment
+        from app.agent.runtime.env import get_environment
         d = tempfile.mkdtemp(prefix="qdsmoke_probe_")
         p = os.path.join(d, "probe.txt")
         with open(p, "w", encoding="utf-8") as f:
@@ -787,7 +783,7 @@ def test_19_availability_probe():
                          agent_config={"tools": [], "service_availability": {"search_knowledge": False}})
     asyncio.run(svc.chat("hi", session_id="s19"))
     agent = svc._get_agent("s19")
-    text = agent._tool_availability_text()
+    text = agent._tool_face._tool_availability_text()
     check("可用性写进系统提示变量", "web_search" in text and "search_knowledge" in text, text[:200])
     sys_msg = next(m["content"] for m in agent.messages if m.get("role") == "system")
     check("系统提示含可用性小节", "工具可用性" in sys_msg and "不可用" in sys_msg)
@@ -851,7 +847,7 @@ def test_21_tool_preselect():
             "name": n, "description": desc,
             "parameters": {"properties": {"stock_code": {}}}}}
 
-    rep = agent._run_external_plan("帮我看看茅台的资金流")
+    rep = agent._plan._run_external_plan("帮我看看茅台的资金流")
     check("预选已启用", rep["enabled"] is True, str(rep))
     check("目录规模=按需层大小", rep["catalog_size"] == 2, str(rep))
     check("幻觉工具名被丢弃", rep["selected"] == ["get_fund_flow"], str(rep))
@@ -863,7 +859,7 @@ def test_21_tool_preselect():
 
     # ★ 域特征闸门已退役：无关问题也进预选 LLM，
     #   质量防线交 lint 零相关裁剪——不再靠词面拦截。
-    rep_w = agent._run_external_plan("今天北京天气怎么样")
+    rep_w = agent._plan._run_external_plan("今天北京天气怎么样")
     check("无闸门：无关问题也发预选 LLM（质量交 lint 裁剪）",
           len(model.seen) == 2 and rep_w.get("gate_miss") is None,
           str(rep_w)[:200])
@@ -876,13 +872,13 @@ def test_21_tool_preselect():
         def get_template_vars(self):
             return {}
     agent.model = _Boom()
-    rep2 = agent._run_external_plan("再看一个")
+    rep2 = agent._plan._run_external_plan("再看一个")
     check("预选异常 fail-open 不抛错", rep2["selected"] == [] and "fail-open" in rep2["reason"],
           str(rep2)[:200])
 
     # 开关关闭
     agent.config.tool_preselect = False
-    rep3 = agent._run_external_plan("再看一个")
+    rep3 = agent._plan._run_external_plan("再看一个")
     check("开关关闭后不预选", rep3["selected"] == [] and "已关闭" in rep3["reason"], str(rep3)[:160])
 
 
@@ -1402,13 +1398,13 @@ def test_27_reset_wiring_observation():
     check("样本足够后按阈值给结论", "健康" in PS.report()["verdict"], PS.report()["verdict"])
 
     # ④ 空手原因归类稳定（改文案不能断统计）
-    from app.agent.qd_agent import QDAgent
+    from app.agent.qd_plan import PlanService
     check("_empty_route 归类：模型未点名",
-          QDAgent._empty_route({"reason": "模型未点名(可能是纯问答)"}) == "no_pick", "")
+          PlanService._empty_route({"reason": "模型未点名(可能是纯问答)"}) == "no_pick", "")
     check("_empty_route 归类：lint 作废",
-          QDAgent._empty_route({"reason": "lint 判定整体误判，已作废"}) == "lint_void", "")
+          PlanService._empty_route({"reason": "lint 判定整体误判，已作废"}) == "lint_void", "")
     check("_empty_route 认不出时不猜（unknown）",
-          QDAgent._empty_route({"reason": "某种全新文案"}) == "unknown", "")
+          PlanService._empty_route({"reason": "某种全新文案"}) == "unknown", "")
 
     # ⑤ judge 观测：默认未启用时应明确提示，且一致率口径正确
     from app.agent.chain import judge_stats as JS
@@ -1578,7 +1574,7 @@ def test_28_closed_loop_consumers():
 
     # ④ 技能选择：金融问法命中 / 跑马灯不得注入（文不对题回归防线）
     try:
-        from app.agent.qd_service import _skill_score, _finance_gate_re
+        from app.agent.qd_service import _skill_score, _skill_gate_re
         keys_f = {w for w in "帮我分析一下贵州茅台"
                   if False} | {"分析", "茅台", "贵州"}
         desc_ana = "对单只a股标的开展多周期技术面、资金面、基本面综合诊断".lower()
@@ -1587,9 +1583,10 @@ def test_28_closed_loop_consumers():
         desc_scr = "从a股全市场筛选短线标的".lower()
         sc_noent = _skill_score(desc_scr, set(), "写个跑马灯页面", False)
         check("非金融问题不给范围加分（防误注入）", sc_noent == 0, str(sc_noent))
-        # 闸门已改为惰性函数 `_finance_gate_re()`（词表单一真源在
-        # domain_profiles/finance.py，2026-12-14 并入；旧常量 _FINANCE_GATE 已删）
-        check("金融闸门命中金融问法", bool(_finance_gate_re().search("今天买什么股票好")), "")
+        # 闸门已改为惰性函数 `_skill_gate_re()`（词表 = 声明 policy["skill_gate"]
+        # 的域卡片 domain_keywords 并集；2026-12-19 去 finance 点名，旧常量
+        # _FINANCE_GATE / _finance_gate_re 已删）
+        check("域闸门命中金融问法", bool(_skill_gate_re().search("今天买什么股票好")), "")
     except Exception as e:
         check("技能打分函数可用", False, f"{type(e).__name__}: {e}")
 
@@ -1967,14 +1964,15 @@ def test_33_skill_dispatch_and_plan_lint():
     _dirty = _mk([{"step": "看大盘", "status": "completed"},
                   {"step": "看技术面", "status": "in_progress"},
                   {"step": "看资金面", "status": "pending"}])
-    QDAgent._plan_lint(_dirty)
+    from app.agent.qd_aftercare import AftercareService
+    AftercareService(_dirty)._plan_lint()
     check("计划留残账 → 落 plan_lint 事件（收尾未清账可事后对账）",
           _dirty.trace.events and _dirty.trace.events[0][0] == "plan_lint"
           and _dirty.trace.events[0][1]["residue"] == ["看技术面", "看资金面"],
           str(_dirty.trace.events)[:200])
 
     _clean = _mk([{"step": "a", "status": "completed"}])
-    QDAgent._plan_lint(_clean)
+    AftercareService(_clean)._plan_lint()
     # ★ 2026-12-17：实现已演进为「正常收尾也落覆盖率」（plan_lint docstring：
     #   计划闭环从装饰品变可聚合指标）⇒ 干净计划**仍落事件**，判据改为
     #   residue 空 + coverage 满（噪声在字段里，不在事件有无）。
@@ -2015,10 +2013,10 @@ def test_34_case_memory_wiring():
 
     _agent_py = os.path.join(str(AGENT_DIR), "qd_agent.py")
     _svc_py = os.path.join(str(AGENT_DIR), "qd_service.py")
-    #  拆分后 _finish_collector 住在 qd_aftercare.py（不再在 qd_agent.py）
+    # 收尾链由 qd_aftercare.AftercareService._spawn_tail 唯一承载。
     _after_py = os.path.join(str(AGENT_DIR), "qd_aftercare.py")
-    check("写入侧已接线：_finish_collector 后置调 _record_case → record_case",
-          _wired(_after_py, "self._record_case(", "case_memory.record_case("), "")
+    check("写入侧已接线：_spawn_tail 后置调 _record_case → record_case",
+          _wired(_after_py, "tail_service._record_case(", "case_memory.record_case("), "")
     check("注入侧已接线：_prefetch 调 format_case_injection",
           _wired(_svc_py, "format_case_injection(", "retrieve_cases("), "")
 
@@ -2623,7 +2621,7 @@ def test_40_c3p_wiring_and_r2_guard():
 
     本用例守五件事（都是"静态可证"的接线事实，不依赖网络与 DB）：
       ① `chain/c3p.py` 存在且可导入；
-      ② `_finish_collector` 的调用顺序是 intake → c3p → record_case
+      ② `_spawn_tail` 的调用顺序是 intake → c3p → record_case
          （顺序错了就没有 claim_id，或 evidence 传不到案例记忆）；
       ③ `record_case(` 调用**带** `evidence=`（P1-2 缺的写侧）；
       ④ 红线 **R2**：`app/watchlist/**` 不得反向 import agent 的 chain；
@@ -2646,9 +2644,9 @@ def test_40_c3p_wiring_and_r2_guard():
     # ② 收尾钩子顺序：intake → c3p → record_case
     try:
         import inspect as _inspect
-        #  拆分后 _finish_collector 住在 qd_aftercare.AftercareMixin
-        from app.agent.qd_aftercare import AftercareMixin as _A
-        _src = _inspect.getsource(_A._finish_collector)
+        #  收尾实现归 qd_aftercare.AftercareService
+        from app.agent.qd_aftercare import AftercareService as _A
+        _src = _inspect.getsource(_A._spawn_tail)
         i_acc = _src.find("_intake_accountability(")
         i_c3p = _src.find("_c3p_pipeline(")
         i_case = _src.find("_record_case(")
@@ -2664,8 +2662,7 @@ def test_40_c3p_wiring_and_r2_guard():
     #    classify_case_tags(query, message)），是典型的"判据写脆"。
     try:
         import re as _re
-        from app.agent.qd_agent import QDAgent as _A3
-        _rsrc = _inspect.getsource(_A3._record_case)
+        _rsrc = _inspect.getsource(_A._record_case)
         # ★ 判据必须"值是从 c3p 流过来的"，不能只匹配 `evidence=` 这几个字符 ——
         #   否则 `evidence=None` 也能蒙混过关（变异检验 M6 抓到的就是这个洞）。
         _m = _re.search(r"evidence\s*=\s*([A-Za-z_][\w.]*)", _rsrc)
@@ -2927,7 +2924,7 @@ def test_45_p1_6_evidence_review():
 
     守卫五件事(全静态可验 + 动态):
       ① 模块级函数 evidence_review_enabled / _evidence_review_block 存在
-      ② GroundingMixin._run_evidence_review_call 实例方法存在
+      ② GroundingService._run_evidence_review_call 实例方法存在
       ③ _run_inner 在 grounding 后插入证据审查调用点 + 状态白名单
       ④ 证据审查 prompt 含 4 个反问编号(①②③④)
       ⑤ 动态:env 缺省 → evidence_review_enabled() True（P0-3 默认开）,env=0 → False
@@ -2946,7 +2943,7 @@ def test_45_p1_6_evidence_review():
     check("① _evidence_review_block 函数定义存在",
           "def _evidence_review_block(" in _src_g, "")
 
-    # ② GroundingMixin 内实例方法存在（§12 A：返回结构化 verdict dict）
+    # ② GroundingService 内实例方法存在（§12 A：返回结构化 verdict dict）
     check("② _run_evidence_review_call 方法定义存在",
           "def _run_evidence_review_call(self, answer: str, evidence: str) -> dict:" in _src_g,
           "")
@@ -2964,7 +2961,7 @@ def test_45_p1_6_evidence_review():
     check("③ _run_inner 调用 _run_evidence_review_call",
           "_run_evidence_review_call(message, _evidence)" in _ri_body, "")
     check("③ hold 走标注交付（不再隐藏原结论）",
-          "_label_hold(message" in _ri_body
+          "message = _label_hold(" in _ri_body
           and "_rewrite_held_answer" not in _src_g, "")
     check("③ 状态白名单排除异常状态（RunStatus 单源）",
           "_RunStatus.TRUNCATED.value" in _ri_body

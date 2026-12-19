@@ -1,31 +1,28 @@
-"""Subagent presets exposed by the native Mimocode actor tool.
+"""内置 actor 的子代理预设与通用角色资产（唯一 owner）。
 
-【内核零角色提示词（K2-c）】预设只声明 `prompt_key` 与工具集；`system_template`
-的**文本由上游注入**（`register_subagent_prompt`），内核不再读取任何 .txt 角色
-提示词。未注入时回退一句中性引导，保证通用可运行、不绑定具体角色行为。
-
-上游（QD）在引导期调用 `app/agent/prompt_assets.py::register_kernel_prompts()`，
-把 `app/agent/prompts/mimocode_{explore,general}.txt` 注入进来（内容与原内核资产
-一致，故行为不变；但文本归属已从内核转到 QD 资产层）。
+explore/general 是内置能力的通用行为契约，不含任何 QD/金融规则，故资产随本模块
+存放在 `kernel/caps/prompts/`。上层不再注入角色文本；缺文件时以中性引导 fail-open。
+工具清单由 presets 声明，调用方可通过 actor.operation.tools 选择父代理可用工具。
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
-# 上游注入的 system_template（键 = 预设的 prompt_key）。导入期为空，由引导期填充。
-_INJECTED_PROMPTS: dict[str, str] = {}
-
+_PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 _NEUTRAL_SUBAGENT_PROMPT = (
     "You are a focused subagent. Complete the assigned task with the available "
     "tools, then report your findings concisely."
 )
 
 
-def register_subagent_prompt(key: str, template: str) -> None:
-    """上游注入某子 agent 类型的 system_template（键见预设的 ``prompt_key``）。"""
-    _INJECTED_PROMPTS[key] = template
+def _load_role_prompt(key: str) -> str:
+    path = _PROMPT_DIR / f"{key}.txt"
+    if not path.is_file():
+        return _NEUTRAL_SUBAGENT_PROMPT
+    return path.read_text(encoding="utf-8").strip()
 
 
 # ``description`` is the capability blurb the actor tool advertises; the tool list
@@ -41,8 +38,11 @@ MIMOCODE_SUBAGENT_PRESETS: dict[str, dict[str, Any]] = {
         "description": "investigate a focused question read-only and return a direct answer.",
         "prompt_key": "explore",
         "instance_template": "{{task}}",
+        # 只读契约（P1-6，2026-12-19）：explore **不给 bash**——read/grep/glob
+        # 足够调查代码与文件；bash 是自由文本执行面（QD 拦截器只拦少量命令，
+        # `python -c open()`/cp/mv/curl -o 都能写盘/外联），保留它等于让
+        # "只读子代理"只靠提示词约束。
         "tools": [
-            {"tool": "bash"},
             {"tool": "read"},
             {"tool": "grep"},
             {"tool": "glob"},
@@ -79,7 +79,7 @@ def mimocode_subagent_kwargs(subagent_type: str) -> dict[str, Any]:
     kwargs = deepcopy(MIMOCODE_SUBAGENT_PRESETS[subagent_type])
     kwargs.pop("description", None)
     key = kwargs.pop("prompt_key")
-    kwargs["system_template"] = _INJECTED_PROMPTS.get(key, _NEUTRAL_SUBAGENT_PROMPT)
+    kwargs["system_template"] = _load_role_prompt(key)
     return kwargs
 
 
@@ -87,5 +87,4 @@ __all__ = [
     "MIMOCODE_SUBAGENT_PRESETS",
     "available_mimocode_subagent_types",
     "mimocode_subagent_kwargs",
-    "register_subagent_prompt",
 ]

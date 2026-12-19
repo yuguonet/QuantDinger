@@ -2,7 +2,8 @@
 """app/watchlist/store.py — `qd_watchlist_label` 的**唯一读写出口**（全仓唯一 SQL 处）
 
 常驻断言（方案 §10）：
-  - 字符串 `qd_watchlist_label` **只允许出现在本文件**（grep 闸门）⇒ 唯一写通道
+  - `qd_watchlist_label` 的 SQL/字符串使用应集中于本文件（其它模块不得直写/直读该表；
+    迁移 SQL 与 docstring 说明除外，见审计报告：仓内未落地自动 grep 闸门）
   - 本文件**不 import** `app.agent.*` / `app.market_cn.auto.*`
 
 表结构由 `migrations/qd_watchlist_label.sql` 建立（建表入口唯一），本文件**不建表**。
@@ -115,7 +116,8 @@ def _upsert(cur, *, market: str, symbol: str, trade_date: str, source: str, grad
 def upsert_system(batch: Sequence[Dict[str, Any]]) -> int:
     """批量写 system（grade=1）事实。**只触碰 source='system' 的行**（由 UNIQUE 键保证）。
 
-    单票失败不阻断整批（方案 §4.3）。返回成功写入行数。
+    单票失败不阻断整批（方案 §4.3）：每票用 SAVEPOINT 隔离，失败只回滚该票，
+    不影响同事务里已成功的其它票；返回**实际成功写入且最终提交**的行数。
     """
     if not batch:
         return 0
@@ -124,6 +126,7 @@ def upsert_system(batch: Sequence[Dict[str, Any]]) -> int:
         cur = db.cursor()
         for it in batch:
             try:
+                cur.execute("SAVEPOINT qwl_upsert_one")
                 _upsert(
                     cur,
                     market=it["market"], symbol=it["symbol"], trade_date=it["trade_date"],
@@ -133,9 +136,15 @@ def upsert_system(batch: Sequence[Dict[str, Any]]) -> int:
                     extras=it.get("extras") or [], facts_asof=it.get("facts_asof"),
                     expires_at=it.get("expires_at"),
                 )
+                cur.execute("RELEASE SAVEPOINT qwl_upsert_one")
                 ok += 1
-            except Exception as e:  # 单票不阻断整批
-                db.rollback()
+            except Exception as e:  # 单票不阻断整批（只回滚本票）
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT qwl_upsert_one")
+                    cur.execute("RELEASE SAVEPOINT qwl_upsert_one")
+                except Exception:
+                    # 保存点本身不可用（如连接已坏）⇒ 交外层事务统一回滚
+                    raise
                 logger.warning("[label] system upsert 失败 %s/%s: %s",
                                it.get("market"), it.get("symbol"), e)
         db.commit()
@@ -199,43 +208,58 @@ def fetch_candidates(pairs: Sequence[Tuple[str, str]], asof: str) -> List[Dict[s
 
 
 def fetch_expired_by_grade(asof: str, *, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
-    """已失效（`expires_at <= now`）的行 —— 供每日 job 的接管统计（§3.3 可观测性）。
+    """已失效（`expires_at <= now`）的**高级**行（排除 system）—— 供每日 job 接管统计（§3.3）。
 
+    ⚠️ 与 `fetch_candidates` 同口径：每票每来源只取最新一行（DISTINCT ON），否则
+    表按日快照会把 `expires_at <= now` 的历史行全部捞出来（按日累积、重复计数）。
     ⚠️ 过期比较**必须用 Python 传入的同一个时钟**（默认 `datetime.now()`），不能用 SQL `NOW()`：
     本表的时间列是 `timestamp without time zone`，而库会话 TimeZone=UTC，
     于是 `NOW()` 比应用本地时钟**早 8 小时**；读路径（`api._is_expired`）用的是本地 `datetime.now()`。
-    两钟并存会让"已失效"在本地 00:00~08:00 内出现分歧 ⇒ 统一为**单一事实源 = Python 时钟**。
     """
     sql = f"""
-        SELECT market, symbol, source, grade, trade_date, expires_at, updated_at
-        FROM {TABLE}
+        SELECT market, symbol, source, grade, trade_date, expires_at, updated_at FROM (
+            SELECT DISTINCT ON (market, symbol, source)
+                   market, symbol, source, grade, trade_date, expires_at, updated_at
+            FROM {TABLE}
+            WHERE trade_date <= %s AND source <> 'system'
+            ORDER BY market, symbol, source, trade_date DESC, created_at DESC
+        ) t
         WHERE expires_at IS NOT NULL AND expires_at <= %s
-          AND trade_date <= %s
         ORDER BY expires_at DESC
     """
     with get_db_connection() as db:
         cur = db.cursor()
-        cur.execute(sql, (now or _now(), asof))
+        cur.execute(sql, (asof, now or _now()))
         rows = cur.fetchall() or []
         cur.close()
     return [dict(r) for r in rows]
 
 
-def fetch_higher_grade_latest(*, now: Optional[datetime] = None) -> Dict[Tuple[str, str], Dict[str, Any]]:
+def fetch_higher_grade_latest(*, now: Optional[datetime] = None,
+                              asof: Optional[str] = None) -> Dict[Tuple[str, str], Dict[str, Any]]:
     """每票当前**最高等级的未失效**行（供接管统计与年龄展示）。
 
-    ⚠️ 同 `fetch_expired_by_grade`：过期比较走 Python 时钟，不用 SQL `NOW()`（否则差 8 小时）。
+    - `asof` 给出时只取 `trade_date <= asof` 的行（与 `fetch_expired_by_grade` 同口径，
+      历史回放时不会把未来日期的行算成 active）；
+    - 同级取新：`trade_date DESC` 优先于 `created_at DESC`（与 `fetch_candidates` 一致）。
+    ⚠️ 过期比较走 Python 时钟，不用 SQL `NOW()`（否则差 8 小时）。
     """
+    order = ("market, symbol, grade DESC, trade_date DESC, created_at DESC")
+    where = "source <> 'system' AND (expires_at IS NULL OR expires_at > %s)"
+    params: List[Any] = [now or _now()]
+    if asof:
+        where += " AND trade_date <= %s"
+        params.append(asof)
     sql = f"""
         SELECT DISTINCT ON (market, symbol)
                market, symbol, source, grade, trade_date, expires_at, updated_at
         FROM {TABLE}
-        WHERE source <> 'system' AND (expires_at IS NULL OR expires_at > %s)
-        ORDER BY market, symbol, grade DESC, created_at DESC
+        WHERE {where}
+        ORDER BY {order}
     """
     with get_db_connection() as db:
         cur = db.cursor()
-        cur.execute(sql, (now or _now(),))
+        cur.execute(sql, tuple(params))
         rows = cur.fetchall() or []
         cur.close()
     return {(r["market"], r["symbol"]): dict(r) for r in rows}
@@ -253,27 +277,6 @@ def list_watchlist_symbols() -> List[Tuple[str, str]]:
         rows = cur.fetchall() or []
         cur.close()
     return [(r["market"], r["symbol"]) for r in rows]
-
-
-def delete_labels_for_symbols(symbols: Sequence[Tuple[str, str]]) -> int:
-    """删除给定 (market, symbol) 的全部标签行（移出自选 / 删分组时联动）。
-
-    ⚠️ label 表按 (market, symbol) **全局共享、不区分用户** ⇒ 调用方须自行保证
-    该标的已不在**任何**用户自选（多用户安全应由 `delete_orphan_labels` 保证）。
-    """
-    if not symbols:
-        return 0
-    with get_db_connection() as db:
-        cur = db.cursor()
-        n = 0
-        for mkt, sym in symbols:
-            cur.execute(
-                f"DELETE FROM {TABLE} WHERE market = %s AND symbol = %s", (mkt, sym)
-            )
-            n += cur.rowcount or 0
-        db.commit()
-        cur.close()
-    return n
 
 
 def delete_orphan_labels() -> int:

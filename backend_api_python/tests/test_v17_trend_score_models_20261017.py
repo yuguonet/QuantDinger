@@ -34,11 +34,12 @@ from pathlib import Path
 import pytest
 
 _BACKEND = Path(__file__).resolve().parents[1]
-_BB_PATH = _BACKEND / "app" / "agent" / "tools" / "finance" / "_bull_bear_research.py"
 
-# 两个模型的身份证（与源码中的字面量一致；改名必须同步本文件，属 consciously breaking）
+# K1（2026-12-18）finance 层重构：_bull_bear_research 模块已删——五维加权模型
+# （bb5_weighted）随之退役，仅复合共振模型留存于 analysis_tools._analyze_trend。
+# 本守卫改为锁：① 复合模型 score_model 身份证在位；② docstring 交叉声明仍提醒
+# "曾有五维口径"（防后人再建同名键无标识的模型）；③ 合成数据下出分正常。
 _TAG_COMPOSITE = "trend_composite(共振+背离+量能+波动)"
-_TAG_BB5 = "bb5_weighted(ma/macd/rsi/boll/kdj)"
 
 
 def _ohlcv(n: int = 130):
@@ -58,84 +59,38 @@ def _ohlcv(n: int = 130):
 
 @pytest.fixture()
 def _patched_ohlcv(monkeypatch):
-    """把两个模块的 _fetch_ohlcv 都换成合成数据（隔离网络）。"""
-    from app.agent.tools.finance import analysis_tools, _bull_bear_research
+    """把 analysis_tools 的 _fetch_ohlcv 换成合成数据（隔离网络）。"""
+    from app.agent.tools.finance import analysis_tools
     data = _ohlcv()
     monkeypatch.setattr(analysis_tools, "_fetch_ohlcv", lambda code, days: data)
-    monkeypatch.setattr(_bull_bear_research, "_fetch_ohlcv", lambda code, days: data)
-    return analysis_tools, _bull_bear_research
+    return analysis_tools
 
 
-def test_both_models_self_identify_and_differ(_patched_ohlcv):
-    """① 两个模型都必须带 score_model 且取值不同（身份标识不丢）。"""
-    analysis_tools, _bull_bear_research = _patched_ohlcv
+def test_composite_model_self_identifies(_patched_ohlcv):
+    """① 复合模型必须带 score_model 身份证（身份标识不丢）。"""
+    analysis_tools = _patched_ohlcv
     a = analysis_tools._analyze_trend("600519")
-    b = _bull_bear_research._analyze_trend("600519")
-
     assert "error" not in a, f"canonical 模型异常: {a}"
-    assert "error" not in b, f"bb 模型异常: {b}"
-
     assert a.get("score_model") == _TAG_COMPOSITE, (
-        f"canonical 模型身份证被改/丢了: {a.get('score_model')!r}")
-    assert b.get("score_model") == _TAG_BB5, (
-        f"bb 模型身份证被改/丢了: {b.get('score_model')!r}")
-    assert a["score_model"] != b["score_model"], "两个模型身份不允许相同"
+        f"复合模型身份证被改/丢了: {a.get('score_model')!r}")
 
 
-def test_models_both_produce_scores(_patched_ohlcv):
-    """③ 合成数据下两边都能正常出分（0-100，含五维/复合各自的关键键）。"""
-    analysis_tools, _bull_bear_research = _patched_ohlcv
+def test_docstring_declares_historical_bb5_caliber():
+    """② docstring 交叉声明：提醒"曾有五维加权口径"，防新建同名键无标识模型。"""
+    src = Path(analysis_tools_path()).read_text(encoding="utf-8")
+    assert "_bull_bear_research" in src and "五维加权模型" in src, (
+        "docstring 丢失历史双口径声明——后人可能再建同名键 trend_score 无标识")
+
+
+def analysis_tools_path() -> Path:
+    return _BACKEND / "app" / "agent" / "tools" / "finance" / "analysis_tools.py"
+
+
+def test_composite_model_produces_score(_patched_ohlcv):
+    """③ 合成数据下复合模型正常出分（0-100，关键键在位）。"""
+    analysis_tools = _patched_ohlcv
     a = analysis_tools._analyze_trend("600519")
-    b = _bull_bear_research._analyze_trend("600519")
-
-    for name, r in (("canonical", a), ("bb5", b)):
-        s = r.get("trend_score")
-        assert isinstance(s, (int, float)) and 0 <= s <= 100, f"{name} 分数异常: {s}"
-        assert r.get("trend"), f"{name} 缺趋势判定"
-    # canonical 的复合共振证据与 bb 的五维键各自在位（不互相要求）
-    assert "resonance" in a, "canonical 模型丢了共振结构"
-    assert "ma_score" in b and "kdj_score" in b, "bb 模型丢了五维分项"
-
-
-def test_bb_not_delegated_to_canonical():
-    """② _bull_bear_research 不得被改成转调 analysis_tools._analyze_trend
-    （"好心统一"会静默删掉五维校准模型 = 降智，必须 consciously 决策）。"""
-    tree = ast.parse(_BB_PATH.read_text(encoding="utf-8"))
-    calls = [
-        n.func.id for n in ast.walk(tree)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-    ]
-    attrs = [
-        n.func.attr for n in ast.walk(tree)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-    ]
-    imports = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.ImportFrom):
-            imports.extend(a.name for a in n.names)
-        elif isinstance(n, ast.Import):
-            imports.extend(a.name for a in n.names)
-    assert "analyze_trend" not in calls, (
-        "_bull_bear_research 出现了对裸名 analyze_trend 的调用——若这是"
-        "「统一到 canonical」的改造，请先读 test_v9_factor_weight_keys_20261014.py "
-        "与禁止降智红线：五维加权 + _bull_bear_research 校准命名空间必须保留")
-    assert "analyze_trend" not in attrs, (
-        "_bull_bear_research 出现了对 analysis_tools.analyze_trend 的属性调用"
-        "（转调化），同样受上一条约束")
-    assert "_analyze_trend" not in imports, (
-        "_bull_bear_research 出现了对 analysis_tools._analyze_trend 的导入"
-        "（转调化），同样受上一条约束")
-
-
-def test_bb_five_dim_weights_intact():
-    """②-B _BB_DEFAULT_WEIGHTS 五维键仍在（校准闭环的锚，v9 守卫的补充断言）。"""
-    tree = ast.parse(_BB_PATH.read_text(encoding="utf-8"))
-    found = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "_BB_DEFAULT_WEIGHTS":
-                    found = {k.value for k in node.value.keys
-                             if isinstance(k, ast.Constant)}
-    assert found == {"ma", "macd", "rsi", "boll", "kdj"}, (
-        f"_BB_DEFAULT_WEIGHTS 键集合被改: {found}")
+    s = a.get("trend_score")
+    assert isinstance(s, (int, float)) and 0 <= s <= 100, f"分数异常: {s}"
+    assert a.get("trend"), "缺趋势判定"
+    assert "resonance" in a, "复合模型丢了共振结构"

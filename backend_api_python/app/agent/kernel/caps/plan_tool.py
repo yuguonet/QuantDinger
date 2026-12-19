@@ -11,7 +11,7 @@ _STATUS_SET = set(_STATUSES)
 
 
 class UpdatePlanTool(BaseTool):
-    """Update the agent's current checklist and return the code-rs result."""
+    """Maintain one replacement-based, high-level checklist for the current run."""
 
     @property
     def name(self) -> str:
@@ -20,9 +20,11 @@ class UpdatePlanTool(BaseTool):
     @property
     def description(self) -> str:
         return (
-            "Updates the task plan.\n"
-            "Provide an optional explanation and a list of plan items, each with a step and status.\n"
-            "At most one step can be in_progress at a time."
+            "Replaces the current high-level plan with a complete, ordered checklist.\n"
+            "Each call replaces the whole plan; preserve completed steps when replanning.\n"
+            "Steps are milestones, not individual tool calls.\n"
+            "Provide a brief explanation of what changed and why, plus plan items with step and status.\n"
+            "At most one step can be in_progress at a time; submit an empty plan to clear it."
         )
 
     def get_function_parameters(self) -> dict[str, Any]:
@@ -32,7 +34,7 @@ class UpdatePlanTool(BaseTool):
                 "explanation": {"type": "string", "description": "Optional explanation for this plan update."},
                 "plan": {
                     "type": "array",
-                    "description": "The list of steps",
+                    "description": "Complete replacement checklist, ordered by execution sequence",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -67,6 +69,8 @@ class UpdatePlanTool(BaseTool):
             if not isinstance(status, str) or status not in _STATUS_SET:
                 raise ToolException(f"update_plan plan item {index} has an invalid status: {status!r}")
             normalized.append({"step": step, "status": status})
+        if sum(item["status"] == "in_progress" for item in normalized) > 1:
+            raise ToolException("update_plan allows at most one in_progress item")
         explanation = params.get("explanation")
         if explanation is not None and not isinstance(explanation, str):
             raise ToolException("update_plan 'explanation' must be a string")

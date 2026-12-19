@@ -5,70 +5,35 @@
 post_market_done 事件与派发 EvalWorker；agent 的周期维护（T+N 评估、共现权重周级
 重建…）集中在此登记与门控；job 的业务逻辑仍留在各自模块（evaluator / plan_cooc …）。
 
-边界（约束#1：外部不反向依赖 agent 内部）：
+边界（约束#1 / 2026-12-19 P3 边界收口）：
   · 本文件不 import `app.market_cn`；
-  · 反向：`market_cn/scheduler.py` 也不再 import 任何 agent 内部函数——
-    历史 `scheduler._plan_cooc_weekly` 已迁入本文件的 weekly job。
+  · 本文件**不 import plan**：周级共现重建改为发布 `post_market_weekly` 事件，
+    订阅方（plan）在宿主 `app/agent/__init__` 装配期注册；ISO 周幂等与 DOW
+    门控归 builder 自己（`plan.plan_cooc.weekly_rebuild`）。
 
 cadence：
   · daily  —— 每次 `_run_eval_cycle` 都跑（auto_evaluate 保持原语义，次数不减）。
-  · weekly —— **ISO 周幂等**：本周走到配置 DOW(默认周五) 之后的第一次盘后跑执行一次，
-              以 week-key 标记防同周重跑。比「today==周五」更抗停摆：若整周都没跑到，
-              下一周重建时会从全量历史重算（build_and_save_weights 读全量，非增量），
-              单周漏跑无实质损失。
+  · weekly —— 本 runner 只负责**发布事件**；是否真跑由订阅方按 ISO 周幂等判定
+              （事件口径见 `app/agent/events.py` 头注释）。
 
 fail-soft：每个 job 独立 try，互不影响；返回 {job_name: result}。job 失败不抛。
 """
 from __future__ import annotations
-from ..paths import AGENT_ROOT, backend_root
 
-import json
-import os
 from datetime import date
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..log import logger
-from ..qd_config import _safe_env_int as _safe_env_int
-
-# 周幂等状态（app/agent/traces/ 下，与 _observe 台账 / trace_adapter / final_answers
-# 同域）。根锚 **app/agent**（AGENT_ROOT），不随 cwd、也不用 backend 根 —— 与 agent
-# 子项目其它运行产物一致（app/agent 是子项目根）。
-_STATE_PATH = AGENT_ROOT / "traces" / "maintenance_state.json"
-
-
-def _iso_week(d: date) -> str:
-    y, w, _ = d.isocalendar()
-    return f"{y}-W{w:02d}"
-
-
-def _load_state() -> dict:
-    try:
-        if _STATE_PATH.exists():
-            return json.loads(_STATE_PATH.read_text(encoding="utf-8")) or {}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[maintenance] 状态读取失败(忽略): %s", e)
-    return {}
-
-
-def _save_state(state: dict) -> None:
-    try:
-        _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _STATE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(_STATE_PATH)  # 原子替换
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[maintenance] 状态落盘失败(忽略): %s", e)
 
 
 # ---------------------------------------------------------------- jobs
-def _job_auto_evaluate(run_date: date, state: dict) -> Any:
+def _job_auto_evaluate(run_date: date) -> Any:
     """daily：T+N 评估闭环（保持原"每次 cycle 都跑"语义）。懒 import 避免环。"""
     from .evaluator import auto_evaluate
     return auto_evaluate(days_old=1)
 
 
-def _job_stat_mining(run_date: date, state: dict) -> Any:
+def _job_stat_mining(run_date: date) -> Any:
     """daily：统计层 T+3 切片挖掘 + 解读（只读 DB + 落自家 evidence；数据不足自报跳过）。"""
     from .stat_mining import run as _run, interpret as _interp
     sm = _run(horizon="T+1")
@@ -80,13 +45,13 @@ def _job_stat_mining(run_date: date, state: dict) -> Any:
             "alerts": interp.get("alerts") or []}
 
 
-def _job_v5_collection(run_date: date, state: dict) -> Any:
+def _job_v5_collection(run_date: date) -> Any:
     """daily：v5 盘后采集（情境帧 D1/D2，不可重建）——失败不阻塞其它 job。"""
     from .evaluator import run_v5_collection
     return run_v5_collection()
 
 
-def _job_skill_brew(run_date: date, state: dict) -> Any:
+def _job_skill_brew(run_date: date) -> Any:
     """daily：技能酿造 + adapter 刷新（仅当日有 brew 时才刷新）。"""
     from .skill_brewer import brew_skills, refresh_skill_adapter
     brewed = brew_skills(trigger="auto") or []
@@ -96,24 +61,17 @@ def _job_skill_brew(run_date: date, state: dict) -> Any:
     return {"brewed": hit}
 
 
-def _job_plan_cooc(run_date: date, state: dict) -> Any:
-    """weekly：共现权重重建（ISO 周幂等 + DOW 门控）。原 scheduler._plan_cooc_weekly 迁入。"""
-    if (os.getenv("QD_PLAN_COOC_SCHED", "1") or "1").strip() != "1":
-        return {"skipped": "sched_off"}
-    try:
-        dow = _safe_env_int("QD_PLAN_COOC_DOW", 4)
-    except ValueError:
-        dow = 4
-    if run_date.weekday() < dow:                 # 本周尚未到执行日（0=周一…4=周五）
-        return {"skipped": "before_dow"}
-    wk = _iso_week(run_date)
-    if state.get("plan_cooc_week") == wk:
-        return {"skipped": "already_this_week", "week": wk}
-    from ..plan.plan_cooc import build_and_save_weights
-    res = build_and_save_weights()
-    state["plan_cooc_week"] = wk
-    _save_state(state)   # 成功才记周；失败下轮重试
-    return res
+def _job_plan_cooc(run_date: date) -> Any:
+    """weekly：发布 `post_market_weekly`（chain→plan 唯一通道是事件，零 import）。
+
+    幂等/DOW 门控在订阅方（plan）；这里只负责发。空结果 = 无订阅者（装配缺失），
+    按 skipped 返回而不是伪成功——宿主注册点见 `app/agent/__init__`。
+    """
+    from .. import events
+    res = events.emit("post_market_weekly", run_date=run_date.isoformat())
+    if not res:
+        return {"skipped": "no_subscriber"}
+    return res[0]
 
 
 # 注册表：(name, cadence, fn)
@@ -129,11 +87,10 @@ _JOBS = (
 def run_post_market_maintenance(run_date: Optional[str] = None) -> Dict[str, Any]:
     """跑一轮 agent 盘后维护。逐 job 独立 try（fail-soft），返回 {job_name: result}。"""
     d = date.fromisoformat(str(run_date)[:10]) if run_date else date.today()
-    state = _load_state()
     out: Dict[str, Any] = {}
     for name, cadence, fn in _JOBS:
         try:
-            res = fn(d, state)
+            res = fn(d)
             out[name] = res
             if isinstance(res, dict) and res.get("skipped"):
                 logger.info("[maintenance] %s 跳过: %s", name, res.get("skipped"))

@@ -74,7 +74,7 @@ class _FakeModel:
 def _agent_stand(model) -> object:
     """构造一个**不走 __init__** 的 QDAgent 替身（免模型/环境冷启动）。
 
-    `get_model_query_kwargs(no_tools=True)` 走 ToolFaceMixin 真实现（直接返回 {}），
+    `get_model_query_kwargs(no_tools=True)` 走 ToolFaceService 真实现（直接返回 {}），
     因此只需给它 messages / model / msg_path 三个属性。
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
@@ -82,6 +82,7 @@ def _agent_stand(model) -> object:
     obj.messages = []
     obj.model = model
     obj.msg_path = None  # base.add_message 会读它
+    obj._tool_face = qd_agent.ToolFaceService(obj)
     return obj
 
 
@@ -136,6 +137,60 @@ def test_budget_summary_turn_falls_back_on_error() -> None:
     assert status == "truncated" and text == hint
 
 
+def test_step_limit_summary_turn_produces_partial_answer() -> None:
+    hint = "（本轮达到步数上限被截断——请把问题拆小分步重试）"
+    model = _FakeModel(content="部分结论：A=1；B 未获取。")
+    obj = _agent_stand(model)
+    obj.messages = [
+        {"role": "system", "content": "base"},
+        {"role": "tool", "content": "候选：603727"},
+        {"role": "user", "content": ""},
+    ]
+    status, text = obj._step_limit_summary_turn(hint)
+    assert status == "step_wrapped" and text == model.content
+    from app.agent.qd_aftercare import _ABNORMAL_RUN_STATUS
+    assert "step_wrapped" in _ABNORMAL_RUN_STATUS
+    assert model.calls and model.calls[0][1] == {}
+    assert obj.messages[-1]["role"] == "assistant"
+    prompts = [m.get("content") for m in obj.messages if m["role"] == "user"]
+    assert not any(not str(p or "").strip() for p in prompts)
+    prompt = next(p for p in prompts if "达到步数上限" in p)
+    cfg = importlib.import_module("app.agent.qd_config")
+    assert cfg.is_transient_control(prompt)
+
+
+def test_step_limit_summary_turn_empty_is_honest_truncated() -> None:
+    hint = "（本轮达到步数上限被截断——请把问题拆小分步重试）"
+    obj = _agent_stand(_FakeModel(content=""))
+    obj.messages = [{"role": "user", "content": ""}]
+    status, text = obj._step_limit_summary_turn(hint)
+    assert status == "truncated" and text == hint
+
+
+@pytest.mark.parametrize("terminal_status", ["budget_wrapped", "step_wrapped", "truncated"])
+def test_wrapup_status_is_terminal_without_replan(terminal_status) -> None:
+    """从完整 run 入口验证：收尾终态不重新规划/开工具，tail 仍恰好一次。"""
+    qd_agent = importlib.import_module("app.agent.qd_agent")
+    obj = qd_agent.QDAgent.__new__(qd_agent.QDAgent)
+    obj.config = SimpleNamespace(step_limit=5)
+    calls, events, tails = [], [], []
+    obj.trace = SimpleNamespace(emit=lambda event, **fields: events.append((event, fields)))
+    obj._aftercare = SimpleNamespace(
+        _spawn_tail=lambda message, status, trace: tails.append((message, status)))
+    obj._card_dispatch = lambda hook, **kwargs: (None, "")
+
+    def terminal_run(task, **kwargs):
+        calls.append(task)
+        return terminal_status, "已交付部分结论"
+
+    obj._run_inner = terminal_run
+    status, text = obj.run("原始任务")
+    assert status == terminal_status and text == "已交付部分结论"
+    assert len(calls) == 1
+    assert not [e for e in events if e[0] == "plan_replan"]
+    assert tails == [("已交付部分结论", terminal_status)]
+
+
 # ── P0-c：_run_inner 接线守卫 ──────────────────────────────────────
 
 def _run_inner_called_names() -> set:
@@ -158,6 +213,7 @@ def test_run_inner_wires_budget_wrapup() -> None:
     names = _run_inner_called_names()
     assert "is_budget_wrapup" in names, "预算熔断判定没接线到 run 主干"
     assert "_budget_summary_turn" in names, "预算软收尾没接线到 run 主干"
+    assert "_step_limit_summary_turn" in names, "步数耗尽没有接到无工具合成"
 
 
 # ── P0-d：no_tools 清空工具面 ──────────────────────────────────────
@@ -165,7 +221,7 @@ def test_run_inner_wires_budget_wrapup() -> None:
 def test_get_model_query_kwargs_no_tools_is_empty() -> None:
     qd_tool_face = importlib.import_module("app.agent.qd_tool_face")
     obj = SimpleNamespace()
-    assert qd_tool_face.ToolFaceMixin.get_model_query_kwargs(obj, no_tools=True) == {}
+    assert qd_tool_face.ToolFaceService(obj).get_model_query_kwargs(no_tools=True) == {}
 
 
 # ── P1：trace 工具事件不重复上报 ───────────────────────────────────
@@ -206,7 +262,7 @@ def test_trace_on_step_does_not_reemit_history(tmp_path) -> None:
 # ── P2a：plan-lint 仅异常收尾告警 ──────────────────────────────────
 
 def _plan_stand() -> SimpleNamespace:
-    qd_agent = importlib.import_module("app.agent.qd_agent")
+    from app.agent.qd_aftercare import AftercareService
 
     class _T:
         def __init__(self):
@@ -219,7 +275,7 @@ def _plan_stand() -> SimpleNamespace:
     s.trace = _T()
     s.current_plan = [{"step": "看技术面", "status": "in_progress"}]
     s.plan_explanation = ""
-    s._agent_cls = qd_agent.QDAgent
+    s._aftercare = AftercareService(s)
     return s
 
 
@@ -229,7 +285,7 @@ def test_plan_lint_warns_only_on_abnormal_status(caplog) -> None:
     # 正常收尾：落 trace 事件，但**不**刷 WARNING
     normal = _plan_stand()
     with caplog.at_level(logging.WARNING, logger="app.agent.qd_aftercare"):
-        normal._agent_cls._plan_lint(normal, "Idle")
+        normal._aftercare._plan_lint("Idle")
     assert normal.trace.events and normal.trace.events[0][0] == "plan_lint"
     assert normal.trace.events[0][1]["status"] == "Idle"
     assert not [r for r in caplog.records if "plan-lint" in r.getMessage()], \
@@ -239,7 +295,7 @@ def test_plan_lint_warns_only_on_abnormal_status(caplog) -> None:
     caplog.clear()
     abnormal = _plan_stand()
     with caplog.at_level(logging.WARNING, logger="app.agent.qd_aftercare"):
-        abnormal._agent_cls._plan_lint(abnormal, "budget_wrapped")
+        abnormal._aftercare._plan_lint("budget_wrapped")
     assert [r for r in caplog.records if "plan-lint" in r.getMessage()], \
         "异常收尾必须告警"
     assert abnormal.trace.events and abnormal.trace.events[0][0] == "plan_lint"

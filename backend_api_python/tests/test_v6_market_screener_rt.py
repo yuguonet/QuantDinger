@@ -177,13 +177,13 @@ def test_fetch_rt_map_parses_quote_contract():
             "000001": {"stock_code": "000001", "error": "未获取到行情"},
         },
     }
-    import app.agent.tools.finance.data_tools as dt
-    orig = dt.get_realtime_quote
-    dt.get_realtime_quote = lambda codes: fake
+    import app.agent.tools.finance.kline_tools as kt   # get_realtime_quote 已迁 kline_tools（K1）
+    orig = kt.get_realtime_quote
+    kt.get_realtime_quote = lambda codes: fake
     try:
         m = h.fetch_rt_map(["600408", "000001"])
     finally:
-        dt.get_realtime_quote = orig
+        kt.get_realtime_quote = orig
     assert "600408" in m and "000001" not in m, m
     assert m["600408"]["price"] == 4.06
     assert m["600408"]["limit_up_price"] == 4.06

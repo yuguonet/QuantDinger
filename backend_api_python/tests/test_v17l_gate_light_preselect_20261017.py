@@ -71,10 +71,10 @@ def _fn_tools(*specs):
 
 
 def _stand(tools: dict, *, response: str = "", on_demand=()) -> object:
-    from app.agent.qd_plan import PlanMixin
-    from app.agent.qd_tool_face import ToolFaceMixin
+    from app.agent.qd_plan import PlanService
+    from app.agent.qd_tool_face import ToolFaceService
 
-    class _S(PlanMixin, ToolFaceMixin):
+    class _S:
         def _text_of(self, resp):
             return str(resp)
 
@@ -89,7 +89,9 @@ def _stand(tools: dict, *, response: str = "", on_demand=()) -> object:
     s._all_defs = []
     s.skills = None
     s.model = _FakeModel(response)
-    s._sync_tool_tiers()
+    s._tool_face = ToolFaceService(s)
+    s._plan = PlanService(s)
+    s._tool_face._sync_tool_tiers()
     return s
 
 
@@ -108,7 +110,7 @@ def test_no_hint_query_still_calls_llm():
     s = _stand(_fn_tools(("get_realtime_quote", "finance"),
                          ("fin_tool", "finance")),
                response="SHOULD-BE-CALLED", on_demand=("get_realtime_quote", "fin_tool"))
-    rep = s._run_external_plan(_NO_HINT_Q)
+    rep = s._plan._run_external_plan(_NO_HINT_Q)
     assert len(s.model.calls) == 1, "无闸门：预选 LLM 必须被调用"
     assert rep.get("gate_miss") is None, "闸门已退役，不得再标记 gate_miss"
     PS.reset()

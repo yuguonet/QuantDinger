@@ -684,7 +684,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     #   （唯一注入+执行+单技能节点）在 skill_events.ingest_trace_labels
                     #   内执行：多技能 root 标 unattributable 排除，不计失败。
                     try:
-                        from .skill_events import ingest_trace_labels
+                        from ..skill_state.skill_events import ingest_trace_labels
                         ingest_trace_labels(row["root_id"], skill_name, correct,
                                             skill_node_count=int(
                                                 row.get("skill_node_count") or 1))
@@ -910,7 +910,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
     #   qd_skill_feedback 新表，不碰 qd_agent_weights 任何层）。低于样本门槛
     #   权重恒 1.0 ⇒ 与无反馈基线一致；阶段 5 才把 weight_of 接进排序。
     try:
-        from .skill_events import aggregate_feedback
+        from ..skill_state.skill_events import aggregate_feedback
         _fb = aggregate_feedback()
         if _fb:
             stats["skill_feedback_versions"] = len(_fb)

@@ -1,18 +1,7 @@
 # A股领域规则（领域开关 QD_CARD_ANTIPATTERN_DOMAIN 单独控制）
-rules:
-  - id: fabricated_entity
-    priority: 80
-    domain: a_stock
-    trigger:
-      kind: fabricated_entity
-    effect:
-      kind: block
-    message: "run_skill 参数里的 6 位代码未在用户消息出现过——先向用户确认标的，勿编造。"
-  - id: methodology_gate
-    priority: 70
-    domain: a_stock
-    trigger:
-      kind: methodology_domain_tool
-    effect:
-      kind: block
-    message: "方法论轮禁用域内数据工具——基于技能/检索直接合成方法论交付。"
+#
+# 2026-12-20（P2-18）：原两条规则 `fabricated_entity` / `methodology_domain_tool`
+# 的 trigger.kind 在 engine 中从未实现（影子规则永不触发）。这两项判据的唯一
+# 生效实现分别在 breakers/fabricated_entity.py 与 breakers/methodology_gate.py
+# ——删掉重复规则，避免"规则在、却永远不生效"的双源假象。
+rules: []

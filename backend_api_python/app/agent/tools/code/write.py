@@ -3,6 +3,7 @@
 import os
 import shlex
 import tempfile
+from pathlib import Path
 from typing import Any
 
 from ...kernel.tool import BaseTool, ToolException, ToolOutput
@@ -21,7 +22,7 @@ class WriteTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return load_tool_prompt("write")
+        return load_tool_prompt("write", root=Path(__file__).parent)
 
     def get_function_parameters(self) -> dict[str, Any]:
         return {

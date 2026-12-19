@@ -39,7 +39,7 @@ logger = get_logger(__name__)
 
 def _limit_frac(code: str) -> float:
     """板块名义涨停幅度（0~1，如 0.098/0.198），读市场事实源 a.yaml。"""
-    from app.agent.utils.market_rules import board_of, nominal_up_pct
+    from ...utils.market_rules import board_of, nominal_up_pct
     return nominal_up_pct(board_of(code))
 
 

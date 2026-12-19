@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from .kernel.tool import ToolOutput
+from .kernel.tool import ToolException, ToolOutput
 from .tools._fn_adapter import FnToolAdapter
 
 
@@ -49,14 +49,22 @@ _DENY_CMD_RE = re.compile(
 )
 
 
-class GuardMixin:
-    """安全守卫：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
+class GuardService:
+    """安全守卫 interceptor；显式持有宿主，不参与 QDAgent 的 MRO。"""
+
+    def __init__(self, host) -> None:
+        self._host = host
 
     # 闭环③：交易人工确认闸
     def _trading_confirm_guard(self, action: dict) -> Optional[dict]:
         tool_name = action.get("tool", "")
         try:
-            tool = self.tool_registry.get(tool_name)
+            tool = self._host.tool_registry.get(tool_name)
+        except ToolException:
+            # 未知工具不是"工具面故障"：放行给内核，由 _execute_tool 报
+            # Unknown tool；不再返回误导性的"请带 confirm=true 重试"
+            # （P2-16，2026-12-20）。
+            return None
         except Exception:
             # P1-5（2026-12-13）：registry 异常 ⇒ **fail-closed** deny——此前放行
             # （return None），registry 抖动时交易动作无确认直达。建立真实交易动作

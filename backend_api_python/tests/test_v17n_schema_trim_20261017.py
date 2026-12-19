@@ -30,7 +30,7 @@ QD_PRESELECT = BACKEND / "app" / "agent" / "qd_plan.py"
 TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "tool_plan.py"
 
 
-# ── 共用 stand（与 v17h 同款：假注册表 + ToolFaceMixin stand）────────────
+# ── 共用 stand（与 v17h 同款：假注册表 + ToolFaceService stand）────────────
 
 def _def(name: str) -> dict:
     return {"function": {"name": name, "description": f"[test] {name}",
@@ -65,9 +65,9 @@ def _fn_tools(*specs):
 
 
 def _face_stand(tools: dict, *, on_demand) -> object:
-    from app.agent.qd_tool_face import ToolFaceMixin
+    from app.agent.qd_tool_face import ToolFaceService
 
-    class _S(ToolFaceMixin):
+    class _S:
         pass
 
     s = _S()
@@ -76,6 +76,7 @@ def _face_stand(tools: dict, *, on_demand) -> object:
         on_demand_tools=list(on_demand), extra_core_tools=(),
         tool_tier_mode="tiered", max_active_domain_tools=20)
     s._activated = []
+    s._tool_face = ToolFaceService(s)
     return s
 
 
@@ -115,7 +116,7 @@ def test_bash_not_in_core_face_under_defaults():
     s = _face_stand(_fn_tools(("bash", None), ("common_tool", "common"),
                               ("meta_tool", "meta"), ("fin_tool", "finance")),
                     on_demand=defaults)
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     assert "bash" not in s._core_names, s._core_names
     assert "bash" in s._on_demand_names, s._on_demand_names
     assert "bash" in s._defs_by_name, "降级只改分层，defs 必须仍在（可回退执行）"
@@ -127,10 +128,10 @@ def test_bash_still_activatable_by_name():
 
     s = _face_stand(_fn_tools(("bash", None), ("common_tool", "common")),
                     on_demand=QDAgentConfig().on_demand_tools)
-    s._sync_tool_tiers()
-    act = s.activate_tools(["bash"])
+    s._tool_face._sync_tool_tiers()
+    act = s._tool_face.activate_tools(["bash"])
     assert act["activated"] == ["bash"], act
-    names = [d["function"]["name"] for d in s._active_tool_definitions()]
+    names = [d["function"]["name"] for d in s._tool_face._active_tool_definitions()]
     assert "bash" in names, names
 
 
@@ -150,7 +151,7 @@ def test_reverse_knob_restores_bash_to_core():
         assert "bash" not in cfg2.on_demand_tools
         s = _face_stand(_fn_tools(("bash", None), ("fin_tool", "finance")),
                         on_demand=cfg2.on_demand_tools)
-        s._sync_tool_tiers()
+        s._tool_face._sync_tool_tiers()
         assert "bash" in s._core_names, s._core_names
     finally:
         os.environ.pop("QD_ON_DEMAND_TOOLS", None)

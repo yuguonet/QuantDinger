@@ -146,7 +146,9 @@ class TraceAdapter:
                     step=step_idx,
                     tool=msg.get("name"),
                     tool_call_id=msg.get("tool_call_id"),
-                    ok=not text.startswith("Error:"),
+                    ok=(not text.startswith("Error:")
+                        and not (msg.get("name") == "code_call"
+                                 and text.startswith("[code_call success=False"))),
                     out_sha=_sha(text[:2000]),
                 )
         self._msg_cursor = len(msgs)

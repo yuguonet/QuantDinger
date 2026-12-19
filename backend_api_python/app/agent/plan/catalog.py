@@ -499,7 +499,7 @@ def build_skill_catalog_topk(skills, query: str, *, topk: Optional[int] = None,
                                   rank_skills_scored, select_explore,
                                   explore_ttl_days, skill_topk,
                                   apply_feedback_rerank)
-    from ..chain import skill_registry as _sr
+    from ..skill_state import skill_registry as _sr
 
     k = skill_topk() if topk is None else max(0, int(topk))
     now_ts = time.time() if now is None else float(now)

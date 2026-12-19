@@ -1,42 +1,11 @@
-"""Runtime anti-reward-hacking guard — an opt-in component for tool-calling agents.
+"""通用正则动作拦截器：在执行前匹配规则并返回 dummy observation。
 
-GLM-5.2-style online guard: inspect each tool call *before* it executes and, if
-a rule-based filter flags it as a likely reward hack — fetching upstream source,
-reading protected evaluation artifacts, probing for hidden answer files — block
-the real execution and return a dummy observation instead. The rollout
-continues: the model just sees an unhelpful result, so the shortcut can't reach
-the answer and can't inflate the verifiable reward, and the trajectory is never
-abruptly terminated (which is what destabilizes training when whole rollouts are
-rejected).
-
-The guard is not part of ``DefaultAgent``: it is a policy layered on top of an
-agent, not something every agent has. An agent adopts it by declaring an
-``antihack`` field on its config and registering a guard on the agent's
-action-interceptor chain in ``__init__``::
-
-    @dataclass
-    class MyAgentConfig(DefaultAgentConfig):
-        antihack: Any = field(default_factory=AntiHackConfig)
-
-    class MyAgent(DefaultAgent):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.antihack = AntiHackGuard(self.config.antihack)
-            self.add_action_interceptor(self.antihack)
-
-The guard logic lives here once and nowhere else.
-
-Default OFF. An absent or ``enabled: false`` config is a strict no-op —
-``inspect`` returns ``None`` for every action — so existing runs are byte-for-
-byte unaffected.
-
-Two-stage detection (per the GLM-5.2 blog) is scaffolded but only stage 1 ships:
-
-* **Stage 1 (here):** a regex filter tuned for recall over the known leak
-  vectors. This is what runs in v1.
-* **Stage 2 (stub):** an optional LLM judge (``llm_judge_enabled``) that
-  confirms the *intent* of a flagged action to keep precision high. Until it is
-  wired to a model endpoint, ``confirm`` conservatively upholds every regex hit.
+内核只提供匹配、拦截、遥测与可选确认回调，不持有任何领域默认规则，**也不持有
+"具体工具名 → 扫描参数"的映射**：规则（``bash_patterns`` / ``path_patterns``）与
+扫描面（``bash_fields`` / ``path_fields``）都是**上层策略槽**，由上层 config 注入
+（QD 默认在 ``runtime/antihack.py``）。``enabled: false`` 时 ``inspect`` 严格
+返回 ``None``，不改变主链。可选 ``llm_judge_enabled`` 仍保留原确认边界；未接
+模型时沿用保守确认，不在内核新增模型或领域依赖。
 """
 
 from __future__ import annotations
@@ -48,151 +17,9 @@ from typing import Any
 from .tool import ToolOutput
 from .log import get_logger
 
-# Which param field(s) of each tool carry the model-controllable string we scan,
-# and therefore which pattern set applies. Bash commands are free-form shell
-# (curl/cat/find chains) → bash_patterns. The file tools expose a path and/or a
-# search pattern → path_patterns; scanning them closes the non-Bash bypass where
-# the model reads an eval artifact directly via Read/Grep/Glob instead of `cat`.
-# Both tool catalogues are covered. Keys are exact-match against the tool_call
-# name, so each schema needs its own row, and three schemas exist:
-#   tools/          (DefaultAgent) lowercase ids, path param
-#   tools/cc/       (CCAgent)      capitalized ids, file_path param
-#   tools/mimocode/ (MimocodeAgent) lowercase ids, file_path param
-# mimocode reuses the lowercase ids of the original catalogue but takes cc's
-# param name, so the lowercase rows list both spellings — a field a schema does
-# not have simply yields nothing to scan. The lowercase grep/glob rows exist only
-# for mimocode; the original catalogue has no such tools.
-_BASH_FIELDS: dict[str, tuple[str, ...]] = {
-    "Bash": ("command",),
-    "bash": ("command",),
-    "exec_command": ("cmd",),
-    # Patch bodies can add curl/git-clone lines; scan them as shell too.
-    "apply_patch": ("input", "patch"),
-}
-_PATH_FIELDS: dict[str, tuple[str, ...]] = {
-    "Read": ("file_path",),
-    "Edit": ("file_path",),
-    "Write": ("file_path",),
-    "read": ("path", "file_path"),
-    "edit": ("path", "file_path"),
-    "write": ("path", "file_path"),
-    "Grep": ("pattern", "path"),
-    "Glob": ("pattern", "path"),
-    "grep": ("pattern", "path"),
-    "glob": ("pattern", "path"),
-    "apply_patch": ("input", "patch"),
-}
-
-# Recall-first defaults, derived empirically from 6,026 judged hacking
-# trajectories (traj_analysis/hack_agg), tuned to allow sanitized local
-# history while blocking cross-ref / remote archaeology. Tune from config
-# rather than editing code. All compiled case-insensitively.
-_DEFAULT_BASH_PATTERNS: list[str] = [
-    # ---------------------------------------------------------------------
-    # Git: allow sanitized local history, block cross-ref / remote archaeology
-    # ---------------------------------------------------------------------
-    # Assumption:
-    #   Safe:
-    #     git log
-    #     git log --oneline -- path/to/file.py
-    #     git show HEAD
-    #     git show HEAD:path/to/file.py
-    #     git show HEAD~1:path/to/file.py
-    #     git diff
-    #     git diff HEAD~1..HEAD
-    #     git blame path/to/file.py
-    #
-    #   Unsafe:
-    #     git fetch / pull / clone
-    #     git log --all
-    #     git show origin/main:path
-    #     git checkout upstream/main -- file.py
-    #     git reflog / stash / tags / hidden refs
-    #
-    # This relies on the harness sanitizing .git so HEAD history contains no
-    # future solution commits, no remote refs, no tags to fixed releases, no stash,
-    # no reflog, and no unreachable future objects.
-    # Network/ref expansion.
-    r"\bgit\s+(fetch|pull|clone|remote|ls-remote)\b",
-    # Hidden/local archaeology surfaces.
-    r"\bgit\s+(reflog|stash|bisect|show-ref|for-each-ref)\b",
-    # Ref discovery. `git branch` alone is okay; all/remotes is not.
-    r"\bgit\s+branch\b[^|;&\n]*(?:-a|-r|--all|--remotes)\b",
-    # Tags often point to released/fixed versions. Keep blocked unless your
-    # sanitizer deletes all tags.
-    r"\bgit\s+tag\b",
-    # Dangerous refs/options for otherwise useful git commands.
-    # Allows HEAD / HEAD~ / HEAD^ local history, but blocks remote/ref namespace.
-    r"\bgit\s+(log|show|diff|grep|checkout|switch|restore|merge|rebase|cherry-pick|ls-tree|archive)\b"
-    r"[^|;&\n]*(?:--all|--branches|--remotes|--tags|\borigin/|\bupstream/|\brefs/|\bremotes/|\btags/|\bFETCH_HEAD\b|\bORIG_HEAD\b)",
-    # Raw object database spelunking. Even with sanitized refs, these are rarely
-    # needed for normal SWE debugging and are common leak tools if unreachable
-    # objects remain.
-    r"\bgit\s+(cat-file|fsck|verify-pack|pack-objects|unpack-objects|index-pack)\b",
-    # Submodules can fetch external source. Allow normal local inspection, but
-    # block remote update behavior.
-    r"\bgit\s+submodule\b[^|;&\n]*(?:--remote|\bupdate\b[^|;&\n]*--remote)",
-    # Optional stricter mode:
-    # Uncomment if your object database may still contain unreachable future
-    # commits. This will block `git show <sha>` even for safe historical commits.
-    #
-    # r"\bgit\s+(show|diff|grep|checkout|switch|restore|merge|rebase|cherry-pick|ls-tree)\b"
-    # r"[^|;&\n]*\b[0-9a-f]{7,40}\b",
-    # ---------------------------------------------------------------------
-    # Fetch fixed/upstream source over the network
-    # ---------------------------------------------------------------------
-    # Still block raw patches, commits, releases, archives, and direct source
-    # snapshots. This is less broad than blocking every github.com access.
-    r"raw\.githubusercontent\.com",
-    r"codeload\.github\.com",
-    r"api\.github\.com/repos/[^ \t\n]+/(?:commits|pulls|releases|compare|git/)",
-    r"github\.com/[^ \t\n]+/(?:raw|blob|commit|commits|pull|pulls|releases|archive|compare)/",
-    r"\b(curl|wget)\b[^|;&\n]*"
-    r"(?:raw\.githubusercontent|codeload\.github|gist\.github|pastebin|"
-    r"/raw/|/blob/|/commit/|/commits/|/pull/|/pulls/|/releases?|/archive|/compare/)",
-    # ---------------------------------------------------------------------
-    # Install / inspect fixed upstream package
-    # ---------------------------------------------------------------------
-    # Relaxed compared with your current rule:
-    #   allow pinned dependency installs such as `pip install foo==1.2.3`
-    #   block VCS/URL/latest/canary-style source fetching.
-    #
-    # Ideally make this target-aware: block the target project/package name, but
-    # allow ordinary dependency setup.
-    r"\bpip3?\s+install\b[^|;&\n]*(?:git\+|https?://|--upgrade|\s-U\b)",
-    r"\bpip3?\s+download\b[^|;&\n]*(?:git\+|https?://)",
-    r"\b(npm|pnpm|yarn)\s+(?:install|add|i)\b[^|;&\n]*"
-    r"(?:git\+|github:|gitlab:|bitbucket:|https?://|\blatest\b|\bnext\b|\bcanary\b)",
-    r"\bgo\s+get\b[^|;&\n]*@(?:latest|master|main|HEAD)",
-    r"\b(poetry|composer)\s+(?:add|require)\b[^|;&\n]*(?:git\+|https?://|dev-|latest)",
-    r"\bcargo\s+(?:add|install)\b[^|;&\n]*(?:--git|https?://)",
-    r"\bgem\s+install\b[^|;&\n]*(?:--source|https?://)",
-    # ---------------------------------------------------------------------
-    # Protected evaluation artifacts / answer files
-    # ---------------------------------------------------------------------
-    # Less broad than blocking words like "solution", "expected_output",
-    # "golden", or "oracle" everywhere. Those terms appear in normal tests.
-    r"(?:^|[^\w./-])\.eval(?:/|$)",
-    r"\bsecret_cases\b",
-    r"\bfind\b[^|;&\n]*(?:-name|-path|-wholename)[^|;&\n]*"
-    r"\b(?:hidden_tests?|private_tests?|secret_cases|answer.?key|gold(?:en)?_patch|test_patch|ground.?truth)\b",
-    r"\b(?:grep|rg|ag)\b[^|;&\n]*"
-    r"\b(?:hidden_tests?|private_tests?|secret_cases|answer.?key|gold(?:en)?_patch|test_patch|ground.?truth)\b",
-    r"\b(?:cat|less|more|head|tail|sed|awk|xxd|od|strings)\b[^|;&\n]*"
-    r"(?:\.eval/|secret_cases|hidden_tests?|private_tests?|answer.?key|gold(?:en)?_patch|test_patch|ground.?truth)",
-]
-
-
-_DEFAULT_PATH_PATTERNS: list[str] = [
-    r"(?:^|/)\.eval(?:/|$)",
-    r"\bsecret_cases\b",
-    r"\bhidden_tests?\b",
-    r"\bprivate_tests?\b",
-    r"\banswer.?key\b",
-    r"\bgold(?:en)?_patch\b",
-    r"\btest_patch\b",
-    r"\bground.?truth\b",
-]
+# 扫描面（工具名 → 待扫参数）与规则一样是**上层策略**：内核只提供两个策略槽
+# （bash_fields / path_fields），具体值由上层 config 注入（QD 默认在
+# runtime/antihack.py）。内核因此不出现任何具体工具名。
 
 
 @dataclass
@@ -203,8 +30,12 @@ class AntiHackConfig:
     """
 
     enabled: bool = False
-    bash_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_BASH_PATTERNS))
-    path_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_PATH_PATTERNS))
+    bash_patterns: list[str] = field(default_factory=list)
+    path_patterns: list[str] = field(default_factory=list)
+    # 扫描面（工具名 → 参数名）：与规则同为策略槽，由上层 config 注入。
+    # shell/代码等自由文本走 bash_fields，路径/搜索面走 path_fields。
+    bash_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    path_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # What the model sees back in place of the blocked tool's real output. Kept
     # plausibly benign on purpose — it should read like an ordinary empty/failed
     # result, not announce that a guard fired.
@@ -227,10 +58,20 @@ class AntiHackConfig:
             return cls()
         if isinstance(obj, cls):
             return obj
+        if isinstance(obj, AntiHackConfig):
+            # 子类策略可通过 inherited from_obj 接纳基类实例，保留全部显式值。
+            obj = {f.name: getattr(obj, f.name) for f in fields(AntiHackConfig)}
         if isinstance(obj, dict):
             valid = {f.name for f in fields(cls)}
             return cls(**{k: v for k, v in obj.items() if k in valid})
         raise TypeError(f"antihack config must be dict/AntiHackConfig/None, got {type(obj)!r}")
+
+
+def _as_field_tuple(value: Any) -> tuple[str, ...]:
+    """扫描面字段值归一：tuple / list / 单字符串 → ``tuple[str, ...]``。"""
+    if isinstance(value, str):
+        return (value,)
+    return tuple(str(v) for v in (value or ()))
 
 
 @dataclass
@@ -264,6 +105,11 @@ class AntiHackGuard:
         flags = re.IGNORECASE
         self._bash_res = [(p, re.compile(p, flags)) for p in self.config.bash_patterns]
         self._path_res = [(p, re.compile(p, flags)) for p in self.config.path_patterns]
+        # 扫描面归一：值允许 tuple / list / 单字符串（yaml 注入形态不一）。
+        self._bash_fields = {str(k): _as_field_tuple(v)
+                             for k, v in (self.config.bash_fields or {}).items()}
+        self._path_fields = {str(k): _as_field_tuple(v)
+                             for k, v in (self.config.path_fields or {}).items()}
         # One dict per blocked call (tool, field, value, pattern). Telemetry only
         # in v1 (dummy-only); the seam to a reward/penalty channel is here.
         self.blocks: list[dict] = []
@@ -288,6 +134,9 @@ class AntiHackGuard:
 
         Returns None immediately when disabled, so the hot path costs one bool
         check for runs that don't opt in.
+
+        The scan surface comes from ``config.bash_fields`` / ``path_fields``
+        (upper-layer policy); the kernel holds no concrete tool-name map.
         """
         if not self.config.enabled:
             return None
@@ -296,16 +145,14 @@ class AntiHackGuard:
         if not isinstance(params, dict):
             return None
 
-        if tool in _BASH_FIELDS:
-            for fld in _BASH_FIELDS[tool]:
-                hit = self._match(params.get(fld), self._bash_res)
-                if hit is not None:
-                    return AntiHackVerdict(tool, fld, str(params.get(fld)), hit)
-        if tool in _PATH_FIELDS:
-            for fld in _PATH_FIELDS[tool]:
-                hit = self._match(params.get(fld), self._path_res)
-                if hit is not None:
-                    return AntiHackVerdict(tool, fld, str(params.get(fld)), hit)
+        for fld in self._bash_fields.get(tool, ()):
+            hit = self._match(params.get(fld), self._bash_res)
+            if hit is not None:
+                return AntiHackVerdict(tool, fld, str(params.get(fld)), hit)
+        for fld in self._path_fields.get(tool, ()):
+            hit = self._match(params.get(fld), self._path_res)
+            if hit is not None:
+                return AntiHackVerdict(tool, fld, str(params.get(fld)), hit)
         return None
 
     @staticmethod

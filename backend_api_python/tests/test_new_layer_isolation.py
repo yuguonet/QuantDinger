@@ -126,6 +126,9 @@ def test_new_layer_wiring_allowlist():
         # ↓ 2026-10-28 Phase 4 basic 收敛（外围不再自拉远端）
         "trading_calendar.py",     # coord_basic trading_calendar（删 akshare 直连）
         "data_tools.py",           # agent tools：coord_basic cn_financial_report（新浪三大报表）
+        # ↓ 2026-12-16/18 新增接入点（frozen_predict 取数走 coord_index）
+        "kline_feed.py",           # chain：coord_index 指数K线
+        "predict.py"               # chain/frozen_predict：coord_index 冻结基线取数
     }
     offenders = []
     for p in APP.rglob("*.py"):

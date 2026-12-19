@@ -15,7 +15,8 @@
     ⚠ 提前杀的前提是执行方**频繁产出**：目录内任何文件 mtime 都算信号（manifest
     也是），单产物长作业（技能流水线只在收尾写 result.json）若把 stall_s 设得比
     预期时长还小，会在产物落定前被误杀 —— 这类作业保持默认（stall=timeout）。
-  · 墙钟 `timeout_s` 到 ⇒ 杀树抛 `TimeoutExpired`（尾部输出附在异常里，与 bridge 同口径）。
+  · 墙钟 `timeout_s` 到 ⇒ 杀树抛 `TimeoutExpired`（完整 stdout/stderr 分置 output/stderr）。
+  · 停滞抛 `JobStalled`（短 reason + 完整 stdout/stderr），不在异常文案塞输出尾部。
 
 契约（调用方）：
   · 非 0 退出抛 `RuntimeError`（诚实失败，不吞退出码）；
@@ -43,7 +44,13 @@ PROGRESS_FILE = "last_progress"
 
 
 class JobStalled(RuntimeError):
-    """作业停滞：有进度信号但超过 stall_s 未更新（已杀树）。"""
+    """作业停滞：原因入上下文，完整 stdout/stderr 由调用方外置。"""
+
+    def __init__(self, reason: str, *, stdout: str = "", stderr: str = ""):
+        super().__init__(reason)
+        self.reason = str(reason)
+        self.stdout = stdout or ""
+        self.stderr = stderr or ""
 
 
 def kill_tree(proc) -> None:
@@ -116,7 +123,7 @@ def touch_progress(job_dir) -> None:
 
 
 def _kill_and_drain(proc, *, wait_s: float = 5.0) -> Tuple[str, str]:
-    """杀树后收干管道（防 finally 里 communicate 挂住）；返回尾部输出。"""
+    """杀树后收干管道（防 finally 里 communicate 挂住）；返回完整双路输出。"""
     kill_tree(proc)
     try:
         out, err = proc.communicate(timeout=wait_s)
@@ -143,8 +150,8 @@ def run_job(cmd, *, job_dir=None, timeout_s: int, stall_s: Optional[int] = None,
                    JSON，含重试指引；父进程必须照常解析，见 run_skill）。
 
     异常：
-      TimeoutExpired  墙钟到（已杀树，尾部输出在异常里）
-      JobStalled      进度信号停滞超过 stall_s（已杀树）
+      TimeoutExpired  墙钟到（已杀树，完整双路输出在 output/stderr）
+      JobStalled      进度信号停滞超过 stall_s（已杀树，完整输出在 stdout/stderr）
       RuntimeError    非 0 退出且 check_rc=True（尾部输出在消息里）
     """
     if timeout_s <= 0:
@@ -177,18 +184,17 @@ def run_job(cmd, *, job_dir=None, timeout_s: int, stall_s: Optional[int] = None,
                             job, timeout_s)
                         fallback_logged = True
                 elif time.time() - stamp > stall:
-                    tail_out, tail_err = _kill_and_drain(proc)
+                    full_out, full_err = _kill_and_drain(proc)
                     killed = True
                     raise JobStalled(
                         f"作业停滞：{job} 进度 {time.time() - stamp:.0f}s 未更新"
-                        f"（stall_s={stall}s），已杀树；尾部输出: "
-                        f"{(tail_err or tail_out or '')[-500:]}")
+                        f"（stall_s={stall}s），已杀树",
+                        stdout=full_out, stderr=full_err)
             if time.monotonic() - started > timeout_s:
-                tail_out, tail_err = _kill_and_drain(proc)
+                full_out, full_err = _kill_and_drain(proc)
                 killed = True
                 raise subprocess.TimeoutExpired(
-                    cmd=cmd, timeout=timeout_s,
-                    stderr=(tail_err or tail_out or "")[-2000:])
+                    cmd=cmd, timeout=timeout_s, output=full_out, stderr=full_err)
     except BaseException:
         # 仅防"循环体内未杀树就异常退出"（如 _progress_stamp 抛错）时的进程泄漏；
         # 停滞/墙钟两条路径上面已杀过（killed=True），不得重复杀。

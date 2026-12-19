@@ -23,15 +23,22 @@ from ..paths import AGENT_ROOT, backend_root
 import hashlib
 import json
 import os
-import re
 import shutil
 import time
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
+from ..runtime.artifacts import (
+    artifact_run_dir, atomic_write_text, safe_segment, utf8_prefix, write_artifact_bytes,
+)
+
 # ── 配置项（§8，唯一权威维度是字节；行数仅与 read.py 同源常量）────────────────────
 MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "2048"))  # same-source read.py ReadToolConfig.max_output_bytes
 MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))  # 同源 read.py ReadToolConfig.max_view_lines（默认 2000，env 可覆盖）；FIELD_MAX_BYTES 已随 A 轨字段截断退役删除
+# 大结果只有小预览进主上下文；结构摘要、path、SHA 与 ledger 负责定位完整原件。
+PREVIEW_BYTES = max(4, int(os.getenv("QD_OBS_PREVIEW_BYTES", "512")))
+SUMMARY_KEY_BYTES = max(8, int(os.getenv("QD_OBS_SUMMARY_KEY_BYTES", "96")))
+SUMMARY_BYTES = max(256, int(os.getenv("QD_OBS_SUMMARY_BYTES", "1024")))
 SPILL_BYTES = int(os.getenv("QD_OBS_MAX_SPILL_BYTES", str(64 * 1024 * 1024)))
 NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))
 SPILL_ALWAYS = os.getenv("QD_OBS_SPILL_ALWAYS", "1").strip().lower() not in ("0", "false", "off")
@@ -46,24 +53,18 @@ LEDGER_DIR = os.getenv("QD_OBS_LEDGER_DIR", str(_ARTIFACT_BASE / "traces" / "too
 # footer 文案（§5：标签照抄 read.py，文案按记录语义）
 _F_CAP = "(Output capped at {kb} KB. Showing records {a}-{b} of {total}. Use offset={nxt} to continue.)"
 _F_FULL = "(End of data - total {total} records)"
-_F_DICT_CAP = ("(Output capped at {kb} KB. Showing partial of 1 record. "
-                "dict 型无记录游标；read 翻页对长行不可靠——请用 bash/jq 读落盘原文。"
-                "Omitted part is not recoverable as records from this file; rerun with narrower params.)")
-_F_TXT = "(Output capped at {kb} KB. Showing first part only — read full text from file via bash/jq.)"
+_F_DICT_CAP = ("(Output capped. Showing only a small preview of 1 record. "
+                "Use read_artifact byte_offset={next} to continue from the full JSON.)")
+_F_TXT = "(Output capped. Showing only a small preview. Use read_artifact byte_offset={next} to continue.)"
+_F_BYTE_CAP = "(Output capped. Showing only a small preview. Use read_artifact byte_offset={next} to continue.)"
 _F_FAIL = "full output could not be saved: {err}"
 # 单次落盘超上限（§4.3 J）：不落盘 + 逐字披露，绝不假称已存。
 _F_SPILL = ("full output could not be saved: exceeds QD_OBS_MAX_SPILL_BYTES "
             "({size} > {limit} bytes)")
 
-# Windows 文件名禁用字符（含控制字符）。会话 id 形如 cli:<pid> 的冒号在此列——
-# 直接用做路径会 [WinError 267] 目录名无效。收敛为合法单段是落盘前的前置。
-_UNSAFE_SEG = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-
-
 def _safe_seg(s: str, fallback: str = "run") -> str:
-    """把任意字符串收敛为一个合法文件/目录名段（Windows 非法字符换 `_`，去尾部空格/点）。"""
-    seg = _UNSAFE_SEG.sub("_", str(s or "")).strip().rstrip(" .")
-    return seg or fallback
+    """保留既有测试/调用接缝；路径合法性唯一实现归 runtime.artifacts。"""
+    return safe_segment(s, fallback)
 
 
 def _resolve_run_id(run_id: Optional[str]) -> str:
@@ -152,7 +153,7 @@ def _window_text(full: str, form: str, budget: int, max_lines: int) -> Tuple[str
             if used + b > budget or len(lines) >= max_lines:
                 if not lines:
                     # 首条即超预算：UTF-8 边界截断并标，降级不为空（K3/D8）
-                    cut = ln.encode("utf-8")[:max(budget, 1)].decode("utf-8", "ignore")
+                    cut, _ = utf8_prefix(ln, max(budget, 4))
                     lines.append(cut + "…(record 1 truncated to fit window; "
                                        "full line in file)")
                 break
@@ -219,7 +220,7 @@ def _cap_to_budget(text: str, budget: int):
         out.append(ln)
         used += b
     if not out:
-        s = text.encode("utf-8")[:max(budget, 1)].decode("utf-8", "ignore")
+        s, _ = utf8_prefix(text, max(budget, 4))
         return s + "\n…(window truncated to fit budget; full in file)", True
     return ("".join(out).rstrip("\n")
             + "\n…(window truncated to fit budget; full in file)"), True
@@ -256,10 +257,8 @@ def _toon_window(payload, budget: int):
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """先写 .tmp 再 os.replace（Windows 上 os.replace 是原子替换，rename 会崩）。"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    """保留观测层接缝；原子写唯一实现归 runtime.artifacts。"""
+    atomic_write_text(path, text)
 
 
 def _disk_low_error() -> "Optional[str]":
@@ -430,6 +429,64 @@ def _build_name(tool: str, args: dict, ext: str, ts: str) -> str:
     return f"{tool}_{args8}_{ts}_{rand}.{ext}"
 
 
+def _summary_key(value: Any) -> str:
+    """键名也有独立字节预算，控制字符转义，避免伪造摘要行。"""
+    text = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    raw = text.encode("utf-8")
+    if len(raw) <= SUMMARY_KEY_BYTES:
+        return text
+    prefix, _ = utf8_prefix(text, SUMMARY_KEY_BYTES - len("…".encode("utf-8")))
+    return prefix + "…"
+
+
+def _shape_summary(payload: Any, form: str, total_bytes: int, records: int) -> str:
+    """大结果的确定性有界结构摘要；不调用 LLM，不复制整份正文或长键。"""
+    lines = ["[Large result externalized: type=%s records=%d bytes=%d]"
+             % (form, records, total_bytes)]
+    if isinstance(payload, dict):
+        keys = [_summary_key(k) for k in payload.keys()]
+        lines.append("object keys: " + ", ".join(keys[:20]) + (" …" if len(keys) > 20 else ""))
+        nested = []
+        for key, value in payload.items():
+            if isinstance(value, list):
+                shape = "list[%d]" % len(value)
+                if value and isinstance(value[0], dict):
+                    shape += " keys=" + ",".join(_summary_key(k) for k in list(value[0])[:12])
+                nested.append("%s=%s" % (_summary_key(key), shape))
+        if nested:
+            lines.append("nested collections: " + "; ".join(nested[:8]))
+    elif isinstance(payload, (list, tuple, set)) and payload:
+        first = list(payload)[0]
+        if isinstance(first, dict):
+            lines.append("record keys: " + ", ".join(_summary_key(k) for k in list(first)[:20]))
+    lines.append("Only a bounded raw preview is inline; use read_artifact to retrieve exact windows.")
+    summary = "\n".join(lines)
+    if len(summary.encode("utf-8")) <= SUMMARY_BYTES:
+        return summary
+    marker = "\n…(summary capped; full structure in artifact)"
+    prefix, _ = utf8_prefix(summary, SUMMARY_BYTES - len(marker.encode("utf-8")))
+    return prefix + marker
+
+
+def _large_preview(payload: Any, form: str, full: str, total_bytes: int,
+                   records: int) -> Tuple[str, int, str, str, int, int]:
+    """返回 summary+preview、shown、encoding、续读类型/位置、原始预览字节数。"""
+    preview, preview_size = utf8_prefix(full, PREVIEW_BYTES)
+    continuation, next_pos, encoding = "byte", preview_size, form + "-bytes"
+    shown = 1
+    if form == "jsonl":
+        preview, shown, _ = _window_text(full, form, PREVIEW_BYTES, MAX_LINES)
+        first = full.splitlines()[0] if full.splitlines() else ""
+        if shown == 1 and len(first.encode("utf-8")) + 1 > PREVIEW_BYTES:
+            # 首条未完整显示时必须按字节续读，否则 offset=2 会跳过首条后半段。
+            preview, _ = utf8_prefix(full, PREVIEW_BYTES)
+        else:
+            continuation, next_pos, encoding = "line", shown + 1, form
+    preview_size = len(preview.encode("utf-8"))
+    summary = _shape_summary(payload, form, total_bytes, records)
+    return summary + "\n" + preview, shown, encoding, continuation, next_pos, preview_size
+
+
 def _wrap(obs: str, out_file: str, ftype: str) -> str:
     """指针行 + 窗口 + footer（标签照抄 read.py，footer 文案为记录语义）。"""
     return (f"<path>{out_file}</path>\n<type>{ftype}</type>\n<content>\n"
@@ -506,7 +563,7 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     name = _build_name(tool_name, args or {}, ext, ts)
     # 目录名遵规格 §4.3 E「run_<id>」，且 run_id 先收敛为合法路径段
     # （会话 id cli:<pid> 含冒号，裸做 Windows 路径 → [WinError 267]。P0）
-    out_file = out_root / ("run_" + _safe_seg(run_id)) / name
+    out_file = artifact_run_dir(run_id, out_root) / name
 
     full = _dump_text(payload, form)
     total_bytes = len(full.encode("utf-8"))
@@ -524,6 +581,11 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     else:
         window, shown, capped = _window_text(full, form, MAX_BYTES, MAX_LINES)
         window_encoding = form
+    continuation, next_pos = ("line", shown + 1) if form == "jsonl" else ("byte", 0)
+    preview_size = len(window.encode("utf-8"))
+    if capped:
+        window, shown, window_encoding, continuation, next_pos, preview_size = _large_preview(
+            payload, form, full, total_bytes, records)
 
     # 是否落盘：默认每次都落（盘上无原件）；SPILL_ALWAYS=0 时仅在截断时落（对照实验），
     # 但窗口无论如何都按预算裁。json+TOON 窗口是等价视图(非 full 前缀) ⇒ 始终落盘保真源/续读。
@@ -552,26 +614,31 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
         abs_path, sha = "", None
 
     if capped:
-        if form in ("json", "scalar"):
-            footer = _F_DICT_CAP.format(kb=MAX_BYTES // 1024)
-        elif form == "txt":
-            footer = _F_TXT.format(kb=MAX_BYTES // 1024)
+        if continuation == "byte" and form in ("json", "scalar"):
+            footer = _F_DICT_CAP.format(next=next_pos)
+        elif continuation == "byte" and form == "txt":
+            footer = _F_TXT.format(next=next_pos)
+        elif continuation == "byte":
+            footer = _F_BYTE_CAP.format(next=next_pos)
         else:
             footer = _F_CAP.format(kb=MAX_BYTES // 1024, a=1, b=shown,
-                                   total=records, nxt=shown + 1)
+                                   total=records, nxt=next_pos)
     else:
         footer = _F_FULL.format(total=records)
     obs = _wrap(window + "\n" + footer, abs_path, form)
     meta = {
         "out_file": abs_path or None, "bytes": total_bytes, "records": records,
         "window": (0, shown), "capped": capped, "sha256": sha, "success": True,
-        "window_encoding": window_encoding,
+        "window_encoding": window_encoding, "externalized": capped,
+        "preview_bytes": preview_size,
+        "continuation": {continuation: next_pos} if capped else None,
     }
     _ledger_append(led_dir, run_id, {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "run_id": run_id, "tool": tool_name,
         "args": args or {}, "out_file": abs_path or None, "bytes": total_bytes,
         "records": records, "window": [0, shown], "capped": capped,
-        "sha256": sha, "success": True,
+        "sha256": sha, "success": True, "externalized": capped,
+        "preview_bytes": preview_size, "window_encoding": window_encoding,
     })
     return obs, meta
 
@@ -583,7 +650,5 @@ def save_artifact(data: bytes, extension: str, run_id: Optional[str] = None, *,
     out_root = Path(out_dir) if out_dir else Path(OBS_DIR)
     ts = time.strftime("%Y%m%d-%H%M%S")
     name = f"artifact_{hashlib.sha256(os.urandom(16)).hexdigest()[:8]}_{ts}{extension}"
-    path = out_root / ("run_" + _safe_seg(run_id)) / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return str(path)
+    path = artifact_run_dir(run_id, out_root) / name
+    return write_artifact_bytes(path, data)["path"]

@@ -107,6 +107,7 @@ class MimocodeAgent(DefaultAgent):
         super().__init__(model, env, config_class=config_class, **kwargs)
         # Anti-hack guard as an action interceptor: a flagged call returns the
         # dummy from execute_action and never reaches _execute_tool.
+        # 规则与扫描面均为上层策略（runtime/antihack.py 注入），内核不认工具名。
         self.antihack = AntiHackGuard(self.config.antihack)
         self.add_action_interceptor(self.antihack)
         # Model-decided compaction state. The Compact tool sets

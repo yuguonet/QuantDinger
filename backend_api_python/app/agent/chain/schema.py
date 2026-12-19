@@ -319,7 +319,7 @@ class EvalNode:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "EvalNode":
-        """从字典构建（不含 children，children 由 store.load_tree 处理）。
+        """从字典构建（不含 children；持久化读取通道当前不存在，见 store 头注释）。
 
         T8 契约锚点校验（fail-loud，禁兜底）：缺键 = T8 以前的 dump，按当前版
         解析；外来 trajectory_format / 更高 schema_version / 非 int version

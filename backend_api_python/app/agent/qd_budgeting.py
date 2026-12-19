@@ -27,8 +27,11 @@ from .kernel.errors import LimitsExceeded
 logger = logging.getLogger(__name__)
 
 
-class BudgetMixin:
-    """成本记账：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
+class BudgetService:
+    """成本与轮界压缩服务；显式持有宿主，运行状态仍归 QDAgent。"""
+
+    def __init__(self, host) -> None:
+        self._host = host
 
     def _maybe_turn_compact(self) -> int:
         """轮界主动压缩（F12，C2）。非首轮 + 历史超阈值时调用 _do_compact()，fail-open。
@@ -43,7 +46,7 @@ class BudgetMixin:
         if thr <= 0:
             return 0
         try:
-            msgs = getattr(self, "messages", None)
+            msgs = getattr(self._host, "messages", None)
             if not msgs:
                 return 0
             has_prior_round = any(m.get("role") in ("assistant", "tool") for m in msgs)
@@ -57,18 +60,18 @@ class BudgetMixin:
             # CR-3 修复（2026-12-17 审计）：先取 inject 再压缩——台账摘要须**先注入
             # 进 messages 再压缩**（压掉旧的工具结果，保留外置工作记忆）。
             try:
-                _cblock, _cinj = self._card_dispatch("on_compact",
+                _cblock, _cinj = self._host._card_dispatch("on_compact",
                                                       pre_tokens=int(pre),
                                                       messages=len(msgs))
                 if _cinj:
-                    self.add_message("user",
+                    self._host.add_message("user",
                         "【工作记忆（压缩保全）】\n" + _cinj + "\n"
                         "以上为压缩前积累的外置工作记忆——继续任务时参考，不重复上面已记录的探索。")
             except Exception:
                 pass
             # 轮界压缩：内核 agent 原生方法（K1 压平后无"上游可能缺失"面）；
             # 失败由外层 except 记 warn，不静默吞。
-            self._do_compact()
+            self._host._do_compact()
             return int(pre)
         except Exception as e:
             logger.warning("[turn_compact] 主动压缩失败(fail-open): %s", e)
@@ -78,24 +81,24 @@ class BudgetMixin:
         """累计本请求成本，超预算即抛 LimitsExceeded（软收尾）。"""
         # 记账源 = 框架原生 `_last_request_tokens`（base.query 每次请求后写入
         # input+output 增量），因此覆盖主轮 + 空回复轻推轮 + 溯源重写轮。
-        self._qd_run_tokens += int(getattr(self, "_last_request_tokens", 0) or 0)
-        self._qd_run_steps_total += 1
-        self._qd_run_tool_calls += self._last_step_tool_calls()
+        self._host._qd_run_tokens += int(getattr(self._host, "_last_request_tokens", 0) or 0)
+        self._host._qd_run_steps_total += 1
+        self._host._qd_run_tool_calls += self._last_step_tool_calls()
         try:
             from .utils.budget import check_budget, budget_wrapup_hint
         except Exception:
             return  # 预算模块不可用时静默退化（fail-open，同本仓红线）
-        reason = check_budget(tool_calls=self._qd_run_tool_calls)
-        if reason is None and self.config.run_step_cap > 0 \
-                and self._qd_run_steps_total >= self.config.run_step_cap:
-            reason = "run_steps:%d/%d" % (self._qd_run_steps_total, self.config.run_step_cap)
+        reason = check_budget(tool_calls=self._host._qd_run_tool_calls)
+        if reason is None and self._host.config.run_step_cap > 0 \
+                and self._host._qd_run_steps_total >= self._host.config.run_step_cap:
+            reason = "run_steps:%d/%d" % (self._host._qd_run_steps_total, self._host.config.run_step_cap)
         if reason is None:
             return
-        if self.trace is not None:
+        if self._host.trace is not None:
             try:
-                self.trace.emit("budget_exceeded", reason=reason,
-                                run_tokens=self._qd_run_tokens,
-                                steps=self._qd_run_steps_total)
+                self._host.trace.emit("budget_exceeded", reason=reason,
+                                run_tokens=self._host._qd_run_tokens,
+                                steps=self._host._qd_run_steps_total)
             except Exception:
                 pass
         raise LimitsExceeded(budget_wrapup_hint(reason))
@@ -103,9 +106,19 @@ class BudgetMixin:
     def _last_step_tool_calls(self) -> int:
         """本步模型实际发起的工具调用数（取最后一条 assistant 消息）。"""
         try:
-            for msg in reversed(self.messages):
+            for msg in reversed(self._host.messages):
                 if msg.get("role") == "assistant":
                     return len(msg.get("tool_calls") or [])
         except Exception:
             pass
         return 0
+
+
+def _budget_after_step(ctx: dict) -> None:
+    """把统一总线的 after_step 上下文接回预算能力的唯一实现。"""
+    ctx["agent"]._qd_budget._account_budget()
+
+
+def register_budget_hooks(runtime) -> None:
+    """注册预算订阅；优先级保证其先于后续 after_step 卡片执行。"""
+    runtime.register_native("budget", "after_step", _budget_after_step, priority=100)

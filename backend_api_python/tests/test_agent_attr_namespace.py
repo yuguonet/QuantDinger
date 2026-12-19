@@ -28,12 +28,12 @@ LEGACY_DIR = Path(__file__).resolve().parent.parent / "app" / "agent"
 #   组成文件新增/改名必须同步这里，否则守卫静默失效。
 QD_AGENT_SOURCES = (
     "qd_agent.py",      # 执行核主干（QDAgent 本体）
-    "qd_tool_face.py",  # ToolFaceMixin
-    "qd_plan.py",  # PlanMixin
-    "qd_guards.py",     # GuardMixin
-    "qd_budgeting.py",  # BudgetMixin
-    "qd_aftercare.py",  # AftercareMixin
-    "qd_grounding.py",  # GroundingMixin
+    "qd_tool_face.py",  # ToolFaceService
+    "qd_plan.py",  # PlanService
+    "qd_guards.py",     # GuardService
+    "qd_budgeting.py",  # BudgetService
+    "qd_aftercare.py",  # AftercareService
+    "qd_grounding.py",  # GroundingService
     "qd_config.py",     # QDAgentConfig（无 mixin，兜底扫）
     "qd_hooks.py",      # 钩子表（无 mixin，兜底扫）
 )

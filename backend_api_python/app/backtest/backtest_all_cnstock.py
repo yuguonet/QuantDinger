@@ -12,7 +12,7 @@
 ║    6. 多线程并行回测，线程数可调                                  ║
 ║                                                                  ║
 ║  用法：                                                           ║
-║    from app.services.backtest_all_cnstock import backtest_all     ║
+║    from app.backtest.backtest_all_cnstock import backtest_all     ║
 ║                                                                  ║
 ║    # 单策略                                                       ║
 ║    for msg in backtest_all(indicator_id=1, user_id=1):            ║
@@ -48,10 +48,10 @@
 ║        print(msg)                                                 ║
 ║                                                                  ║
 ║  命令行：                                                         ║
-║    python -m app.services.backtest_all_cnstock --indicator-id 1   ║
-║    python -m app.services.backtest_all_cnstock --indicator-id 1,2 --mode mid,long
-║    python -m app.services.backtest_all_cnstock --indicator-id 1 --market 科创,创业板
-║    python -m app.services.backtest_all_cnstock --indicator-id 5,11,12,13,14,15,16 --workers 8 --market 沪深,创业板 --mode mid
+║    python -m app.backtest.backtest_all_cnstock --indicator-id 1   ║
+║    python -m app.backtest.backtest_all_cnstock --indicator-id 1,2 --mode mid,long
+║    python -m app.backtest.backtest_all_cnstock --indicator-id 1 --market 科创,创业板
+║    python -m app.backtest.backtest_all_cnstock --indicator-id 5,11,12,13,14,15,16 --workers 8 --market 沪深,创业板 --mode mid
 ║                                                                  ║
 ╚══════════════════════════════════════════════════════════════════╝
 """

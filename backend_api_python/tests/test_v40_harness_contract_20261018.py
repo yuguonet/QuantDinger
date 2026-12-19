@@ -143,7 +143,7 @@ def test_t4_roundtrip_idempotent_full_node():
 
 
 def test_t4_roundtrip_children_recursive():
-    """children 递归序列化；from_dict 不含 children（契约明示，store.load_tree 负责）。"""
+    """children 递归序列化；from_dict 不含 children（契约明示：children 归持久化读取侧重建）。"""
     from app.agent.chain.schema import EvalNode
 
     root = EvalNode(name="chain", layer="chain", exec_date=date(2026, 10, 18))

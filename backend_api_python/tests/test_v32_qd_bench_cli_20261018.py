@@ -146,7 +146,8 @@ def test_cmd_run_rollouts_wiring(monkeypatch, tmp_path, capsys, qb):
     monkeypatch.setattr(qb, "_print_rollouts", lambda a, ids: None)
     monkeypatch.setattr(qb, "_print_summary", lambda rid, s: None)
 
-    preds_path = tmp_path / "p.jsonl"
+    # 输出父目录不存在也必须可保存；否则真实 rollout 完成后才在写盘点丢结果。
+    preds_path = tmp_path / "nested" / "p.jsonl"
     args = _Args(num_rollouts=3, save_preds=str(preds_path))
     rc = qb.cmd_run(args)
     assert rc == 0
@@ -161,7 +162,7 @@ def test_cmd_run_rollouts_wiring(monkeypatch, tmp_path, capsys, qb):
 
     # preds 按轮次落盘（p.jsonl 本身不写——避免单轮/多轮口径混淆）
     for k in range(3):
-        p = tmp_path / f"p_r{k}.jsonl"
+        p = preds_path.with_name(f"p_r{k}.jsonl")
         assert p.is_file(), f"缺轮次 preds 文件：{p.name}"
         rows = [json.loads(l) for l in
                 p.read_text(encoding="utf-8").splitlines() if l.strip()]

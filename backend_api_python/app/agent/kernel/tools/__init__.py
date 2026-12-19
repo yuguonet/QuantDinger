@@ -71,7 +71,14 @@ def _discover_tool_classes() -> dict[str, type[BaseTool]]:
             stem = py.stem
             if stem.startswith("_"):        # __init__ / _edit_cc_impl 等非工具模块
                 continue
-            mod = importlib.import_module(f"{pkg}.{stem}")
+            try:
+                mod = importlib.import_module(f"{pkg}.{stem}")
+            except Exception as exc:
+                # 拔插鲁棒性：单文件 import 失败只跳过该文件，不拖垮内核装配
+                # （P2-14，2026-12-20）。
+                logger.warning("[kernel.tools] 模块 %s.%s 导入失败，跳过: %s",
+                               pkg, stem, exc)
+                continue
             for _, obj in inspect.getmembers(mod, inspect.isclass):
                 if obj is BaseTool or not issubclass(obj, BaseTool):
                     continue

@@ -22,19 +22,27 @@ logger = get_logger(__name__)
 
 
 def takeover_report(asof: Optional[str] = None) -> Dict[str, Any]:
-    """接管统计：哪些票由 system 接管（上级答案已失效或从未给出）、失效多久、年龄多少。"""
+    """接管统计：哪些票由 system 接管（上级答案已失效或从未给出）、失效多久、年龄多少。
+
+    口径统一：
+      - `higher` / `expired` 都只统计 `source <> 'system'` 且 `trade_date <= asof` 的行；
+      - `higher_active` / `higher_expired` 均按**票**去重计数（同一票多来源失效只算 1 票）；
+      - `items` 仍保留每票每来源的明细行（状态 expired/active）。
+    """
     asof = asof or datetime.now().strftime("%Y-%m-%d")
-    higher = store.fetch_higher_grade_latest()     # 未失效的高级行
-    expired = store.fetch_expired_by_grade(asof)   # 已失效的行
+    higher = store.fetch_higher_grade_latest(asof=asof)   # 未失效的高级行
+    expired = store.fetch_expired_by_grade(asof)          # 已失效的高级行
 
     # 接管率口径：scope 与 higher/expired **必须同口径** = 仅 watchlist 内。
     # 否则全表的 auto 标签会让 higher_active 远超 scope，接管率算出负值（失真）。
     scope_set = set(store.list_watchlist_symbols())
 
     items: List[Dict[str, Any]] = []
+    expired_symbols: set = set()
     for row in expired:
         if (row["market"], row["symbol"]) not in scope_set:
             continue
+        expired_symbols.add((row["market"], row["symbol"]))
         items.append({
             "market": row["market"], "symbol": row["symbol"],
             "source": row["source"], "grade": row["grade"],
@@ -54,7 +62,7 @@ def takeover_report(asof: Optional[str] = None) -> Dict[str, Any]:
         })
 
     scope = len(scope_set)
-    expired_n = sum(1 for i in items if i["state"] == "expired")
+    expired_n = len(expired_symbols)
     active_higher = sum(1 for i in items if i["state"] == "active")
     report = {
         "asof": asof,
@@ -66,7 +74,7 @@ def takeover_report(asof: Optional[str] = None) -> Dict[str, Any]:
         "items": items,
     }
     if expired_n:
-        logger.warning("[label] 接管告警: %d 条高级标签已失效（接管率 %.1f%%）",
+        logger.warning("[label] 接管告警: %d 票高级标签已失效（接管率 %.1f%%）",
                        expired_n, (report["takeover_rate"] or 0) * 100)
     return report
 

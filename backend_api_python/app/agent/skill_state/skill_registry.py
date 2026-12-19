@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""chain/skill_registry.py — 技能注册表 / 稳定身份 / 生命周期 / 验证门禁 / 事务性发布。
+"""skill_state/skill_registry.py — 技能注册表 / 稳定身份 / 生命周期 / 验证门禁 / 事务性发布。
 
 2026-10-19 · 实施方案阶段 1（`tmp/skill_system_rework_implementation_plan_20261018.md` §4/§7/§14.5/§15）：
 

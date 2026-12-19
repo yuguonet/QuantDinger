@@ -10,6 +10,7 @@ import json
 import posixpath
 import shlex
 import threading
+from pathlib import Path
 from typing import Any
 
 from ...kernel.tool import BaseTool, ToolException, ToolOutput
@@ -46,7 +47,7 @@ class GrepTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return load_tool_prompt("grep")
+        return load_tool_prompt("grep", root=Path(__file__).parent)
 
     def get_function_parameters(self) -> dict[str, Any]:
         return {

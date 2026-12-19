@@ -25,8 +25,12 @@ def _yaml_thresholds() -> tuple:
     调用点 `_bs["block"]` 抛 TypeError（bash 全挂）。改动本文件请保留此结构。
     """
     try:
-        from ..cards.anti_pattern import _generated_rules as _gr
-        for r in _gr.RULES.get("common") or []:
+        # 阈值单一源：与卡片反模式引擎读**同一份** rules/common.yaml
+        # （engine.load_rules 主读 YAML、失败才回落生成快照）。此前直读
+        # `_generated_rules.RULES`，与引擎实读源不一致 ⇒ 调参两边漂移
+        # （P2-17，2026-12-20）。
+        from ..cards.anti_pattern.engine import load_rules
+        for r in load_rules().get("common") or []:
             if str(r.get("id")) == "bash_spiral":
                 tg = r.get("trigger") or {}
                 return (int(tg.get("advise_gte") or 4),

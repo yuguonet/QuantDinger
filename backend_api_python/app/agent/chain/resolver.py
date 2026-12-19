@@ -33,6 +33,7 @@ from datetime import date
 from typing import Any, Callable, Dict, List, Optional
 
 from . import label_spec
+from .schema import VERDICT_SCORE
 from ..log import logger
 
 JUDGE_VER = "v1.1"
@@ -278,25 +279,25 @@ def _verdict_by_rank(pred_dir: str, pct: float,
     p_hi, p_mid, p_lo = rank["p_hi"], rank["p_mid"], rank["p_lo"]
     if pred_dir == "bullish":
         if pct >= p_hi:
-            return {"verdict": "hit", "verdict_score": 1.0,
+            return {"verdict": "hit", "verdict_score": VERDICT_SCORE["hit"],
                     "attribution": "",
                     "note": "入选当日横截面 top decile（相对强弱）"}
         if pct >= p_mid:
-            return {"verdict": "partial", "verdict_score": 0.5,
+            return {"verdict": "partial", "verdict_score": VERDICT_SCORE["partial"],
                     "attribution": "timing",
                     "note": "超额为正但未进 top decile"}
-        return {"verdict": "miss", "verdict_score": 0.0,
+        return {"verdict": "miss", "verdict_score": VERDICT_SCORE["miss"],
                 "attribution": "logic_error", "note": "跑输市场中位数"}
     if pred_dir == "bearish":
         if pct <= p_lo:
-            return {"verdict": "hit", "verdict_score": 1.0,
+            return {"verdict": "hit", "verdict_score": VERDICT_SCORE["hit"],
                     "attribution": "",
                     "note": "落于当日横截面 bottom decile（相对弱势兑现）"}
         if pct <= p_mid:
-            return {"verdict": "partial", "verdict_score": 0.5,
+            return {"verdict": "partial", "verdict_score": VERDICT_SCORE["partial"],
                     "attribution": "timing",
                     "note": "弱势但未垫底"}
-        return {"verdict": "miss", "verdict_score": 0.0,
+        return {"verdict": "miss", "verdict_score": VERDICT_SCORE["miss"],
                 "attribution": "logic_error", "note": "跑赢市场中位数（预测落空）"}
     return {"verdict": "undecidable", "verdict_score": None,
             "attribution": "caliber", "note": "预测方向无法解析"}
@@ -324,13 +325,13 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
                 pass  # pct 不可解析 ⇒ 回退方向口径（不因排序基建故障丢判定）
         d = dev.get("direction") or {}
         if d.get("hit"):
-            return {"verdict": "hit", "verdict_score": 1.0,
+            return {"verdict": "hit", "verdict_score": VERDICT_SCORE["hit"],
                     "attribution": "", "note": "方向一致"}
         if d.get("act") == "neutral":
-            return {"verdict": "partial", "verdict_score": 0.5,
+            return {"verdict": "partial", "verdict_score": VERDICT_SCORE["partial"],
                     "attribution": "noise",
                     "note": "实际横盘（±0.3% 内），方向既未兑现也未证伪"}
-        return {"verdict": "miss", "verdict_score": 0.0,
+        return {"verdict": "miss", "verdict_score": VERDICT_SCORE["miss"],
                 "attribution": "logic_error", "note": "方向相反"}
 
     if ctype == "magnitude":
@@ -340,12 +341,12 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
             return {"verdict": "undecidable", "verdict_score": None,
                     "attribution": "caliber", "note": "预测幅度无法解析"}
         if not m.get("sign_match"):
-            return {"verdict": "miss", "verdict_score": 0.0,
+            return {"verdict": "miss", "verdict_score": VERDICT_SCORE["miss"],
                     "attribution": "logic_error", "note": "涨跌方向即相反"}
         if rel <= _MAG_TOL:
-            return {"verdict": "hit", "verdict_score": 1.0,
+            return {"verdict": "hit", "verdict_score": VERDICT_SCORE["hit"],
                     "attribution": "", "note": f"幅度误差 {rel:.2f} 在容差内"}
-        return {"verdict": "partial", "verdict_score": 0.5,
+        return {"verdict": "partial", "verdict_score": VERDICT_SCORE["partial"],
                 "attribution": "timing", "note": f"幅度误差 {rel:.2f} 偏大但方向对"}
 
     if ctype == "level":
@@ -354,9 +355,9 @@ def verdict_by_rule(claim: Dict[str, Any], actual: Dict[str, Any],
         if t is None:
             return {"verdict": "undecidable", "verdict_score": None,
                     "attribution": "caliber", "note": "点位无法解析"}
-        return ({"verdict": "hit", "verdict_score": 1.0, "attribution": "",
+        return ({"verdict": "hit", "verdict_score": VERDICT_SCORE["hit"], "attribution": "",
                  "note": "窗口内触及该价位"} if t else
-                {"verdict": "miss", "verdict_score": 0.3,
+                {"verdict": "miss", "verdict_score": VERDICT_SCORE["miss"],
                  "attribution": "timing", "note": "窗口内未触及"})
 
     return {"verdict": "undecidable", "verdict_score": None,
@@ -441,7 +442,7 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
                 return {
                     "actual": {k: (v.isoformat() if isinstance(v, date) else v)
                                for k, v in actual.items()},
-                    "deviation": {}, "verdict": "delisted", "verdict_score": 0.0,
+                    "deviation": {}, "verdict": "delisted", "verdict_score": VERDICT_SCORE["delisted"],
                     "attribution": "delisted",
                     "attribution_note": (
                         f"重试耗尽（{_fail_n} 次）且最后 K 线 {_last_kline} 距今超过 "
@@ -564,7 +565,17 @@ def resolve_claim(claim: Dict[str, Any], exec_date: Optional[date] = None,
     """判定单条 claim（含写库）。域由配置驱动分派。"""
     from . import account_store as _as
     pol = policy or _as.load_domain_policy()
-    dom = claim.get("domain") or "finance"
+    dom = str(claim.get("domain") or "").strip()
+    # A8 延伸（2026-12-19 用户裁定，与 evaluation_store 同口径）：空域 = 未知，
+    # **不冒充 finance**。空域 claim 不落实际值、不进 verdict/Brier 与权重学习面，
+    # 直接按 caliber 不可判返回（skipped ⇒ resolve_due_claims 不计 resolved）。
+    if not dom:
+        return {"skipped": True, "reason": "empty_domain",
+                "actual": {}, "deviation": {},
+                "verdict": "undecidable", "verdict_score": None,
+                "attribution": "caliber",
+                "attribution_note": "claim 无域（空域不冒充 finance）",
+                "resolver_kind": "none", "sampled": False}
     cfg = pol.get(dom) or {}
     if not cfg.get("enabled", False):
         return {"skipped": True, "reason": f"domain_disabled:{dom}"}

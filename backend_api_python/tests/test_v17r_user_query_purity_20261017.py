@@ -27,16 +27,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.agent.qd_aftercare import AftercareMixin  # noqa: E402
+from app.agent.qd_aftercare import AftercareService  # noqa: E402
 
 
-class _S(AftercareMixin):
-    """只挂 AftercareMixin —— `_make_collector` 不依赖其它 mixin 的实例状态。"""
+class _S:
+    """最小宿主；collector 构造只依赖会话上下文，不读宿主状态。"""
 
 
 # ── ① 行为：带 [用户问题] 标记的 prefetch task → 剥出用户原话 ──────────────
 def test_make_collector_strips_prefetch_marker():
-    s = _S()
+    s = AftercareService(_S())
     task = ("[当前时间] 2026-10-17 10:00:00\n[工具地图]\n[必注入…]\n  x\n\n"
             "[相关技能：auto-stock-analyze]\n\n[用户问题]\n茅台今天多少钱")
     c = s._make_collector(task)
@@ -46,7 +46,7 @@ def test_make_collector_strips_prefetch_marker():
 
 # ── ② 行为：朴素 task → 原样（无标记可剥，不误伤）─────────────────────────
 def test_make_collector_keeps_plain_task():
-    s = _S()
+    s = AftercareService(_S())
     c = s._make_collector("茅台今天多少钱")
     assert c is not None
     assert c.user_query == "茅台今天多少钱"

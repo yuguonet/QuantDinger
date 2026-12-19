@@ -32,11 +32,11 @@ from typing import FrozenSet
 import functools
 import os
 import importlib
+import threading
 
 from ..modpath import import_module
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime
 from pathlib import Path
 
@@ -72,13 +72,20 @@ _FRAME_GENERIC_NAMES = frozenset({
 
 
 def _domain_generic_names() -> FrozenSet[str]:
-    """pack 声明的域让位判定词表（读不到回退现状含 lhb——行为冻结）。"""
+    """pack 声明的域让位判定词表（组合根取；读不到回退现状含 lhb——行为冻结）。
+
+    B4（2026-12-19 收敛）：原直 import `domain_packs.finance.vocab` 改为经
+    `domain_packs/wiring.resolve`——pack 缺席时不再靠 ImportError 触发回退。
+    """
     try:
-        from ..domain_packs.finance.vocab import finance_generic_names
-        return _FRAME_GENERIC_NAMES | finance_generic_names
+        from ..domain_packs import wiring
+        fn = wiring.resolve("finance", "vocab")
+        if fn is not None:
+            return _FRAME_GENERIC_NAMES | frozenset(fn())
     except Exception:
-        return frozenset({"daily", "quote", "lhb", "index", "minute", "snapshot",
-                          "close", "open", "high", "low", "volume", "kline"})
+        pass
+    return frozenset({"daily", "quote", "lhb", "index", "minute", "snapshot",
+                      "close", "open", "high", "low", "volume", "kline"})
 
 
 _GENERIC_NAMES = _domain_generic_names()
@@ -223,22 +230,61 @@ def _spill(name: str, text: str) -> Path:
     return p
 
 
+# 超时线程不可杀，只能等阻塞调用自己返回；用**在册上限**封顶，防止反复超时
+# 累积线程/连接（P2-9，2026-12-20）。线程一律 daemon：不拖住解释器退出。
+def _env_int_safe(name: str, default: int) -> int:
+    """env 整数安全解析（坏值回落默认，不在导入期抛错）。"""
+    try:
+        return max(1, int(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+_MAX_INFLIGHT = _env_int_safe("QD_CAP_MAX_INFLIGHT", 64)
+_INFLIGHT = 0
+_INFLIGHT_LOCK = threading.Lock()
+
+
 def _wrap_guards(fn, timeout_s, max_chars, tool_name):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        ex = ThreadPoolExecutor(max_workers=1)
-        try:
-            fut = ex.submit(fn, *args, **kwargs)
+        global _INFLIGHT
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT >= _MAX_INFLIGHT:
+                return {"error": f"[capability:{tool_name}] 并发上限({_MAX_INFLIGHT})，"
+                                 f"请稍后重试"}
+            _INFLIGHT += 1
+        box: dict = {}
+        done = threading.Event()
+
+        def _run():
+            global _INFLIGHT
             try:
-                result = fut.result(timeout=timeout_s)
-            except FuturesTimeoutError:
-                return {"error": f"[capability:{tool_name}] 超时(>{timeout_s}s)，"
-                                 f"已放弃等待；建议缩小查询范围"}
+                box["result"] = fn(*args, **kwargs)
             except Exception as e:
-                return {"error": f"[capability:{tool_name}] 执行失败: "
-                                 f"{type(e).__name__}: {e}"}
-        finally:
-            ex.shutdown(wait=False)
+                box["error"] = e
+            finally:
+                with _INFLIGHT_LOCK:
+                    _INFLIGHT -= 1
+                done.set()
+
+        try:
+            threading.Thread(target=_run, name=f"capability:{tool_name}",
+                             daemon=True).start()
+        except Exception as e:
+            # 线程起不来（资源耗尽）也必须归还名额，否则计数只增不减。
+            with _INFLIGHT_LOCK:
+                _INFLIGHT -= 1
+            return {"error": f"[capability:{tool_name}] 线程启动失败: "
+                             f"{type(e).__name__}: {e}"}
+        if not done.wait(timeout_s):
+            return {"error": f"[capability:{tool_name}] 超时(>{timeout_s}s)，"
+                             f"已放弃等待；建议缩小查询范围"}
+        if "error" in box:
+            e = box["error"]
+            return {"error": f"[capability:{tool_name}] 执行失败: "
+                             f"{type(e).__name__}: {e}"}
+        result = box.get("result")
         try:
             text = json.dumps(result, ensure_ascii=False, default=str)
         except Exception:

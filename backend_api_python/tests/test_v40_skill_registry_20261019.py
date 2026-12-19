@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.chain import skill_registry as sr
+from app.agent.skill_state import skill_registry as sr
 
 
 # ═══════════════════════════════════════════════════════════════

@@ -1,6 +1,7 @@
 """MiMo-facing Edit wrapper over the copied CC execution implementation."""
 
 import shlex
+from pathlib import Path
 from typing import Any
 
 from ...kernel.tool import ToolOutput
@@ -26,7 +27,7 @@ class EditTool(CCEditTool):
 
     @property
     def description(self) -> str:
-        return load_tool_prompt("edit")
+        return load_tool_prompt("edit", root=Path(__file__).parent)
 
     def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
         if isinstance(params, dict) and params.get("file_path"):

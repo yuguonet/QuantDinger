@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from app.agent.chain import skill_brewer as sb
-from app.agent.chain import skill_registry as sr
+from app.agent.skill_state import skill_registry as sr
 
 
 @pytest.fixture
@@ -223,7 +223,7 @@ metadata:
 
 def _patch_revise_store(monkeypatch, delta):
     from app.agent.chain import store as st
-    monkeypatch.setattr(st, "get_delta_digest", lambda chain, since_root_id=None: delta)
+    monkeypatch.setattr(st, "get_delta_digest", lambda chain, **kw: delta)   # K1：调用方传 since_date（签名已变）
     monkeypatch.setattr(st, "get_skill_revision", lambda name: {"revision": 1, "low_streak": 0,
                                                                  "revised_at": None})
     monkeypatch.setattr(st, "set_skill_revision", lambda name, **kw: None)

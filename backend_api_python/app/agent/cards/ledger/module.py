@@ -191,8 +191,8 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
         Effect("metric", {"metric": "tool_call_total", "value": denom,
                           "window": "run", "card_id": "ledger", "card_version": 1}),
     ]
-    if _active(ctx):
-        effs.append(Effect("inject_context", summary))
+    # 停用卡在 runtime.emit 已整体跳过（effective_status == disabled），此处无需再判。
+    effs.append(Effect("inject_context", summary))
     return effs
 
 
@@ -201,15 +201,13 @@ def _on_compact(ctx: dict) -> List[Effect]:
     if not st.get("summary"):
         rows = _toolio_rows(_run_id(ctx))
         st["summary"] = _summary(st, rows)
-    if _active(ctx):
-        return [Effect("inject_context", st.get("summary") or "")]
-    return []
+    return [Effect("inject_context", st.get("summary") or "")]
 
 
 def _on_replan(ctx: dict) -> List[Effect]:
     st = _state(_run_id(ctx))
     brief = (st.get("summary") or "")[:1200]
-    if _active(ctx) and brief:
+    if brief:
         return [Effect("inject_context", "【回炉台账摘要】\n" + brief)]
     return []
 
@@ -218,18 +216,6 @@ def _on_post_deliver(ctx: dict) -> List[Effect]:
     with _LOCK:
         _RUNS.pop(_run_id(ctx), None)
     return []
-
-
-def _active(ctx: dict) -> bool:
-    # shadow/active 均不在此判断；宿主会按 Emission.status 决定是否应用。
-    # 这里只看卡片是否被显式关掉，避免为 disabled 生成无意义文本。
-    try:
-        card = (ctx or {}).get("_card")
-        if card is not None and card.effective_status() == "disabled":
-            return False
-    except Exception:
-        pass
-    return True
 
 
 def register(rt, card) -> None:

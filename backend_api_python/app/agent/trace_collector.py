@@ -44,14 +44,48 @@ from .utils.json_parser import extract_decision
 
 
 # ── finance 域抽取词表（**pack 居住点**——P2-1 pack 化落地，2026-12-15）──
-# 词表 + 代码抽取函数已迁 `domain_packs/finance/extractors.py`（行为冻结，
-# 否定检测/句读截断/结论段优先的抽取逻辑随平移）；本模块 import 词表并调 pack
-# 抽取函数——框架 generic_event 只留事件模型。换域 = pack 切换（装配层）。
-from .domain_packs.finance.extractors import (
-    _STOCK_CODE_KEYS, _CODE_RE, _CODE_ANCHOR_RE,
-    _BEAR_WORDS, _BULL_WORDS, _STRONG_BEAR, _STRONG_BULL,
-    extract_stock_code_from_query as _extract_stock_code_from_query,
-)
+# 词表 + 代码抽取函数住 `domain_packs/finance/extractors.py`（行为冻结，
+# 否定检测/句读截断/结论段优先的抽取逻辑随平移）；框架 generic_event 只留事件模型。
+# ★ 2026-12-19 域硬编码收敛（C1）：**顶层 import 域模块**改为运行期经组合根
+#   `domain_packs/wiring.resolve` 解析——域缺席时本模块仍可导入（抽取降级为空
+#   词表 + warn-once），不再让"域缺席"变成整条 trace 链的 ImportError。
+from .utils.env_helpers import _warn_once
+
+
+class _EmptyExtractors:
+    """域缺席时的空抽取器（与 finance pack 同形：词表为空、抽取恒空串）。"""
+
+    _STOCK_CODE_KEYS: tuple = ()
+    _CODE_RE = None
+    _CODE_ANCHOR_RE = None
+    _BEAR_WORDS: tuple = ()
+    _BULL_WORDS: tuple = ()
+    _STRONG_BEAR: tuple = ()
+    _STRONG_BULL: tuple = ()
+
+    @staticmethod
+    def extract_stock_code_from_query(query: str) -> str:
+        return ""
+
+
+_EMPTY_EXTRACTORS = _EmptyExtractors()
+_EXTRACTORS = None          # 延迟解析缓存：None=未解析，False=缺席
+
+
+def _extractors():
+    """finance 抽取器（组合根绑定；缺席降级为空词表 + 一条 warn）。"""
+    global _EXTRACTORS
+    if _EXTRACTORS is None:
+        try:
+            from .domain_packs import wiring
+            _EXTRACTORS = wiring.resolve("finance", "extractors") or False
+        except Exception:
+            _EXTRACTORS = False
+        if not _EXTRACTORS:
+            _warn_once("trace_collector.extractors.missing",
+                       "[trace] finance 抽取器缺席（PACK_BINDINGS 未绑定或解析失败），"
+                       "stock_code/direction 抽取降级为空")
+    return _EXTRACTORS or _EMPTY_EXTRACTORS
 
 
 class TraceCollector:
@@ -196,16 +230,29 @@ class TraceCollector:
         # （codes/stock_codes/symbols/ts_code/security/ticker/stock_list…），
         # 旧表只有 4 个键 ⇒ 大量决策树的 stock_code 落空（填充率仅 16.8%）。
         # 值可能是 list（批量接口）⇒ 取第一个非空元素，多标的仍只记首个。
+        # ★ 值必须通过 A 股代码词法校验（2026-12-19）：键名表含泛化的 `code`，
+        #   而 `code_call` 的参数也叫 `code`（Python 源码）——原实现直接取前 32 字，
+        #   结果 stock_code="import json\np = r\"D:\\..." 污染归因。校验后只收
+        #   真实 6 位 A 股代码（`600519.SH` 之类取数字段），不是代码则继续看下一个键。
         if not self._stock_code:
-            for key in _STOCK_CODE_KEYS:
+            _ex = _extractors()
+            _code_re = getattr(_ex, "_CODE_RE", None)
+            for key in _ex._STOCK_CODE_KEYS:
                 val = arguments.get(key) if isinstance(arguments, dict) else None
                 if not val:
                     continue
                 if isinstance(val, (list, tuple)):
                     val = next((v for v in val if v), None)
-                if val:
+                if not val:
+                    continue
+                if _code_re is not None:
+                    m = _code_re.search(str(val))
+                    if not m:
+                        continue        # 非标的代码（如源码/策略名）⇒ 换下一个键
+                    self._stock_code = m.group(1)
+                else:
                     self._stock_code = str(val)[:32]
-                    break
+                break
 
         # 归属到当前 skill 或 orphan
         if self._current_skill_node:
@@ -266,7 +313,7 @@ class TraceCollector:
         # 标的代码三级兜底：工具入参 → 模型 JSON → 用户问题原文
         # （前两级常常都空，导致 T+N 拿不到标的无法验证）
         stock_code = (self._stock_code or extracted.get("stock_code", "")
-                      or _extract_stock_code_from_query(self.user_query))
+                      or _extractors().extract_stock_code_from_query(self.user_query))
         # user_query 此前**从未**落到 qd_agent_traces.user_query 列
         # （只塞进了 input_params JSON）⇒ 复盘时看不到当初问了什么。补上。
         root = EvalNode(
@@ -405,12 +452,13 @@ class TraceCollector:
         """强判断词净优势（带否定检测）：>0 偏多，<0 偏空，0 无显式结论。"""
         low = (text or "").lower()
         bull = bear = 0
-        for w in _STRONG_BULL:
+        _ex = _extractors()
+        for w in _ex._STRONG_BULL:
             for m in re.finditer(re.escape(w), low):
                 neg = cls._negated(low, m.start(), m.end())
                 bear += 1 if neg else 0
                 bull += 0 if neg else 1
-        for w in _STRONG_BEAR:
+        for w in _ex._STRONG_BEAR:
             for m in re.finditer(re.escape(w), low):
                 neg = cls._negated(low, m.start(), m.end())
                 bull += 1 if neg else 0
@@ -421,8 +469,9 @@ class TraceCollector:
     def _score_direction(cls, text: str) -> int:
         low = (text or "").lower()
         bull = bear = 0
-        for words, add_bull, add_bear in ((_BULL_WORDS, "bull", "bear"),
-                                          (_BEAR_WORDS, "bear", "bull")):
+        _ex = _extractors()
+        for words, add_bull, add_bear in ((_ex._BULL_WORDS, "bull", "bear"),
+                                          (_ex._BEAR_WORDS, "bear", "bull")):
             for w in words:
                 for m in re.finditer(re.escape(w), low):
                     negated = cls._negated(low, m.start(), m.end())

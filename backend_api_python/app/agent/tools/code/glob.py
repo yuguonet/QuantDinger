@@ -3,6 +3,7 @@
 import posixpath
 import shlex
 import threading
+from pathlib import Path
 from typing import Any
 
 from ...kernel.tool import BaseTool, ToolException, ToolOutput
@@ -29,7 +30,7 @@ class GlobTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return load_tool_prompt("glob")
+        return load_tool_prompt("glob", root=Path(__file__).parent)
 
     def get_function_parameters(self) -> dict[str, Any]:
         return {

@@ -32,6 +32,7 @@ from .qd_agent import QDAgent, QDAgentConfig
 from .qd_hooks import (bind_run_session, register_run_hooks, unregister_run_hooks,
                        _hooks_now)
 from .qd_config import is_transient_control, _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
+from .chain.run_status import RunStatus  # run 终态单源（P1-1 停止判定）
 from .prompts import load_prompt as _load_prompt
 from .session_names import normalize_session_id
 from .utils.env_helpers import _warn_once
@@ -280,8 +281,66 @@ def _case_block(message: str) -> tuple[str, dict, dict]:
                     "reason": f"注入异常（fail-open）: {e}"}, None
 
 
+def _domain_blocks(dom: str, resolve_info: Optional[dict]) -> tuple[str, dict]:
+    """归一"注入块所属域"并取组合根块表（A1/A2 消 `if _dom == "finance"`）。
+
+    域来源顺序（相对旧门 `_dom == "finance" or entity_code`，**只差一处**）：
+      1. 实体解析给出的域（`resolvers/bridge.resolve` 已按 entity_type 倒推）；
+      2. 有 entity_code 但域为空时，按实体类型经卡片注册表倒推（`kind_to_domain`）——
+         这正是旧门里 entity_code 放行的那些请求（实体只可能来自有卡片的域）。
+    差异（P1-2 口径，2026-12-19）：域名非空但**无块表**（未注册域/卡片未声明
+    wiring 块）时返回 `(域名, {})`，调用方跳过全部域块并记 debug 日志——
+    不再像旧门那样把空域/未知域当 finance 兜底（空域不冒充金融域）。
+    未注册域/空域**不报错、不注入**（缺席语义）。
+
+    Returns:
+        (域名, {块名: 可调用})。块名口径见 `domain_packs/wiring.PACK_BINDINGS`
+        （market_rules / discipline / prob_contract / pup_inject）。
+    """
+    name = str(dom or "").strip().lower()
+    if not name and (resolve_info or {}).get("entity_code"):
+        try:
+            from .domain_profiles import kind_to_domain
+            name = str(kind_to_domain(
+                str((resolve_info or {}).get("entity_type") or "")) or "")
+        except Exception:
+            name = ""
+    if not name:
+        return "", {}
+    try:
+        from .domain_packs import wiring
+        _blocks = wiring.blocks(name)
+    except Exception:
+        _blocks = {}
+    if not _blocks:
+        logger.debug("[prefetch] 域 %s 无块表（未注册/未声明），跳过域注入块", name)
+    return name, _blocks
+
+
+def _entity_codes(text: str, dom: str) -> list:
+    """按域卡片 `subject.code_pattern` 抽标的代码（多标的 p_up 注入循环用）。
+
+    代码形态（A 股 6 位）是**域知识**，住 `domain_profiles/<dom>` 的
+    `subject.code_pattern`（与旧框架字面量同值，行为不变）；无卡片 / 无 subject
+    段 ⇒ 返回 `[]`，调用方退回实体解析给出的单代码（不猜）。
+    """
+    try:
+        from .domain_profiles import load_profile
+        subj = load_profile(dom).subject
+        pat = str(getattr(subj, "code_pattern", "") or "") if subj is not None else ""
+    except Exception:
+        return []
+    if not pat:
+        return []
+    import re as _re
+    try:
+        return _re.findall(pat, text or "")
+    except Exception:
+        return []
+
+
 def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id: str,
-                         retriever=None, memory=None) -> tuple[str, list[dict], list[dict], dict]:
+                         retriever=None, memory=None) -> tuple[str, dict]:
     """构造全部 [PLANNER_ONLY] 块（resolve / finance_discipline / memory / rag / case）。
 
     单一入口：预选前（规划器）与 _prefetch（主 agent 任务）共用同一份构造结果，
@@ -290,14 +349,13 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
     构造会二次查 memory/retriever ⇒ 这里构造一次，两处复用。
 
     Returns:
-        (正文, blocks 留痕, capture_items, kinds 映射)。正文各段以 [PLANNER_ONLY]
-        标记开头，与 _prefetch 原拼装格式逐字一致；kinds 供调用方按 kind 拼接。
+        (正文, kinds 映射)。正文各段以 [PLANNER_ONLY] 标记开头，与 _prefetch
+        原拼装格式逐字一致；kinds 供调用方按 kind 拼接/剔除。
+        注（P3-6，2026-12-19）：原返回 `(正文, blocks, capture_items, kinds)` 的
+        中间两项无任何消费方（blocks 由 _prefetch 自建、capture 从 kinds 取），
+        已瘦身为两元组。
     """
-    import re as _re
-
     parts: list[str] = []
-    blocks: list[dict] = []
-    caps: list[dict] = []
     kinds: dict[str, dict] = {}
 
     if resolve_info and resolve_info.get("ran"):
@@ -312,22 +370,36 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
                     "reason": "已识别实体/领域"}
             kinds["resolve"] = {"text": _rb, "block": _blk, "cap": None}
 
-    _dom = str((resolve_info or {}).get("domain") or "").strip().lower()
-    if not _dom:
-        try:
-            from .chain.claims import classify_domain as _cd
-            _dom = str(_cd(message) or "").strip().lower()
-        except Exception:
-            _dom = ""
-    if _dom == "finance" or (resolve_info or {}).get("entity_code"):
-        # 域块实现在 pack（P2-8 pack 化，2026-12-15）；此处直连、不再经本模块转发。
-        from .domain_packs.finance.context_blocks import _finance_discipline_block
-        _fd = _finance_discipline_block(_dom)
-        if _fd:
-            parts.append("[PLANNER_ONLY]\n" + _fd)
-            _blk = {"kind": "finance_discipline", "injected": True, "chars": len(_fd),
-                    "reason": "金融域纪律(排序势/资金定性/输出相对强弱,P1-A2外挂)"}
-            kinds["finance_discipline"] = {"text": _fd, "block": _blk, "cap": None}
+    # 多域（2026-12-19）：resolve 给单域，再用词面 hit_domains 补齐其余域；
+    # 逐个注入 discipline 块。旧实现用 classify_domain 只取一个值，code+finance
+    # 混合任务只会注入其中一个域的纪律。
+    _doms: list[str] = []
+    _d0 = str((resolve_info or {}).get("domain") or "").strip().lower()
+    if _d0:
+        _doms.append(_d0)
+    try:
+        from .routing import hit_domains
+        for _d in hit_domains(message):
+            _d = str(_d or "").strip().lower()
+            if _d and _d not in _doms:
+                _doms.append(_d)
+    except Exception:  # noqa: BLE001 —— 词面失败不影响其它块
+        pass
+    _disc: list[str] = []
+    for _dom in _doms:
+        _name, _blocks = _domain_blocks(_dom, resolve_info)
+        _fn = _blocks.get("discipline")
+        if not _fn:
+            continue
+        _txt = _fn(_name)
+        if _txt and _txt not in _disc:
+            _disc.append(_txt)
+    if _disc:
+        _fd = "\n\n".join(_disc)
+        parts.append("[PLANNER_ONLY]\n" + _fd)
+        _blk = {"kind": "finance_discipline", "injected": True, "chars": len(_fd),
+                "reason": "域纪律(多域合并,P1-A2外挂)"}
+        kinds["finance_discipline"] = {"text": _fd, "block": _blk, "cap": None}
 
     _mem_txt, _mem_blk, _mem_cap = _memory_block(memory, message, session_id)
     if _mem_txt:
@@ -344,17 +416,9 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
         parts.append("[PLANNER_ONLY]\n" + _case_txt)
     kinds["case"] = {"text": _case_txt, "block": _case_blk, "cap": _case_cap}
 
-    for _k in ("resolve", "finance_discipline", "memory", "rag", "case"):
-        _v = kinds.get(_k)
-        if not _v:
-            continue
-        if _v["block"]:
-            blocks.append(_v["block"])
-        if _v["cap"]:
-            caps.append(_v["cap"])
     if not parts:
-        return "", blocks, caps, kinds
-    return "\n\n".join(parts), blocks, caps, kinds
+        return "", kinds
+    return "\n\n".join(parts), kinds
 
 
 def _planner_context_text(planner_text: str) -> str:
@@ -589,7 +653,8 @@ def _executable_skills() -> dict:
             logger.warning("[skill_block] 执行型白名单为空（自动发现无技能）")
     except Exception as e:
         logger.debug("[skill_block] 执行型白名单加载失败（fail-open 退化为注正文）: %s", e)
-        _EXECUTABLE_SKILLS_CACHE = {}
+        # 异常只是本轮 fail-open，不写成终身缓存；合法空表仍沿上方路径缓存。
+        return {}
     return _EXECUTABLE_SKILLS_CACHE
 
 
@@ -744,37 +809,53 @@ def _skill_block(name: str, body: str, skills) -> str:
         f"只看某小节用 read_skill(name=\"{name}\", heading=\"<小节关键词>\"){_res_hint}。"
     )
 
-# 领域闸门：范围/意图加分**只在金融语境下生效**。
+# 领域闸门：范围/意图加分**只在域语境下生效**。
 # 没有它会出现实测到的误伤：'写个跑马灯页面' 因"无标的 ⇒ 全市场筛选类 +2"
 # 拿到 2 分，被注入 3000 字的选股技能正文 —— 正是本系统最怕的"文不对题"回归
-# （此前跑马灯被记忆/行情带偏是同一类事故）。非金融问题只保留词典分。
-# 2026-12-14（约束 #2/#14 修复）：词表**硬编码正则移除**——改惰性读域卡片
-# `finance.domain_keywords`（单一域词真源，与路由/归属同源，防双真源漂移）；卡片
-# 词表已并入原闸门独有词（港股/美股/行情/涨跌/...）。首次构造后进程内缓存。
-_FINANCE_GATE_RE = None
+# （此前跑马灯被记忆/行情带偏是同一类事故）。非域问题只保留词典分。
+# 2026-12-14（约束 #2/#14 修复）：词表**硬编码正则移除**——改惰性读域卡片。
+# 2026-12-19（域硬编码收敛）：框架不再点名 finance 卡片——闸门词表 = 所有在卡片
+# `policy["skill_gate"]=True` 声明的域 `domain_keywords` 并集（单一域词真源，
+# 与路由/归属同源）；注册表 epoch 变则重建（测试 register/restore 立即生效）。
+_SKILL_GATE_RE = None
+_SKILL_GATE_EPOCH = -1
+# 无域声明闸门时的"永不命中"正则：闸门只用于**加分**，最坏退化为
+# "无实体的问题只保留词典分"（不崩、不误注入），故不需要关键词兜底。
+_SKILL_GATE_NEVER = re.compile(r"(?!x)x")
 
 
-def _finance_gate_re() -> "re.Pattern[str]":
-    """金融域判定正则（惰性构造一次，进程内缓存）——词表来自 finance 域卡片。"""
-    global _FINANCE_GATE_RE
-    if _FINANCE_GATE_RE is None:
-        try:
-            from .domain_profiles import load_profile
-            prof = load_profile("finance")
-            words = list((getattr(prof, "domain_keywords") or ()))
-            if not words:
-                words = ["股票"]   # 卡片缺失兜底（fail-open 保持闸门行为）
-            _FINANCE_GATE_RE = re.compile("|".join(re.escape(w) for w in words))
-        except Exception:
-            _FINANCE_GATE_RE = re.compile("股票")
-    return _FINANCE_GATE_RE
+def _skill_gate_re() -> "re.Pattern[str]":
+    """技能域闸门正则：声明 `skill_gate` 的卡片域关键词并集（惰性 + epoch 失效）。"""
+    global _SKILL_GATE_RE, _SKILL_GATE_EPOCH
+    try:
+        from .domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+        if _SKILL_GATE_RE is not None and _SKILL_GATE_EPOCH == ep:
+            return _SKILL_GATE_RE
+        words: list = []
+        for dom in registered_domains():
+            try:
+                prof = load_profile(dom)
+            except Exception:
+                continue
+            if not (prof.policy or {}).get("skill_gate"):
+                continue
+            for w in (prof.domain_keywords or ()):
+                if w and w not in words:
+                    words.append(w)
+        _SKILL_GATE_RE = (re.compile("|".join(re.escape(w) for w in words))
+                          if words else _SKILL_GATE_NEVER)
+        _SKILL_GATE_EPOCH = ep
+        return _SKILL_GATE_RE
+    except Exception:
+        return _SKILL_GATE_NEVER
 
 
 def _skill_score(desc_l: str, keys, msg_l: str, has_entity: bool) -> int:
     """技能匹配总分 = 词典分 + 范围信号 + 意图信号（全确定性，无 LLM）。"""
     base = sum(1 for k in keys if k in desc_l)
     # 非金融语境 ⇒ 不加分（防"跑马灯"类误注入，见上方闸门注释）
-    if not has_entity and not _finance_gate_re().search(msg_l):
+    if not has_entity and not _skill_gate_re().search(msg_l):
         return base
     bonus = 0
     if has_entity:
@@ -965,6 +1046,7 @@ class QDAgentService:
             self._sessions.pop(k, None)
             self._session_locks.pop(k, None)
             self._skill_seen.pop(k, None)
+            self._qd_plan_flags.pop(k, None)  # 与 _sessions 同键、同 owner、同淘汰点
 
     def _skill_seen_for(self, session_id: Any) -> set:
         """取（并刷新）某会话的技能去重集合——`_skill_seen` 的**唯一**入口。
@@ -1009,19 +1091,19 @@ class QDAgentService:
         没有提示 ⇒ 与改造前完全一致（关键词选择仍是唯一路径）。
 
         planner_prebuilt（2026-12-06 新增）：预选前 `_planner_only_blocks` 的
-        构造结果 (正文, blocks, caps, kinds)。给出则复用（不二次查 memory/rag），
+        构造结果 (正文, kinds)。给出则复用（不二次查 memory/rag），
         None 则本函数自构造——直调入口（smoke）行为不变。
         """
         import time as _time
         _t0 = _time.perf_counter()
         # 规划器块：预选前已构造则复用，否则自构造（直调兼容）
         if planner_prebuilt is None:
-            _pp_text, _pp_blocks, _pp_caps, _pp_kinds = _planner_only_blocks(
+            _, _pp_kinds = _planner_only_blocks(
                 message, resolve_info, session_id,
                 retriever=getattr(self, "retriever", None),
                 memory=getattr(self, "memory", None))
         else:
-            _pp_text, _pp_blocks, _pp_caps, _pp_kinds = planner_prebuilt
+            _, _pp_kinds = planner_prebuilt
         parts: list[str] = []
         blocks: list[dict] = []
         # LLM 输入前端经验捕获（1118）：与 parts 同步记「实际注入块」的
@@ -1046,40 +1128,45 @@ class QDAgentService:
                 _dom = str(_cd(message) or "").strip().lower()
             except Exception:
                 _dom = ""
-        # finance/entity 门内的薄块(market_rules/prob_contract/p_up/tail_hint)
-        #      拆分:四块全部已是模块函数(单入单出+block_dict+fail-open),
-        #    这里只剩"调用+append+记录"的薄编排,可独立重试/单测。
-        if _dom == "finance" or (resolve_info or {}).get("entity_code"):
-            # 域块实现在 pack（P2-8 pack 化）；此处直连、不再经本模块转发。
-            from .domain_packs.finance.context_blocks import (
-                _market_rules_block, _prob_contract_block, _pup_inject_block)
-            _mr = _market_rules_block(_dom)
-            if _mr:
-                parts.append(_mr)
-                blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
-                               "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
+        # 域注入块（market_rules/prob_contract/p_up + 复用的 discipline）：
+        # 所属域与块表由组合根给出（A1/A2 消 `if _dom == "finance"`，域缺席 = 全跳过）；
+        # 四块都是模块函数（单入单出 + block_dict + fail-open），这里只做
+        # "取绑定 + 调用 + append + 记录"的薄编排，可独立重试/单测。
+        _dom, _blocks = _domain_blocks(_dom, resolve_info)
+        _market_rules_block = _blocks.get("market_rules")
+        _prob_contract_block = _blocks.get("prob_contract")
+        _pup_inject_block = _blocks.get("pup_inject")
+        if _blocks:
+            if _market_rules_block:
+                _mr = _market_rules_block(_dom)
+                if _mr:
+                    parts.append(_mr)
+                    blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
+                                   "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
             if "finance_discipline" in _pp_kinds:
                 parts.append("[PLANNER_ONLY]\n" + _pp_kinds["finance_discipline"]["text"])
                 blocks.append(_pp_kinds["finance_discipline"]["block"])
-            _pc, _pc_blk = _prob_contract_block()
-            if _pc:
-                parts.append(_pc)
-                blocks.append(_pc_blk)
-            _ec = str((resolve_info or {}).get("entity_code") or "").strip()
-            # P1-6②（2026-12-15 多标的循环）：query 多标的（比较/多码）→ 逐标的注入
-            # （resolve 单 entity 字段不够——按码循环；单标的零回归）。
-            import re as _re2
-            _ec_codes = _re2.findall(r"(?<!\d)(\d{6})(?!\d)", message or "")
-            if not _ec_codes:
-                _ec_codes = [_ec] if _ec else []
-            _pbs = []
-            for _c in dict.fromkeys(_ec_codes):
-                _pbs.append(_pup_inject_block(_c))
-            _pb = "\n".join(x for x in _pbs if x)
-            if _pb:
-                parts.append(_pb)
-                blocks.append({"kind": "p_up_ref", "injected": True, "chars": len(_pb),
-                               "reason": "冻结基线当日T+1标定概率(%s)" % _ec})
+            if _prob_contract_block:
+                _pc, _pc_blk = _prob_contract_block()
+                if _pc:
+                    parts.append(_pc)
+                    blocks.append(_pc_blk)
+            if _pup_inject_block:
+                _ec = str((resolve_info or {}).get("entity_code") or "").strip()
+                # P1-6②（2026-12-15 多标的循环）：query 多标的（比较/多码）→ 逐标的注入
+                # （resolve 单 entity 字段不够——按码循环；单标的零回归）。
+                # 2026-12-19 收敛：代码判据读域卡片 `subject.code_pattern`（框架零 A 股正则）。
+                _ec_codes = _entity_codes(message, _dom)
+                if not _ec_codes:
+                    _ec_codes = [_ec] if _ec else []
+                _pbs = []
+                for _c in dict.fromkeys(_ec_codes):
+                    _pbs.append(_pup_inject_block(_c))
+                _pb = "\n".join(x for x in _pbs if x)
+                if _pb:
+                    parts.append(_pb)
+                    blocks.append({"kind": "p_up_ref", "injected": True, "chars": len(_pb),
+                                   "reason": "冻结基线当日T+1标定概率(%s)" % _ec})
         # 时间/实体增强后的用户问题（F2 返工）：解析器（TimeResolver 等）把
         # 相对日词**就地标注**进 effective_input（如「后天()」）。必须把它作为
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。
@@ -1151,12 +1238,12 @@ class QDAgentService:
                 # 注入判据：hint 指定 / BM25 高置信（tier=auto 且过量纲阈值）/
                 # 回落路径旧阈值（词典分 ≥2）。中置信（tier=rank）不自动注入，
                 # 记 blocks 留痕由报告层观察。
-                # 金融闸门（旧跑马灯抗性， 同步到 BM25 通道）：BM25
-                # 相关 ≠ 任务属于金融域——非金融语境（无标的且不匹配域闸门）
-                # 只 rank 不 auto，与旧体系"非金融问题只保留词典分"同语义。
-                _finance_ctx = has_entity or bool(_finance_gate_re().search(msg_l))
+                # 域闸门（旧跑马灯抗性， 同步到 BM25 通道）：BM25
+                # 相关 ≠ 任务属于域——非域语境（无标的且不匹配域闸门）
+                # 只 rank 不 auto，与旧体系"非域问题只保留词典分"同语义。
+                _domain_ctx = has_entity or bool(_skill_gate_re().search(msg_l))
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
-                              and _finance_ctx)
+                              and _domain_ctx)
                 _primary_ok = (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
                               and bool(best) and (hint_used or _bm25_auto or
                                               (not _engine_used and best_score >= _SKILL_INJECT_MIN))
@@ -1196,7 +1283,7 @@ class QDAgentService:
                     except re.error:
                         continue
                 if (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
-                        and _bm25_used and _finance_ctx:
+                        and _bm25_used and _domain_ctx:
                     for m in _bm25:
                         _mn = str(m.get("name") or "")
                         if (not _mn or _mn in _inject_list
@@ -1301,7 +1388,7 @@ class QDAgentService:
                 _rank_hint = ""
                 _rank_names: list = []
                 _rank_pool = list(_overflow)
-                if not hit and _bm25_used and _finance_ctx:
+                if not hit and _bm25_used and _domain_ctx:
                     for m in _bm25:
                         _rank_pool.append(str(m.get("name") or ""))
                 for _n in _rank_pool:
@@ -1522,12 +1609,23 @@ class QDAgentService:
             #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ _run_inner 走原路径
             #    （reset+预选照常，只是没有技能提示）⇒ 与改造前一致。
             skill_hint = ""
+            _direct = ""
+            _run_message = message
             try:
-                skill_hint = str((agent.plan_prerun(message) or {}).get("skill") or "")
+                _pre = agent.plan_prerun(message) or {}
+                skill_hint = str(_pre.get("skill") or "")
+                _direct = str(_pre.get("direct_answer") or "")
+                # 短追问（继续/接着…）已被 plan_prerun 内联上一轮目标：
+                # 进 agent 的任务用内联文本，模型才知道"继续什么"。
+                _run_message = str(_pre.get("run_message") or message)
             except Exception as e:
                 _warn_once("preselect",
                            "[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
                            ": %s: %s", type(e).__name__, e)
+            if _direct:
+                # 空域/闲聊：主模型已用完整 messages 无工具回答，跳过 plan/工具循环。
+                logger.info("[route] 空域对话（跳过 run）: %s", _direct[:40])
+                return _direct
             # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
             #   候选快照 = 预选 report 的 skill_catalog.candidates（eligible 全集 +
             #   分数 + 曝光标记，漏斗 eligible_but_not_exposed 的判据源）；选中技能
@@ -1536,8 +1634,8 @@ class QDAgentService:
             agent._skill_event_id = None
             try:
                 import uuid as _uuid
-                from .chain import skill_events as _se
-                from .chain import skill_registry as _sr
+                from .skill_state import skill_events as _se
+                from .skill_state import skill_registry as _sr
                 _sk_rep = getattr(agent, "last_plan_report", None) or {}
                 _sk_cat = _sk_rep.get("skill_catalog") or {}
                 _sel = str(_sk_rep.get("skill") or "")
@@ -1570,7 +1668,7 @@ class QDAgentService:
             # 边①（模式F 三态）：G 不注 / F 注参考卡 / S 注选中（skill_hint 已覆盖 S）。
             _forge_refs = ([str(x) for x in (_lp_rep.get("reference_skills") or []) if str(x).strip()]
                            if _pf["f"] else [])
-            task, prefetch_report = self._prefetch(message, session_id, resolve_info,
+            task, prefetch_report = self._prefetch(_run_message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
                                                    forge_refs=_forge_refs,
                                                    planner_prebuilt=_planner_prebuilt)
@@ -1579,7 +1677,7 @@ class QDAgentService:
             # **精确删除**，不用正则猜块边界：旧正则的 lookahead 只认
             # [PLANNER_ONLY]/[用户问题]，遇到"记忆块→技能卡片→RAG 块"顺序会把
             # 技能卡片连同 run_skill 提示、编排块一起误删，执行器因此不会派活。
-            for _pv in _planner_prebuilt[3].values():
+            for _pv in _planner_prebuilt[1].values():
                 _seg = _pv.get("text") or ""
                 if _seg:
                     task = task.replace("[PLANNER_ONLY]\n" + _seg, "")
@@ -1590,8 +1688,8 @@ class QDAgentService:
                 _ev = getattr(agent, "_skill_event_id", None)
                 _inj = str(prefetch_report.get("skill_resolved") or "")
                 if _ev and _inj:
-                    from .chain import skill_events as _se2
-                    from .chain import skill_registry as _sr2
+                    from .skill_state import skill_events as _se2
+                    from .skill_state import skill_registry as _sr2
                     _inj_id = _sr2.resolve_skill_id(getattr(agent, "skills", None), _inj)
                     _se2.mark_injected(_ev, _inj_id,
                                        _sr2.get_active_version(_inj_id) or "")
@@ -1686,7 +1784,9 @@ class QDAgentService:
             except Exception as e:
                 logger.debug("[prefetch] 技能声明工具补位失败（fail-open）: %s", e)
             status, text = agent.run(task)
-            if status == "_ProbeInterrupt":
+            # P1-1（2026-12-19）：按 RunStatus 判停止，不再拿内核类名当契约。
+            # qd_agent._run_inner 已把 _ProbeInterrupt 归一为 interrupted。
+            if status == RunStatus.INTERRUPTED.value:
                 return ""  # 用户停止：安静收尾（与旧请求停止语义一致）
             # P1-3（2026-12-13）：grounding_failed 服务层兜底——数字违规答复
             # 原样下发（用户拿到编造数字无人拦），照 banned 路径替换成安全文案。

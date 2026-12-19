@@ -52,7 +52,7 @@ QD_PRESELECT = BACKEND / "app" / "agent" / "qd_plan.py"
 # 迁往 catalog.py（守卫跟函数走），本常量指向新家。
 TOOL_PRESELECT = BACKEND / "app" / "agent" / "plan" / "catalog.py"
 
-from app.agent.chain import skill_registry as sr
+from app.agent.skill_state import skill_registry as sr
 from app.agent.plan import candidate_index as ci
 
 # 【为什么用「分析600519」】① 含 6 位代码 ⇒ 过域特征闸门；② 无域词命中 ⇒
@@ -502,7 +502,7 @@ def test_report_records_shadow_fields(monkeypatch):
     items += [_skill("auto-tail", "可转债套利与期权对冲策略")]
     s = _stand(tools, skills=_FakeSkills(items),
                response=_plan_skill_json("auto-hot1"))
-    rep = s._run_external_plan(_QUERY)
+    rep = s._plan._run_external_plan(_QUERY)
     sc = rep["skill_catalog"]
     assert sc["mode"] == "topk" and sc["topk"] == 4
     assert sc["shown"] and sc["hidden"] == 2
@@ -512,7 +512,7 @@ def test_report_records_shadow_fields(monkeypatch):
     assert rep["skill"] == "auto-hot1"
 
 
-# ── stand（与 v17j 同款：PlanMixin + ToolFaceMixin + 假模型）──
+# ── stand（PlanService + ToolFaceService + 最小宿主 + 假模型）──
 
 def _def(name: str) -> dict:
     return {"function": {"name": name, "description": f"[test] {name}",
@@ -554,10 +554,10 @@ class _FakeModel:
 
 
 def _stand(tools: dict, *, skills=None, response: str = "") -> object:
-    from app.agent.qd_plan import PlanMixin
-    from app.agent.qd_tool_face import ToolFaceMixin
+    from app.agent.qd_plan import PlanService
+    from app.agent.qd_tool_face import ToolFaceService
 
-    class _S(PlanMixin, ToolFaceMixin):
+    class _S:
         def _text_of(self, resp):
             return str(resp)
 
@@ -572,5 +572,7 @@ def _stand(tools: dict, *, skills=None, response: str = "") -> object:
     s._all_defs = []
     s.skills = skills
     s.model = _FakeModel(response)
-    s._sync_tool_tiers()
+    s._tool_face = ToolFaceService(s)
+    s._plan = PlanService(s)
+    s._tool_face._sync_tool_tiers()
     return s

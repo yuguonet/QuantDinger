@@ -411,7 +411,7 @@ def _log_llm_call(model: Any, seq: int, messages: Sequence[dict],
         if attempts:
             att_part = " attempt=%d" % attempts
             if attempts > 1:
-                att_part += " ⚠重试"
+                att_part += " [!]重试"
         lines = [
             bar,
             "[LLM #%d] %s stream=%s elapsed=%.2fs msgs=%d%s%s" % (
@@ -726,7 +726,7 @@ def complete_direct(
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
 
-    last_err: Optional[BaseException] = None
+    last_err: Optional[Exception] = None
     for attempt in range(1, max(1, int(attempts)) + 1):
         t0 = _perf_counter()
         try:
@@ -752,7 +752,7 @@ def complete_direct(
             )
             _log_direct_call(spec, messages, out, (_perf_counter() - t0) * 1000.0, attempt, "")
             return out
-        except BaseException as e:              # noqa: BLE001 —— fail-open 由调用方负责
+        except Exception as e:                  # KeyboardInterrupt/SystemExit 直接上抛，不重试
             last_err = e
             _log_direct_call(spec, messages, None, (_perf_counter() - t0) * 1000.0,
                              attempt, "%s: %s" % (type(e).__name__, str(e)[:160]))

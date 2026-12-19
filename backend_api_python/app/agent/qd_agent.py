@@ -24,11 +24,10 @@
 ║   qd_aftercare.py  收尾旁路（轨迹 / 追责 / C3P / 案例记忆）              ║
 ║   qd_grounding.py  数字溯源门                                          ║
 ║                                                                        ║
-║ ★ 组装方式是 **mixin**：`QDAgent(ToolFace, Preselect, Guard, Budget,    ║
-║   Aftercare, Grounding, MimocodeAgent)`。MRO 里所有 mixin 必须排在       ║
-║   MimocodeAgent **之前**，否则 `ToolFaceMixin._build_tool_registry` 的   ║
-║   `super()` 碰不到 mimo 原版 ⇒ 工具面空掉且**不报错**。                 ║
-║   守这条的是 tests/test_v6_qd_agent_split.py::test_mro_places_mixins_…  ║
+║ ★ 组装方式是 **显式服务组合**：QDAgent 只继承 MimocodeAgent，持有六个   ║
+║   Service。通知走统一 HookRegistry；工具核心工厂与 grounding 重写执行器  ║
+║   显式注入；Guard 保持 action interceptor。运行状态仍只存 QDAgent。      ║
+║   组合 owner / 核心工厂注入由 test_v6_qd_agent_split.py 守护。          ║
 ║                                                                        ║
 ║ ★ 本文件对外 re-export 的名字（`qd_service` 从这里转给 `message_queue`） ║
 ║   不能动：QDAgent / QDAgentConfig / hooks 四件套 / _QD_COMPACT_NOTES。   ║
@@ -55,7 +54,8 @@ logger = logging.getLogger(__name__)
 from . import mimo_boot
 
 from .kernel.agent import MimocodeAgent
-from .kernel.errors import FormatError
+from .kernel.errors import FormatError, TerminatingException
+from .kernel.hook import HookExecutionError
 from .kernel.tool import ToolOutput
 from .audit.trace_adapter import TraceAdapter
 # 工具面快照（T1/T2 埋点）：纯计算函数，写 trace 仍走 trace.emit
@@ -82,12 +82,12 @@ from .breakers.methodology_gate import check as _mg_check
 from .breakers.skill_deviation import check as _sd_check
 from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, bind_run_id, register_run_hooks, unregister_run_hooks
 from .chain.run_status import RunStatus as _RunStatus  # P1-2 状态字面量单源
-from .qd_tool_face import warmup_tool_face, ToolFaceMixin
-from .qd_plan import PlanMixin
-from .qd_guards import GuardMixin
-from .qd_budgeting import BudgetMixin
-from .qd_aftercare import AftercareMixin
-from .qd_grounding import GroundingMixin, _label_hold
+from .qd_tool_face import warmup_tool_face, ToolFaceService
+from .qd_plan import PlanService
+from .qd_guards import GuardService
+from .qd_budgeting import BudgetService, register_budget_hooks
+from .qd_aftercare import AftercareService, register_aftercare_hooks
+from .qd_grounding import GroundingService, _label_hold
 
 def _purge_transient_control(messages: list) -> int:
     """从会话消息里清除**上一轮遗留**的瞬态控制消息（防跨轮污染，2026-10-14）。
@@ -115,7 +115,10 @@ def _purge_transient_control(messages: list) -> int:
 #  外置 prompts/wrapup.yaml（与 budget 路径合二为一减少冗余）；
 #   前缀「（本轮已触及成本上限」不可删。
 from .prompts import load_prompt_doc as _load_prompt_doc
-_WRAPUP_SUMMARY_PROMPT = _load_prompt_doc("wrapup")["summary"]
+_WRAPUP_PROMPTS = _load_prompt_doc("wrapup")
+_WRAPUP_SUMMARY_PROMPT = _WRAPUP_PROMPTS["summary"]
+_WRAPUP_STEP_SUMMARY_PROMPT = _WRAPUP_PROMPTS["step_summary"]
+_WRAPUP_LENGTH_PROMPT = _WRAPUP_PROMPTS["length_summary"]
 
 # 结构化闭合核对
 # 【为什么】框架此前唯一的收尾校验是 grounding（数字溯源）——散文式回答
@@ -182,6 +185,7 @@ def _last_assistant_text(messages: list) -> str:
 # 改判据语义请同时改 tests/test_delivery_coverage.py。
 from .utils.delivery_coverage import (  # noqa: F401  _uncovered_deliverables 为兼容 re-export（step() 现走 delivery_verdicts 明细）
     _uncovered_deliverables, delivery_verdicts)
+from .utils.output_contract import COMPACT_HOLD_LABEL, answer_char_limit
 
 
 def _tool_fail_ban_enabled() -> bool:
@@ -200,37 +204,27 @@ def _plan_rounds_cap() -> int:
         return 3
 
 
-class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
-              AftercareMixin, GroundingMixin, MimocodeAgent):
-    """QuantDinger 执行核：内核 MimocodeAgent + 金融域增强。
+class QDAgent(MimocodeAgent):
+    """QuantDinger 执行核：唯一继承 MimocodeAgent，六个能力由服务显式组合。
 
-    ★ 组装方式（2026-12-18 去 metaclass）：**显式 bases**——六个职责 mixin 在前、
-      `MimocodeAgent` 末位。原先由 `_CapabilityMeta` 在 class 创建时拼 bases，现在
-      直接写在类定义里：少一层间接，IDE/反思/`__mro__` 所见即所得。
-    ★ 唯一事实源 = **类定义 bases**（2026-12-18 去 metaclass 后再去表）：原先
-      `_CAPABILITY_MIXINS` / `_CapabilityMeta` 都是 bases 的第二份副本，改一处
-      忘另一处即静默漂移；现在 bases 可见即所得，守卫测试直接断言
-      「bases 前 N 项是 Mixin 且序 == MRO mixin 序、末位是 MimocodeAgent」。
-      六个能力类仍以类属性（TOOLS_FACE / …）暴露，便于单文件查阅与单测。
-    ★ 红线：所有 mixin 必须排在 `MimocodeAgent` **之前**，否则
-      `ToolFaceMixin._build_tool_registry` 的 `super()` 碰不到内核原版 ⇒
-      工具面空掉且不报错。
+    通知走统一 HookRegistry；同步决策、工具构造与 grounding 重写执行器显式传参。
+    服务只持有宿主引用，运行状态仍在本实例；公开 facade 保持稳定，不暴露服务装配细节。
     """
-
-    # 能力类（单文件可查/可单测；装配输入是上面的 bases，不是这张表）
-    TOOLS_FACE = ToolFaceMixin
-    PRESELECT = PlanMixin
-    GUARDS = GuardMixin
-    BUDGET = BudgetMixin
-    AFTERCARE = AftercareMixin
-    GROUNDING = GroundingMixin
 
     def __init__(self, model, env, *, config_class: Callable = QDAgentConfig,
                  config=None, **kwargs):
         # Phase A：能力卡在 super().__init__ 之前装载——system 组装
         # （qd_config._load_system_template）要拿 prompt 卡的 active 文本。
+        from .cards.runtime import get_runtime, load_cards
+        self._tool_face = ToolFaceService(self)
+        self._plan = PlanService(self)
+        self._guards = GuardService(self)
+        self._qd_budget = BudgetService(self)
+        self._aftercare = AftercareService(self)
+        self._grounding = GroundingService(self)
+        register_budget_hooks(get_runtime())
+        register_aftercare_hooks(get_runtime())
         try:
-            from .cards.runtime import load_cards
             load_cards()
         except Exception as _e:
             logger.warning("[card] 启动装载失败(fail-open): %s", _e)
@@ -291,11 +285,11 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
             self.config.run_step_cap = compute_run_step_cap(
                 getattr(self.config, "step_limit", 0),
                 getattr(self.config, "run_step_grace", 3), 0)
-        self._sync_tool_tiers()
+        self._tool_face._sync_tool_tiers()
         if self.config.trading_confirm:
-            self.add_action_interceptor(self._trading_confirm_guard)
+            self.add_action_interceptor(self._guards._trading_confirm_guard)
         if self.config.danger_guard:
-            self.add_action_interceptor(self._danger_guard)
+            self.add_action_interceptor(self._guards._danger_guard)
         # bash 文件操作拦截器：MiMo-Code bash 描述已写"DO NOT use for file
         # operations"，但模型仍用 cat/grep/find 读文件——描述是建议，
         # 拦截器是强制。命中文件操作模式 ⇒ 返回错误指引专用工具。
@@ -306,6 +300,37 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         # run_skill 参数容错（2026-12-09）：模型把 arguments 传成 dict（实测 "must be
         # of type string, got dict" → 连续参数熔断烧步），强制 json 序列化为 string。
         self.add_action_interceptor(self._skill_args_param_fix)
+
+    def _build_tool_registry(self):
+        """覆写内核构造点；核心工厂显式注入工具面服务。"""
+        return self._tool_face._build_tool_registry(super()._build_tool_registry)
+
+    def get_model_query_kwargs(self, *, no_tools: bool = False) -> dict:
+        return self._tool_face.get_model_query_kwargs(no_tools=no_tools)
+
+    def activate_tools(self, names, *, source: str = "named") -> dict:
+        return self._tool_face.activate_tools(names, source=source)
+
+    def active_tool_names(self) -> list:
+        return self._tool_face.active_tool_names()
+
+    def plan_prerun(self, task: str | dict) -> dict:
+        return self._plan.plan_prerun(task)
+
+    def supplement_skill_declared(self, skill_name: str, extra_selected=None) -> list:
+        return self._plan.supplement_skill_declared(skill_name, extra_selected)
+
+    @property
+    def _plan_prerun(self) -> bool:
+        return self._plan._plan_prerun
+
+    @_plan_prerun.setter
+    def _plan_prerun(self, value: bool) -> None:
+        self._plan._plan_prerun = value
+
+    def wait_tail(self, timeout: Optional[float] = None) -> bool:
+        """等待本轮后台收尾；公开入口，具体调度归 AftercareService。"""
+        return self._aftercare.wait_tail(timeout)
 
     _BASH_FILEOP_CMDS = frozenset({"cat", "grep", "find", "head", "tail",
                                     "sed", "awk", "less", "more"})
@@ -425,8 +450,50 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         return None
 
     # ---- Phase A capability cards (host hook bus) ---------------------
+    def _run_domains(self) -> list:
+        """本轮域集合（K4 卡片按域装配；空 = 域未知 ⇒ 通用卡照跑）。
+
+        只在 plan 已产出本轮任务规格后取域（`_qd_task_spec` 每 run 重置）；
+        否则 `last_plan_report` 可能是上一轮残留，不能用来裁剪本轮卡片。
+        """
+        spec = getattr(self, "_qd_task_spec", None)
+        if not isinstance(spec, dict):
+            return []
+        out: list = []
+        rep = getattr(self, "last_plan_report", None) or {}
+        doms = rep.get("domains")
+        if isinstance(doms, (list, tuple)):
+            out = [str(d).strip() for d in doms if str(d).strip()]
+        d0 = str(spec.get("domain") or "").strip()
+        if d0 and d0 not in out:
+            out.insert(0, d0)
+        return out
+
+    def _delivery_check_enabled(self) -> bool:
+        """交付词面核对是否适用（域卡片 `policy.delivery_check`，默认适用）。
+
+        代码审查的交付是自由文本清单，词面比对天然误判（实测交付物写
+        "严重等级"、表头写"等级" ⇒ 判未覆盖 ⇒ 回炉重读全文）。代码域在
+        `domain_profiles/code.py` 声明 False：只记录，不驱动续跑/回炉。
+        """
+        spec = getattr(self, "_qd_task_spec", None) or {}
+        doms = spec.get("domains")
+        if not isinstance(doms, (list, tuple)) or not doms:
+            _d = str(spec.get("domain") or "").strip()
+            doms = [_d] if _d else []
+        if not doms:
+            return True
+        try:
+            from .domain_profiles import load_profile
+            # 多域：任一域要求核对就核对——code+finance 不能因主域是 code 就整体跳过；
+            # 反之 code-only 仍跳过（代码交付词面比对天然误判）。
+            return any(bool(load_profile(str(d)).policy.get("delivery_check", True))
+                       for d in doms if str(d).strip())
+        except Exception:  # noqa: BLE001 —— 卡片不可用按旧行为
+            return True
+
     def _card_emit(self, hook: str, **ctx):
-        """调用能力卡总线；异常 fail-open。返回 Emission 列表。"""
+        """调用统一能力总线；卡片异常 fail-open，原生订阅异常原样上抛。"""
         try:
             from .cards.runtime import get_runtime
             from .qd_hooks import current_run_id
@@ -440,7 +507,11 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
             ctx.setdefault("trace", self.trace)
             ctx.setdefault("step", getattr(self, "_steps_taken", 0))
             ctx.setdefault("step_limit", int(getattr(self.config, "step_limit", 0) or 0))
+            ctx.setdefault("domains", self._run_domains())   # K4：卡片按域装配
             return rt.emit(hook, ctx)
+        except HookExecutionError as e:
+            # 原生能力是主链，不是可降级卡片；尤其 LimitsExceeded 必须原样进入 run 的终止语义。
+            raise e.error.with_traceback(e.error.__traceback__)
         except Exception as e:
             logger.debug("[card] emit %s 失败(fail-open): %s", hook, e)
             return []
@@ -536,11 +607,28 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
 
     def execute_action(self, action: dict) -> dict:
         # Phase A：pre_action 能力卡（shadow 只观测；active 可 block/advise）
-        _block, _ = self._card_dispatch("pre_action", action=action)
+        # P3-1（2026-12-19）：inject 此前无条件丢弃——按 pre_plan 同口径注入为
+        # user 消息（模型下一步可见）；当前无卡在该 hook 产出 inject，行为不变。
+        _block, _pinj = self._card_dispatch("pre_action", action=action)
+        if _pinj:
+            self.add_message("user", _pinj)
         if _block:
             return _block
-        result = self._execute_action_impl(action)
-        self._card_dispatch("post_action", action=action, result=result)
+        try:
+            result = self._execute_action_impl(action)
+        except Exception as e:
+            # P3-2（2026-12-19）：异常路径同样派发 post_action——否则 ledger 只统计
+            # 正常返回，失败调用漏记（ledger_coverage 虚高）、actionable_error 收不到
+            # 失败样本。派发本身 fail-open，绝不遮蔽原异常。
+            try:
+                self._card_dispatch("post_action", action=action,
+                                    result={"success": False, "output": str(e)})
+            except Exception:
+                pass
+            raise
+        _, _ainj = self._card_dispatch("post_action", action=action, result=result)
+        if _ainj:
+            self.add_message("user", _ainj)
         return result
 
     # 事件钩子：审计轨迹（闭环②）
@@ -599,6 +687,11 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
             _fp = result.get("full_path")
             if _fp:
                 self._qd_last_skill_fp = str(_fp)
+
+    def _notify_tool_called(self, action: dict, result, started: float, error=None) -> None:
+        """在工具返回/抛错原位置发通知；具体旁路由统一注册表订阅。"""
+        self._card_dispatch("on_tool_call", action=action, result=result,
+                            elapsed_ms=(_time.perf_counter() - started) * 1000, error=error)
 
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
@@ -678,9 +771,9 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         try:
             result = super().execute_action(action)
         except Exception as e:
-            self._trace_tool(action, None, (_time.perf_counter() - t0) * 1000, error=str(e))
+            self._notify_tool_called(action, None, t0, error=str(e))
             raise
-        self._trace_tool(action, result, (_time.perf_counter() - t0) * 1000)
+        self._notify_tool_called(action, result, t0)
         self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill full_path 供回炉复用
         # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
         _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
@@ -761,8 +854,8 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         return ", ".join(bits)
 
     def after_step(self) -> None:
-        # 成本熔断必须在埋点**之前**：超预算就直接终止，不再往下走。
-        self._account_budget()
+        # 原生预算订阅必须在埋点**之前**：超预算就直接终止，不再往下走。
+        self._card_dispatch("after_step")
         # 收尾守卫（2026-12-11）：步数将尽（余量 ≤2）时注入交付指令——mimo 步数
         # 打满是**硬截断**（LimitsExceeded，base.py），模型没机会基于已取数据合成
         # 交付、证据全丢、回炉重来（对照预算熔断有 _budget_summary_turn 纯文字
@@ -815,25 +908,13 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         except Exception:
             pass
 
-    def _budget_summary_turn(self, hint: str) -> tuple[str, str]:
-        """成本熔断后的**一次性**纯文字收尾（P0 修复，2026-10-14）。
-
-        【事故】`_account_budget` 超限抛 `LimitsExceeded(budget_wrapup_hint(...))`；
-        mimo `BaseAgent.run` 把提示字符串当本轮 answer 返回，而成本计数器**故意不
-        归零** ⇒ 任何重试轮一进 after_step 立刻再次超限 ⇒ 用户只拿到控制文案，
-        **前面多步取到的数据全被丢弃**（实测「现在买什么股」10 步零结论）。
-
-        【修法·治本】绕开主循环，对模型做**一次**收尾查询：工具面清空
-        （`get_model_query_kwargs(no_tools=True)`）+ 不经过 `after_step`（无预算熔断）
-        ⇒ 模型只能据已有工具输出给部分结论。成功即用它替换控制文案；失败才退回
-        控制文案（软收尾，不硬崩）。
-        """
-        # mimo 终止时已把 hint 作为 user 消息追加进 messages；先摘掉它，
-        # 免得出现"连续两条 user"以及下一轮残留（hint 前缀属瞬态控制消息）。
+    def _no_tool_summary_turn(self, hint: str, prompt: str, success_status: str,
+                              label: str) -> tuple[str, str]:
+        """预算/步数终止共用的一次性纯文字合成；不经过主循环和 after_step。"""
         while (self.messages and self.messages[-1].get("role") == "user"
                and is_transient_control(self.messages[-1].get("content"))):
             self.messages.pop()
-        self.add_message("user", _WRAPUP_SUMMARY_PROMPT)
+        self.add_message("user", prompt)
         text = ""
         try:
             response = self.model.query(
@@ -845,15 +926,119 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                     for p in content)
             text = str(content or "").strip()
         except Exception as e:
-            logger.warning("[budget-wrapup] 纯文字收尾查询失败(fail-open): %s: %s",
-                           type(e).__name__, e)
+            logger.warning("[%s] 纯文字收尾查询失败(fail-open): %s: %s",
+                           label, type(e).__name__, e)
         if text:
             try:
                 self.add_message("assistant", content=text)
             except Exception:
                 pass
-            return "budget_wrapped", text
+            return success_status, text
         return "truncated", hint
+
+    def chat_reply(self, message: str) -> str:
+        """空域/闲聊：主模型做一次**无工具对话**（完整 messages 上下文）。
+
+        【为什么在这里】路由只判域、不生成答复（见 domain_router 头注释）。空域时
+        由主模型带着完整会话历史回答——与 `_no_tool_summary_turn` 同通道
+        （`no_tools=True`），但语义是「正常对话」而非「超预算收尾」。这样「好的/
+        谢谢」能看到上一轮内容，不会丢上下文，也不会像分类器那样编造实时数据。
+
+        fail-open：查询失败返回 ""，调用方（PlanService.plan_prerun）回落原 plan 路径。
+        """
+        try:
+            if not self.messages:
+                # 首轮 seed system（与 _run_inner 同一逻辑）：否则 no-tools 查询没有
+                # 系统提示，人格/纪律缺失。
+                try:
+                    self.extra_template_vars["tool_availability"] = \
+                        self._tool_face._tool_availability_text()
+                except Exception:
+                    pass
+                self.add_message("system",
+                                 self.render_template(self.config.system_template))
+            status, text = self._no_tool_summary_turn(
+                message, message, _RunStatus.IDLE.value, "chat")
+            if status == _RunStatus.IDLE.value:
+                return text
+            # 查询失败：撤回刚追加的 user（避免下一轮正常 run 重复入参）。
+            if (self.messages and self.messages[-1].get("role") == "user"
+                    and str(self.messages[-1].get("content") or "") == str(message)):
+                self.messages.pop()
+            return ""
+        except Exception as e:  # noqa: BLE001 —— 闲聊失败不阻断主链
+            logger.debug("[chat] 无工具对话失败(fail-open): %s: %s",
+                         type(e).__name__, e)
+            return ""
+
+    def _enforce_output_length(self, status: str, message: str) -> tuple[str, str]:
+        """显式总字数约束：带实际字数反馈的有界压缩，不机械截断语义。"""
+        max_chars = int(getattr(self, "_qd_output_char_limit", 0) or 0)
+        if max_chars <= 0 or status not in (
+                _RunStatus.IDLE.value, _RunStatus.BUDGET_WRAPPED.value,
+                _RunStatus.STEP_WRAPPED.value):
+            return status, message
+        # 交付缺口/换参本来就会回炉，等最后一轮再压缩，避免每轮重复调用 LLM。
+        if status == _RunStatus.IDLE.value and (
+                (getattr(self, "_qd_uncovered", None)
+                 and getattr(self, "_qd_task_mode", "数据") != "方法论")
+                or getattr(self, "_qd_force_replan", "")):
+            return status, message
+        body_limit = max(1, max_chars - len(COMPACT_HOLD_LABEL))
+        original_chars = len(str(message or "").strip())
+        if original_chars <= body_limit:
+            return status, message
+        max_attempts = max(1, _safe_env_int("QD_OUTPUT_LENGTH_MAX_RETRIES", 2))
+        current = str(message or "")
+        delivered_chars = original_chars
+        attempts_made = 0
+        for attempt in range(1, max_attempts + 1):
+            attempts_made = attempt
+            prompt = _WRAPUP_LENGTH_PROMPT.format(
+                body_limit=body_limit, max_chars=max_chars,
+                actual_chars=len(current.strip()))
+            new_status, text = self._no_tool_summary_turn(
+                "输出长度压缩失败", prompt, status, "output-length")
+            delivered_chars = len(str(text or "").strip())
+            if new_status == status and text and delivered_chars <= body_limit:
+                if self.trace is not None:
+                    try:
+                        self.trace.emit("output_length_check", verdict="compressed",
+                                        max_chars=max_chars, body_limit=body_limit,
+                                        original_chars=original_chars,
+                                        delivered_chars=delivered_chars,
+                                        attempts=attempts_made)
+                    except Exception:
+                        pass
+                return status, text
+            if new_status != status:
+                break
+            current = str(text or current)
+        if self.trace is not None:
+            try:
+                self.trace.emit("output_length_check", verdict="truncated",
+                                max_chars=max_chars, body_limit=body_limit,
+                                original_chars=original_chars,
+                                delivered_chars=delivered_chars,
+                                attempts=attempts_made)
+            except Exception:
+                pass
+        return _RunStatus.TRUNCATED.value, (
+            "输出未满足用户指定的 %d 字上限，未交付超长草稿。" % max_chars)
+
+    def _budget_summary_turn(self, hint: str) -> tuple[str, str]:
+        """成本熔断收尾：冻结预算、禁工具，只根据本轮已有证据合成部分结论。"""
+        return self._no_tool_summary_turn(
+            hint, _WRAPUP_SUMMARY_PROMPT, "budget_wrapped", "budget-wrapup")
+
+    def _step_limit_summary_turn(self, hint: str) -> tuple[str, str]:
+        """步数打满同样交付一次无工具合成，不再把已取证据直接丢成重试文案。"""
+        # BaseAgent 对空 LimitsExceeded 会追加一条空 user；先去掉再追加收尾 prompt。
+        if (self.messages and self.messages[-1].get("role") == "user"
+                and not str(self.messages[-1].get("content") or "").strip()):
+            self.messages.pop()
+        return self._no_tool_summary_turn(
+            hint, _WRAPUP_STEP_SUMMARY_PROMPT, "step_wrapped", "step-wrapup")
 
     def step(self) -> dict | None:
         # 协作取消检查（旧 _cancel_check 语义）：每步开头跑 step_checks，
@@ -900,18 +1085,16 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                         )
                     except Exception:
                         pass
-                if uncovered and not _cont:
-                    # 方法论轮（2026-12-10 架构修复）：交付核对从回炉触发降级为**只记录**——
-                    # 方法论答案是合成式散文，词面覆盖核对天然脆弱（1.log seq19-20：补充
-                    # 交付已覆盖、外层仍回炉重规划）。方法论轮直接收尾，不续跑不重规划
-                    # （框架漂移：首轮六维、回炉漂成五维的病灶根除）。
-                    if getattr(self, "_qd_task_mode", "数据") == "方法论":
-                        pass
-                    else:
-                        self._qd_continuation_used = True
-                        self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
-                            items="；".join(uncovered)))
-                        return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
+                if uncovered and not _cont and (
+                        getattr(self, "_qd_task_mode", "数据") != "方法论"
+                        and self._delivery_check_enabled()):
+                    # 方法论轮 / 域声明不核对（2026-12-10 / 2026-12-19）：合成式
+                    # 散文与自由文本清单的词面覆盖天然脆弱，只记录不续跑，避免
+                    # "已补齐仍回炉"的框架漂移与整轮重读。
+                    self._qd_continuation_used = True
+                    self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
+                        items="；".join(uncovered)))
+                    return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
         # 日期编造检测（2026-12-11 事故，只在 Idle 收工判）：最终文本里出现
         # 晚于今天的 MM-DD 单元格（工具不可能给出未来数据）⇒ 纠偏注入一次，
         # 逼模型如实标注「该序列未获取」或用工具实际返回的日期重述。每 run 至多
@@ -940,6 +1123,14 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 pass
         return result
 
+    def observation_corpus(self) -> str:
+        """评测/审计的只读语料快照；GroundingService 仍是唯一语料生产 owner。
+
+        仅供 run 后评分与对账，不把完整工具原文重新注入模型上下文。调用方不得
+        再以 `hasattr` 静默置空——接口缺失应明确失败，避免质量测量失真。
+        """
+        return self._grounding._observation_corpus()
+
     # run：数字溯源门（闭环②）+ 轨迹
     def run(self, task: str | dict, **kwargs) -> tuple[str, str]:
         hooks = _hooks_now()
@@ -967,6 +1158,9 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
             self._qd_run_tokens = 0
             self._qd_run_steps_total = 0
             self._qd_run_tool_calls = 0
+            # 原始用户问题的最终总字数硬约束；续跑/回炉不得改用摘要重新解析。
+            self._qd_output_char_limit = answer_char_limit(
+                str(getattr(self, "last_user_query", "") or task))
             # §16 A：卡片生效/注入集合按 run 累计（_card_apply 并集写入），此处重置
             self._qd_cards_active = []
             self._qd_cards_injected = []
@@ -986,14 +1180,26 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                     status, message = self._run_inner(_cur_task, **kwargs)
                 except Exception as _e:
                     _nm = type(_e).__name__
-                    status = "interrupted" if _nm in (
-                        "_UserInterruptError", "_ProbeInterrupt", "TerminatingException") else "error"
+                    if isinstance(_e, _UserInterruptError):
+                        status = _RunStatus.INTERRUPTED.value
+                    elif isinstance(_e, TerminatingException):
+                        # 终止类只说明主链中止，不代表用户取消：仅探针中断归 INTERRUPTED；
+                        # LimitsExceeded / ModelQueryError / InfraError 等穿透均归 ERROR。
+                        status = (_RunStatus.INTERRUPTED.value if isinstance(_e, _ProbeInterrupt)
+                                  else _RunStatus.ERROR.value)
+                    else:
+                        status = _RunStatus.ERROR.value
                     message = f"[run_error] {_nm}: {_e}"
                     if self.trace is not None:
                         try:
                             self.trace.emit("run_exception", status=status, exc=_nm)
                         except Exception:
                             pass
+                    break
+                # 预算/步数收尾已是本轮终态：不能再被外层当普通失败回炉开工具。
+                # P1-1（2026-12-19）：用户停止/探针中断同为终态——不得回炉。
+                if status in (_RunStatus.BUDGET_WRAPPED.value, _RunStatus.STEP_WRAPPED.value,
+                              _RunStatus.TRUNCATED.value, _RunStatus.INTERRUPTED.value):
                     break
                 _forged = getattr(self, "_qd_forged_name", None)
                 if _forged:
@@ -1007,7 +1213,8 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 # P1-2（2026-12-14）：状态字面量收敛 RunStatus 单源
                 _failed = (status not in (_RunStatus.IDLE.value,)
                           or (bool(_uncovered)
-                              and getattr(self, "_qd_task_mode", "数据") != "方法论")
+                              and getattr(self, "_qd_task_mode", "数据") != "方法论"
+                              and self._delivery_check_enabled())
                           or bool(getattr(self, "_qd_force_replan", "")))
                 if not _failed:
                     break
@@ -1076,8 +1283,9 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 self.trace.emit("tool_face_final", **tool_face_snapshot(self))
             except Exception:
                 pass
-            self._spawn_tail(message, status, self.trace)
+            self._aftercare._spawn_tail(message, status, self.trace)
             self._card_dispatch("post_deliver", message=message, status=status)
+            # on_trace 当前无卡订阅（扩展点，非死链）：保留单一派发点，订阅方加卡即生效。
             self._card_dispatch("on_trace", message=message, status=status)
             return status, message
         finally:
@@ -1119,7 +1327,7 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         #   `tool_availability` 是进程内不变量、只在首个 run 渲染（F9），故先挂上。
         if not self.messages:
             try:
-                self.extra_template_vars["tool_availability"] = self._tool_availability_text()
+                self.extra_template_vars["tool_availability"] = self._tool_face._tool_availability_text()
             except Exception:
                 pass
             self.add_message("system", self.render_template(self.config.system_template))
@@ -1164,7 +1372,7 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         # 第二次偏离即提前熔断（评审实测）。这里按 run 清零；declared_calls
         # 在 qd_service._run_sync 预选前清零（它由 prefetch 注入，不能在此清）。
         self._qd_deviation_count = {}
-        self._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetMixin）
+        self._qd_budget._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetService）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
         self._qd_task_spec = None      # 技能搬运：plan 层产出的 goal/deliverables
@@ -1184,18 +1392,16 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         self._qd_forge_mode = False               # 模式 F 锻造轮（每轮重置；plan_mode==F 才置真）
         self._qd_forge_key = ""                    # R5 去重键（本 run 的 F 锻造请求指纹）
         self._qd_forge_gap = ""                    # 本 run 缺口文本（供 record_forge digest）
-        if not self._plan_prerun_done():   # skill 进预选：service 已预跑 reset+预选（技能提示必须先于 prefetch）⇒ 跳过；这里再 reset 会清掉预选激活成果
-            self.reset_run_activation()     # 按 run 清空按需层激活（防跨 run schema 泄漏）
+        if not self._plan._plan_prerun_done():   # skill 进预选：service 已预跑 reset+预选（技能提示必须先于 prefetch）⇒ 跳过；这里再 reset 会清掉预选激活成果
+            self._tool_face.reset_run_activation()     # 按 run 清空按需层激活（防跨 run schema 泄漏）
             # 工具预选：必须在 tool_map / tool_availability 渲染**之前**跑，
             # 否则地图里看不到刚被点名激活的工具，模型会以为还得先去 search。
-            self.last_plan_report = self._run_external_plan(task)
+            self.last_plan_report = self._plan._run_external_plan(task)
         # 技能搬运：plan 层产出 skill 级规划文本（去 JSON 骨架）。
         # 2026-12-07 架构裁定：plan 层=选/生成 skill，主 agent=按 skill 干活。
         # plan_text 即本轮 skill 内容（有 skill 选 skill，无 skill 出动态 skill）。
         # 主 agent 只认 skill：skill 给什么就做什么，不考虑问题与答案的关系。
         _rep = self.last_plan_report or {}
-        # Phase A：plan_lint（规划产出后；卡片可观测/纠正，shadow 只记录）
-        self._card_dispatch("plan_lint", report=_rep)
         # R4（机器强制 S）：上一轮锻造出新技能 ⇒ 本轮**不重判模式**，直接按 S 用新技能交付
         #   （造→必然用，不依赖 LLM 是否愿再选；plan_text 不贴，避免手册冒充）。
         _force_s = getattr(self, "_qd_force_s_name", "")
@@ -1223,11 +1429,19 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 self._qd_forge_gap = _gm5.group(1).strip()[:400]
         except Exception:
             pass
+        # Phase A：plan_lint 必须在 refs/goal/缺口解析后派发；query 与 F 锻造去重共用同一变量。
+        _dedup_q = str(getattr(self, "last_user_query", "") or "") or _goal
+        # P3-1（2026-12-19）：inject 此前整包丢弃（返回值未接收）——与 pre_plan 同口径
+        # 注入为 user 消息；当前 route 卡只发 advise(宿主已消费)/metric，行为不变。
+        _, _plinj = self._card_dispatch(
+            "plan_lint", report=_rep, task=task, query=_dedup_q,
+            reference_skills=_refs, gap=self._qd_forge_gap)
+        if _plinj:
+            self.add_message("user", _plinj)
         self._qd_forge_key = ""
         if _plan_mode == "F":
             try:
                 from .chain.skill_forge import forge_key, lookup_forge
-                _dedup_q = str(getattr(self, "last_user_query", "") or "") or _goal
                 self._qd_forge_key = forge_key(_dedup_q, _refs, self._qd_forge_gap)
                 _hit = lookup_forge(self._qd_forge_key)
             except Exception:
@@ -1257,9 +1471,12 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                                   "plan_text": _plan_text, "skill": _skill}
             _domains = _rep.get("domains")
             if isinstance(_domains, (list, tuple)) and _domains:
-                _domain = str(_domains[0] or "").strip()
-                if _domain:
-                    self._qd_task_spec["domain"] = _domain
+                _doms = [str(d).strip() for d in _domains if str(d).strip()]
+                if _doms:
+                    # 多域：存全量（delivery/证据等按域策略判定）；domain 保留首个
+                    # 兼容单域消费者（历史代码只认 spec["domain"]）。
+                    self._qd_task_spec["domains"] = _doms
+                    self._qd_task_spec["domain"] = _doms[0]
             self._qd_task_mode = _task_mode
             lines = []
             if _skill:
@@ -1371,8 +1588,8 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
         #   ⇒ now/tool_map 若留 system 则自 turn2 起陈旧；改注入本轮 task（每轮新进）。
         #   tool_availability 进程内不变，仍留 system（helper 内仅首个 run 算一次）。
         # ★ F23：collector 先于动态上下文建，否则注入头污染 user_query/pairs（实测 42 条）
-        self._collector = self._make_collector(task)
-        task = self._dynamic_context_text(task)
+        self._collector = self._aftercare._make_collector(task)
+        task = self._tool_face._dynamic_context_text(task)
         _calib = ""
         try:
             from .chain.weight_hints import snapshot as _ws
@@ -1402,11 +1619,18 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 pass
         # mimoagent 原版契约：run() → (status, message)
         status, message = super().run(task, **kwargs)
+        # P1-1（2026-12-19）：内核 loop.run() 把 TerminatingException 的**类名**当
+        # status 返回（kernel/loop.py `return type(e).__name__, str(e)`）。
+        # "_ProbeInterrupt" 必须在源头归一为 RunStatus.INTERRUPTED：否则它会穿透
+        # run() 的「非 Idle ⇒ 回炉」判定，用户停止后再白付一轮完整预选，最终把
+        # "[run_error] ..." 当答复返回并写进 assistant 记忆。
+        if status == _ProbeInterrupt.__name__:
+            status = _RunStatus.INTERRUPTED.value
         # 空结果兜底：LimitsExceeded 空文案（步数耗尽）/ reasoning-only
         # 空回复 / 网关截断，分别处理：截断给可读文案；空回复轻推一次补结论（带独立预算）。
         msg_text = (message or "").strip()
         if status == "LimitsExceeded" and msg_text == "":
-            status, message = "truncated", (
+            status, message = self._step_limit_summary_turn(
                 "（本轮达到步数上限被截断——请把问题拆小分步重试）")
         elif is_budget_wrapup(msg_text):
             # 成本熔断：控制文案不是结论 —— 冻结预算 + 禁用工具，强制一次
@@ -1484,24 +1708,31 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
             self._qd_uncovered = list(_dels or ["（锻造轮不交付，需下一轮交付）"])
             status = "Idle"
             return status, message
-        # 溯源 + 合规收尾；异常结束状态不做重写（见 GroundingMixin）。
-        status, message = self._run_grounding_gate(status, message)
+        # 用户显式字数是最终交付契约，在 grounding 前先完成一次无工具压缩。
+        status, message = self._enforce_output_length(status, message)
+        # 溯源 + 合规收尾；异常结束状态不做重写（见 GroundingService）。
+        status, message = self._grounding._run_grounding_gate(
+            status, message, run_rewrite=super().run)
 
         #  证据审查回合()
         # grounding 通过后追加一次轻量反问（只审证据强度，不改写正文；异常状态
-        # truncated/empty/budget_wrapped/grounding_failed 不做——主链已处理）。
+        # truncated/empty/budget_wrapped/step_wrapped/grounding_failed 不做——主链已处理）。
         # 默认开，env QD_EVIDENCE_REVIEW=0/off/false/no 才关。
         # 2026-12-18 用户裁定：hold **只加标注**（`_label_hold`），不再二次重写/隐藏
         # ——旧重写链只看到 corpus[:1500] 且成功率 24%，让 97 次交付退化成固定文案。
         # P1-2：状态字面量收敛 RunStatus 单源
         if status not in (_RunStatus.TRUNCATED.value, _RunStatus.EMPTY.value,
-                         _RunStatus.BUDGET_WRAPPED.value, _RunStatus.GROUNDING_FAILED.value):
+                         _RunStatus.BUDGET_WRAPPED.value, _RunStatus.STEP_WRAPPED.value,
+                         _RunStatus.GROUNDING_FAILED.value, _RunStatus.INTERRUPTED.value,
+                         _RunStatus.ERROR.value):
             # §12 A+C（2026-12-16）：消费结构化 verdict；证据摘要按条目+数值行选取。
-            _evidence = self._evidence_digest()
-            _review = self._run_evidence_review_call(message, _evidence)
+            _evidence = self._grounding._evidence_digest()
+            _review = self._grounding._run_evidence_review_call(message, _evidence)
             _verdict = _review.get("verdict") if isinstance(_review, dict) else "unknown"
             if _verdict == "hold":
-                message = _label_hold(message, str(_review.get("reason") or ""))
+                message = _label_hold(
+                    message, str(_review.get("reason") or ""),
+                    compact=bool(getattr(self, "_qd_output_char_limit", 0)))
             # 埋点：每次自审落 evidence_review trace 事件。
             try:
                 self.trace.emit("evidence_review", **{
@@ -1512,6 +1743,17 @@ class QDAgent(ToolFaceMixin, PlanMixin, GuardMixin, BudgetMixin,
                 })
             except Exception:
                 pass
+        # 最终口径含系统短标签；grounding 重写等后续路径也不得绕开用户硬上限。
+        _max_out = int(getattr(self, "_qd_output_char_limit", 0) or 0)
+        if _max_out > 0 and len(str(message or "").strip()) > _max_out:
+            status = _RunStatus.TRUNCATED.value
+            message = "输出未满足用户指定的 %d 字上限，未交付超长草稿。" % _max_out
+            if self.trace is not None:
+                try:
+                    self.trace.emit("output_length_check", verdict="truncated_final",
+                                    max_chars=_max_out)
+                except Exception:
+                    pass
         # ① 结果先出：收尾链转后台（C3P 实测 80~155s，原先用户干等）；细节见
         #   `qd_aftercare._spawn_tail`，QD_TAIL_ASYNC=0 回退同步。
         # ★ 收尾移到 `run()` 的 plan 循环**之后**（多轮 run 只收尾一次，

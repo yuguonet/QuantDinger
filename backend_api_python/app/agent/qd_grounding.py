@@ -18,6 +18,8 @@ import re
 import time as _time
 from typing import List, Optional, Tuple
 
+from .utils.output_contract import COMPACT_HOLD_LABEL
+
 logger = logging.getLogger(__name__)
 
 #  证据审查回合()
@@ -72,6 +74,22 @@ def evidence_review_enabled() -> bool:
 _REVIEW_DOMAINS = frozenset({"finance", "data"})
 
 
+def _review_domain(dom: str) -> bool:
+    """该域是否适用证据审查：**域卡片 policy 优先**，无声明回退字面表。
+
+    A9（2026-12-19 域策略下沉）：finance 由卡片 `policy={"evidence_review": True}`
+    声明，框架不再写域名判断；data 等无卡片域走 `_REVIEW_DOMAINS` 回退（行为冻结）。
+    """
+    try:
+        from .domain_profiles import load_profile
+        v = load_profile(dom).policy.get("evidence_review")
+        if v is not None:
+            return bool(v)
+    except Exception:
+        pass
+    return dom in _REVIEW_DOMAINS
+
+
 def review_applies(query: str) -> bool:
     """本轮交付是否**适用**证据审查（确定性域门，零 LLM）。
 
@@ -84,7 +102,32 @@ def review_applies(query: str) -> bool:
         dom = str(classify_domain(str(query or ""), "") or "general")
     except Exception:
         return False
-    return dom in _REVIEW_DOMAINS
+    return _review_domain(dom)
+
+
+def _code_call_nested_tool_names(messages) -> list:
+    """从 code_call 的工具响应句柄读取嵌套工具名，不把调用正文放进主上下文。"""
+    names = []
+    for msg in messages or []:
+        if msg.get("role") != "tool" or msg.get("name") != "code_call":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+        path = next((line.split(":", 1)[1].strip()
+                     for line in content.splitlines()
+                     if line.startswith("calls_path:")), "")
+        if not path:
+            continue
+        try:
+            from .utils.jsonl_io import read_jsonl
+            for row in read_jsonl(path):
+                name = str(row.get("tool") or "")
+                if name:
+                    names.append(name)
+        except Exception:
+            continue
+    return names
 
 
 #  §12 改动 A（2026-12-16 P1-d）：verdict 结构化解析（纯函数可单测）。
@@ -207,18 +250,23 @@ def _evidence_review_block(answer: str, evidence: str,
     return messages, prompt
 
 
-def _label_hold(answer: str, reason: str = "") -> str:
-    """hold 交付：原结论前加证据自审标注（**不重写、不隐藏**，2026-12-18 用户裁定）。
+def _label_hold(answer: str, reason: str = "", *, compact: bool = False) -> str:
+    """hold 交付：原结论前加证据自审标注（**不重写、不隐藏**）。
 
-    只做确定性拼接，不再触发第二次 LLM：实测重写成功率 24%，却让 97 次交付
-    退化成固定文案；数字已过 grounding 溯源门，证据强弱交用户裁决。
+    用户指定最终总字数时使用短标签，详细原因仍由 evidence_review trace 保留；
+    其他请求维持完整原因前缀。两种路径都不改写或隐藏原结论。
     """
+    if compact:
+        return COMPACT_HOLD_LABEL + str(answer or "")
     r = str(reason or "").strip()[:_HOLD_REASON_MAX] or _EVIDENCE_HOLD_REASON_FALLBACK
     return _EVIDENCE_HOLD_LABEL.format(reason=r) + str(answer or "")
 
 
-class GroundingMixin:
-    """结论校验：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
+class GroundingService:
+    """结论校验服务；运行状态仍归宿主 QDAgent，重写执行器由调用点显式注入。"""
+
+    def __init__(self, host) -> None:
+        self._host = host
 
     def _grounding_violation_timed(self, text: str, corpus: str):
         """带分时的判定（QD_GROUND_TIMING=1 时打点）。判定本体仍走静态方法。"""
@@ -240,7 +288,7 @@ class GroundingMixin:
         就无法区分"哪条工具"了 —— 这正是旧实现只看得到第一条的原因。
         """
         parts = []
-        for msg in self.messages:
+        for msg in self._host.messages:
             if msg.get("role") != "tool":
                 continue
             content = msg.get("content")
@@ -260,7 +308,8 @@ class GroundingMixin:
                     continue
                 if s.startswith("full output could not be saved"):
                     continue
-                if "truncated to fit window" in s:
+                if ("truncated to fit window" in s
+                        or "window truncated to fit budget" in s):
                     continue
                 kept.append(ln)
             parts.append("\n".join(kept))
@@ -295,7 +344,7 @@ class GroundingMixin:
         用，只能减少误杀，不会新增误杀。
         """
         out = []
-        for msg in self.messages:
+        for msg in self._host.messages:
             if msg.get("role") != "tool":
                 continue
             content = msg.get("content")
@@ -319,26 +368,35 @@ class GroundingMixin:
             return None
         return "命中禁止的确定性/营销式表述：" + "、".join(hits) + "。"
 
-    def _run_grounding_gate(self, status: str, message: str) -> tuple[str, str]:
+    def _run_grounding_gate(self, status: str, message: str, *, run_rewrite) -> tuple[str, str]:
         """重写不可溯源数字或禁用承诺；多次不合规时不交付原始答复。"""
-        if not self.config.grounding_gate or status in ("truncated", "empty", "budget_wrapped"):
+        # interrupted/error 不做重写：用户已停止或主链异常穿透，再发一轮 LLM 重写
+        # 既违背停止语义也白付成本（P1-1，2026-12-19）。
+        if not self._host.config.grounding_gate or status in (
+                "truncated", "empty", "budget_wrapped", "step_wrapped",
+                "interrupted", "error"):
             return status, message
 
         corpus = self._observation_corpus()
         # P0-4c（2026-12-13）：取消 corpus 短路——空语料分支在 check_grounding 内
         # 加严（零工具+≥2 数字⇒拦），此前 corpus 空直接跳过整门（编造数字根因）。
+        # 域权限（2026-12-19）：数字溯源是「取数→结论」金融证据链组件，不属全域
+        # 交付；按证据审查同一域门放行 code/方法论（其行号/条数不是数据声明，
+        # 实测被本门连拦 3 次 ⇒ 原答复被替换成安全文案）。承诺式表述检查仍全域。
+        _q = str(getattr(self._host, "last_user_query", "") or "")
+        _numeric_on = self._evidence_review_applies(_q)
         t0 = _time.perf_counter()
-        guide = self._grounding_violation_timed(message, corpus)
+        guide = self._grounding_violation_timed(message, corpus) if _numeric_on else None
         banned = self._banned_violation(message)
         retries = 0
         while (guide is not None or banned is not None) \
-                and retries < self.config.grounding_max_retries:
+                and retries < self._host.config.grounding_max_retries:
             retries += 1
             # P1-3（2026-12-13）：不归零 _steps_taken——重写轮保持累计预算
             # （此前归零绕步数闸，畸形语料可无限重写）；重写次数由 grounding_max_retries 收敛。
             t1 = _time.perf_counter()
             self._g_mark("REWRITE#%d 前 messages=%d" % (
-                retries, len(getattr(self, "messages", []) or [])), t0)
+                retries, len(getattr(self._host, "messages", []) or [])), t0)
             if banned is not None:
                 prompt = (
                     f"【结论合规拦截】{banned}"
@@ -355,13 +413,13 @@ class GroundingMixin:
                     "请只依据本轮工具输出中的数字重写结论；无法溯源的数字改为"
                     "\"未获取\"并说明缺失口径。"
                 )
-            status, message = super().run(prompt)
+            status, message = run_rewrite(prompt)
             self._g_mark("REWRITE#%d 后" % retries, t1)
             # P1-3（2026-12-13）：重写轮重取语料——重写过程可能新取数（合法数字
             # 写进答复），旧语料判定会二次误伤；且 _steps_taken 不归零（原每轮
             # 归零绕步数闸——重写给 ≤3 步独立小预算而非无限重写）。
             corpus = self._observation_corpus()
-            guide = self._grounding_violation_timed(message, corpus)
+            guide = self._grounding_violation_timed(message, corpus) if _numeric_on else None
             banned = self._banned_violation(message)
 
         if banned is not None:
@@ -387,11 +445,12 @@ class GroundingMixin:
         try:
             from .tools._base import ToolProvider
             p = ToolProvider.get_or_build()
-            for m in (getattr(self, "messages", None) or []):
-                for tc in (m.get("tool_calls") or []):
-                    name = str(((tc.get("function") or {}).get("name")) or "")
-                    if name and p.get_domain(name) in _REVIEW_DOMAINS:
-                        return True
+            messages = getattr(self._host, "messages", None) or []
+            direct = [str(((tc.get("function") or {}).get("name")) or "")
+                      for m in messages for tc in (m.get("tool_calls") or [])]
+            for name in direct + _code_call_nested_tool_names(messages):
+                if name and _review_domain(p.get_domain(name)):
+                    return True
         except Exception:
             return False
         return False
@@ -415,7 +474,7 @@ class GroundingMixin:
             return {"verdict": "unknown", "reason": ""}
         # 域门（2026-12-17）：代码/方法论交付没有"结论 vs 证据"可比对，审查必判
         # hold ⇒ 白花一次 LLM 且误拦交付。只对 finance/data 跑（见 review_applies）。
-        _q = str(getattr(self, "last_user_query", "") or "")
+        _q = str(getattr(self._host, "last_user_query", "") or "")
         if not self._evidence_review_applies(_q):
             return {"verdict": "unknown", "reason": "skip:non-factual-domain"}
         if not (answer or "").strip():
@@ -441,7 +500,7 @@ class GroundingMixin:
 
     # 溯源分时埋点（QD_GROUND_TIMING=1 /）
     # 用户实测：复杂问题答案段 95 秒、期间零工具调用 ⇒ 需分辨
-    # "规则判定慢" 还是 "重写轮（super().run 带全上下文）慢"。
+    # "规则判定慢" 还是 "重写轮（注入的内核 run 带全上下文）慢"。
     def _g_mark(self, tag: str, t0: float, extra: str = "") -> None:
         import os as _os, time as _time, logging as _lg
         if (_os.getenv("QD_GROUND_TIMING") or "").strip() in ("", "0", "false", "False"):

@@ -36,6 +36,10 @@ def predict_market() -> Dict[str, Any]:
         
         # 2. 模型推理：大盘方向 + 概率
         prediction = predict_market_direction(factors)
+        if prediction.get("ok") is False:
+            # 复用下方统一 SkillResult 异常契约，禁止伪中性结果进入报告。
+            raise RuntimeError(str(prediction.get("error") or
+                                   prediction.get("reason") or "LLM研判失败"))
         
         # 3. 模型健康度评估
         health = assess_model_health()

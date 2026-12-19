@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""chain/skill_events.py — 技能选择事件链 + 版本级效果反馈（2026-10-19，阶段 4）。
+"""skill_state/skill_events.py — 技能选择事件链 + 版本级效果反馈（2026-10-19，阶段 4）。
 
 对应 `tmp/skill_system_rework_implementation_plan_20261018.md` §6/§8/§14.2：
 
@@ -589,7 +589,7 @@ def funnel_report(*, since_days: int = 7, limit: int = 5000) -> Dict[str, Any]:
 
 
 def _cli(argv: Sequence[str]) -> int:
-    """手工入口：`python -m app.agent.chain.skill_events [--aggregate] [--funnel]`。"""
+    """手工入口：`python -m app.agent.skill_state.skill_events [--aggregate] [--funnel]`。"""
     args = list(argv or [])
     if "--aggregate" in args:
         res = aggregate_feedback()
@@ -601,7 +601,7 @@ def _cli(argv: Sequence[str]) -> int:
     if "--snapshot" in args:
         print(json.dumps(feedback_snapshot(), ensure_ascii=False, indent=2, default=str))
         return 0
-    print("usage: python -m app.agent.chain.skill_events "
+    print("usage: python -m app.agent.skill_state.skill_events "
           "[--aggregate] [--funnel] [--snapshot]")
     return 1
 

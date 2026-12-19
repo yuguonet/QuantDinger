@@ -4,8 +4,7 @@
 产品口径（用户裁定 2026-09-25）：
   **只保当前与未来的预测力，不管历史分数是否跨版本可比。**
   换系数 = 全量重刷当前自选分；旧分不必强行对齐。
-
-评估口径（用户裁定 2026-09-26）：
+  评估口径（用户裁定 2026-09-26）：
   **实盘是同一天横向挑票 ⇒ 评估必须走「同日截面」，不能走全样本 pooled。**
     · pooled AUC 把「预测哪天」的信息也记成了预测力（日子效应），系统性虚高；
       且不同日的分直接可比这件事本身不成立。
@@ -23,6 +22,7 @@
   6. `detect_decay`    — 冻结权重在拟合窗之后的日子上的截面表现
   7. `recalibrate`     — 训练窗拟合；质量门（验证窗截面）不过则**不**落盘
   8. `apply_weights`   — 写 `pred_weights.json` 并 `score_version += 1`
+     （唯一落盘入口 `_write_weights_file`：现读 merge + 原子写 + horizon_3/5 镜像规则）
 
 纪律
   - 本文件**不 import** `app.agent.*` / `app.market_cn.auto.*`
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -95,6 +96,93 @@ def load_weights_file() -> Optional[Dict[str, Any]]:
         return None
 
 
+def _atomic_write_json(data: Dict[str, Any]) -> None:
+    """原子写 pred_weights.json（同目录 tmp + fsync + os.replace；失败清理 tmp）。"""
+    tmp = WEIGHTS_PATH.with_name(WEIGHTS_PATH.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, WEIGHTS_PATH)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+#: T+1 系数主体四键（也是 horizon_N 镜像的全部内容——不含 score_version）
+_T1_WEIGHT_KEYS: Tuple[str, ...] = (
+    "pred_bias", "market_logit_w", "stock_logit_w", "pred_extra_w",
+)
+#: 默认提供镜像的 horizon 键（与 scripts/refit_horizon.py 的 T+N 链对应）
+_MIRROR_HORIZONS: Tuple[int, ...] = (3, 5)
+
+
+def _mirror_of(source: Dict[str, Any]) -> Dict[str, Any]:
+    """取 T+1 四系数键的浅拷贝（不含 score_version / 报表 / 附属键）。"""
+    return {k: source.get(k) for k in _T1_WEIGHT_KEYS if source.get(k) is not None}
+
+
+def _update_weights_file(patch: Dict[str, Any]) -> Dict[str, Any]:
+    """只读-合并-原子写：把 patch 叠进磁盘现有 JSON，保留未涉及的全部键。
+
+    供巡检写 `last_detect_date` 等「轻量状态」使用；不触碰 horizon 镜像规则。
+    """
+    try:
+        cur = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            cur = {}
+    except Exception:
+        cur = {}
+    cur.update(patch)
+    _atomic_write_json(cur)
+    return cur
+
+
+def _write_weights_file(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """**唯一**权重落盘入口（T+1 主体写入）。
+
+    规则（用户拍板，见 docs/watchlist_预测链路问题清单 §1）：
+      1. 现读磁盘、merge 后原子写，保留 `horizon_N_fit_window` / `last_detect_date`
+         等未涉及键（防并发/防陈旧快照抹键）；
+      2. `horizon_3` / `horizon_5` **恒存在**：缺省 = 当前 T+1 四系数镜像（不含
+         score_version）；若磁盘上的旧镜像 == 旧 T+1（说明未被手工改/refit 拆开）
+         则跟随新 T+1 更新；若旧值 ≠ 旧 T+1（已拆分/refit 写入）则原样保留。
+    """
+    try:
+        old = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(old, dict):
+            old = {}
+    except Exception:
+        old = {}
+
+    old_mirror = _mirror_of(old)
+    new_base = dict(old)
+    new_base.update(payload)
+    new_mirror = _mirror_of(new_base)
+
+    merged = dict(old)
+    merged.update(payload)
+    for hz in _MIRROR_HORIZONS:
+        key = f"horizon_{hz}"
+        if key in payload:                 # 调用方显式给出 horizon 键：尊重之
+            continue
+        old_hv = old.get(key)
+        if not isinstance(old_hv, dict) or not old_hv:
+            merged[key] = dict(new_mirror)
+            continue
+        # 旧值只有四键且与旧 T+1 镜像一致 ⇒ 仍是"未拆分镜像"，跟随新 T+1
+        if set(old_hv.keys()) <= set(_T1_WEIGHT_KEYS) and old_hv == old_mirror:
+            merged[key] = dict(new_mirror)
+        else:
+            merged[key] = old_hv            # 已拆分/refit：保留（深浅拷贝一层即可）
+    _atomic_write_json(merged)
+    return merged
+
+
 def apply_weights(payload: Dict[str, Any], *, reason: str = "") -> Dict[str, Any]:
     """落盘 + 热更新 model 常量 + score_version 自增。只影响当前/未来打分。"""
     cur = model.SCORE_VERSION
@@ -102,50 +190,22 @@ def apply_weights(payload: Dict[str, Any], *, reason: str = "") -> Dict[str, Any
     payload["score_version"] = cur + 1
     payload["applied_at"] = datetime.now().isoformat(sep=" ")
     payload["apply_reason"] = reason or payload.get("apply_reason") or ""
-    WEIGHTS_PATH.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_weights_file(payload)
     model.load_pred_weights(payload)
     logger.info("[label.cal] 已上线新系数 score_version %s→%s reason=%s",
                 cur, payload["score_version"], reason or "-")
     return payload
 
 
-# ── 市场情绪特征（T+N 2026-12-16：涨停率/炸板率对 T+3/T+5 的市场体制信号）──
-# cnd_limit_pool_list 表：kind ∈ limit_up_pool | limit_down_pool | broken_board_pool
-# 每日全市场级：涨停率 = zt_count / universe_size（62 只训练 universe 近似），
-# 炸板率 = broken_count / (zt_count + broken_count)。
-# 失败/无数据 → None 特征（不填——不进 STOCK_LOGIT_W 需直接入 T+N _features_row 全入路径）。
-_SENTIMENT = None
-
-
-def _load_market_sentiment(days_back: int = 400) -> Dict[str, Dict[str, float]]:
-    """返回 {date_str: {"zr": 涨停率, "br": 炸板率}}——决策日市场情绪。"""
-    global _SENTIMENT
-    if _SENTIMENT is not None:
-        return _SENTIMENT
-    out: Dict[str, Dict[str, float]] = {}
-    try:
-        from app.data_sources.limit_pool_local import query_pool
-        from datetime import datetime, timedelta
-        today = datetime.now()
-        for d in range(days_back):
-            ds = (today - timedelta(days=d)).strftime("%Y-%m-%d")
-            zt = len(query_pool("limit_up_pool", ds) or [])
-            dt = len(query_pool("limit_down_pool", ds) or [])
-            br = len(query_pool("broken_board_pool", ds) or [])
-            out[ds] = {
-                "zr": zt / 50.0 if zt > 0 else 0.0,   # 涨停家数/50（截断 1.0）
-                "br": br / (zt + br + 0.001) if (zt + br) > 0 else 0.0,  # 炸板率
-                "dr": dt / 50.0,                     # 跌停家数/50
-            }
-    except Exception:
-        pass
-        _SENTIMENT = out
-    return out
+# ── 市场情绪特征（已移除）────────────────────────────────────────────
+# 原 MS: 情绪特征（涨停率/炸板率/跌停率）在训练端无覆盖方差、落盘端被
+# `_payload_from_raw` 丢弃、线上 `market_raw_features` 也不产出（三处断裂）；
+# 按审计结论先整链删除（数据源覆盖训练窗之后如需恢复，必须三处同时补齐）。
+# 保留 build_samples(msent=) / recalibrate(use_sentiment=) 签名仅作旧脚本兼容。
 
 
 def _features_row(sfeats, mfeats, br, zh, msent=None) -> Optional[Dict[str, float]]:
+    """特征行（raw 空间）。`msent` 参数已停用，仅为旧调用兼容保留。"""
     x: Dict[str, float] = {}
     for k, v in (mfeats or {}).items():
         if v is not None and k in model.MARKET_LOGIT_W:
@@ -160,13 +220,6 @@ def _features_row(sfeats, mfeats, br, zh, msent=None) -> Optional[Dict[str, floa
     x["R:indep"] = 1.0 if regime == "independent" else 0.0
     if (zh or {}).get("score") is not None:
         x["Z:score"] = float(zh["score"]) / 100.0
-    # market sentiment（T+N 2026-12-16：zr=涨停率/br=炸板率——市场体制特征）
-    if msent:
-        zr = float(msent.get("zr") or 0.0)
-        br_rate = float(msent.get("br") or 0.0)
-        x["MS:zr"] = zr
-        x["MS:br"] = br_rate
-        x["MS:dr"] = float(msent.get("dr") or 0.0)
     return x or None
 
 
@@ -194,6 +247,7 @@ def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
     horizon（2026-12-16 T+N 链）：标签窗 = ks[t+horizon] 相对 ks[t] 的收益——
     T+1（默认）/ T+3 / T+5 是**不同 horizon 语义**（P1-6 B2 档：T+1 系数不可套 T+3，
     各自重标）。t 上界随 horizon 下移（t+horizon < len(ks)）。
+    `msent` 参数已停用（MS 情绪特征整链已删除），保留仅为旧脚本兼容。
     """
     from datetime import datetime as _dt
 
@@ -218,13 +272,14 @@ def build_samples(klines_list: List[List[dict]], market_klines: List[dict],
             nxt = (ks[t + hz]["close"] / ks[t]["close"] - 1
                    if ks[t]["close"] else 0.0)
             m_hist = _asof_market(market_klines, hist[-1]["time"]) if market_klines else []
+            # ⚠️ 训练与服役口径对齐：chip_core=None（训练不构造筹码），
+            # 线上 `predict_next_day` 的模型输入同样只用 chip 无关的
+            # `zhuang` 两分项（见 predict.predict_next_day 的 zh_model）。
             sfeats = stock_raw_features(hist, None)
             mfeats = market_raw_features(m_hist) if m_hist else {}
             br = beta_regime(hist, m_hist)
             zh = zhuang_signal(hist, None, m_hist)
-            _day = _dt.fromtimestamp(int(ks[t]["time"])).strftime("%Y-%m-%d")
-            _msent = (msent or {}).get(_day) or {}
-            row = _features_row(sfeats, mfeats, br, zh, msent=_msent)
+            row = _features_row(sfeats, mfeats, br, zh)
             if not row:
                 continue
             xs.append(row)
@@ -580,12 +635,10 @@ def _load_universe_klines(market_klines_out: List[dict], *, limit: int,
             "n_used": sum(1 for s in symbols if got.get(s)),
         }
 
-    # 大盘代理：本地磁盘缓存优先
-    mk = _load_local_index_bars("000001", max(limit, 250)) if LOCAL_FIRST else []
-    info["source"]["index"] = "local_cache" if mk else "remote"
-    if not mk:
-        from app.watchlist.predict import load_market_klines
-        mk = load_market_klines(max(limit, 250)) or []
+    # 大盘代理：统一走 data_sources（predict.load_market_klines → get_index_daily）
+    from app.watchlist.predict import load_market_klines
+    mk = load_market_klines(max(limit, 250)) or []
+    info["source"]["index"] = "cn_stock_ext.get_index_daily(via predict.load_market_klines)"
     market_klines_out[:] = mk
     info["n_market_bars"] = len(mk)
     return out, info
@@ -612,58 +665,19 @@ def _load_remote_stock_bars(market: str, symbols: Sequence[str],
 
 #: 本地数据源 = **默认**（数据端裁定 2026-09-26）：
 #:   · 个股日线：`CNStock_db.kline_1D_YYYY` 分区表（经 `app.utils.db_market` 只读，零外网）
-#:   · 指数日线：`data/market_cn_cache/index/<code>_1d.json`（与 `hub.index_daily` 同一份磁盘缓存）
-#: 远端（KlineService / index 降级链）只在本地不足时兜底 —— 校准是要反复跑的离线作业，
+#:   · 指数日线：`predict.load_market_klines` → `data_sources.cn_stock_ext.get_index_daily`
+#:     （本地 kline_index_5m 聚合三重门控 → coord_index 远端兜底；不再直读磁盘旧缓存）
+#: 远端（KlineService / 指数兜底链）只在本地不足时兜底 —— 校准是要反复跑的离线作业，
 #: 打外网既慢（远端 vs 本地 ~1000x）又不可复现，还会把批次量的请求打到免费接口上。
 LOCAL_FIRST = True
-#: 本地指数缓存落后多少个日历日即判无效、转新鲜兜底链（避免 M 组特征冻结在旧值）
-LOCAL_STALE_DAYS = 7
 #: 单票本地 K 线少于此根数 ⇒ 视为该票本地缺失，转兜底
 LOCAL_MIN_BARS = 62
-_INDEX_CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "market_cn_cache" / "index"
 #: 自选池为空时的兜底训练池（沪深代表性标的，与 optimizer 侧同款）
 _FALLBACK_SYMBOLS = (
     "600519", "601318", "600036", "000858", "601166", "600276", "000333",
     "600030", "601398", "600900", "000651", "601888", "600887", "002415",
     "601012", "600309", "000001", "002594", "601668", "600585",
 )
-
-
-def _load_local_index_bars(code: str = "000001", days: int = 400) -> List[dict]:
-    """本地指数日线（磁盘缓存）→ label 侧 kline 形状。失败/缺失/陈旧返回 []（交调用方走兜底）。"""
-    p = _INDEX_CACHE_DIR / f"{code}_1d.json"
-    if not p.is_file():
-        return []
-    try:
-        payload = json.loads(p.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("[label.cal] 指数缓存解析失败 %s: %s", p.name, e)
-        return []
-    bars: List[dict] = []
-    for r in (payload.get("bars") or [])[-days:]:
-        d, close = str(r.get("date", ""))[:10], r.get("close")
-        if not d or close is None:
-            continue
-        try:
-            ts = int(datetime.strptime(d, "%Y-%m-%d").timestamp())
-            bars.append({
-                "time": ts,
-                "open": float(r.get("open") or close),
-                "high": float(r.get("high") or close),
-                "low": float(r.get("low") or close),
-                "close": float(close),
-                "volume": float(r.get("volume") or 0),
-            })
-        except (TypeError, ValueError):
-            continue
-    if bars:
-        last = datetime.fromtimestamp(bars[-1]["time"])
-        lag = (datetime.now() - last).days
-        if lag > LOCAL_STALE_DAYS:
-            logger.warning("[label.cal] 指数缓存陈旧，弃用转兜底: %s 末根 %s（落后 %d 天）",
-                           code, last.date().isoformat(), lag)
-            return []
-    return bars
 
 
 def _load_local_stock_bars(market: str, symbols: Sequence[str],
@@ -784,12 +798,14 @@ def recalibrate(*, limit: int = FIT_LIMIT, step: int = FIT_STEP,
 
     horizon（T+N 链 2026-12-16）：标签窗 = ks[t+horizon]——T+1（默认）/ T+3 / T+5
     各自重标（不同 horizon 语义，T+1 系数不可套 T+3）。
+    `use_sentiment` 已停用（MS 情绪特征整链已删除），保留仅为 scripts/refit_horizon.py
+    等旧调用方参数兼容。
     """
+    _ = use_sentiment                    # 已停用，仅兼容旧关键字
     mk: List[dict] = []
     klines_list, info = _load_universe_klines(mk, limit=limit, max_symbols=max_symbols)
-    _msent = _load_market_sentiment() if use_sentiment else None
     X_raw, y, fr, days = build_samples(klines_list, mk, limit=limit, step=step,
-                                      horizon=horizon, msent=_msent)
+                                      horizon=horizon)
     if len(X_raw) < 200:
         return {"ok": False, "applied": False, "reason": f"insufficient_samples:{len(X_raw)}",
                 "data_source": info}
@@ -896,12 +912,11 @@ def run_auto_calibrate(*, force: bool = False) -> Dict[str, Any]:
     if not det.get("ok"):
         return result
 
-    # 记录巡检日（即使不重标）
+    # 记录巡检日（即使不重标）：只读-合并-原子写，保留 horizon/其它键（不用陈旧快照覆写）
     try:
-        meta["last_detect_date"] = today
-        WEIGHTS_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        _update_weights_file({"last_detect_date": today})
+    except Exception as e:
+        logger.warning("[label.cal] 巡检日写盘失败（不影响主流程）: %s", e)
 
     if force or det.get("should_refit"):
         logger.info("[label.cal] 触发重标 force=%s reason=%s auc=%s",

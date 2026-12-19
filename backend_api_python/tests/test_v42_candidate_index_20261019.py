@@ -16,7 +16,7 @@ from __future__ import annotations
 import pytest
 
 from app.agent.plan import candidate_index as ci
-from app.agent.chain import skill_registry as sr
+from app.agent.skill_state import skill_registry as sr
 
 
 class _FakeAdapter:
@@ -96,7 +96,12 @@ def test_filter_excludes_non_active_skill(monkeypatch):
     states = {"market-screener": "disabled", "auto-stock-analyze": "archived"}
     monkeypatch.setattr(ci, "_skill_states", lambda names: states)
     kept = ci.filter_available(cands)
-    assert [c.name for c in kept] == ["auto-finance-query-stock"]
+    # 2026-12-19 修正：有行且非 active ⇒ 排除；**无行 ⇒ 视为 active**。
+    # 文件型技能（skills/<name>/SKILL.md）从不走 brew/forge，注册表本就没有行；
+    # 旧实现把"无行"当 disabled，导致除 auto-agent 外全部技能不可预选（技能链断）。
+    # 语义边界：显式停用必须落 `lifecycle_state`（set_lifecycle），不能靠删行。
+    assert [c.id for c in kept] == ["auto-finance-query-stock"]
+    assert kept[0].lifecycle_state == "active"
 
 
 def test_filter_registry_unavailable_fail_open(monkeypatch):

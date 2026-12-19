@@ -10,7 +10,7 @@ idea: 执行中机械登记事实，压缩/回炉/溯源以台账为准而非 me
 purpose: 治压缩丢真值、语料不刷新、回炉丢细节三病灶
 impl: app/agent/cards/ledger/module.py
 hooks: [post_action, pre_deliver, post_deliver, on_compact, on_replan]
-depends: [numbers_extract]
+depends: []
 metrics: [ledger_coverage_data, tool_call_total]
 switch: {env: QD_CARD_LEDGER, default: shadow}
 budget: {token: 600, calls: 0}

@@ -207,22 +207,22 @@ def test_dynamic_context_prefixes_task(monkeypatch):
     保证回退旋钮**真的能回去**，不是只留个 env 名字。
     """
     face = _make_face()
-    monkeypatch.setattr(type(face), "_tool_map_text", lambda self: "MAP")
+    monkeypatch.setattr(type(face._tool_face), "_tool_map_text", lambda self: "MAP")
 
     # 默认：动态块在末尾 ⇒ task 原文在前（前缀跨轮稳定，缓存可命中）
-    out = face._dynamic_context_text("分析600519")
+    out = face._tool_face._dynamic_context_text("分析600519")
     assert out.startswith("分析600519"), "默认: 原 task 必须在最前（动态块让位到末尾）"
     assert "[工具地图]\nMAP" in out, "工具地图块必须进本轮 task（每轮重建）"
     assert "[当前时间] " in out, "时间行必须进本轮 task"
 
-    monkeypatch.setattr(type(face), "_tool_map_text", lambda self: "")
-    out2 = face._dynamic_context_text("hi")
+    monkeypatch.setattr(type(face._tool_face), "_tool_map_text", lambda self: "")
+    out2 = face._tool_face._dynamic_context_text("hi")
     assert out2.startswith("hi") and "[工具地图]" not in out2 and "[当前时间] " in out2
 
     # 回退旋钮：QD_DYNAMIC_CTX_TAIL=0 ⇒ 逐位回到改造前（动态块前置）
     monkeypatch.setenv("QD_DYNAMIC_CTX_TAIL", "0")
-    monkeypatch.setattr(type(face), "_tool_map_text", lambda self: "MAP")
-    out3 = face._dynamic_context_text("分析600519")
+    monkeypatch.setattr(type(face._tool_face), "_tool_map_text", lambda self: "MAP")
+    out3 = face._tool_face._dynamic_context_text("分析600519")
     assert out3.startswith("[当前时间] "), "QD_DYNAMIC_CTX_TAIL=0: 时间行必须前置到 task 开头"
     assert "[工具地图]\nMAP" in out3, "回退态: 工具地图块仍必须进本轮 task"
     assert out3.endswith("分析600519"), "回退态: 原 task 内容必须原样保留在尾部"
@@ -231,22 +231,22 @@ def test_dynamic_context_prefixes_task(monkeypatch):
 def test_dynamic_context_computes_availability_only_first_run(monkeypatch):
     face = _make_face()
     calls = []
-    monkeypatch.setattr(type(face), "_tool_availability_text",
+    monkeypatch.setattr(type(face._tool_face), "_tool_availability_text",
                         lambda self: calls.append(1) or "AV")
-    monkeypatch.setattr(type(face), "_tool_map_text", lambda self: "")
+    monkeypatch.setattr(type(face._tool_face), "_tool_map_text", lambda self: "")
     face.messages = []
-    face._dynamic_context_text("a")
+    face._tool_face._dynamic_context_text("a")
     assert face.extra_template_vars.get("tool_availability") == "AV"
     assert len(calls) == 1, "首轮必须算一次（system 此刻才 seed）"
     face.messages = [{"role": "user", "content": "x"}]
-    face._dynamic_context_text("b")
+    face._tool_face._dynamic_context_text("b")
     assert len(calls) == 1, "非首轮不得重算（system 已冻结，算了也不生效）"
 
 
 def test_dynamic_context_passthrough_non_str_task():
     face = _make_face()
     d = {"task": "x"}
-    assert face._dynamic_context_text(d) is d, "非字符串 task 必须原样透传（不破坏结构化输入）"
+    assert face._tool_face._dynamic_context_text(d) is d, "非字符串 task 必须原样透传（不破坏结构化输入）"
 
 
 def test_run_inner_wires_dynamic_context():

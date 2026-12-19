@@ -36,7 +36,13 @@ def discover_code_tool_classes() -> dict[str, type[BaseTool]]:
         stem = py.stem
         if stem.startswith("_"):        # __init__ / 支撑模块
             continue
-        mod = importlib.import_module(f"{_PKG}.{stem}")
+        try:
+            mod = importlib.import_module(f"{_PKG}.{stem}")
+        except Exception as exc:
+            # 与内核扫描同口径：单文件 import 失败只跳过，不拖垮编码域装配
+            # （P2-14，2026-12-20）。
+            logger.warning("[code.discovery] 模块 %s 导入失败，跳过: %s", stem, exc)
+            continue
         for _, obj in inspect.getmembers(mod, inspect.isclass):
             if obj is BaseTool or not issubclass(obj, BaseTool):
                 continue

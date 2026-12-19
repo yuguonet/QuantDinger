@@ -41,6 +41,7 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
             "p_up", "logit", "direction", "confidence", "breakdown", "exp_ret_bp"
         }
         p_up/direction/confidence 由 LLM 研判给出，因子分作交叉校验。
+        研判失败仅返回 ok=False/error/reason，不伪造 neutral 或 0 置信度。
     """
     try:
         all_dims = _dimensions_in(factors)
@@ -117,14 +118,8 @@ def predict_market_direction(factors: Dict[str, Any]) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error("[market-prediction] predict_market_direction failed: %s", e)
-        return {
-            "p_up": 0.5,
-            "logit": 0.0,
-            "direction": "neutral",
-            "confidence": 0.0,
-            "breakdown": {"source": "llm_judge", "error": str(e)},
-            "exp_ret_bp": 0.0,
-        }
+        # 研判失败不是中性判断：不生成 direction/p_up/confidence，避免污染 SkillReport。
+        return {"ok": False, "error": str(e), "reason": "LLM研判失败"}
 
 
 def _p_to_logit(p: float) -> float:

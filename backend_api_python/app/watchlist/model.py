@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""app/watchlist/model.py — label 域的口径单一真值源（纯声明 + 纯函数，零 I/O）
+"""app/watchlist/model.py — label 域的口径单一真值源（纯声明 + 纯函数）
 
 承载（设计依据 `docs/自选股标签统一产出方案.md`）：
   1. **4 段结构契约**（§2.1/§2.2）与扩展段单元 schema（`fields` / `table`）校验
   2. **等级表** `GRADE_TABLE`（§3.1）与覆盖规则（§3.2）
-  3. **system 评分口径 v1**（§7）：权重表 + 分段归一函数 + 空值再归一 + `SCORE_VERSION`
+  3. **system 评分口径**：权重表 + 分段归一函数 + 空值再归一 + `SCORE_VERSION`
   4. 市场白名单与空值语义（§7.5）
 
 纪律
   - 本文件**不 import** `app.agent.*` / `app.market_cn.auto.*`（§5.5 禁令 1）
-  - 全部函数为**纯函数**：无随机、无时间、无状态、无未来函数（§7.1）
+  - 函数本身纯：无随机、无时间、无状态、无未来函数（§7.1）；唯一 I/O 是
+    **模块导入时**读一次同目录 `pred_weights.json`（热加载由 `load_pred_weights` 提供）
   - `SCORE_VERSION` 随系数变更 +1（自动重标写 pred_weights.json 并热加载）
   - 历史分跨版本不对齐：产品口径只保当前/未来预测力
 """
@@ -29,9 +30,6 @@ GRADE_TABLE: Dict[str, int] = {"system": 1, "agent": 2, "auto": 3}
 
 #: 允许通过 `submit()` 写入的 source（system 由 write_system_facts 独占；无人工写、无 grade 4）
 SUBMIT_SOURCES: Tuple[str, ...] = ("agent", "auto")
-
-#: 唯一写通道的 grade 反查（防止外部伪造 grade）
-GRADE_BY_SOURCE = {v: k for k, v in GRADE_TABLE.items()}
 
 #: 空白的 grade 语义（不落行）
 GRADE_BLANK = 0
@@ -160,6 +158,8 @@ def validate_score(score: Any, *, field: str = "score") -> Optional[float]:
 
 def validate_payload(payload: Any, *, source: str) -> Dict[str, Any]:
     """按 4 段契约校验上级提交的 payload（`submit` 内唯一入口）。"""
+    if source not in SUBMIT_SOURCES:
+        raise LabelContractError(f"source 必须是 {SUBMIT_SOURCES} 之一，得到 {source!r}")
     if not isinstance(payload, dict):
         raise LabelContractError("payload 必须是对象")
     extras = validate_extras(payload.get("extras"))
@@ -182,7 +182,8 @@ def validate_payload(payload: Any, *, source: str) -> Dict[str, Any]:
 #: score_version：系数变更即 +1（自动重标会自增）。历史分跨版本不必强行对齐（只保当前/未来）。
 #: v1 = 技术面健康度（已废弃作主分，函数保留供回归对照）
 #: v2 = 次日上涨概率框架（先验系数）
-#: v3 = **标定后** P(T+1↑)×100；运行时系数以 pred_weights.json 为准
+#: v3/v4 = **标定后** P(T+1↑)×100；运行时默认系数以同目录 `pred_weights.json` 为准
+#: （导入即加载并覆盖 SCORE_VERSION；下方常量只作文件缺失时的冻结兜底）
 SCORE_VERSION = 3
 
 #: 分段线性插值点：(x, y) 必须按 x 严格升序；两端超出即 clamp 到端点 y。
@@ -353,9 +354,9 @@ def score_from_features(feats: Dict[str, float]) -> Dict[str, Any]:
 #         + Σ STOCK_LOGIT_W[k]  * s[k]
 #         + PRED_EXTRA_W["inv"]   * 1{regime=inverse}
 #         + PRED_EXTRA_W["indep"] * 1{regime=independent}
-#         + PRED_EXTRA_W["zhuang"] * (zhuang_score/100)
+#         + PRED_EXTRA_W["zhuang"] * (zhuang_model_score/100)
 #   p_up = σ(logit)
-#   exp_bp = clip(80 * (p_up - 0.5), ±180)
+#   exp_bp = clip(EXP_RET_BP_K * 2.0 * (p_up - 0.5), ±180)
 
 def _sigmoid(z: float) -> float:
     if z >= 30:
@@ -435,7 +436,7 @@ def load_pred_weights(data: Optional[Dict[str, Any]] = None) -> bool:
 load_pred_weights()
 
 #: 预期收益（bp）辅助：在 logit 之外的单调映射（不作操作主依据）
-EXP_RET_BP_K = 45.0          # p_up 偏离 0.5 1 单位 ≈ ±45bp 期望
+EXP_RET_BP_K = 45.0          # 代码按 ×2.0 折成 ±90bp/1 单位（偏离 0.5 的 1.0 单位）
 EXP_RET_BP_CLIP = (-180.0, 180.0)
 
 

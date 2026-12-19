@@ -501,35 +501,46 @@ def _close_all() -> None:
 atexit.register(_close_all)
 
 
+def _rpc_once(name: str, sess: _StdioSession, pooled: bool,
+              fn: Callable[[_StdioSession], Any]) -> Any:
+    """执行单次 RPC；池化会话按对象身份独立计数，覆盖等待 rpc_lock 的期间。"""
+    if pooled:
+        with _SESSION_LOCK:
+            entry = _SESSIONS.get(name)
+            if entry and entry["sess"] is sess:
+                entry["in_flight"] = entry.get("in_flight", 0) + 1
+    try:
+        with sess.rpc_lock:
+            return fn(sess)
+    finally:
+        if pooled:
+            with _SESSION_LOCK:
+                entry = _SESSIONS.get(name)
+                # 会话可能已被淘汰并按同名重建：只能递减自己实际使用的池项。
+                if entry and entry["sess"] is sess:
+                    entry["in_flight"] = entry.get("in_flight", 0) - 1
+
+
 def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     """在（可能复用的）会话上执行一段 RPC；传输级故障淘汰会话并重试一次。
 
     重试范围刻意只限 -32000（服务器已退出/写管道断）：这类错误换新进程就能恢复。
     超时（-32001）不重试 —— 否则最坏要等 2×timeout，对调用方更糟。
     """
-    sess, _pooled = _acquire(name, cfg)
-    _SESSIONS.get(name, {}).update(in_flight=1)   # #14：RPC 在途——sweep 视为活跃
-    # H1 修复（2026-12-17 审计）：in_flight 复位必须**函数级 finally**——旧实现
-    # finally 只挂第二个 try：第一个 try 成功 return 时直接退出函数、绕过它 ⇒
-    # 成功路径（最常见）in_flight 永卡 1，sweep 视会话活跃永不 TTL 回收 ⇒ 进程泄漏。
+    sess, pooled = _acquire(name, cfg)
     try:
-        try:
-            with sess.rpc_lock:
-                return fn(sess)
-        except _McpError as e:
-            _evict(name, sess)
-            if e.code != -32000:
-                raise
-            logger.warning("[mcp] 会话 %s 中断（%s），重建后重试一次", name, e.message)
-        sess2, _ = _acquire(name, cfg)
-        try:
-            with sess2.rpc_lock:
-                return fn(sess2)
-        except _McpError:
-            _evict(name, sess2)
+        return _rpc_once(name, sess, pooled, fn)
+    except _McpError as e:
+        _evict(name, sess)
+        if e.code != -32000:
             raise
-    finally:
-        _SESSIONS.get(name, {}).update(in_flight=0)
+        logger.warning("[mcp] 会话 %s 中断（%s），重建后重试一次", name, e.message)
+    sess2, pooled2 = _acquire(name, cfg)
+    try:
+        return _rpc_once(name, sess2, pooled2, fn)
+    except _McpError:
+        _evict(name, sess2)
+        raise
 
 
 # ── 结果规整 ───────────────────────────────────────────────────────────────

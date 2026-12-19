@@ -73,59 +73,10 @@ def _factor_names(tree: ast.Module) -> set:
     return names
 
 
-# ── ① _technical_analysis：键必须自洽（D-1 里它是"只等样本"的那一半）──
-
-def test_technical_analysis_factor_names_match_its_weight_keys():
-    tree = _parse(_TA)
-    produced = _factor_names(tree)
-    weighted = _weight_keys(tree, "_DEFAULT_WEIGHTS")
-    assert produced, "没抽到 factors 的 name（源码结构变了？需同步本守卫）"
-    assert weighted, "没抽到 _DEFAULT_WEIGHTS"
-    # ① 每个加权键都必须有同名因子在产出 ⇒ 否则攒够样本也命中不了
-    missing = weighted - produced
-    assert not missing, (
-        f"_technical_analysis 的权重键 {sorted(missing)} 没有同名因子产出 ⇒ "
-        f"攒够样本也命中不了（D-1 键名漂移）。生产端={sorted(produced)}")
-    # ② 反向也必须成立：产出的因子名**不许**落在权重键之外。
-    #    ★ 为什么两个方向都要：只查 ① 时，**只改一处**的漂移抓不到 ——
-    #      "趋势" 在两处 append（正常分支 + 数据缺失分支），改其中一处后
-    #      另一处仍在产出 "趋势" ⇒ ① 依旧成立，但被改那一支的因子永远校准不到
-    #      （变异 M1-ta-name 实测就是这么漏过去的）。
-    extra = produced - weighted
-    assert not extra, (
-        f"产出了权重键里没有的因子名 {sorted(extra)} ⇒ 这些因子的校准结果永远读不到"
-        f"（可能是只改了一处命名）。权重键={sorted(weighted)}")
-
-
-def test_technical_analysis_weight_keys_are_not_silently_renamed():
-    """反向对照：权重键集合本身要有稳定契约（防止有人只改一侧）。"""
-    weighted = _weight_keys(_parse(_TA), "_DEFAULT_WEIGHTS")
-    assert weighted == {"趋势", "指标", "量价", "形态", "筹码", "流通盘"}, (
-        f"权重键集合变了：{sorted(weighted)} —— 若是有意调整，请同步 factors 产出端"
-        f"与本用例的契约断言")
-
-
-# ── ② bull_bear：键自洽（2026-10-14 修复后转真实断言）──
-
-def test_bull_bear_factor_names_match_its_dimension_keys():
-    """D-1 键名层已对齐：外层 factors 名 = 五维评分键，与 `_BB_DEFAULT_WEIGHTS` 同名
-    ⇒ 校准闭环可命中。
-
-    ★ 双向对称断言（与 _technical_analysis 同款）：produced 与 weighted 必须**完全相等**
-      —— 只查单向会漏掉"只改一处命名"的漂移（改了权重键忘改 factors，或反之）。
-    """
-    tree = _parse(_BB)
-    produced = _factor_names(tree)          # 现在抽得到字面量 ma/macd/rsi/boll/kdj
-    weighted = _weight_keys(tree, "_BB_DEFAULT_WEIGHTS")
-    assert produced == weighted == {"ma", "macd", "rsi", "boll", "kdj"}, (
-        f"bull_bear 因子名与权重键不再自洽：produced={sorted(produced)} "
-        f"weighted={sorted(weighted)}（D-1 键名层回退）")
-
-
-def test_bull_bear_dimension_keys_are_stable():
-    """五维键本身是契约：改了就必须同步上面的 xfail 台账与设计文档。"""
-    assert _weight_keys(_parse(_BB), "_BB_DEFAULT_WEIGHTS") == {
-        "ma", "macd", "rsi", "boll", "kdj"}
+# ── ①② _technical_analysis / _bull_bear_research：键自洽守卫已退役 ──
+# K1（2026-12-18）finance 层重构：两模块已删除（technical_analysis 并入
+# analysis_tools 综合分析、bull_bear 五维模型退役），AST 键自洽守卫失去扫描对象。
+# 若未来重建独立评分模块，键自洽守卫按原 ①② 用例样式恢复。
 
 
 # ── ③ store：getter 的层与样本门槛（防止被人顺手改歪）──

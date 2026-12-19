@@ -43,7 +43,7 @@ class _FakeProc:
 
     def communicate(self, timeout=None):
         self._calls += 1
-        if self._succeed_after is not None and self._calls > self._succeed_after:
+        if self.killed or (self._succeed_after is not None and self._calls > self._succeed_after):
             return self._tail
         raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0)
 
@@ -64,7 +64,12 @@ def _patch_popen(monkeypatch, proc):
 def _patch_kill(monkeypatch):
     import app.agent.exec.job_runner as jr
     killed = []
-    monkeypatch.setattr(jr, "kill_tree", lambda p: killed.append(p.pid))
+
+    def _kill(proc):
+        killed.append(proc.pid)
+        proc.kill()  # 与真实 kill_tree 一致：杀后 communicate 能收干并返回输出。
+
+    monkeypatch.setattr(jr, "kill_tree", _kill)
     return jr, killed
 
 
@@ -110,8 +115,10 @@ def test_stall_watchdog_kills_when_progress_stale(monkeypatch, tmp_path):
     jr, killed = _patch_kill(monkeypatch)
     _patch_popen(monkeypatch, proc)
     t0 = time.monotonic()
-    with pytest.raises(jr.JobStalled, match="停滞"):
+    with pytest.raises(jr.JobStalled, match="停滞") as exc_info:
         jr.run_job(["fake"], job_dir=job, timeout_s=30, stall_s=5, poll_s=0.01)
+    assert exc_info.value.stdout == "out" and exc_info.value.stderr == "err"
+    assert "尾部输出" not in str(exc_info.value)
     assert time.monotonic() - t0 < 5, "判死必须远早于墙钟"
     assert killed == [4242]
 
@@ -170,8 +177,9 @@ def test_no_progress_signal_falls_back_to_wall_clock_explicitly(monkeypatch, tmp
     _patch_popen(monkeypatch, proc)
     with caplog.at_level("INFO", logger="app.agent.exec.job_runner"):
         t0 = time.monotonic()
-        with pytest.raises(subprocess.TimeoutExpired):
+        with pytest.raises(subprocess.TimeoutExpired) as exc_info:
             jr.run_job(["fake"], job_dir=job, timeout_s=1, stall_s=0.2, poll_s=0.05)
+    assert exc_info.value.stdout == "out" and exc_info.value.stderr == "err"
     assert time.monotonic() - t0 < 5
     assert killed == [4242], "无进度信号必须走墙钟杀树（不是停滞判死）"
     assert any("无进度信号" in r.message or "退回墙钟" in r.message

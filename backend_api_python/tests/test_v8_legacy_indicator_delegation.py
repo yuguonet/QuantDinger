@@ -55,6 +55,17 @@ def _top_func(path: Path, name: str) -> ast.FunctionDef:
 
 
 # ── ① 行为契约 ────────────────────────────────────────────────
+def _normalize_toolresult(v):
+    """K1/F16 后：错误分支返回 ToolResult 对象（基线是 {'error': ...} dict）。
+
+    归一为基线形态再 diff——锁的仍是文案/数值不变，不是包装类型。
+    """
+    if hasattr(v, "success") and hasattr(v, "error"):
+        if getattr(v, "error", None):
+            return {"error": v.error}
+    return v
+
+
 def test_legacy_indicator_output_matches_baseline():
     """finance 指标输出必须与固化基线逐键完全一致。
 
@@ -63,7 +74,7 @@ def test_legacy_indicator_output_matches_baseline():
       并在提交信息里写明为什么 —— 不允许悄悄改。
     """
     base = load_baseline()
-    cur = collect()
+    cur = {k: _normalize_toolresult(v) for k, v in collect().items()}
     assert set(base) == set(cur), (
         f"快照点集合变了：新增 {sorted(set(cur) - set(base))} / "
         f"丢失 {sorted(set(base) - set(cur))}")

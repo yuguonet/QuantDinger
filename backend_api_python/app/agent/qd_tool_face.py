@@ -156,13 +156,12 @@ def _probe_unavailable(name: str) -> bool:
         return False
 
 
-class ToolFaceMixin:
-    """工具面：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。
+class ToolFaceService:
+    """工具面服务；宿主状态显式读写，核心注册工厂由 QDAgent 注入。"""
 
-    ★ MRO 红线：本 mixin 的 `_build_tool_registry` 里调 `super()._build_tool_registry()`，
-    若排到 MimocodeAgent 之后就再也碰不到 mimo 原版实现 ⇒ 工具面空掉且**不报错**。
-    `tests/test_v6_qd_agent_split.py::test_mro_places_mixins_before_mimo_core` 守这条。
-    """
+    def __init__(self, host) -> None:
+        self._host = host
+
     # 工具分层
     def _partition_tools(self) -> tuple:
         """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states)。
@@ -182,18 +181,18 @@ class ToolFaceMixin:
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
         ★ 默认 env 下与改造前逐位一致——v6 分层测试 + p9 基线是判据。
         """
-        forced_on_demand = set(self.config.on_demand_tools or ())
+        forced_on_demand = set(self._host.config.on_demand_tools or ())
         overrides = expand_overrides(tool_connect_overrides(),
-                                     group_members(self.tool_registry))
+                                     group_members(self._host.tool_registry))
         cap_off = (os.getenv("QD_CAPABILITIES") or "1").strip() in ("0", "false", "False")
         cap_dom = capability_domain()
         core: List[str] = []
         on_demand: List[str] = []
         disabled: List[str] = []
         states: dict = {}
-        for name in self.tool_registry.list_tools():
+        for name in self._host.tool_registry.list_tools():
             try:
-                tool = self.tool_registry.get(name)
+                tool = self._host.tool_registry.get(name)
             except Exception as _ge:
                 # M7：get() 异常此前 tool=None ⇒ domain="" ⇒ 落 core「必注入」层；
                 # 坏工具被静默核心化（schema 常驻、执行撞墙）。改 warn-once + 标 disabled
@@ -225,7 +224,7 @@ class ToolFaceMixin:
                 on_demand.append(name)
                 continue
             # resident：既有规则不动（故障的直接机制就是原生工具掉出必注入）
-            if name in (self.config.extra_core_tools or []):
+            if name in (self._host.config.extra_core_tools or []):
                 core.append(name)
             elif not isinstance(tool, FnToolAdapter):
                 # BaseTool（mimo 原生 / 内核 caps / 上层注入的域工具）按 `domain` 分：
@@ -254,12 +253,12 @@ class ToolFaceMixin:
         【三分组来源】`_apply_tool_connect()`（T7 覆盖在其内叠加）。
         """
         defs = {}
-        for d in self.tool_registry.get_function_definitions():
+        for d in self._host.tool_registry.get_function_definitions():
             name = (d.get("function") or {}).get("name")
             if name:
                 defs[name] = d
-        self._defs_by_name = defs
-        self._all_defs = [defs[n] for n in self.tool_registry.list_tools() if n in defs]
+        self._host._defs_by_name = defs
+        self._host._all_defs = [defs[n] for n in self._host.tool_registry.list_tools() if n in defs]
         self._apply_tool_connect()
 
     def _apply_tool_connect(self) -> None:
@@ -271,10 +270,10 @@ class ToolFaceMixin:
         无关；本方法只做 O(工具数) 的字符串/集合比较，零网络零 schema 序列化。
         """
         core, on_demand, disabled, states = self._partition_tools()
-        self._core_names = core
-        self._on_demand_names = on_demand
-        self._disabled_names = disabled
-        self._connect_states = states
+        self._host._core_names = core
+        self._host._on_demand_names = on_demand
+        self._host._disabled_names = disabled
+        self._host._connect_states = states
 
     def reset_run_activation(self) -> None:
         """每 run 开头清空按需层激活 + 刷新 T7 三分组（P2-c + T7 热生效）。
@@ -289,19 +288,19 @@ class ToolFaceMixin:
         core/on_demand/disabled，保证"改配置 ⇒ 下一 run 生效"且不带着上轮的
         禁用/延迟残留。顺序在清空**之后**：先丢激活态，再按新配置分组。
         """
-        self._activated = []
-        self._activated_source = {}
+        self._host._activated = []
+        self._host._activated_source = {}
         self._apply_tool_connect()
 
     def _src_map(self) -> dict:
         """惰性取/建「工具 → 来源优先级序数」表（F24）。
 
-        【为什么惰性】ToolFaceMixin 的测试 stand 只设 `_activated`（不跑 `__init__`），
+        【为什么惰性】ToolFaceService 的测试宿主只设 `_activated`（不跑 QDAgent.__init__），
         故不能假定 `_activated_source` 已建；这里按需补建，兼容真实 agent 与 stand。
         """
-        m = getattr(self, "_activated_source", None)
+        m = getattr(self._host, "_activated_source", None)
         if m is None:
-            m = self._activated_source = {}
+            m = self._host._activated_source = {}
         return m
 
     def activate_tools(self, names: List[str], *, source: str = "named") -> dict:
@@ -324,39 +323,39 @@ class ToolFaceMixin:
                 f"unknown activation source {source!r}; "
                 f"expect one of {sorted(_ACTIVATION_SOURCE_RANK)}")
         rank = _ACTIVATION_SOURCE_RANK[source]
-        cap = max(1, int(self.config.max_active_domain_tools))
+        cap = max(1, int(self._host.config.max_active_domain_tools))
         activated, already, unknown, disabled = [], [], [], []
         src = self._src_map()
-        off = set(getattr(self, "_disabled_names", None) or [])
+        off = set(getattr(self._host, "_disabled_names", None) or [])
         for n in (names or []):
             n = str(n).strip()
             if not n:
                 continue
             if n in off:
                 disabled.append(n)
-            elif n not in self._defs_by_name:
+            elif n not in self._host._defs_by_name:
                 unknown.append(n)
-            elif n in self._core_names or n in self._activated:
+            elif n in self._host._core_names or n in self._host._activated:
                 already.append(n)
                 # 更强的来源再次点名既激活项 ⇒ 升级其保护级（如 auto 激活后被模型点名）
-                if n in self._activated and rank > src.get(n, -1):
+                if n in self._host._activated and rank > src.get(n, -1):
                     src[n] = rank
             else:
-                self._activated.append(n)
+                self._host._activated.append(n)
                 src[n] = rank
                 activated.append(n)
-        while len(self._activated) > cap:
+        while len(self._host._activated) > cap:
             if _activate_priority_enabled():
-                idx = min(range(len(self._activated)),
-                          key=lambda k: (src.get(self._activated[k], 0), k))
+                idx = min(range(len(self._host._activated)),
+                          key=lambda k: (src.get(self._host._activated[k], 0), k))
             else:
                 idx = 0                       # 回退：纯 FIFO（先激活的先淘汰）
-            src.pop(self._activated[idx], None)
-            self._activated.pop(idx)
+            src.pop(self._host._activated[idx], None)
+            self._host._activated.pop(idx)
         return {
             "activated": activated, "already": already, "unknown": unknown,
             "disabled": disabled,
-            "active_total": len(self._activated), "cap": cap,
+            "active_total": len(self._host._activated), "cap": cap,
         }
 
     # 能力目录（T1：让被延迟的工具可被模型看见）
@@ -392,9 +391,9 @@ class ToolFaceMixin:
         默认配置（无 T7 覆盖）下 disabled 恒为空 ⇒ 本改动零副作用。
         """
         try:
-            core = set(self._core_names or [])
-            disabled = set(getattr(self, "_disabled_names", None) or [])
-            return [n for n in self.tool_registry.list_tools()
+            core = set(self._host._core_names or [])
+            disabled = set(getattr(self._host, "_disabled_names", None) or [])
+            return [n for n in self._host.tool_registry.list_tools()
                     if n not in core and n not in disabled]
         except Exception:
             return []
@@ -407,13 +406,13 @@ class ToolFaceMixin:
                 return DOMAIN_LABELS[group]
         except Exception:
             pass
-        return self._DEFERRED_DOMAIN_HINTS.get(
+        return self._host._DEFERRED_DOMAIN_HINTS.get(
             group, "%s 域工具" % group if group and group != "other" else "其他未分域工具")
 
     def _tool_domain(self, name: str) -> str:
         """工具的来源域（common / finance / knowledge / capability …）。"""
         try:
-            return getattr(self.tool_registry.get(name), "domain", "") or ""
+            return getattr(self._host.tool_registry.get(name), "domain", "") or ""
         except Exception:
             return ""
 
@@ -429,31 +428,32 @@ class ToolFaceMixin:
         return {"tools": self._active_tool_definitions(), "tool_choice": "auto"}
 
     def _active_tool_definitions(self) -> list:
-        if self.config.tool_tier_mode != "tiered":
-            return self._all_defs
-        names = list(self._core_names)
-        names += [n for n in (getattr(self, "_activated", None) or [])
-                  if n not in self._core_names]
+        if self._host.config.tool_tier_mode != "tiered":
+            return self._host._all_defs
+        names = list(self._host._core_names)
+        names += [n for n in (getattr(self._host, "_activated", None) or [])
+                  if n not in self._host._core_names]
         # ★ T7 disabled：本 run 中途被禁用的工具（如上轮激活残留）立即从面里
         # 消失；execute_action 的 fail-open 仍放行直调（回退可救，§8.3）。
-        disabled = set(getattr(self, "_disabled_names", None) or [])
-        return [self._defs_by_name[n] for n in names
-                if n in self._defs_by_name and n not in disabled]
+        disabled = set(getattr(self._host, "_disabled_names", None) or [])
+        return [self._host._defs_by_name[n] for n in names
+                if n in self._host._defs_by_name and n not in disabled]
 
     def active_tool_names(self) -> list:
         return [(d.get("function") or {}).get("name") for d in self._active_tool_definitions()]
 
     # 工具注册：mimo 原版 lowercase 目录 + FnToolAdapter 函数工具
-    def _build_tool_registry(self) -> MimocodeToolRegistry:
+    def _build_tool_registry(self, build_core) -> MimocodeToolRegistry:
+        """``build_core`` 是 QDAgent 显式注入的内核工厂，不依赖服务继承。"""
         # 编码域工具（tools/code 的 BaseTool 子类）不在内核目录里 —— 由本层发现
         # 后经 config.extra_tool_classes 注入（DI）。每 agent 构造时一次，无全局
         # 注册表、内核零 code 认知；新增/删除 tools/code 下的工具文件即时生效。
         from .tools.code._discovery import discover_code_tool_classes
-        self.config.extra_tool_classes = {
-            **(getattr(self.config, "extra_tool_classes", None) or {}),
+        self._host.config.extra_tool_classes = {
+            **(getattr(self._host.config, "extra_tool_classes", None) or {}),
             **discover_code_tool_classes(),
         }
-        registry = super()._build_tool_registry()  # read/task/compact + 注入的编码工具
+        registry = build_core()  # read/task/compact + 注入的编码工具
 
         # 注：Windows 兼容性由**已并入内核代码的 QD 补丁**统一解决（原
         # patches/mimoagent_windows.patch 的 paths/local/ripgrep 三件），qd_agent 不再
@@ -461,7 +461,7 @@ class ToolFaceMixin:
         # 逐字节生效，避免重写工具契约（上游升级即漂移）。
         for fn, domain in self._collect_tool_functions():
             tool = FnToolAdapter(fn, domain=domain)
-            if self.config.tool_whitelist and tool.name not in self.config.tool_whitelist:
+            if self._host.config.tool_whitelist and tool.name not in self._host.config.tool_whitelist:
                 continue
             if tool.name in registry.list_tools():
                 continue                   # 后注册者不覆盖（同名让位：先注册者胜）
@@ -485,7 +485,7 @@ class ToolFaceMixin:
         却硬性要求"实时信息必须调用 web_search" ⇒ 天气/新闻类任务模型撞墙后只能瞎答。
         故元工具必须一并收进来，并标 domain="meta"（必注入层）。
         """
-        explicit = getattr(self.config, "tool_functions", None)
+        explicit = getattr(self._host.config, "tool_functions", None)
         if explicit:
             return [(fn, "common") for fn in explicit]
         from .tools._base import ToolProvider
@@ -524,7 +524,7 @@ class ToolFaceMixin:
 
         【tool_availability 为何留下】它是启动期实测的进程内不变量
         （`probe_tools`），会话内不变 ⇒ 仍在 system 里渲染，且**只算一次**
-        （首个 run、`self.messages` 尚空时）。
+        （首个 run、`self._host.messages` 尚空时）。
 
         【为什么默认拼在 task **末尾**（命中率·2026-10-20）】网关用前缀缓存
         （响应带 cached_tokens），只对"从头起逐 token 相同"的前缀生效。动态块含
@@ -532,9 +532,9 @@ class ToolFaceMixin:
         （实测命中 1~3%）。拼末尾 ⇒ 前缀 = system + 历史 + task 原文逐轮稳定
         （实测命中 43~50%）。`QD_DYNAMIC_CTX_TAIL=0` 回退到拼开头。
         """
-        if not getattr(self, "messages", None):
+        if not getattr(self._host, "messages", None):
             try:
-                self.extra_template_vars["tool_availability"] = self._tool_availability_text()
+                self._host.extra_template_vars["tool_availability"] = self._tool_availability_text()
             except Exception:
                 pass
         if not isinstance(task, str):
@@ -556,20 +556,20 @@ class ToolFaceMixin:
         """提智点 C：分层工具地图（必注入层列名，按需层只给域+数量以省 token）。"""
         try:
             groups: dict = {}
-            for name in getattr(self, "_on_demand_names", []):
-                tool = self.tool_registry.get(name)
+            for name in getattr(self._host, "_on_demand_names", []):
+                tool = self._host.tool_registry.get(name)
                 # 分组键 = 工具自身 domain；内核机制工具（read/task/compact/actor/
                 # update_plan）domain="" ⇒ "kernel"（不再有 native/other 特判）。
                 domain = getattr(tool, "domain", "") or "kernel"
                 groups.setdefault(domain, []).append(name)
             lines = ["[必注入·每轮可直接调用]",
-                     "  " + ", ".join(self._core_names)]
+                     "  " + ", ".join(self._host._core_names)]
             # ★ 已激活段：工具预选把按需工具提前激活进本轮 schema 后，
             #   必须**明确告诉模型"这些已可直接调用"**。首版没写这一段，地图里按需层
             #   仍一律标注"需先 search_resources 检索、activate_tools 激活" ⇒ 模型照旧走
             #   三轮发现，预选白做（实测 stock_screen 发现轮一次没少、token 反而 +21%）。
-            activated = [n for n in getattr(self, "_activated", [])
-                         if n not in self._core_names]
+            activated = [n for n in getattr(self._host, "_activated", [])
+                         if n not in self._host._core_names]
             if activated:
                 # ★  改口径：`_activated` 现为**per-run**（`qd_agent._run_inner`
                 #   每轮开头清空）——原为会话级累积（G4），实测每会话多漏
@@ -587,7 +587,7 @@ class ToolFaceMixin:
                 #   单职责预算守卫已同步废除），导入路径随迁。
                 from .plan import preselect_additions
                 additions = preselect_additions(
-                    getattr(self, "last_plan_report", {}) or {})
+                    getattr(self._host, "last_plan_report", {}) or {})
                 lines += ["[已激活·本轮可直接调用，**不要再** "
                           "search_resources/activate_tools]",
                           "  " + ", ".join(
@@ -634,7 +634,7 @@ class ToolFaceMixin:
     def _param_sig(self, name: str) -> str:
         """单工具参数签名（参数名: 类型，逗号分隔；上限 8 个防地图膨胀）。"""
         try:
-            tool = self.tool_registry.get(name)
+            tool = self._host.tool_registry.get(name)
             params = tool.get_function_parameters() or {}
         except Exception:
             return ""
@@ -654,7 +654,7 @@ class ToolFaceMixin:
             info = dict(probe_tools())
         except Exception:
             info = {}
-        for k, v in (self.config.service_availability or {}).items():
+        for k, v in (self._host.config.service_availability or {}).items():
             info[k] = {"available": bool(v),
                        "reason": "服务已装配" if v else "服务未装配（依赖缺失，调用必失败）"}
         if not info:

@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""artifact 通用原语：目录/命名、原子写、受限读取。
+
+边界：本模块只拥有 artifact 的物理路径与 I/O，不知道工具开窗、业务数据或模型提示。
+`tools/_observe.py` 继续拥有工具观测策略；code_call 与 read_artifact 复用这里的同一
+artifact 根，避免第二套 tmp 目录和路径规则。所有读取默认限制在 artifact 根内。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import time
+from pathlib import Path
+from typing import Optional
+
+from ..paths import AGENT_ROOT
+
+_UNSAFE_SEG = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def artifact_root(root=None) -> Path:
+    """返回 artifact 根；显式 root 优先，其次 QD_OBS_DIR，最后 agent 内默认目录。"""
+    value = root or os.getenv("QD_OBS_DIR") or str(AGENT_ROOT / "tmp" / "tool_output")
+    return Path(value).resolve()
+
+
+def safe_segment(value: object, fallback: str = "run") -> str:
+    """把 run/job 名收敛成 Windows/POSIX 都可用的单路径段。"""
+    seg = _UNSAFE_SEG.sub("_", str(value or "")).strip().rstrip(" .")
+    return seg or fallback
+
+
+def artifact_run_dir(run_id: str, root=None, *, create: bool = False) -> Path:
+    path = artifact_root(root) / ("run_" + safe_segment(run_id))
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def create_artifact_dir(run_id: str, *, prefix: str = "job", root=None) -> Path:
+    """在所属 run 下创建冲突概率可忽略的执行目录。"""
+    name = "%s_%s_%s" % (
+        safe_segment(prefix, "job"), time.strftime("%Y%m%d-%H%M%S"),
+        hashlib.sha256(os.urandom(16)).hexdigest()[:8])
+    path = artifact_run_dir(run_id, root, create=True) / name
+    path.mkdir(parents=True, exist_ok=False)
+    return path
+
+
+def atomic_write_text(path, text: str) -> Path:
+    """同目录唯一临时名 + os.replace，避免并发 writer 共用 .tmp 导致撕裂。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        "%s.%s.%s.tmp" % (target.name, os.getpid(),
+                          hashlib.sha256(os.urandom(8)).hexdigest()[:8]))
+    try:
+        # newline="" 禁止 Windows 把 \n 改写为 \r\n；否则磁盘 bytes/SHA 与返回值不一致。
+        tmp.write_text(str(text), encoding="utf-8", newline="")
+        os.replace(tmp, target)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return target
+
+
+def write_artifact_text(path, text: str) -> dict:
+    target = atomic_write_text(path, text)
+    raw = str(text).encode("utf-8")
+    return {"path": str(target), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def write_artifact_bytes(path, data: bytes) -> dict:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        "%s.%s.%s.tmp" % (target.name, os.getpid(),
+                          hashlib.sha256(os.urandom(8)).hexdigest()[:8]))
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return {"path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def resolve_artifact(path: str, root=None) -> Path:
+    """把句柄解析为根内已存在文件；相对路径按 artifact 根解释，拒绝逃逸。"""
+    base = artifact_root(root)
+    raw = Path(str(path or "").strip())
+    candidate = raw if raw.is_absolute() else base / raw
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("artifact 路径越出允许根目录") from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(str(resolved))
+    return resolved
+
+
+def _byte_window(raw: bytes, byte_offset: int, max_bytes: int,
+                 total_records: int) -> dict:
+    """UTF-8 边界内的字节窗口；非法起点/过小预算 fail-loud，不静默丢字。"""
+    total = len(raw)
+    start = max(0, min(int(byte_offset), total))
+    if start < total and (raw[start] & 0xC0) == 0x80:
+        raise ValueError("byte_offset 必须落在 UTF-8 字符边界")
+    end = min(total, start + max_bytes)
+    while end > start and end < total and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    if end == start and start < total:
+        raise ValueError("max_bytes 不足以容纳下一个完整 UTF-8 字符，请至少提高到 4")
+    chunk = raw[start:end]
+    return {
+        "content": chunk.decode("utf-8"),
+        "capped": end < total,
+        "next_byte_offset": end if end < total else None,
+        "next_offset": None,
+        "total_bytes": total,
+        "total_records": int(total_records),
+        "shown_bytes": len(chunk),
+        "offset": 1,
+        "byte_offset": start,
+    }
+
+
+def utf8_prefix(text: str, max_bytes: int) -> tuple[str, int]:
+    """供 observe 等预览方复用的 UTF-8 安全前缀，返回文本与实际消费字节数。"""
+    view = _byte_window(str(text or "").encode("utf-8"), 0, int(max_bytes), 1)
+    return view["content"], view["shown_bytes"]
+
+
+def read_artifact_text(path: str, *, offset: int = 1, byte_offset: int = -1,
+                       max_bytes: Optional[int] = None, max_lines: int = 100,
+                       root=None) -> dict:
+    """JSONL/TXT 默认按行；显式 byte_offset 与其它文本按 UTF-8 边界字节读取。"""
+    target = resolve_artifact(path, root)
+    default_bytes = int(os.getenv("QD_OBS_MAX_BYTES", "2048"))
+    hard_cap = int(os.getenv("QD_OBS_READ_MAX_BYTES", "8192"))
+    requested = default_bytes if max_bytes is None else int(max_bytes)
+    budget = max(1, min(requested, max(1, hard_cap)))
+    raw = target.read_bytes()
+    if b"\x00" in raw:
+        raise ValueError("artifact 含 NUL，按二进制拒绝文本读取")
+    text = raw.decode("utf-8")  # 严格校验，禁止 errors=ignore 静默丢字节。
+    line_based = target.suffix.lower() in (".jsonl", ".txt")
+    lines = text.splitlines(keepends=True) if line_based else []
+    if not line_based or int(byte_offset) >= 0:
+        records = len(lines) if line_based else 1
+        return _byte_window(raw, max(0, int(byte_offset)), budget, records)
+
+    start = max(0, int(offset) - 1)
+    selected, used = [], 0
+    for line in lines[start:]:
+        if len(selected) >= max(1, int(max_lines)):
+            break
+        size = len(line.encode("utf-8"))
+        if selected and used + size > budget:
+            break
+        if not selected and size > budget:
+            # 单条记录超预算时从该行的真实字节起点读，保留真实记录总数。
+            line_start = sum(len(item.encode("utf-8")) for item in lines[:start])
+            return _byte_window(raw, line_start, budget, len(lines))
+        selected.append(line)
+        used += size
+    next_row = start + len(selected) + 1
+    capped = next_row <= len(lines)
+    return {
+        "content": "".join(selected),
+        "capped": capped,
+        "next_byte_offset": None,
+        "next_offset": next_row if capped else None,
+        "total_bytes": len(raw),
+        "total_records": len(lines),
+        "shown_bytes": used,
+        "offset": start + 1,
+        "byte_offset": -1,
+    }
+
+
+__all__ = [
+    "artifact_root", "safe_segment", "artifact_run_dir", "create_artifact_dir",
+    "atomic_write_text", "write_artifact_text", "write_artifact_bytes",
+    "resolve_artifact", "utf8_prefix", "read_artifact_text",
+]

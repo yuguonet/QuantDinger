@@ -99,6 +99,9 @@ EXPECTED_CHANGES = {
     # ⑩ 【2026-12-15 P0-1】task_plan.yaml bash 规则重复段合并（一遍替代两遍）
     #    preselect system 模板随之简化；语义不变（bash 必须列入工具清单仍一字保留）。
     "messages_with_skills[0].content",
+    # ⑭ 【2026-12-19 外部 plan 精简】G 改为事实底稿+高层执行阶段，user 示例同步更新；
+    #    仅登记带技能目录的 user 消息，不刷新或放宽其它基线。
+    "messages_with_skills[1].content",
     # ⑪ 工具改名滞后项：agent_backtest → agent_backtest_strategy（同 ④
     #    check_domain_dict 口径，finance 域内工具合并的基线未同步项）。
     "preferred.finance",
@@ -160,6 +163,56 @@ def test_parse_respects_explicit_empty_tools():
     names = ["get_realtime_quote", "_technical_analysis"]
     raw = '{"goal":"纯聊天，提到 get_realtime_quote 但不需要","tools":[]}'
     assert parse_tool_names(raw, names, 5) == []
+
+
+def test_task_plan_g_uses_fact_scratchpad_and_high_level_phases():
+    """G 只规划事实与高层阶段，不再向执行器预写参数、命令和逐步手册。"""
+    from app.agent.plan.plan_io import PLAN_PROMPT, PLAN_SYSTEM
+
+    g_block = PLAN_SYSTEM.split("【模式 G 输出格式】", 1)[1]
+    for heading in ("## 已知事实", "## 待核事实", "## 待推导", "## 执行阶段"):
+        assert heading in g_block
+    assert "高层阶段目标" in g_block
+    assert "## 执行流程" not in g_block
+    assert "printf" not in g_block
+    assert "heredoc" not in g_block
+    assert "若历史含上一轮结论或未覆盖项" in PLAN_PROMPT
+
+
+def test_parse_plan_strips_fact_scratchpad_from_executor_text():
+    """事实底稿参与规划，但执行器只收目标、交付物、工具清单和高层阶段。"""
+    from app.agent.plan import parse_plan
+
+    raw = """## 使用场景
+适用——单只股票行情诊断；不适用——收益承诺。
+## 已知事实
+- 用户指定 600519。
+## 待核事实
+- 最新价与近期走势。
+## 待推导
+- 趋势与主要风险。
+## 交付物
+- 含现价、趋势与风险的诊断报告。
+## 工具清单
+`get_realtime_quote`
+## 执行阶段
+1. 核验行情事实。
+2. 归纳趋势与风险。
+## 规划元信息
+- 领域：finance
+- 任务类型：数据
+- 引用技能：无
+"""
+    out = parse_plan(raw, ["get_realtime_quote"], 5)
+    assert out["plan_mode"] == "G"
+    assert out["tools"] == ["get_realtime_quote"]
+    assert out["deliverables"] == ["含现价、趋势与风险的诊断报告。"]
+    assert out["task_mode"] == "数据"
+    assert "适用——单只股票行情诊断" in out["goal"]
+    for scratch in ("已知事实", "待核事实", "待推导", "用户指定 600519"):
+        assert scratch not in out["plan_text"]
+    assert "## 执行阶段" in out["plan_text"]
+    assert "## 交付物" in out["plan_text"]
 
 
 def test_pipeline_modules_outside_scan_dir():

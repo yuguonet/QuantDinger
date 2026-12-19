@@ -122,7 +122,32 @@ PROFILE = DomainProfile(
 原文：「若跌破 14.44，则空头延续，明确不要加仓。已持仓者：仓位不动，以 14.44 作为止损参考位。」
 输出：{"claims":[]}""",
     },
-    policy={"horizon_default": "T+3"},
+    policy={
+        "horizon_default": "T+3",
+        # A9（2026-12-19 域策略下沉）：证据审查适用性由卡片声明，框架不再写域名
+        # （qd_grounding._review_domain 读本键；无卡片域仍走框架字面回退）。
+        "evidence_review": True,
+        # 技能匹配域闸门（qd_service._skill_gate_re 读本键）：声明后本卡
+        # domain_keywords 参与"范围/意图加分只在域语境下生效"的并集词表。
+        "skill_gate": True,
+        # 域路由声明（domain_router 读）：语义样例 + 强信号正则。
+        # A 股代码形态也在此（与 subject.code_pattern 同域，但不复用它——
+        # 路由是"消息级"判定，subject 是"实体抽取"契约，两者生命周期不同）。
+        "routing_examples": (
+            "分析一下贵州茅台明天怎么走",
+            "这只股票的资金流怎么样",
+            "帮我看看最新财报",
+            "今天大盘涨停家数",
+            "这个策略回测收益如何",
+            "我的持仓要不要止损",
+            "北向资金今天流入多少",
+        ),
+        "routing_patterns": (
+            r"\b[036]\d{5}\b",
+            r"(涨停|跌停|均线|K线|资金流|龙虎榜|财报|估值|市盈率|市净率|"
+            r"回撤|仓位|换手率|北向资金|主力|板块|大盘|个股|选股|止损|止盈|持仓)",
+        ),
+    },
     resolver_profile={                      # 单向注入 StockResolver（原 stock.py 三表逐字）
         "separators": r"[和、，,\s]+",
         "verbs": r"分析|看看|查一下|怎么样|什么股|股票|推荐|选|买|卖|对比|比较",

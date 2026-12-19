@@ -10,7 +10,10 @@
   ③ C3P 链  ：chain/c3p → evidence（EV-1 证据向量，写侧）
   ④ 案例链  ：utils/case_memory → qd_agent_cases（下次同类任务注入参考）
 
-【★ 顺序是契约，不能换】`_finish_collector` 里的调用次序：
+【K2/B4 事件边界】`_trace_tool` 由统一 `on_tool_call` 通知触发，仍在工具返回/抛错
+的原位置执行；本旁路保持 fail-open。`_spawn_tail` 是异步提交命令，不伪装成事件 hook。
+
+【★ 顺序是契约，不能换】`_spawn_tail` 收尾链的调用次序：
   `_intake_accountability` → `_c3p_pipeline` → `_record_case`
   · C3P 必须排在 intake **之后**：它要拿 intake 产出的 decision_id / claim_ids /
     claims —— claim 的 `subject` 是算 `p_base` 的原料，且 Δp 必须按 claim 配对；
@@ -29,7 +32,9 @@ user_id——有意设计，空/合成 session_id 与 "default" 都不是 bug，
 from __future__ import annotations
 
 import logging
+import threading as _threading
 import time as _time
+import weakref as _weakref
 from typing import List, Optional
 
 from .qd_hooks import current_session_id
@@ -144,6 +149,7 @@ def _tail_executor(agent):
 # （`cli.py:_flush_and_exit`）走不到这里。故退出点另配显式 `wait_tail_grace()`；
 # 本钩子保留给"库方式使用 / 正常解释器退出"的场景（无害的二次保险）。
 _TAIL_PENDING: "list" = []
+_TAIL_PENDING_LOCK = _threading.RLock()
 # （二次修正·竞态）原实现登记 **agent 对象**，而 CLI 主线程的
 # `wait_tail_grace()` 可能早于 agent 线程里的 `_spawn_tail` 执行（那时表是空的
 # ⇒ 直接返回 ⇒ 丢落库；实测异步 2 次里 1 次出现）。改为登记 **Event 本身**，
@@ -170,20 +176,38 @@ def _drop_inflight(ev) -> None:
         pass
 
 
-def _register_pending_tail(agent) -> None:
-    """登记一个"有待收尾"的 agent（atexit 时逐个等）。"""
-    try:
+def _drop_pending_tail(agent, fut) -> None:
+    """仅当完成的是宿主当前 future 时摘除，避免旧收尾误删新收尾。"""
+    with _TAIL_PENDING_LOCK:
+        if getattr(agent, "_pending_tail", None) is not fut:
+            return
+        _TAIL_PENDING[:] = [a for a in _TAIL_PENDING if a is not agent]
+
+
+def _register_pending_tail(agent, fut) -> None:
+    """登记待收尾 agent；完成后自动释放强引用，atexit 仍可等待未完成项。"""
+    with _TAIL_PENDING_LOCK:
         if not any(a is agent for a in _TAIL_PENDING):
             _TAIL_PENDING.append(agent)
 
-    except Exception:
-        pass
+    agent_ref = _weakref.ref(agent)
+
+    def _on_done(completed):
+        current = agent_ref()
+        if current is not None:
+            _drop_pending_tail(current, completed)
+
+    # 已完成的 Future 会立即执行回调；回调不持有 agent 强引用。
+    fut.add_done_callback(_on_done)
 
 
 def _wait_pending_tails() -> None:
     """atexit：等所有未完成收尾（每个最多 `QD_TAIL_WAIT_S` 秒）。永不抛。"""
-    while _TAIL_PENDING:
-        ag = _TAIL_PENDING.pop()
+    while True:
+        with _TAIL_PENDING_LOCK:
+            if not _TAIL_PENDING:
+                break
+            ag = _TAIL_PENDING.pop()
         fut = getattr(ag, "_pending_tail", None)
         if fut is None:
             continue
@@ -241,11 +265,15 @@ def wait_tail_grace(grace_s: float = None) -> bool:
 from .chain.run_status import RunStatus as _RunStatus
 _ABNORMAL_RUN_STATUS = tuple(s.value for s in (
     _RunStatus.TRUNCATED, _RunStatus.LIMITS_EXCEEDED,
-    _RunStatus.GROUNDING_FAILED, _RunStatus.EMPTY, _RunStatus.BUDGET_WRAPPED))
+    _RunStatus.GROUNDING_FAILED, _RunStatus.EMPTY, _RunStatus.BUDGET_WRAPPED,
+    _RunStatus.STEP_WRAPPED, _RunStatus.ERROR))
 
 
-class AftercareMixin:
-    """run 收尾：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
+class AftercareService:
+    """run 收尾与轨迹服务；显式持有宿主，异步提交仍由方法调用触发。"""
+
+    def __init__(self, host) -> None:
+        self._host = host
 
     # qd_traces DB 链（闭环②：TraceCollector → chain.store）
     def _make_collector(self, task):
@@ -273,7 +301,7 @@ class AftercareMixin:
         （实测「分析600519」正常收尾也报 5 项残留）。故：异常收尾才 WARNING，
         正常收尾降为 debug；两种情况下都照旧落 trace 事件供事后对账。
         """
-        plan = getattr(self, "current_plan", None)
+        plan = getattr(self._host, "current_plan", None)
         if not plan:
             return
         try:
@@ -296,14 +324,14 @@ class AftercareMixin:
                            if p.get("status") not in ("in_progress", "pending"))
                 logger.debug("[plan-lint] 正常收尾 plan 覆盖率 %d/%d（残留 %d）",
                              done, len(items), len(residue))
-            if self.trace is not None:
+            if self._host.trace is not None:
                 _done_n = sum(1 for p in items
                               if p.get("status") not in ("in_progress", "pending"))
-                self.trace.emit("plan_lint", residue=residue[:10],
+                self._host.trace.emit("plan_lint", residue=residue[:10],
                                 status=str(status or ""),
                                 coverage=(f"{_done_n}/{len(items)}"
                                           if items else "0/0"),
-                                plan_explanation=getattr(self, "plan_explanation", ""))
+                                plan_explanation=getattr(self._host, "plan_explanation", ""))
         except Exception:
             pass
 
@@ -313,39 +341,54 @@ class AftercareMixin:
 
         【快照纪律】后台要用的一切**在 spawn 时捕获**：`collector` 引用 + message +
         status + stats + trace。线程起来后不再读 agent 的易变状态（agent 可能已被
-        下一轮复用）—— `self._collector` 也在此处摘除并交给 `_run_tail` 收尾。
+        下一轮复用）—— `self._host._collector` 也在此处摘除并交给 `_run_tail` 收尾。
         【不阻塞】同 agent 单线程串行 ⇒ 上一轮收尾未完成时，新一轮的收尾排队，但
         `run()` 本身**立刻返回**。
         """
-        collector = getattr(self, "_collector", None)
-        self._collector = None
+        collector = getattr(self._host, "_collector", None)
+        self._host._collector = None
         # ★ 快照纪律：agent 实例按 session 缓存、跨 run 复用
-        #   （qd_service._get_agent）⇒ 后台线程**不能**读 self.* 的易变字段，
+        #   （qd_service._get_agent）⇒ 后台线程**不能**读 self._host.* 的易变字段，
         #   否则第 N+1 轮会把 _steps_taken 归零 / 改写，run_finish 就会把
         #   下一轮的 steps/tokens/model 记到本轮账上。此处一次性取值。
-        stats = read_token_stats(self.model)
+        stats = read_token_stats(self._host.model)
         _snap = {
-            "steps": int(getattr(self, "_steps_taken", 0) or 0),
-            "err": [e for e in (getattr(self, "tool_call_errors", None) or []) if e],
+            "steps": int(getattr(self._host, "_steps_taken", 0) or 0),
+            "err": [e for e in (getattr(self._host, "tool_call_errors", None) or []) if e],
             "tokens": int(getattr(stats, "total_tokens", 0) or 0),
             # F10：网关回填的前缀缓存 input token（含在 tokens 内）。
             # 缺省 0=网关未上报，写库侧据此落 NULL，不与"真实 0"混淆。
             # F15b：经 kernel.model 读（契约同址）——未上报时 None 落 NULL，不失真为 0。
-            "cached": read_cache_tokens(self.model) or 0,
-            "model": str(getattr(getattr(self.model, "config", None),
+            "cached": read_cache_tokens(self._host.model) or 0,
+            "model": str(getattr(getattr(self._host.model, "config", None),
                                 "model_name", "") or ""),
             # §16 A（2026-12-17 复核）：卡片对照基线字段必须随快照走——后台线程
             # 不能回读 agent（可能已被下一轮复用），此前 `_SnapAgent` 缺这两项
             # ⇒ 落库恒空、card_baseline 永远分不出 A 组。
-            "cards_active": list(getattr(self, "_qd_cards_active", None) or []),
-            "cards_injected": list(getattr(self, "_qd_cards_injected", None) or []),
+            "cards_active": list(getattr(self._host, "_qd_cards_active", None) or []),
+            "cards_injected": list(getattr(self._host, "_qd_cards_injected", None) or []),
         }
 
-        import threading as _threading
+        # 追责 / C3P / 案例同样必须绑定本轮快照，不能在后台读取已复用的宿主。
+        # 浅拷贝保留稳定的 config/model/trace 引用；每轮会被改写或原地修改的字段单独复制。
+        from copy import copy as _copy, deepcopy as _deepcopy
+        tail_host = _copy(self._host)
+        tail_host._collector = collector
+        tail_host._steps_taken = _snap["steps"]
+        tail_host.tool_call_errors = list(_snap["err"])
+        tail_host._qd_cards_active = list(_snap["cards_active"])
+        tail_host._qd_cards_injected = list(_snap["cards_injected"])
+        tail_host.current_plan = _deepcopy(getattr(self._host, "current_plan", None))
+        tail_host._qd_task_spec = _deepcopy(getattr(self._host, "_qd_task_spec", None))
+        tail_host._qd_uncovered = list(getattr(self._host, "_qd_uncovered", None) or [])
+        tail_host.last_accountability = {}
+        tail_host.last_c3p = {}
+        tail_service = AftercareService(tail_host)
+
         _db_ev = _threading.Event()          # 落库阶段完成事件（creator 先于 _collect 定义）
 
         def _collect():
-            """后台：落库 + 追责（原 `_finish_collector` 的前半，顺序是契约）。"""
+            """落库 + 追责 + 增益收尾；调用次序是契约。"""
             if collector is None:
                 return None
             try:
@@ -373,7 +416,7 @@ class AftercareMixin:
             except Exception:
                 pass
             _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
-            self._intake_accountability(collector, message or "", root_id, stats)
+            tail_service._intake_accountability(collector, message or "", root_id, _snap)
             # ★ 落库阶段到此为止（traces=flush / decisions+claims=intake）。
             #   先放行退出点，再跑增益层（C3P 实测 80~155s、案例依赖其 evidence）。
             if trace is not None:
@@ -399,43 +442,32 @@ class AftercareMixin:
                 _db_ev.set()
             except Exception:
                 pass
-            self._c3p_pipeline(collector, message or "")
-            self._record_case(collector, message or "", status, root_id, stats)
+            tail_service._c3p_pipeline(collector, message or "")
+            tail_service._record_case(collector, message or "", status, root_id, _snap)
             return root_id
 
         if not _TAIL_ASYNC_ON:
-            self._plan_lint(status)
+            tail_service._plan_lint(status)
             _collect()
-            if trace is not None:
-                try:
-                    trace.run_finish(self, message, status)
-                except Exception:
-                    pass
-            try:
-                from .chain.metrics import capture_run_metrics
-                capture_run_metrics(getattr(trace, "run_id", "") or "", status,
-                                   getattr(self, "_steps_taken", 0))
-            except Exception:
-                pass
             return
 
         def _job():
             try:
-                self._plan_lint(status)
+                tail_service._plan_lint(status)
                 _collect()                     # flush → intake → run_finish → C3P → 案例
                 logger.info("[tail] 收尾完成（后台）：status=%s", status)
             except Exception as e:              # 收尾是旁路：绝不冒泡
                 logger.warning("[tail] 收尾异常(fail-open): %s: %s", type(e).__name__, e)
 
-        self._tail_db_done = _db_ev
-        self._pending_tail = _tail_executor(self).submit(_job)
-        _register_inflight(self._tail_db_done, self._pending_tail)
-        _register_pending_tail(self)          # atexit 兜底：进程退出前等它（见模块级注释）
+        self._host._tail_db_done = _db_ev
+        self._host._pending_tail = _tail_executor(self._host).submit(_job)
+        _register_inflight(self._host._tail_db_done, self._host._pending_tail)
+        _register_pending_tail(self._host, self._host._pending_tail)
         logger.info("[tail] 收尾已转入后台（status=%s，QD_TAIL_ASYNC=0 可回退同步）", status)
 
     def wait_tail(self, timeout: Optional[float] = None) -> bool:
         """等本轮后台收尾完成（测试/脚本用）。返回 True=已完成或本就无任务。"""
-        fut = getattr(self, "_pending_tail", None)
+        fut = getattr(self._host, "_pending_tail", None)
         if fut is None:
             return True
         try:
@@ -444,56 +476,17 @@ class AftercareMixin:
         except Exception:
             return False
 
-    def _finish_collector(self, message: str, status: str) -> None:
-        """四条旁路的总入口；调用次序是契约（见本模块文件头）。"""
-        collector = getattr(self, "_collector", None)
-        self._collector = None
-        if collector is None:
-            return
-        # 差距 K：攒「任务→实际调用工具」对（JSONL，周级喂共现权重）
-        # 只写文件不改行为；空问题/空工具链不记；任何异常静默（旁路 fail-open）。
-        try:
-            from .plan import record_task_calls
-            record_task_calls(str(getattr(collector, "user_query", "") or ""),
-                              list(getattr(collector, "_all_tools_called", None) or []))
-        except Exception:
-            pass
-        # O-7（F23）：每 run 收口落一行观测快照（与上面配对同一收口点）
-        try:
-            from .plan import snapshot
-            snapshot()
-        except Exception:
-            pass
-        root_id = None
-        stats = None
-        try:
-            stats = read_token_stats(self.model)
-            collector.on_agent_finish(
-                final_answer=message or "",
-                total_steps=self._steps_taken,
-                total_tokens=int(getattr(stats, "total_tokens", 0) or 0),
-                model=str(getattr(getattr(self.model, "config", None), "model_name", "") or ""),
-                cached_tokens=read_cache_tokens(self.model) or 0,
-            )
-            root_id = collector.flush()
-        except Exception:
-            pass
-        _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
-        self._intake_accountability(collector, message or "", root_id, stats)
-        self._c3p_pipeline(collector, message or "")
-        self._record_case(collector, message or "", status, root_id, stats)
-
     def _c3p_pipeline(self, collector, answer: str) -> None:
         """C3P 接线（v5 P2，2026-10-13）：一次推理 → 证据向量（EV-1）+ 配对双跑。
 
         【为什么必须 fail-open】这是增益层，且会打一次 LLM —— 挂了绝不能让用户
         收不到答复。整段包 try/except，`QD_C3P_ENABLED=0` 可整体关闭。
         """
-        self.last_c3p: dict = {}
-        acc = getattr(self, "last_accountability", None) or {}
+        self._host.last_c3p: dict = {}
+        acc = getattr(self._host, "last_accountability", None) or {}
         try:
             from .chain import c3p
-            self.last_c3p = c3p.run_for_decision(
+            self._host.last_c3p = c3p.run_for_decision(
                 user_query=str(getattr(collector, "user_query", "") or ""),
                 answer=answer,
                 tracked=bool(acc.get("tracked")),
@@ -505,16 +498,19 @@ class AftercareMixin:
             logger.debug("[c3p] 流水线跳过(fail-open): %s: %s", type(e).__name__, e)
 
     def _record_case(self, collector, message: str, status: str,
-                     root_id: Optional[int], stats) -> None:
+                     root_id: Optional[int], snapshot: dict) -> None:
         """案例记忆写入侧（2026-10-10 接线）：run 收尾落一条案例（label=pending）。
 
-        【为什么挂 _finish_collector 后置】这是唯一同时拿得到四样原料的位置：
+        【为什么挂 _spawn_tail 收尾】这是唯一同时拿得到四样原料的位置：
         用户原话（collector.user_query，已剥掉 prefetch 注入块）、工具链
         （collector.plan_digest()）、最终答复/置信度、以及成本（steps/tokens/耗时）。
         【为什么 label 恒为 pending】防错误自我复制：correct/incorrect 由 T+N 真值
         经 chain/store 的 backfill_by_root 延迟回填，入库时谁也不知道对错。
         【fail-open】案例记忆是增益层，任何异常只 debug 日志，不影响回复主链。
         """
+        # 用户主动取消/探针中断不是模型决策失败，直接跳过案例写入与其前置检查。
+        if status == _RunStatus.INTERRUPTED.value:
+            return
         try:
             from .utils import case_memory
             if not case_memory.case_memory_enabled() or collector is None:
@@ -535,27 +531,27 @@ class AftercareMixin:
                 # 假坑会污染案例记忆的失败标签（ 起每轮带工作流的 run 都播种
                 # current_plan，无触达闸则全部背坑）。触达标记在 execute_action
                 # 置位（模型调 update_plan 即 True）、_run_inner 每轮重置。
-                if getattr(self, "_qd_plan_touched", False):
-                    residue = [p.get("step", "") for p in (getattr(self, "current_plan", None) or [])
+                if getattr(self._host, "_qd_plan_touched", False):
+                    residue = [p.get("step", "") for p in (getattr(self._host, "current_plan", None) or [])
                                if isinstance(p, dict)
                                and p.get("status") in ("in_progress", "pending")]
                     if residue:
                         failures.append("计划未清账：" + "、".join(str(s) for s in residue[:3]))
             except Exception:
                 pass
-            errs = [str(e)[:80] for e in (getattr(self, "tool_call_errors", None) or [])
+            errs = [str(e)[:80] for e in (getattr(self._host, "tool_call_errors", None) or [])
                     if e][:3]
             if errs:
                 failures.append("工具调用错误：" + "；".join(errs))
             # 交付覆盖率失败标签（2026-12-11 闭环）：数据轮交付核对仍有未覆盖项
             # ⇒ 案例带「交付未覆盖 N/M」标签——案例记忆从此可按交付质量检索。方法论轮
             # 豁免（合成散文词面核对天然脆弱，标注无意义、会污染标签）。
-            if getattr(self, "_qd_task_mode", "数据") == "数据":
+            if getattr(self._host, "_qd_task_mode", "数据") == "数据":
                 try:
                     _unc = [str(u) for u in
-                            (getattr(self, "_qd_uncovered", None) or []) if str(u)]
+                            (getattr(self._host, "_qd_uncovered", None) or []) if str(u)]
                     if _unc:
-                        _spec = getattr(self, "_qd_task_spec", None) or {}
+                        _spec = getattr(self._host, "_qd_task_spec", None) or {}
                         _dels = [str(d) for d in
                                  (_spec.get("deliverables") or []) if str(d)]
                         failures.append(
@@ -565,19 +561,17 @@ class AftercareMixin:
                 except Exception:
                     pass
             cost = {
-                "steps": int(getattr(self, "_steps_taken", 0) or 0),
-                "tokens": int(getattr(stats, "total_tokens", 0) or 0),
-                # F10：命中前缀缓存 input token（含在 tokens 内）——经验库据此
-                # 对账「同题复跑的上下文复用率」，验证缓存是否真省了钱。
-                "cached": read_cache_tokens(self.model) or 0,
+                "steps": snapshot["steps"],
+                "tokens": snapshot["tokens"],
+                # 与 trace / accountability 共用提交时快照；禁止后台重读实时 model。
+                "cached": snapshot["cached"],
                 "latency_ms": int(getattr(root, "elapsed_ms", 0) or 0),
-                "model": str(getattr(getattr(self.model, "config", None),
-                                     "model_name", "") or ""),
+                "model": snapshot["model"],
                 "status": str(status or ""),
             }
             # ★ evidence 来自紧邻的 `_c3p_pipeline`（缺的写侧在此补上）。
             #   没有它，EV-1 契约只有读侧，库里一条真证据都不会有。
-            _ev = (getattr(self, "last_c3p", None) or {}).get("evidence")
+            _ev = (getattr(self._host, "last_c3p", None) or {}).get("evidence")
             case_memory.record_case(
                 task_summary=query,
                 root_id=root_id,
@@ -590,15 +584,15 @@ class AftercareMixin:
                 evidence=_ev if isinstance(_ev, dict) else None,
                 # 任务规格与闭合核对结果随案例入库——
                 # 下一轮同类任务召回时能看到"上次承诺了什么、漏了什么"。
-                task_spec=getattr(self, "_qd_task_spec", None),
-                uncovered=list(getattr(self, "_qd_uncovered", None) or []),
+                task_spec=getattr(self._host, "_qd_task_spec", None),
+                uncovered=list(getattr(self._host, "_qd_uncovered", None) or []),
             )
         except Exception as e:
             logger.debug("[case-memory] 案例落库跳过(fail-open): %s: %s",
                          type(e).__name__, e)
 
     def _intake_accountability(self, collector, answer: str,
-                               root_id: Optional[int], stats) -> None:
+                               root_id: Optional[int], snapshot: dict) -> None:
         """追责入库（旁路·v1.1）：闸门 → 抽 Claim → 落 decisions/claims。
 
         【为什么挂在这里】这是**唯一**同时拿得到三样东西的位置：用户原话
@@ -608,9 +602,9 @@ class AftercareMixin:
         【为什么必须 fail-open】追责是慢调旁路，绝不能因为它挂了让用户收不到回复：
         整段包 try/except，且 `QD_ACCOUNTABILITY=0` 可整体关闭。
         """
-        if not getattr(self.config, "accountability", True):
+        if not getattr(self._host.config, "accountability", True):
             return
-        self.last_accountability: dict = {}
+        self._host.last_accountability: dict = {}
         try:
             from .chain.intake import record_decision
             try:
@@ -627,14 +621,14 @@ class AftercareMixin:
                         str(getattr(collector, "session_id", "") or ""))
             except Exception as _e:
                 logger.debug("[snapshot_context] 曝光上下文跳过: %s", _e)
-            self.last_accountability = record_decision(
+            self._host.last_accountability = record_decision(
                 user_query=str(getattr(collector, "user_query", "") or ""),
                 answer=answer,
                 session_id=str(getattr(collector, "session_id", "") or ""),
                 trace_root_id=root_id,
-                run_id=str(getattr(getattr(self, "trace", None), "run_id", "") or ""),
-                model=str(getattr(getattr(self.model, "config", None), "model_name", "") or ""),
-                total_tokens=int(getattr(stats, "total_tokens", 0) or 0),
+                run_id=str(getattr(getattr(self._host, "trace", None), "run_id", "") or ""),
+                model=str(getattr(getattr(self._host.model, "config", None), "model_name", "") or ""),
+                total_tokens=int(snapshot["tokens"]),
                 latency_ms=int(getattr(getattr(collector, "_root", None),
                                        "elapsed_ms", 0) or 0),
                 exec_date=_exec_date,
@@ -644,7 +638,7 @@ class AftercareMixin:
             logger.debug("[accountability] 入库跳过(fail-open): %s: %s",
                          type(e).__name__, e)
         try:
-            _dec = (self.last_accountability or {}).get("decision_id")
+            _dec = (self._host.last_accountability or {}).get("decision_id")
             if _dec:
                 from .chain import evaluation_store as _evs
                 if _evs.enabled():
@@ -660,9 +654,9 @@ class AftercareMixin:
         #   （planner 真跑过；注入≠执行，§6.2）。全段 fail-soft：事件链是观测
         #   旁路，挂了不能影响追责主链，更不能影响用户回复。
         try:
-            _ev = getattr(self, "_skill_event_id", None)
+            _ev = getattr(self._host, "_skill_event_id", None)
             if _ev:
-                from .chain import skill_events
+                from .skill_state import skill_events
                 _nodes = [str(getattr(n, "name", "") or "")
                           for n in (getattr(collector, "_skill_nodes", None) or [])]
                 skill_events.mark_run_outcome(_ev, trace_root_id=root_id,
@@ -674,7 +668,7 @@ class AftercareMixin:
     # 轨迹采集（工具级，闭环②的写侧）
     def _trace_tool(self, action: dict, result, elapsed_ms: float, error: str = None) -> None:
         """工具调用落 qd_traces（闭环② DB 链，TraceCollector）。"""
-        collector = getattr(self, "_collector", None)
+        collector = getattr(self._host, "_collector", None)
         if collector is None:
             return
         # 技能归属：run_skill 分发时开一个 skill 节点，其 on_tool_call
@@ -690,8 +684,28 @@ class AftercareMixin:
             err = error or (None if not isinstance(result, dict) or result.get("success", True)
                             else str(out)[:200])
             meta = result.get("metadata") if isinstance(result, dict) else None
+            if action.get("tool") == "code_call" and isinstance(meta, dict):
+                # 片段内每次函数工具调用仍单独进追责树；只读 manifest 引用，
+                # 不把 observation/stdout 原文重新注入父 messages 或 trace 摘要。
+                from .utils.jsonl_io import read_jsonl
+                for row in read_jsonl(meta.get("call_manifest") or ""):
+                    if not isinstance(row, dict):
+                        continue
+                    nested_out = {"ok": bool(row.get("ok")),
+                                  "out_file": row.get("out_file")}
+                    collector.on_tool_call(
+                        str(row.get("tool") or ""), row.get("params") or {},
+                        nested_out, float(row.get("elapsed_ms") or 0),
+                        error=row.get("error"),
+                        metadata={"code_call": True, "out_file": row.get("out_file")})
             collector.on_tool_call(action.get("tool", ""), action.get("params") or {},
                                    out, elapsed_ms, error=err, metadata=meta)
+            if action.get("tool") == "code_call" and isinstance(meta, dict):
+                self._host.trace.emit(
+                    "code_call_result", success=bool(result.get("success")),
+                    qd_run_id=str(meta.get("qd_run_id") or ""),
+                    nested_calls=int(meta.get("nested_calls") or 0),
+                    failed_nested_calls=int(meta.get("failed_nested_calls") or 0))
         except Exception:
             pass
         finally:
@@ -700,3 +714,18 @@ class AftercareMixin:
                     collector.end_skill()
                 except Exception:
                     pass
+
+
+def _aftercare_on_tool_call(ctx: dict) -> None:
+    """消费工具完成通知；轨迹是旁路，任何失败都不得改变工具调用结果。"""
+    try:
+        ctx["agent"]._aftercare._trace_tool(
+            ctx.get("action") or {}, ctx.get("result"),
+            float(ctx.get("elapsed_ms", 0.0) or 0.0), error=ctx.get("error"))
+    except Exception as e:
+        logger.debug("[trace] 工具事件记录跳过(fail-open): %s: %s", type(e).__name__, e)
+
+
+def register_aftercare_hooks(runtime) -> None:
+    """注册工具轨迹通知；同名替换保证多次构造 QDAgent 不重复落轨迹。"""
+    runtime.register_native("aftercare", "on_tool_call", _aftercare_on_tool_call, priority=100)

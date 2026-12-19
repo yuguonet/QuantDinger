@@ -12,7 +12,7 @@ tool_connect 三态开关是**被消费的**配置底座；改造前它是零调
   ④ `tool_face_snapshot` 带 §8.6 验收字段（connect_state_counts/disabled_count/
      deferred_count/connect_invalid），口径可对账。
 
-测试范式沿用 `tests/test_v6_qd_agent_split.py::_tier_self`（ToolFaceMixin
+测试范式沿用 `tests/test_v6_qd_agent_split.py::_tier_self`（ToolFaceService
 stand + 假注册表），不建真 agent（免模型/网络冷启动）。
 """
 from __future__ import annotations
@@ -54,10 +54,10 @@ class _Reg:
 
 
 def _face_stand(tools: dict, *, on_demand=(), extra_core=()) -> object:
-    """ToolFaceMixin stand：config 用 SimpleNamespace（显式口径，不读 env 默认）。"""
-    from app.agent.qd_tool_face import ToolFaceMixin
+    """ToolFaceService stand：config 用 SimpleNamespace（显式口径，不读 env 默认）。"""
+    from app.agent.qd_tool_face import ToolFaceService
 
-    class _S(ToolFaceMixin):
+    class _S:
         pass
 
     s = _S()
@@ -66,6 +66,7 @@ def _face_stand(tools: dict, *, on_demand=(), extra_core=()) -> object:
         on_demand_tools=list(on_demand), extra_core_tools=list(extra_core),
         tool_tier_mode="tiered", max_active_domain_tools=12)
     s._activated = []          # 真实 agent 在 __init__ 初始化（activate/FIFO 读它）
+    s._tool_face = ToolFaceService(s)
     return s
 
 
@@ -154,12 +155,12 @@ def test_disabled_excluded_but_registered(monkeypatch):
     """disabled：面/目录消失，但注册表与 defs 仍在（回退可救）。"""
     s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     assert "fin_tool" not in s._core_names and "fin_tool" not in s._on_demand_names
     assert "fin_tool" in s._disabled_names, s._disabled_names
     assert "fin_tool" in s._defs_by_name, "defs 快照必须保留（execute_action 回退放行）"
-    assert "fin_tool" not in s._active_tool_definitions()
-    assert "fin_tool" not in s._deferred_names(), "目录（延迟层名单）不得出现 disabled"
+    assert "fin_tool" not in s._tool_face._active_tool_definitions()
+    assert "fin_tool" not in s._tool_face._deferred_names(), "目录（延迟层名单）不得出现 disabled"
     # meta 不受影响
     assert "meta_tool" in s._core_names
 
@@ -169,13 +170,13 @@ def test_partition_rules_unchanged_by_default():
     s = _face_stand(_fn_tools(("bash", None), ("common_tool", "common"),
                               ("meta_tool", "meta"), ("fin_tool", "finance")),
                     on_demand=())
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     assert set(s._core_names) == {"bash", "common_tool", "meta_tool"}, s._core_names
     assert s._on_demand_names == ["fin_tool"], s._on_demand_names
     assert s._disabled_names == [], s._disabled_names
     # 显式 config 覆盖（on_demand=[]）优先于 env 默认——回退保护
     s2 = _face_stand(_fn_tools(("edit", None)), on_demand=())
-    s2._sync_tool_tiers()
+    s2._tool_face._sync_tool_tiers()
     assert "edit" in s2._core_names, "非 FnToolAdapter 恒必注入，config=[] 时不被 deferred"
 
 
@@ -220,7 +221,7 @@ def test_snapshot_has_connect_fields():
     import os
     os.environ["QD_TOOL_CONNECT"] = "dead_tool=disabled"
     try:
-        s._sync_tool_tiers()
+        s._tool_face._sync_tool_tiers()
         snap = tool_face_snapshot(s)
     finally:
         os.environ.pop("QD_TOOL_CONNECT", None)
@@ -240,7 +241,7 @@ def test_snapshot_invalid_surfaced(monkeypatch):
 
     s = _face_stand(_fn_tools(("fin_tool", "finance")))
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disable")
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     snap = tool_face_snapshot(s)
     assert "fin_tool=disable" in snap["connect_invalid"], snap
 
@@ -253,17 +254,17 @@ def test_activate_tools_refuses_disabled(monkeypatch):
     """
     # 未被禁用的按需工具仍可正常激活（行为不回归）——先建先验，避免继承 env
     s2 = _face_stand(_fn_tools(("fin_tool", "finance")))
-    s2._sync_tool_tiers()
-    act2 = s2.activate_tools(["fin_tool"])
+    s2._tool_face._sync_tool_tiers()
+    act2 = s2._tool_face.activate_tools(["fin_tool"])
     assert act2["activated"] == ["fin_tool"], act2
     # ── 以上是回归栅栏；以下才上禁用 env ──
     s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
-    s._sync_tool_tiers()
-    act = s.activate_tools(["fin_tool"])
+    s._tool_face._sync_tool_tiers()
+    act = s._tool_face.activate_tools(["fin_tool"])
     assert act["disabled"] == ["fin_tool"], act
     assert "fin_tool" not in act["activated"] and "fin_tool" not in s._activated
-    assert "fin_tool" not in s._active_tool_definitions()
+    assert "fin_tool" not in s._tool_face._active_tool_definitions()
 
 
 def test_apply_tool_connect_refreshes_per_run(monkeypatch):
@@ -273,18 +274,18 @@ def test_apply_tool_connect_refreshes_per_run(monkeypatch):
     `reset_run_activation()`（_run_inner 每 run 调用）⇒ 改 env 下一 run 生效。
     """
     s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     assert "fin_tool" in s._on_demand_names and s._disabled_names == []
     # 模拟"运维在两次请求之间改了 env"：不重建 agent，只再跑一次每 run 刷新
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
-    s.reset_run_activation()          # = _activated 清空 + _apply_tool_connect()
+    s._tool_face.reset_run_activation()          # = _activated 清空 + _apply_tool_connect()
     assert "fin_tool" in s._disabled_names, "改 env 后必须在下一次刷新时生效"
     assert "fin_tool" not in s._on_demand_names
-    assert "fin_tool" not in s._active_tool_definitions()
+    assert "fin_tool" not in s._tool_face._active_tool_definitions()
     assert "fin_tool" in s._defs_by_name, "刷新只改分组，不动 defs 快照"
     # 恢复置位 ⇒ 功能与成本回到原值（§8.6「断开可逆」）
     monkeypatch.delenv("QD_TOOL_CONNECT", raising=False)
-    s.reset_run_activation()
+    s._tool_face.reset_run_activation()
     assert "fin_tool" in s._on_demand_names and s._disabled_names == []
 
 
@@ -302,7 +303,7 @@ def test_partition_is_a_complete_covering_of_registry():
                       ("fin_a", "finance"), ("fin_b", "finance"),
                       ("bash", None), ("knowledge_tool", "knowledge"))
     s = _face_stand(tools, on_demand=("fin_a",))
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     reg = set(s.tool_registry.list_tools())
     parts = [set(s._core_names), set(s._on_demand_names), set(s._disabled_names)]
     assert set().union(*parts) == reg, (
@@ -322,7 +323,7 @@ def test_must_have_is_meta_and_outside_registry():
     from app.agent.tools._provider import _MUST_HAVE
 
     s = _face_stand(_fn_tools(("fin_a", "finance"), ("common_tool", "common")))
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     reg = set(s.tool_registry.list_tools())
     assert _MUST_HAVE, "_MUST_HAVE 不得为空（元工具清单是硬契约）"
     assert (_MUST_HAVE & reg) == set(), (

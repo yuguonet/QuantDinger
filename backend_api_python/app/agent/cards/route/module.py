@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""route：forge_key 指纹命中已锻造技能 ⇒ pre_plan 提示复用。
+"""route：plan_lint 阶段以 query + reference_skills + gap 指纹命中已锻造技能并提示复用。
 
-只复用 `chain.skill_forge` 的确定性指纹，不新建路由表；Phase B 先 shadow。
+只复用 `chain.skill_forge` 的确定性指纹，不新建路由表；指纹输入由 qd_agent 与 F 锻造侧同源传入。
 """
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ from typing import List
 from ..runtime import Effect
 
 
-def _on_pre_plan(ctx: dict) -> List[Effect]:
-    q = str((ctx or {}).get("task") or "")
+def _on_plan_lint(ctx: dict) -> List[Effect]:
+    ctx = ctx or {}
+    q = str(ctx.get("query") or "")
     if not q.strip():
         return []
     try:
         from ...chain.skill_forge import forge_key, lookup_forge
-        key = forge_key(q, ())
+        key = forge_key(q, ctx.get("reference_skills") or (), ctx.get("gap") or "")
         hit = lookup_forge(key)
     except Exception:
         return []
@@ -32,4 +33,4 @@ def _on_pre_plan(ctx: dict) -> List[Effect]:
 
 
 def register(rt, card) -> None:
-    rt.register(card, "pre_plan", _on_pre_plan, priority=35)
+    rt.register(card, "plan_lint", _on_plan_lint, priority=35)

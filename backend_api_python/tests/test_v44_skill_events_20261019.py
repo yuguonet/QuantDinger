@@ -33,7 +33,7 @@ QD_SERVICE = BACKEND / "app" / "agent" / "qd_service.py"
 QD_AFTERCARE = BACKEND / "app" / "agent" / "qd_aftercare.py"
 EVALUATOR = BACKEND / "app" / "agent" / "chain" / "evaluator.py"
 
-from app.agent.chain import skill_events as se
+from app.agent.skill_state import skill_events as se
 
 
 # ── 内存假 DB（按 SQL 关键字路由；实现事件状态机语义）─────────────

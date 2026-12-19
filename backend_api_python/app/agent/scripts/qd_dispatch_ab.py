@@ -161,7 +161,7 @@ def _run_arm(svc, query: str, session: str) -> Dict[str, Any]:
     tokens = int(getattr(stats, "total_tokens", 0) or 0) - t0_tokens
     return {"tokens": tokens, "steps": int(getattr(agent, "_steps_taken", 0) or 0),
             "elapsed_s": elapsed, "answer_len": len(answer), "answer": answer,
-            "corpus": agent._observation_corpus() if hasattr(agent, "_observation_corpus") else ""}
+            "corpus": agent.observation_corpus()}
 
 
 def _quality(task_id: str, query: str, answer: str, corpus: str) -> float:

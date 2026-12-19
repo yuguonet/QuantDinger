@@ -47,8 +47,11 @@ _PHASE_PRIMED = "primed"
 _PHASE_RUNNING = "running"
 
 
-class PlanMixin:
-    """工具预选：以 mixin 形式并进 QDAgent（必须排在 MimocodeAgent 之前）。"""
+class PlanService:
+    """工具预选服务；同步返回报告，阶段状态与工具面状态仍归宿主。"""
+
+    def __init__(self, host) -> None:
+        self._host = host
 
     # prefetch 拼装格式：`块\n\n[用户问题]\n{原始消息}`（见 QDAgentService._prefetch）
     _USER_QUERY_MARK = "[用户问题]"
@@ -69,7 +72,7 @@ class PlanMixin:
         """
         raw = task if isinstance(task, str) else str(task or "")
         # ① service 显式挂的原始问题
-        orig = str(getattr(self, "last_user_query", "") or "").strip()
+        orig = str(getattr(self._host, "last_user_query", "") or "").strip()
         if orig:
             return orig
         # ② 从 prefetch 拼装结构里截出用户问题段
@@ -79,6 +82,86 @@ class PlanMixin:
             return raw[pos + len(mark):].strip()
         # ③ 无注入：task 即原始消息
         return raw.strip()
+
+    # 短追问词：命中且非空域时，把上一轮用户目标内联进本轮任务，并禁用 recall
+    # （否则「继续」会让模型去翻长期记忆旧案例，实测答成几天前的选股池）。
+    _CONT_WORDS = ("继续", "接着", "然后", "往下", "下一步", "接上", "接着来")
+    _CONT_MAX_LEN = 16
+
+    def _is_continuation(self, message: str) -> bool:
+        t = (message or "").strip()
+        if not t or len(t) > self._CONT_MAX_LEN:
+            return False
+        low = t.lower()
+        return any(w in low for w in self._CONT_WORDS)
+
+    def _last_user_objective(self) -> str:
+        """最近一条 user 正文（跳过瞬态控制），作为续写要承接的目标。"""
+        try:
+            from .qd_config import is_transient_control
+        except Exception:  # noqa: BLE001
+            is_transient_control = lambda _t: False  # noqa: E731
+        for m in reversed(list(getattr(self._host, "messages", None) or [])):
+            if not isinstance(m, dict) or m.get("role") != "user":
+                continue
+            c = m.get("content")
+            if isinstance(c, list):
+                c = "".join(str(x.get("text", "")) if isinstance(x, dict) else str(x)
+                            for x in c)
+            text = str(c or "").strip()
+            if not text or is_transient_control(text):
+                continue
+            # 上一轮进 agent 的 user 是 prefetch 包装串（块…\n[用户问题]\n原句）：
+            # 只取 [用户问题] 之后，避免把旧记忆/技能块再次内联进本轮。
+            mark = self._USER_QUERY_MARK
+            pos = text.rfind(mark)
+            if pos >= 0:
+                text = text[pos + len(mark):].strip()
+            return text
+        return ""
+
+    def _recent_history(self, limit: int = 6, per_msg: int = 300,
+                        max_chars: int = 1200) -> str:
+        """取最近几轮 user/assistant 正文，供域路由判断"是否为上文追问"。
+
+        【为什么】路由只看当前短句时，「好的/继续/那明天呢」会被判无域而直答，
+        接不上上一轮（2026-12-19 用户反馈）。`plan_prerun` 执行时本轮消息尚未
+        进入 `self.messages`，因此这里拿到的就是**纯历史**，不含当前问题。
+
+        只取对话正文：跳过 system/tool（工具 observation 体量大且无对话价值）与
+        瞬态控制消息（预算/步数提示会被当成用户意图）；单条截断防整篇报告撑爆
+        这次小调用。fail-open：任何异常返回空串（退化为无历史路由，与旧行为一致）。
+        """
+        try:
+            msgs = list(getattr(self._host, "messages", None) or [])
+        except Exception:
+            return ""
+        if not msgs:
+            return ""
+        try:
+            from .qd_config import is_transient_control
+        except Exception:  # noqa: BLE001 —— 退化：不过滤瞬态
+            is_transient_control = lambda _t: False  # noqa: E731
+        lines: List[str] = []
+        for m in reversed(msgs):
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            c = m.get("content")
+            if isinstance(c, list):   # 多模态/分段内容：拼纯文本
+                c = "".join(str(x.get("text", "")) if isinstance(x, dict) else str(x)
+                            for x in c)
+            text = str(c or "").strip()
+            if not text or is_transient_control(text):
+                continue
+            lines.append(f"{role}: {text[:per_msg]}")
+            if len(lines) >= limit:
+                break
+        if not lines:
+            return ""
+        return "\n".join(reversed(lines))[-max_chars:]
 
     def _merge_skill_declared(self, skill_name: str, selected: List[str],
                               valid: List[str], skill_tools_map: dict) -> tuple:
@@ -119,7 +202,7 @@ class PlanMixin:
                     added.append(t)
                 else:
                     skipped.append(t)
-            elif t not in (self._defs_by_name or {}):
+            elif t not in (self._host._defs_by_name or {}):
                 unknown.append(t)     # 注册表里没有 ⇒ 声明陈旧（改名/已下线）
             # 其余：常驻层已带（本轮工具面必有），静默跳过（不是异常）
         return added, skipped, unknown
@@ -138,19 +221,19 @@ class PlanMixin:
         Args:
             skill_name: prefetch 实际注入的技能名（`report['skill_resolved']`）。
             extra_selected: 已确定要强激活的工具（`prefetch_force_tools`），与
-                `self._activated` 一起作为去重基准 ⇒ 不重复补。
+                `self._host._activated` 一起作为去重基准 ⇒ 不重复补。
 
         Returns:
             本次补入的按需工具名（去重、受 `_preselect_skill_tools_max()` 上限）。
         """
-        if not skill_name or getattr(self, "skills", None) is None:
+        if not skill_name or getattr(self._host, "skills", None) is None:
             return []
         try:
-            _catalog, skill_tools_map = build_skill_catalog(self.skills)
+            _catalog, skill_tools_map = build_skill_catalog(self._host.skills)
         except Exception:
             return []
-        valid = list(getattr(self, "_on_demand_names", None) or [])
-        selected = list(self._activated) + list(extra_selected or [])
+        valid = list(getattr(self._host, "_on_demand_names", None) or [])
+        selected = list(self._host._activated) + list(extra_selected or [])
         added, _skipped, _unknown = self._merge_skill_declared(
             skill_name, selected, valid, skill_tools_map or {})
         return added
@@ -168,9 +251,62 @@ class PlanMixin:
         【fail-open】任一环节抛异常 ⇒ flag 不置位 ⇒ `_run_inner` 走原路径
         （reset+预选照常发生，只是没有技能提示）⇒ 与改造前一致。
         """
-        self.reset_run_activation()
-        report = self._run_external_plan(task)
-        self.last_plan_report = report
+        self._host._tool_face.reset_run_activation()
+        # 空域/闲聊（2026-12-19 收敛）：路由**只判域**；无域 ⇒ 交主链 `chat_reply`
+        # 用完整 messages + 无工具做一次正常对话（与超预算收尾同通道）。
+        # 不再让路由生成答复：路由是无状态窄任务、答复是有状态对话，职责不能混。
+        # 开关 QD_DOMAIN_ROUTE_CHAT=0 可关（关 ⇒ 空域仍走原 plan 路径）。
+        _route = None
+        _q = self._preselect_query(task)
+        _run_message = _q
+        try:
+            import os as _os
+            if _os.getenv("QD_DOMAIN_ROUTE_CHAT", "1").strip() != "0":
+                from .domain_router import route_domains
+                # 带上最近几轮：区分「继续上文」与「纯应答/闲聊」。
+                _route = route_domains(_q, history=self._recent_history())
+                # source=off（总开关关/无卡片）不算“判空域”，交回原 plan；
+                # 否则关掉路由会让所有消息都被当成闲聊直答。
+                if _route.get("source") != "off" and not _route.get("domains"):
+                    _txt = str(self._host.chat_reply(_q) or "").strip()
+                    if _txt:
+                        report = {"enabled": True, "selected": [],
+                                  "reason": "chat_direct",
+                                  "catalog_size": 0, "unknown": [], "raw": "",
+                                  "query": _q[:200], "domains": [],
+                                  "route_signal": _route, "direct_answer": _txt}
+                        self._host.last_plan_report = report
+                        self._plan_prerun = True
+                        logger.info("[route] 空域对话（跳过 plan/run）: %s", _txt[:40])
+                        return report
+                # 非空域的短追问（继续/接着…）：把上一轮用户目标内联进本轮任务，
+                # 并禁用 recall——否则模型会去翻长期记忆旧案例（实测「继续」答成
+                # 几天前的选股池，而不是承接上一轮读文件任务）。
+                if _route.get("domains") and self._is_continuation(_q):
+                    _prev = self._last_user_objective()
+                    if _prev and _prev != _q:
+                        _run_message = (f"{_prev}\n\n（本轮用户只说：{_q}；"
+                                        f"请承接上一轮任务继续，不要检索历史案例）")
+                        try:
+                            self._host.last_user_query = _run_message
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            _dis = list(getattr(self._host, "_disabled_names", None) or [])
+                            if "recall" not in _dis:
+                                self._host._disabled_names = _dis + ["recall"]
+                        except Exception:  # noqa: BLE001
+                            pass
+                        logger.info("[route] 续写内联上一轮目标 + 禁 recall: %s",
+                                    _prev[:40])
+        except Exception as e:  # noqa: BLE001 —— fail-open：走原 plan 路径
+            logger.debug("[route] 路由判断跳过: %s", e)
+        # 路由非空域 ⇒ 结论作为 plan 的**域事实**传入（覆盖 plan 自声明域：
+        # 实测「继续」被长期记忆污染成 finance，激活了行情工具）。
+        report = self._run_external_plan(task, route=_route)
+        if _run_message != _q:
+            report["run_message"] = _run_message
+        self._host.last_plan_report = report
         self._plan_prerun = True
         return report
 
@@ -181,13 +317,13 @@ class PlanMixin:
     #  `qd_service.py:797` 写 False / `qd_agent.py:292` 读 done）零改动。
     @property
     def _qd_run_phase(self) -> str:
-        return getattr(self, "_qd_run_phase_value", _PHASE_IDLE)
+        return getattr(self._host, "_qd_run_phase_value", _PHASE_IDLE)
 
     @_qd_run_phase.setter
     def _qd_run_phase(self, value: str) -> None:
         if value not in (_PHASE_IDLE, _PHASE_PRIMED, _PHASE_RUNNING):
             raise ValueError(f"unknown run phase {value!r}")
-        self._qd_run_phase_value = value
+        self._host._qd_run_phase_value = value
 
     @property
     def _plan_prerun(self) -> bool:
@@ -205,7 +341,7 @@ class PlanMixin:
         已 running 时重复消费 ⇒ 告警不抛（fail-loud 记痕）。run 中途异常没读到时，
         由 service 的 finally 兜底（`_plan_prerun=False` ⇒ phase 回 idle，防跨 run 残留）。
         """
-        phase = getattr(self, "_qd_run_phase", _PHASE_IDLE)
+        phase = self._qd_run_phase
         if phase == _PHASE_PRIMED:
             self._qd_run_phase = _PHASE_RUNNING
             return True
@@ -213,8 +349,12 @@ class PlanMixin:
             logger.warning("[preselect] run 已 running，重复消费 `_plan_prerun_done`（phase=%s）", phase)
         return False
 
-    def _run_external_plan(self, task: str | dict) -> dict:
+    def _run_external_plan(self, task: str | dict,
+                           route: Optional[dict] = None) -> dict:
         """run 前用 **1 次轻量 LLM** 把「预计要用的工具」直接激活进首轮。
+
+        route: `domain_router.route_domains` 的结果（可空）。非空域时作为本轮
+            **域事实**覆盖 plan 自声明域，供 lint 与域兜底使用。
 
         Returns:
             {"enabled","selected","reason","catalog_size","unknown","raw"}
@@ -223,16 +363,16 @@ class PlanMixin:
         # ★ 2026-12-17 修复：原读 `tool_plan`（不存在的字段）⇒ getattr 恒回退 True
         #   ⇒ env/配置关停**永远无效**（smoke test_21 实锤）。getattr 保留仅为
         #   兼容无该字段的测试桩（缺字段 = 默认开）。
-        report = {"enabled": bool(getattr(self.config, "tool_preselect", True)),
+        report = {"enabled": bool(getattr(self._host.config, "tool_preselect", True)),
                   "selected": [], "reason": "", "catalog_size": 0, "unknown": [], "raw": ""}
         if not report["enabled"]:
             report["reason"] = "已关闭(QD_TOOL_PRESELECT=0)"
             return report
-        if self.config.tool_tier_mode != "tiered":
+        if self._host.config.tool_tier_mode != "tiered":
             report["reason"] = "非分层模式(全量已下发)"
             return report
 
-        on_demand = list(getattr(self, "_on_demand_names", []) or [])
+        on_demand = list(getattr(self._host, "_on_demand_names", []) or [])
         if not on_demand:
             report["reason"] = "无按需工具"
             return report
@@ -243,9 +383,10 @@ class PlanMixin:
         # 只作为独立 system 段传给规划器（build_plan_messages(planner_context=...)），
         # 不拼进 query——user 模板的 {query} 出现两次，拼接会注入两遍且被
         # 800 字符截断切成半句。query 本身保持纯用户问题，供共现排序/域判断/兜底使用。
-        _planner_ctx = str(getattr(self, "_planner_context", "") or "").strip()
+        _planner_ctx = str(getattr(self._host, "_planner_context", "") or "").strip()
         report["query"] = query[:200]
 
+        # 路由结论由 plan_prerun 传入（route 参数）；本函数不再自行跑旁路。
         # 三级分级：**域内优先于能力层**。
         # 能力层（capabilities/ 准入函数）是兜底：目录里排在域内之后并明确标注
         # "仅当域内无覆盖时才选"；即便模型仍选了它，lint 的 R0 也会让位裁掉。
@@ -256,7 +397,7 @@ class PlanMixin:
         #   `detect_domains`（恒 []），改由 `_finish_preselect` 读**本函数的
         #   plan 声明域**补核心子集（见 plan/tool_plan.fallback_domain_tools）。
         cap_domain = capability_domain()
-        cap_names = [n for n in on_demand if self._tool_domain(n) == cap_domain]
+        cap_names = [n for n in on_demand if self._host._tool_face._tool_domain(n) == cap_domain]
         dom_names = [n for n in on_demand if n not in set(cap_names)]
         report["capability_candidates"] = len(cap_names)
 
@@ -269,7 +410,7 @@ class PlanMixin:
             from .plan import rank_candidates as _cooc_rank
             dom_names = _cooc_rank(
                 dom_names, query, _cooc_get_weights(),
-                index=get_tool_index(self._defs_by_name))
+                index=get_tool_index(self._host._defs_by_name))
         except Exception as e:
             logger.debug("[plan-cooc] 共现排序跳过(fail-open): %s: %s",
                          type(e).__name__, e)
@@ -303,7 +444,7 @@ class PlanMixin:
         #   49.5k→75.3k +52%，按个数触发会漏掉「工具没涨、描述涨胖」。
         #   高于阈值 ⇒ 收窄域内段（省预选那一轮目录 token）；低于阈值 ⇒ 全量目录
         #   （面本就便宜，给足命中率）。0/负 ⇒ 恒分级（等价改造前行为）。
-        tier_on = tier_catalog_enabled(self._defs_by_name)
+        tier_on = tier_catalog_enabled(self._host._defs_by_name)
         cat_dom_names = dom_names
         if catalog_cap > 0 and tier_on:
             defaults = single_target_default_tools(query, dom_names)
@@ -315,7 +456,7 @@ class PlanMixin:
             "tier": tier_on,
         }
         catalog, names = build_catalog_grouped(
-            self._defs_by_name, cat_dom_names, cap_names, max_desc=60)
+            self._host._defs_by_name, cat_dom_names, cap_names, max_desc=60)
         report["catalog_size"] = len(names)
         if not names:
             report["reason"] = "目录为空"
@@ -335,13 +476,13 @@ class PlanMixin:
         skill_meta: dict = {"mode": "off", "size": 0}
         if _preselect_skill_on():
             skill_section, skill_tools_map, skill_meta = build_skill_catalog_topk(
-                getattr(self, "skills", None), query)
+                getattr(self._host, "skills", None), query)
         report["skill_catalog"] = skill_meta
         # R6 查真口径：参考技能可能来自 block2 的「全名单(hidden)」而非 top-k 展示集；
         #   parse 的 valid_skills 用【全注册技能名】而非仅 skill_tools_map(shown)，
         #   否则模型从全名单借到的隐藏技能被误判「幻觉」丢弃 ⇒ F 被降级成 G。
         try:
-            _all_sk = [str(i.get("name")) for i in (getattr(self, "skills", None).list_skills() or [])
+            _all_sk = [str(i.get("name")) for i in (getattr(self._host, "skills", None).list_skills() or [])
                        if str(i.get("name") or "").strip()]
         except Exception:
             _all_sk = []
@@ -351,7 +492,7 @@ class PlanMixin:
         # 体系，不新增平行技能字符阈值；数值进 report 供影子观测。
         report["preselect_chars"] = plan_catalog_chars(catalog, skill_section)
 
-        max_tools = max(1, int(self.config.preselect_max_tools))
+        max_tools = max(1, int(self._host.config.preselect_max_tools))
         # 闭环消费端：盘后产出的权重在这里影响"选哪些工具"
         # 权重表此前是断头路（无人读取）；本处 + 技能选择（qd_service）是它的两个
         # 消费点。提示失败一律 fail-open（空提示 = 与没有历史数据时行为一致）。
@@ -366,7 +507,7 @@ class PlanMixin:
                          type(e).__name__, e)
         # 回炉提示（渐进式 plan）：上一轮状态/结论摘要进 plan 的 history 槽，
         # 让规划器"接着做"而不是从零重规划。
-        _rh = str(getattr(self, "_replan_hint", "") or "")
+        _rh = str(getattr(self._host, "_replan_hint", "") or "")
         if _rh:
             hist_hint = (_rh + ("\n" + hist_hint if hist_hint else ""))[:1500]
             report["replan_hint"] = _rh[:300]
@@ -386,11 +527,11 @@ class PlanMixin:
             #   曾尝试用独立实例 + `QD_PRESELECT_TIMEOUT`(25s) 限制；用户要求撤回 ⇒
             #   恢复"直接使用主模型、不做额外超时覆盖"。若日后要再优化预选耗时，
             #   应改**输入规模/候选集**或换模型，而不是给它加超时。
-            resp = self.model.query(build_plan_messages(
-                query, catalog, max_tools, already=self._core_names,
+            resp = self._host.model.query(build_plan_messages(
+                query, catalog, max_tools, already=self._host._core_names,
                 history_hint=hist_hint, skills=skill_section,
                 planner_context=_planner_ctx))
-            text = self._text_of(resp)
+            text = self._host._text_of(resp)
             report["raw"] = (text or "")[:500]
             # ★ valid_names 用**合法点名集（全网）**而非目录集——
             #   目录被预过滤后，模型从正文/历史/推理里逐字捞到的目录外工具名仍然
@@ -405,6 +546,31 @@ class PlanMixin:
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
         report["domains"] = plan.get("domains") or []
+        # 枚举违规显性化（2026-12-19）：模型写 software/编程 这类词时不归一到
+        # code，也不静默丢弃——按"未声明域"处理（fail-open），并留日志/报告字段
+        # 供观测违规率（口径：提示词强制 chat|code|finance 枚举）。
+        _bad_doms = plan.get("invalid_domains") or []
+        if _bad_doms:
+            report["invalid_domains"] = list(_bad_doms)
+            try:
+                from .domain_profiles import registered_domains
+                _allow = " | ".join(("chat",) + registered_domains())
+            except Exception:  # noqa: BLE001 —— 仅日志展示
+                _allow = "chat | code | finance"
+            logger.warning("[preselect] 领域声明不在枚举内（按未声明处理）: %s；"
+                           "允许值：%s", ",".join(_bad_doms), _allow)
+        # 路由是域的唯一事实源（2026-12-19）：非空域时覆盖 plan 自声明域，
+        # 供 lint（plan=plan）与 _finish_preselect 域兜底使用。plan 在长文本里
+        # 顺手声明域会被记忆污染（实测「继续」→ finance，激活行情工具）。
+        if route and route.get("domains"):
+            _rd = list(route["domains"])
+            if _rd != list(report["domains"] or []):
+                logger.info("[route] 采用路由域=%s（plan 声明=%s）q=%s",
+                            _rd, report["domains"], (query or "")[:40])
+            report["domains"] = _rd
+            plan["domains"] = _rd
+        if route is not None:
+            report["route_signal"] = route
         # plan 层产出 skill 级规划文本（去 JSON 骨架）。
         # plan_text 全文注入执行器。
         report["plan_text"] = plan.get("plan_text") or ""
@@ -450,13 +616,13 @@ class PlanMixin:
             lint = lint_selection(
                 query, selected,
                 available_names=valid,
-                index=get_tool_index(self._defs_by_name),
+                index=get_tool_index(self._host._defs_by_name),
                 plan_text=" ".join([plan.get("goal", "")] + list(plan.get("deliverables") or [])),
                 # 【技能声明工具受保护】R4 零相关裁剪的判据是"plan 正文/域词典
                 # 是否提到它"，而技能正文（模型没读到）才是提到它的地方 ⇒
                 # 不护住就会被 R4 裁掉（补了等于没补）。护住≠免检：它仍参与
                 # R0 能力层让位、R2/R3 等其他规则（见 lint_selection）。
-                protected_names=list(self.config.extra_core_tools or [])
+                protected_names=list(self._host.config.extra_core_tools or [])
                 + [t for t in declared_added if t in selected],
                 parsed=bool(plan.get("parsed")),
                 capability_names=cap_names,
@@ -475,7 +641,7 @@ class PlanMixin:
         if not selected:
             report["reason"] = "lint 判定整体误判，已作废(回退 search_resources)"
             return self._finish_preselect(report, query, valid, plan=plan)
-        act = self.activate_tools(selected, source="preselect")
+        act = self._host._tool_face.activate_tools(selected, source="preselect")
         report["selected"] = list(act.get("activated", [])) + list(act.get("already", []))
         report["unknown"] = list(act.get("unknown", []))
         report["reason"] = "ok"
@@ -560,7 +726,7 @@ class PlanMixin:
             except Exception:
                 pass
             return report
-        act = self.activate_tools(fb, source="fallback")
+        act = self._host._tool_face.activate_tools(fb, source="fallback")
         got = list(act.get("activated", [])) + list(act.get("already", []))
         if not got:
             try:

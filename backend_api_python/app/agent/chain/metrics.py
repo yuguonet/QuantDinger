@@ -55,11 +55,33 @@ def capture_run_metrics(run_id: str, status: str = "", steps: int = 0) -> None:
 
 
 def read_daily(days: int = 30) -> list:
-    """读数脚本用：最近 N 天日更行。"""
+    """读数脚本用：最近 N 天日更行（按 ts 过滤；无/坏 ts 的行保留不静默丢）。
+
+    旧实现忽略 ``days`` 且取文件**前** 2000 行（追加文件的头部=最老），调用方
+    当"最近 N 天"用 ⇒ 观测失真（P2-6，2026-12-20）。
+    """
     try:
         # 单源（v51 守卫）：JSONL 行循环读取统一走 utils.jsonl_io——
         # 本模块自造 splitlines 循环被 test_v51 test_read_jsonl_is_single_implementation 守卫打回。
         from ..utils.jsonl_io import read_jsonl
-        return read_jsonl(_DAILY)[:2000]
+        rows = read_jsonl(_DAILY)
     except Exception:
         return []
+    try:
+        from datetime import datetime, timedelta
+        n = max(1, int(days or 0))
+        cutoff = datetime.now() - timedelta(days=n)
+        kept = []
+        for row in rows:
+            ts = str((row or {}).get("ts") or "")
+            try:
+                dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S")
+            except Exception:
+                kept.append(row)          # 无/坏 ts：保留（读数不静默丢行）
+                continue
+            if dt >= cutoff:
+                kept.append(row)
+        # 追加文件按时间升序：截尾保留最近 2000 行（旧实现截头 = 最老 2000 行）。
+        return kept[-2000:]
+    except Exception:
+        return rows[:2000]

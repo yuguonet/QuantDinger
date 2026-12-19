@@ -4,11 +4,13 @@ Store — qd_agent_traces 树形持久化层（替代旧 qd_evaluations）。
 
 职责：
   save_tree(node)   → 将整棵 EvalNode 树写入 qd_agent_traces（含所有子节点）
-  load_tree(root_id) → 从 qd_agent_traces 读取整棵树，重建 EvalNode 父子关系
   query_roots(...)   → 查询根节点列表（分页/过滤）
   update_verify(...) → 回溯时写入验证结果
   get_skill_weights() → 获取 Skill 历史权重
   get_factor_weights() → 获取因子权重
+
+注（P3-15，2026-12-19）：`load_tree`/`_row_to_node`/`query_cached_tools`/
+`get_eval_stats` 长期零调用方（仅 `chain/__init__` 导出），已删除。
 
 一张表存一棵树，用 parent_id 自引用。
 root_id 字段冗余存储根节点 id，方便快速查整棵树。
@@ -21,7 +23,7 @@ from ..log import logger
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
-from .schema import EvalNode, FactorItem, Layer, Status
+from .schema import EvalNode
 def _list_to_pg_array(items: list) -> str:
     """将 Python list 转为 PostgreSQL TEXT[] 格式。
 
@@ -50,11 +52,20 @@ def _ensure_trace_columns(cur) -> None:
     global _TRACE_COLUMNS_ENSURED
     if _TRACE_COLUMNS_ENSURED:
         return
+    # P2-2（2026-12-20）：ALTER 失败会中止整个事务（psycopg2 异常即事务边界），
+    # 后续 INSERT 全部 InFailedSqlTransaction、整棵树静默丢失。用 SAVEPOINT
+    # 把补列失败限制在局部，回滚后继续按旧库写入。
     try:
-        cur.execute("ALTER TABLE qd_agent_traces "
-                    "ADD COLUMN IF NOT EXISTS cached_tokens integer")
+        cur.execute("SAVEPOINT qd_trace_add_cached_tokens")
+        try:
+            cur.execute("ALTER TABLE qd_agent_traces "
+                        "ADD COLUMN IF NOT EXISTS cached_tokens integer")
+            cur.execute("RELEASE SAVEPOINT qd_trace_add_cached_tokens")
+        except Exception as e:
+            cur.execute("ROLLBACK TO SAVEPOINT qd_trace_add_cached_tokens")
+            logger.warning("[Store] 补列 cached_tokens 失败(按旧库继续): %s", e)
     except Exception as e:
-        logger.warning("[Store] 补列 cached_tokens 失败(按旧库继续): %s", e)
+        logger.warning("[Store] 补列 SAVEPOINT 不可用(按旧库继续): %s", e)
     _TRACE_COLUMNS_ENSURED = True
 
 
@@ -180,138 +191,8 @@ def _save_node(cur, node: EvalNode, parent_id: Optional[int], root_id: Optional[
                    root_exec_date=node.exec_date)
 
     return node_id
-# 读取
 
-def load_tree(root_id: int) -> Optional[EvalNode]:
-    """从数据库读取整棵决策树。"""
-    from app.utils.db import get_db_connection
 
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-            # BUG-2（2026-12-14）：原 SELECT 漏 plan/session_id/user_query/model/total_tokens
-            # 六列（2026-12-15 补 cached_tokens）——EvalNode 有字段但 load_tree 取不到（对账/复盘/成本审计链断）。
-            cur.execute("""
-                SELECT id, parent_id, root_id, layer, name, step_order,
-                       exec_date, stock_code, stock_name,
-                       score, direction, action, signal, confidence,
-                       timeframe, factors, output_summary, analysis,
-                       input_params, tools_called, missing_data, data_source,
-                       status, error, elapsed_ms,
-                       exit_date, exit_reason, pnl_pct, hold_days,
-                       correct, calibration,
-                       plan, session_id, user_query, model, total_tokens,
-                       cached_tokens
-                FROM qd_agent_traces
-                WHERE root_id = %s
-                ORDER BY step_order ASC
-            """, (root_id,))
-
-            rows = cur.fetchall()
-            if not rows:
-                return None
-
-            nodes: Dict[int, EvalNode] = {}
-            for row in rows:
-                node = _row_to_node(row)
-                nodes[node.id] = node
-
-            root = None
-            for node in nodes.values():
-                if node.parent_id is None or node.parent_id not in nodes:
-                    root = node
-                else:
-                    parent = nodes[node.parent_id]
-                    parent.children.append(node)
-
-            return root
-
-    except Exception as e:
-        logger.error("[Store] 读取决策树 root_id=%d 失败: %s", root_id, e)
-        return None
-def _row_to_node(row) -> EvalNode:
-    """将数据库行转为 EvalNode。
-
-    ★ 行是 RealDictRow（app.utils.db 游标固定 RealDictCursor），**必须按列名取**。
-      位置解包 `(a, b) = row` 迭代 dict 的键，拿到的是列名字符串而非值
-      （与 case_memory/evaluator 的 row['k'] 口径一致）。此前用位置解包导致
-      load_tree 完全失效（id_='id' 等），但 load_tree 暂无调用方故长期未暴露。
-    """
-    id_ = row["id"]
-    parent_id = row["parent_id"]
-    root_id = row["root_id"]
-    layer = row["layer"]
-    name = row["name"]
-    step_order = row["step_order"]
-    exec_date = row["exec_date"]
-    stock_code = row["stock_code"]
-    stock_name = row["stock_name"]
-    score = row["score"]
-    direction = row["direction"]
-    action = row["action"]
-    signal = row["signal"]
-    confidence = row["confidence"]
-    timeframe = row["timeframe"]
-    factors_json = row["factors"]
-    output_json = row["output_summary"]
-    analysis = row["analysis"]
-    input_json = row["input_params"]
-    tools_json = row["tools_called"]
-    missing_json = row["missing_data"]
-    data_source = row["data_source"]
-    status = row["status"]
-    error = row["error"]
-    elapsed_ms = row["elapsed_ms"]
-    exit_date = row["exit_date"]
-    exit_reason = row["exit_reason"]
-    pnl_pct = row["pnl_pct"]
-    hold_days = row["hold_days"]
-    correct = row["correct"]
-    calibration = row["calibration"]
-    plan = row.get("plan") or ""
-    session_id = row.get("session_id") or ""
-    user_query = row.get("user_query") or ""
-    model = row.get("model") or ""
-    total_tokens = row.get("total_tokens")
-    cached_tokens = row.get("cached_tokens")
-
-    def _parse_json(val, default=None):
-        if val is None:
-            return default if default is not None else {}
-        if isinstance(val, str):
-            try:
-                return json.loads(val)
-            except (json.JSONDecodeError, TypeError):
-                return default if default is not None else {}
-        return val
-
-    factors_raw = _parse_json(factors_json, [])
-    factors = [FactorItem.from_dict(f) for f in factors_raw] if isinstance(factors_raw, list) else []
-
-    return EvalNode(
-        id=id_, parent_id=parent_id, root_id=root_id,
-        layer=layer, name=name, step_order=step_order,
-        exec_date=exec_date, stock_code=stock_code, stock_name=stock_name,
-        score=score, direction=direction or "", action=action or "",
-        signal=signal or "", confidence=confidence,
-        timeframe=timeframe or "",
-        factors=factors,
-        output_data=_parse_json(output_json, {}),
-        analysis=analysis or "",
-        input_params=_parse_json(input_json, {}),
-        tools_called=_parse_json(tools_json, []),
-        missing_data=_parse_json(missing_json, []),
-        data_source=data_source or "",
-        status=status or Status.OK.value, error=error or "",
-        elapsed_ms=elapsed_ms or 0.0,
-        exit_date=exit_date, exit_reason=exit_reason or "",
-        pnl_pct=pnl_pct, hold_days=hold_days,
-        correct=correct, calibration=calibration or 1.0,
-        plan=plan or "", session_id=session_id or "",
-        user_query=user_query or "", model=model or "",
-        total_tokens=total_tokens,
-        cached_tokens=cached_tokens,
-    )
 # 查询
 
 def query_roots(
@@ -616,95 +497,6 @@ def get_factor_weights(skill_name: str = None) -> Dict[str, float]:
     return weights
 
 
-# [AUDIT-MASK:B1|] 第④闭环双轨之一：本函数（工具序列参考注入）与 skill_brewer
-# （酿造）同源同目的，质量门口径不一致（此处 win_rate>=0.7/MIN_SAMPLES=1；酿造 证伪<=0.3）。
-# 等混合触发（重设计稿 §2.5）与迭代旁支稳定后二选一；建议保留酿造，本通道降级 debug 开关。
-def query_cached_tools(domain: str, verb: str, noun: str, stock_code: str = None) -> Optional[List[str]]:
-    """查询 qd_agent_traces 中已验证的工具序列（编排路径缓存）。
-
-    chain_name 格式: domain+verb+noun（如 finance+analyze+stock）。
-    聚合同一工具序列的多条执行记录，取 win_rate 最高且 return_per_day 最优的。
-
-    质量门：
-      1. 样本数 >= MIN_SAMPLES
-      2. win_rate >= MIN_WIN_RATE
-      3. 工具步数 <= MAX_STEPS
-      4. 无子节点 failed
-    """
-    from app.utils.db import get_db_connection
-
-    if not verb or not noun:
-        return None
-
-    MAX_STEPS = 6         # 单轮最大步数
-
-    chain_name = _normalize_chain_name(
-        f"{domain}+{verb}+{noun}" if domain else f"{verb}+{noun}")
-
-    def _query(cur, extra_where: str, params: tuple) -> Optional[list]:
-        """聚合查询：按 tools_called 分组，取最优链路。"""
-        # 3 → 1（用户方案"第一次顺利完成后下一次直接用"）。
-        # 工具序列天然分散（同一意图不同 run 组合不同），3 样本门槛意味着永远等不到；
-        # 参考注入 fail-open 且非强制，1 样本即可注入；回测证伪由 correct 门兜底。
-        MIN_SAMPLES = 1         # 最小样本数
-        MIN_WIN_RATE = 0.7      # 最小胜率
-        
-        cur.execute(f"""
-            SELECT
-                t.tools_called,
-                COUNT(*) as executions,
-                AVG(CASE WHEN t.correct THEN 1.0 ELSE 0.0 END) as win_rate,
-                AVG(t.pnl_pct) as avg_pnl,
-                AVG(NULLIF(t.hold_days, 0)) as avg_hold_days
-            FROM qd_agent_traces t
-            WHERE t.layer = 'chain'
-              AND t.name = %s
-              AND t.status = 'ok'
-              AND t.tools_called IS NOT NULL
-              AND array_length(t.tools_called, 1) BETWEEN 1 AND %s
-              {extra_where}
-              AND NOT EXISTS (
-                  SELECT 1 FROM qd_agent_traces child
-                  WHERE child.root_id = t.id
-                    AND child.status = 'failed'
-              )
-            GROUP BY t.tools_called
-            HAVING COUNT(*) >= %s
-               AND (AVG(CASE WHEN t.correct THEN 1.0 ELSE 0.0 END) >= %s
-                    -- 未校准（correct 全 NULL，如 query/chat 类无方向预测的任务）视为
-                    -- 中性可用——只要没有一条被回测证伪（correct=FALSE）即可入选。
-                    -- 旧实现把全 NULL 的链一律拒之门外，query 类编排缓存因此永不命中。
-                    OR NOT BOOL_OR(t.correct IS FALSE))
-            ORDER BY COALESCE(AVG(t.pnl_pct), 0) / COALESCE(NULLIF(AVG(NULLIF(t.hold_days, 0)), 0), 1) DESC
-            LIMIT 1
-        """, (chain_name, MAX_STEPS) + params + (MIN_SAMPLES, MIN_WIN_RATE))
-        row = cur.fetchone()
-        if row:
-            tools = row['tools_called']
-            logger.info("[Store] 缓存命中: %s tools=%s win_rate=%.2f pnl=%.2f",
-                        chain_name, tools, row['win_rate'], row['avg_pnl'] or 0)
-            return tools if isinstance(tools, list) else list(tools)
-        return None
-
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-
-            # 精确匹配 stock_code
-            if stock_code:
-                result = _query(cur, "AND t.stock_code = %s", (stock_code,))
-                if result:
-                    return result
-                # 有具体股票但无缓存 → 不降级到全局（语义不同）
-                return None
-
-            # 无 stock_code → 取全局最优
-            return _query(cur, "", ())
-
-    except Exception as e:
-        logger.warning("[Store] 查询缓存工具链失败 %s: %s", chain_name, e)
-        return None
-
 def get_brew_states() -> list:
     """读取全部酿造状态（重设计 §2.5）——P4-4 第一步：读 `qd_brew_state`
     新表（键=name：酿造节拍行 <chain> 与修订行 revise:<skill> 同表承载）。
@@ -987,53 +779,6 @@ def query_low_weight_tools(min_appearances: int = 5, max_win_rate: float = 0.4) 
     except Exception as e:
         logger.warning("[Store] 查询工具权重失败: %s", e)
         return set()
-def get_eval_stats(chain_id: str = None) -> Dict[str, Any]:
-
-    """获取评估统计。"""
-    from app.utils.db import get_db_connection
-
-    result = {
-        "total_decisions": 0,
-        "evaluated_decisions": 0,
-        "overall_accuracy": 0.0,
-        "ready_for_decision": False,
-    }
-
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-
-            chain_filter = "AND name = %s" if chain_id else ""
-            params = [chain_id] if chain_id else []
-
-            cur.execute(f"""
-                SELECT COUNT(*) as total,
-                       COUNT(CASE WHEN correct IS NOT NULL THEN 1 END) as evaluated
-                FROM qd_agent_traces
-                WHERE parent_id IS NULL {chain_filter}
-            """, params)
-
-            row = cur.fetchone()
-            if row:
-                result["total_decisions"] = row['total']
-                result["evaluated_decisions"] = row['evaluated']
-
-            if result["evaluated_decisions"] > 0:
-                cur.execute(f"""
-                    SELECT AVG(CASE WHEN correct THEN 1.0 ELSE 0.0 END) as acc
-                    FROM qd_agent_traces
-                    WHERE parent_id IS NULL AND correct IS NOT NULL {chain_filter}
-                """, params)
-                acc = cur.fetchone()
-                if acc and acc['acc'] is not None:
-                    result["overall_accuracy"] = round(float(acc['acc']), 3)
-
-            result["ready_for_decision"] = result["evaluated_decisions"] >= 10
-
-    except Exception as e:
-        logger.warning("[Store] 获取评估统计失败: %s", e)
-
-    return result
 
 
 def get_delta_digest(chain_name: str, since_date=None, since_root_id: int = None,

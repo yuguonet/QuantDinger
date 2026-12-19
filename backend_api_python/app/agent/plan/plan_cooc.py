@@ -288,6 +288,76 @@ def build_and_save_weights(min_pairs: Optional[int] = None) -> dict:
     }
 
 
+# ── 周级调度（事件订阅方，2026-12-19 P3 边界收口） ─────────────────────
+# 迁移自 `chain/maintenance._job_plan_cooc`：cadence/幂等是**builder 自己的职责**，
+# 放回 plan 侧后 chain 不再 import plan（发布方只 emit `post_market_weekly`）。
+_WEEKLY_STATE_NAME = "plan_cooc_state.json"
+
+
+def _week_state_path():
+    from ..paths import AGENT_ROOT
+    return AGENT_ROOT / "traces" / _WEEKLY_STATE_NAME
+
+
+def _iso_week(d) -> str:
+    y, w, _ = d.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def _load_week_state() -> dict:
+    import json
+    try:
+        p = _week_state_path()
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8")) or {}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[plan-cooc] 周状态读取失败(忽略): %s", e)
+    return {}
+
+
+def _save_week_state(state: dict) -> None:
+    import json
+    try:
+        p = _week_state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)      # 原子替换
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[plan-cooc] 周状态落盘失败(忽略): %s", e)
+
+
+def weekly_rebuild(run_date: str = "") -> dict:
+    """盘后周级重建入口（`post_market_weekly` 事件订阅方；ISO 周幂等 + DOW 门控）。
+
+    - `QD_PLAN_COOC_SCHED=0` 关闭调度；`QD_PLAN_COOC_DOW`（默认 4=周五）为本周执行日，
+      未到执行日 ⇒ 跳过。
+    - 记周语义 = **不抛异常即记**（含样本不足 `built=False`——本周本就没料，重试
+      无意义，留待下周全量重算）；只有异常才不记、下轮重试。
+    """
+    from datetime import date as _date
+    if (os.getenv("QD_PLAN_COOC_SCHED", "1") or "1").strip() != "1":
+        return {"skipped": "sched_off"}
+    try:
+        d = _date.fromisoformat(str(run_date)[:10]) if run_date else _date.today()
+    except ValueError:
+        d = _date.today()
+    try:
+        dow = int(os.getenv("QD_PLAN_COOC_DOW", "4"))
+    except ValueError:
+        dow = 4
+    if d.weekday() < dow:               # 本周尚未到执行日（0=周一…4=周五）
+        return {"skipped": "before_dow"}
+    wk = _iso_week(d)
+    state = _load_week_state()
+    if state.get("plan_cooc_week") == wk:
+        return {"skipped": "already_this_week", "week": wk}
+    res = build_and_save_weights()
+    state["plan_cooc_week"] = wk
+    _save_week_state(state)
+    return res
+
+
 # 权重缓存：按 (路径, mtime) 失效——每 run 至多 stat 一次，换权重文件立即生效
 _WEIGHTS_CACHE: Dict[str, object] = {"key": None, "w": None}
 
@@ -435,7 +505,7 @@ def _domain_face(query: str, k: int) -> List[str]:
       （把 `weighted` 衬托成虚假提升）。域语义唯一事实源是在线预选 LLM，离线代理
       只能吃确定性信号，故改用两条：
         ① 单标的十维代表集（`single_target_default_tools`：「分析600519」类问法）；
-        ② 域词面 `claims.classify_domain`（与 `qd_agent_decisions.domain` 写入侧
+        ② 域词面 `routing.classify_domain`（与 `qd_agent_decisions.domain` 写入侧
            同口径）→ 映射到工具域（`DATA_DOMAIN_TOOLS` 的 finance/code/knowledge），
            域内先十维代表再注册表序（与 R1/域兜底的 `_core_order` 同口径）。
       两条都空（闲聊/多标的无域词）⇒ 返回 []，`heldout_recall` 如实记 0 覆盖，
@@ -456,7 +526,7 @@ def _domain_face(query: str, k: int) -> List[str]:
             return out[:k]
     dom = ""
     try:
-        from ..chain.claims import classify_domain
+        from ..routing import classify_domain
         dom = str(classify_domain(str(query or ""), "") or "").strip()
     except Exception:
         dom = ""

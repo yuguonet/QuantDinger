@@ -4,7 +4,8 @@ environments that do not ship ``rg``.
 Resolution order:
 
 1. ``MIMOAGENT_RG_PATH`` — an explicit host path to an ``rg`` binary.
-2. The user cache (``platformdirs.user_cache_dir("mimoagent")/ripgrep/<version>/rg``).
+2. The user cache (``$MIMOAGENT_CACHE_DIR`` or the platform cache dir,
+   e.g. ``%LOCALAPPDATA%/mimoagent/Cache`` on Windows) under ``ripgrep/<version>/rg``.
 3. Download ``MIMOAGENT_RG_URL`` (default: the ``x86_64-unknown-linux-musl``
    tarball of the pinned ripgrep release on GitHub; a fully static build that
    runs on glibc and musl images alike) into that cache.
@@ -44,8 +45,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from platformdirs import user_cache_dir
-
 RG_VERSION = "15.1.0"
 RG_ASSET = f"ripgrep-{RG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
 DEFAULT_RG_URL = f"https://github.com/BurntSushi/ripgrep/releases/download/{RG_VERSION}/{RG_ASSET}"
@@ -76,7 +75,11 @@ def _cache_dir() -> Path:
         base = os.getenv("MIMOAGENT_CACHE_DIR") or os.path.join(
             os.path.expanduser("~"), ".cache", "mimoagent-qd")
         return Path(base) / "ripgrep" / RG_VERSION
-    return Path(os.getenv("MIMOAGENT_CACHE_DIR") or user_cache_dir("mimoagent")) / "ripgrep" / RG_VERSION
+    # platformdirs 未在 requirements 声明，缺失会让 glob/grep 整体导入失败；
+    # 按 XDG 惯例手写同一路径（2026-12-20 本机实证）。
+    base = os.getenv("MIMOAGENT_CACHE_DIR") or str(
+        Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "mimoagent")
+    return Path(base) / "ripgrep" / RG_VERSION
 
 
 def _is_runnable(path: Path) -> bool:

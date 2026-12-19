@@ -64,12 +64,9 @@ def _pup_inject_block(entity_code: str) -> str:
     if not re.fullmatch(r"\d{6}", code):
         return ""
     try:
-        from ...chain.c3p import p_base_of
-        try:
-            from ...chain.prediction_contract import CALIBRATED
-            src = CALIBRATED
-        except Exception:
-            src = "calibrated(冻结T+1系数)"
+        # pack 出站端口（P1-7 依赖面铁律）：不直接反向 import chain。
+        from ..host import probability_base as p_base_of, probability_caliber
+        src = probability_caliber("calibrated(冻结T+1系数)")
         _blocks = []
         for _hz, _label in ((1, "T+1"), (3, "T+3"), (5, "T+5")):
             try:
@@ -126,20 +123,17 @@ def _market_today_facts_block() -> str:
     """
     try:
         from app.utils.trading_calendar import current_data_day, is_trading_day
-        # 2026-12-14（约束 #4 修正）：走注册表标准执行面（ToolProvider.get +
-        # FnToolAdapter.execute，与 Agent/技能同管线），不再 from-import 绑模块路径
-        # ——后者绕注册表，工具原地改名/下架时炸此处。
-        from ...tools._base import ToolProvider
-        from ...tools._fn_adapter import FnToolAdapter
+        # 2026-12-14（约束 #4 修正）：走注册表标准执行面（与 Agent/技能同管线），
+        # 不再 from-import 绑模块路径——后者绕注册表，工具原地改名/下架时炸此处。
+        # 2026-12-19（P1-7）：执行入口收口到 pack 出站端口 `host.run_registered_tool`
+        # （端口层持有 ToolProvider/FnToolAdapter，pack 不再碰 tools 私有模块）。
+        from ..host import run_registered_tool
 
         date_eff = current_data_day()
         if not is_trading_day(date_eff):
             return ""
-        _tool = ToolProvider.get_or_build().get("stock_rank")
-        if _tool is None:
-            return ""
-        out = FnToolAdapter(_tool, domain="finance").execute(
-            {"view": "limit", "date": date_eff})
+        out = run_registered_tool("stock_rank", {"view": "limit", "date": date_eff},
+                                  domain="finance")
         pool = out.get("output") if isinstance(out, dict) else out
         if not isinstance(pool, dict):
             pool = {}

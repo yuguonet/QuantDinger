@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -158,26 +159,45 @@ def _win_paths_to_posix(cmd: str) -> str:
     return _WIN_PATH_TOKEN.sub(lambda m: m.group(0).replace("\\", "/"), cmd)
 
 
-if os.name == "nt":
-    # Git POSIX 工具链前置进程 PATH（cat/[.exe 等；含 rg 目录由 ripgrep 补丁负责）
-    _git_dirs = [d for d in _locate_git_bin_dirs()
-                 if d not in os.environ.get("PATH", "").split(os.pathsep)]
-    if _git_dirs:
-        os.environ["PATH"] = os.pathsep.join(_git_dirs + [os.environ.get("PATH", "")])
-        logger.info("[mimoagent-qd] Git POSIX 工具链已前置 PATH：%s",
-                    os.pathsep.join(_git_dirs))
-    else:
-        logger.warning(
-            "[mimoagent-qd] 未找到 Git for Windows 的 POSIX 工具链（cat.exe）；"
-            "Windows 上 POSIX 命令可能失败。请安装 Git for Windows。")
-    # 真解释器目录移到最前（必须在 Git 前置之后执行，否则被 Git dirs 顶掉）
-    _front_python_interpreter()
-    _GIT_BASH = _find_git_bash_exe()
-    if not _GIT_BASH:
-        logger.warning(
-            "[mimoagent-qd] 未找到 bash.exe；execute 将回退 cmd.exe（POSIX 命令会失败）。")
-else:
-    _GIT_BASH = ""
+_GIT_BASH = ""
+_POSIX_ENV_READY = False
+_POSIX_ENV_LOCK = threading.Lock()
+
+
+def _ensure_posix_env() -> str:
+    """[QD] Windows POSIX 执行环境**惰性**初始化（幂等；返回 bash.exe 路径）。
+
+    原实现放在模块导入期：`import env` 即改进程 PATH、必要时在解释器目录写
+    python3.exe、`which("bash")` —— 导入副作用不可控、测试与 CLI 都被牵连
+    （P2-13，2026-12-20）。现收敛到 `LocalEnvironment.start()` 与首次执行。
+    """
+    global _GIT_BASH, _POSIX_ENV_READY
+    with _POSIX_ENV_LOCK:
+        if _POSIX_ENV_READY:
+            return _GIT_BASH
+        if os.name != "nt":
+            _POSIX_ENV_READY = True
+            return _GIT_BASH
+        # Git POSIX 工具链前置进程 PATH（cat/[.exe 等；含 rg 目录由 ripgrep 补丁负责）
+        _git_dirs = [d for d in _locate_git_bin_dirs()
+                     if d not in os.environ.get("PATH", "").split(os.pathsep)]
+        if _git_dirs:
+            os.environ["PATH"] = os.pathsep.join(
+                _git_dirs + [os.environ.get("PATH", "")])
+            logger.info("[mimoagent-qd] Git POSIX 工具链已前置 PATH：%s",
+                        os.pathsep.join(_git_dirs))
+        else:
+            logger.warning(
+                "[mimoagent-qd] 未找到 Git for Windows 的 POSIX 工具链（cat.exe）；"
+                "Windows 上 POSIX 命令可能失败。请安装 Git for Windows。")
+        # 真解释器目录移到最前（必须在 Git 前置之后执行，否则被 Git dirs 顶掉）
+        _front_python_interpreter()
+        _GIT_BASH = _find_git_bash_exe()
+        if not _GIT_BASH:
+            logger.warning(
+                "[mimoagent-qd] 未找到 bash.exe；execute 将回退 cmd.exe（POSIX 命令会失败）。")
+        _POSIX_ENV_READY = True
+        return _GIT_BASH
 
 
 class LocalEnvironment:
@@ -186,8 +206,8 @@ class LocalEnvironment:
         self.config = config_class(**kwargs)
 
     def start(self):
-        """No-op for local environment."""
-        pass
+        """[QD] 惰性初始化 Windows POSIX 环境（原在模块导入期，P2-13）。"""
+        _ensure_posix_env()
 
     # ── [QD] POSIX 执行后端：命令写临时 .sh 交 Git Bash ──────────────────
     def _run_via_gitbash(self, command: str, cwd: str, timeout: int) -> dict:
@@ -241,7 +261,8 @@ class LocalEnvironment:
         if timeout is None:
             timeout = self.config.timeout
         cwd = cwd or self.config.cwd or os.getcwd()
-        if os.name == "nt" and _GIT_BASH:
+        bash = _ensure_posix_env() if os.name == "nt" else ""
+        if bash:
             return self._run_via_gitbash(command, cwd, timeout)
         return self._run_via_comspec(command, cwd, timeout)
 
@@ -252,7 +273,7 @@ class LocalEnvironment:
     def copy_to(self, src_path: str, dest_path: str, *, timeout: int = 300, max_retries: int = 10) -> None:
         """Copy a file or directory into the "environment" (plain local copy)."""
         # [QD] POSIX 目标路径必须与 execute 同走 bash 通道（/tmp 语义一致性）
-        if os.name == "nt" and _GIT_BASH and str(dest_path).startswith("/"):
+        if os.name == "nt" and _ensure_posix_env() and str(dest_path).startswith("/"):
             import shlex as _shlex
 
             src = str(src_path)

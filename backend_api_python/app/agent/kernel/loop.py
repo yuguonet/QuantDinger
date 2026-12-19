@@ -198,10 +198,10 @@ class BaseAgent(ABC):
                     return self.IDLE_STATUS, self._last_assistant_text()
                 self.after_step()
             except NonTerminatingException as e:
-                self.add_message("user", str(e))
+                self.add_message("user", f"【内核工具调用纠正】{e}")
                 self.after_step()
             except TerminatingException as e:
-                self.add_message("user", str(e))
+                self.add_message("user", f"【内核工具调用终止】{e}")
                 return type(e).__name__, str(e)
 
     @abstractmethod

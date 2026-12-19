@@ -7,13 +7,11 @@
   **不是**改任何行为 —— 所以本文件守的是「契约不变」，不是「实现不变」。
 
 三条必须守住的东西：
-  ① 对外名字不变：`qd_service` / `message_queue` / `qd_smoke` / `tool_discovery`
-     都从 `qd_agent` 取 `QDAgent` / `QDAgentConfig` / hooks 四件套，且运行时会
-     调 `agent.activate_tools()` / `agent.trace_prefetch()` 等实例方法。
-     ⇒ 拆成 mixin 后，这些名字必须**仍然能在 QDAgent 上 getattr 到**。
-  ② MRO 不变：mixin 必须排在 `MimocodeAgent` **之前**，否则
-     `ToolFaceMixin._build_tool_registry` 里的 `super()` 会落到 object 而不是
-     mimo 原版实现 ⇒ 工具面直接空掉。
+  ① 对外 facade 不变：`qd_service` / `message_queue` / `qd_smoke` / `tool_discovery`
+     仍从 `qd_agent` 取 `QDAgent` / `QDAgentConfig` / hooks 四件套，并调用
+     `agent.activate_tools()` / `agent.trace_prefetch()` 等稳定入口。
+  ② 组合边界明确：QDAgent 只继承 `MimocodeAgent`，六能力各有唯一 Service owner；
+     核心工具工厂与 grounding 重写执行器显式注入，不依赖 MRO 或动态转发。
   ③ 命名空间守卫不失效：`test_agent_attr_namespace.py` 原先只静态扫
      `qd_agent.py` 一个文件；方法散到多个文件后它扫不到 `self.X = ...`
      ⇒ 2026-10-12 血案（`_run_tool_calls`）的网会破一个洞。故守卫一并扩到
@@ -23,15 +21,16 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
 
 # 【2026-10-13·P5】legacy 目录**不再进 sys.path**，包内一律相对导入，
 # 因此测试也改用绝对导入 `app.agent.*`（与包外生产代码同款）。
-from app.agent.qd_grounding import GroundingMixin
-from app.agent.qd_guards import GuardMixin
-from app.agent.qd_plan import PlanMixin
-from app.agent.qd_tool_face import ToolFaceMixin
-from app.agent.qd_budgeting import BudgetMixin
-from app.agent.qd_aftercare import AftercareMixin
+from app.agent.qd_grounding import GroundingService
+from app.agent.qd_guards import GuardService
+from app.agent.qd_plan import PlanService
+from app.agent.qd_tool_face import ToolFaceService
+from app.agent.qd_budgeting import BudgetService
+from app.agent.qd_aftercare import AftercareService
 
 _BACKEND = Path(__file__).resolve().parent.parent
 _LEGACY_DIR = _BACKEND / "app" / "agent"
@@ -50,30 +49,33 @@ SPLIT_MODULES = (
     "qd_grounding",    # 数字溯源门
 )
 
-# QDAgent 对外必须仍然具备的成员（缺一个就是拆分时漏搬了）。
-# 来源：qd_service.py:27 re-export + tool_discovery / qd_smoke 的运行时调用。
+# QDAgent 只保留内核覆写与真实公开 facade；能力实现各有唯一服务 owner。
 REQUIRED_MEMBERS = (
-    # 循环主干
     "run", "_run_inner", "step", "after_step", "execute_action",
-    # 工具面
-    "activate_tools", "active_tool_names", "_sync_tool_tiers", "_tool_domain",
-    "_build_tool_registry", "_collect_tool_functions",
-    "_maybe_register_capabilities", "_tool_map_text", "_tool_availability_text",
-    "get_model_query_kwargs", "_active_tool_definitions",
-    # 预选
-    "_run_external_plan", "_preselect_query", "_finish_preselect",
-    "_empty_route",
-    # 守卫
-    "_trading_confirm_guard", "_danger_guard", "_deny",
-    # 预算
-    "_account_budget", "_last_step_tool_calls",
-    # 收尾
-    "_make_collector", "_plan_lint", "_finish_collector", "_c3p_pipeline",
-    "_record_case", "_intake_accountability", "_trace_tool",
-    # 溯源 + 事件
-    "_observation_corpus", "_grounding_violation", "_emit_action_step",
+    "activate_tools", "active_tool_names", "_build_tool_registry",
+    "get_model_query_kwargs", "plan_prerun", "supplement_skill_declared",
+    "_plan_prerun", "wait_tail", "_budget_summary_turn", "_emit_action_step",
     "trace_prefetch",
 )
+SERVICE_MEMBERS = {
+    "_tool_face": (ToolFaceService, (
+        "_build_tool_registry", "_sync_tool_tiers", "_tool_domain",
+        "_collect_tool_functions", "_maybe_register_capabilities", "_tool_map_text",
+        "_tool_availability_text", "_active_tool_definitions", "activate_tools",
+        "active_tool_names", "reset_run_activation", "get_model_query_kwargs")),
+    "_plan": (PlanService, (
+        "plan_prerun", "_run_external_plan", "_preselect_query",
+        "_finish_preselect", "_empty_route", "supplement_skill_declared")),
+    "_guards": (GuardService, ("_trading_confirm_guard", "_danger_guard", "_deny")),
+    "_qd_budget": (BudgetService, (
+        "_account_budget", "_last_step_tool_calls", "_maybe_turn_compact")),
+    "_aftercare": (AftercareService, (
+        "_make_collector", "_plan_lint", "_spawn_tail", "_c3p_pipeline",
+        "_record_case", "_intake_accountability", "_trace_tool", "wait_tail")),
+    "_grounding": (GroundingService, (
+        "_run_grounding_gate", "_observation_corpus", "_grounding_violation",
+        "_evidence_digest", "_run_evidence_review_call")),
+}
 # ═══════════════════════════════════════════════════════════════
 #  ① 结构：拆分真的发生了
 # ═══════════════════════════════════════════════════════════════
@@ -104,20 +106,16 @@ def test_split_modules_exist_and_importable() -> None:
 # ═══════════════════════════════════════════════════════════════
 
 def test_qd_agent_exposes_required_members() -> None:
-    """QDAgent 必须仍然具备全部对外成员（mixin 继承也算）。
-
-    守的是运行时契约：`tools/tool_discovery.py` 调 `agent.activate_tools()`、
-    `qd_service` 调 `agent.trace_prefetch()` —— getattr 不到就是当场崩。
-    """
+    """公开 facade 留在 QDAgent，能力实现只由对应服务持有。"""
     from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
     agent_cls = qd_agent.QDAgent
 
     missing = [m for m in REQUIRED_MEMBERS if not hasattr(agent_cls, m)]
-    assert not missing, (
-        f"拆分后 QDAgent 丢失成员 {missing} —— 运行时调用方会 AttributeError")
-
-    # 继承链必须仍然以 mimo 执行核为终点（不是把 MimocodeAgent 换掉了）
+    assert not missing, f"QDAgent 丢失公开成员 {missing}"
+    for owner, (service, members) in SERVICE_MEMBERS.items():
+        lost = [m for m in members if not hasattr(service, m)]
+        assert not lost, f"{owner}={service.__name__} 丢失能力成员 {lost}"
     assert issubclass(agent_cls, MimocodeAgent)
 
 
@@ -141,73 +139,70 @@ def test_module_level_names_still_reexported() -> None:
     assert "[参考资料]" in notes
 
 
-def test_mro_places_mixins_before_mimo_core() -> None:
-    """MRO 红线：所有 mixin 必须排在 MimocodeAgent 前面。
-
-    ★ 为什么这条要单独钉：`ToolFaceMixin._build_tool_registry` 里有
-    `super()._build_tool_registry()`。若 mixin 排在 MimocodeAgent 之后，
-    这个 super() 就再也碰不到 mimo 原版实现 ⇒ 工具注册表里一个工具都没有，
-    而且**不报错**、只是模型说什么都做不了 —— 属于最难受的那类静默故障。
-    """
+def test_tool_registry_core_factory_is_explicit(monkeypatch) -> None:
+    """核心工具工厂由 QDAgent 显式注入，不再依赖 mixin MRO 中的 super()。"""
     from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
-    mro = qd_agent.QDAgent.__mro__
-    names = [c.__name__ for c in mro]
+    core = object()
+    wrapped = object()
+    seen = {}
 
-    assert "MimocodeAgent" in names
-    core_at = names.index("MimocodeAgent")
-    mixins = [n for n in names[:core_at] if n.endswith("Mixin")]
-    assert mixins, (
-        f"QDAgent 的 MRO 里 MimocodeAgent 之前没有任何 Mixin（MRO={names}）"
-        f"—— 说明拆分被回退成了单类")
-    # 执行核本体（QDAgent 自己）排在最前，mixin 紧随其后，最后是 mimo
-    assert names[0] == "QDAgent"
+    class _Face:
+        def _build_tool_registry(self, build_core):
+            seen["build_core"] = build_core
+            return wrapped
+
+    monkeypatch.setattr(MimocodeAgent, "_build_tool_registry", lambda self: core)
+    agent = object.__new__(qd_agent.QDAgent)
+    agent._tool_face = _Face()
+    assert agent._build_tool_registry() is wrapped
+    assert seen["build_core"]() is core
 
 
-def test_capability_bases_explicit_and_match_mro() -> None:
-    """能力装配（2026-12-18 去 metaclass / 去 `_CAPABILITY_MIXINS` 后）。
-
-    唯一事实源 = **类定义 bases**。三条判据：
-    ① bases 前 N 项全是 Mixin 且非空；
-    ② 其名字序 == `__mro__` 中 MimocodeAgent 之前的 mixin 序；
-    ③ 末位 base 必须是 MimocodeAgent（MRO 红线：mixin 的 super() 要能碰到内核）。
-    原先的 `_CAPABILITY_MIXINS` 表是 bases 的第二份副本，改一处忘另一处即静默
-    漂移——已删除，不再需要「表序 vs bases 序」对拍。
-    """
+def test_capability_composition_has_single_kernel_base() -> None:
+    """QDAgent 只继承执行核；不得以空 mixin 或动态转发伪装组合。"""
     from app.agent.kernel.agent import MimocodeAgent
     qd_agent = importlib.import_module("app.agent.qd_agent")
     agent_cls = qd_agent.QDAgent
 
-    bases = agent_cls.__bases__
-    assert bases and bases[-1] is MimocodeAgent, (
-        f"MimocodeAgent 必须是末位 base（实际 bases={[c.__name__ for c in bases]}）")
-    caps = bases[:-1]
-    caps_names = [c.__name__ for c in caps]
-    assert caps, "QDAgent 的 bases 里没有任何能力 Mixin —— 能力层被抹掉"
-    for c in caps:
-        assert c.__name__.endswith("Mixin"), f"base 内 {c.__name__} 不是 Mixin 类"
-
-    mro_names = [c.__name__ for c in agent_cls.__mro__]
-    core_at = mro_names.index("MimocodeAgent")
-    mro_mixins = [n for n in mro_names[:core_at] if n.endswith("Mixin")]
-    assert mro_mixins == caps_names, (
-        f"bases mixin 序 {caps_names} 与 MRO mixin 序 {mro_mixins} 不一致")
+    assert agent_cls.__bases__ == (MimocodeAgent,)
+    assert not any(c.__name__.endswith("Mixin") for c in agent_cls.__mro__)
+    assert "__getattr__" not in agent_cls.__dict__
+    for attr in ("TOOLS_FACE", "PRESELECT", "GUARDS", "BUDGET", "AFTERCARE", "GROUNDING"):
+        assert attr not in agent_cls.__dict__
 
 
-def test_capability_tables_explicit_attributes() -> None:
-    """P2-9 六张表显式声明、全是 Mixin 子类(单文件可查/可单测)。"""
-    qd_agent = importlib.import_module("app.agent.qd_agent")
-    agent_cls = qd_agent.QDAgent
-    expected = {
-        "TOOLS_FACE": "ToolFaceMixin", "PRESELECT": "PlanMixin",
-        "GUARDS": "GuardMixin", "BUDGET": "BudgetMixin",
-        "AFTERCARE": "AftercareMixin", "GROUNDING": "GroundingMixin",
-    }
-    for attr, expected_cls in expected.items():
-        cls = getattr(agent_cls, attr, None)
-        assert cls is not None, f"QDAgent.{attr} 未声明"
-        assert cls.__name__ == expected_cls, (
-            f"QDAgent.{attr} = {cls.__name__} ≠ {expected_cls}")
+def test_capability_services_explicit_host() -> None:
+    """六服务都显式持有宿主；服务自身不另建运行状态副本。"""
+    host = object()
+    for owner, (service, _members) in SERVICE_MEMBERS.items():
+        composed = service(host)
+        assert composed._host is host, f"{owner} 未显式持有宿主"
+        state = set(composed.__dict__)
+        assert state == {"_host"}, f"{owner} 出现第二份实例状态：{state - {'_host'}}"
+
+
+def test_real_agent_composes_services_and_interceptor_order() -> None:
+    """真实构造同时验证六服务装配与 Guard→参数修正 interceptor 顺序。"""
+    from app.agent.qd_agent import QDAgent
+    from app.agent.runtime.env import get_environment
+
+    agent = QDAgent(
+        object(), get_environment({"environment_class": "local"}),
+        trace_enabled=False, trading_confirm=True, danger_guard=True)
+    for owner, (service, _members) in SERVICE_MEMBERS.items():
+        composed = getattr(agent, owner)
+        assert isinstance(composed, service)
+        assert composed._host is agent
+
+    names = [getattr(item, "__name__", type(item).__name__)
+             for item in agent._action_interceptors]
+    expected = ["_trading_confirm_guard", "_danger_guard", "_bash_fileop_guard",
+                "_write_param_fix", "_skill_args_param_fix"]
+    positions = [names.index(name) for name in expected]
+    assert positions == sorted(positions), f"interceptor 顺序漂移：{names}"
+    assert agent.get_model_query_kwargs(no_tools=True) == {}
+    assert isinstance(agent.active_tool_names(), list)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -220,7 +215,7 @@ def test_empty_route_classification() -> None:
     标签必须**稳定**：改文案不能断统计，所以只认关键字、认不出归 unknown。
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
-    f = qd_agent.QDAgent._empty_route
+    f = PlanService._empty_route
     assert f({"reason": "模型未点名(可能是纯问答)"}) == "no_pick"
     assert f({"reason": "lint 判定整体误判，已作废"}) == "lint_void"
     assert f({"reason": "预选调用失败(fail-open): Timeout"}) == "call_error"
@@ -234,14 +229,14 @@ def test_deny_output_shape() -> None:
     下游（trace / after_step）按 `success` 判错误、按 metadata 判被拒原因。
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
-    out = qd_agent.QDAgent._deny("bash", "危险命令拒绝执行: rm -rf /")
+    out = GuardService._deny("bash", "危险命令拒绝执行: rm -rf /")
     assert out["success"] is False
     assert "安全策略拒绝" in out["output"]
     assert out["metadata"]["tool"] == "bash"
     assert out["metadata"]["danger_denied"] is True
 
 
-class _FakeSelf(GuardMixin, PlanMixin, GroundingMixin):
+class _FakeSelf:
     """替身：**继承**被测 mixin，只补它们真正读到的那几个属性。
 
     用替身而不是真造 QDAgent（真造要 model + env + 工具面冷启动 3s），
@@ -264,40 +259,40 @@ def test_danger_guard_denies_credentials_and_destructive_cmds() -> None:
     被误拒过一次。这个正则里的 `(?!null\b)` 就是那次事故留下的。
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
-    guard = qd_agent.QDAgent._danger_guard
+    guard = GuardService(_FakeSelf())._danger_guard
 
-    denied = guard(_FakeSelf(), {"tool": "read",
+    denied = guard({"tool": "read",
                                  "params": {"path": "/home/u/.ssh/id_rsa"}})
     assert denied is not None and "安全策略拒绝" in denied["output"]
 
-    denied = guard(_FakeSelf(), {"tool": "bash",
+    denied = guard({"tool": "bash",
                                  "params": {"command": "rm -rf /data"}})
     assert denied is not None
 
-    denied = guard(_FakeSelf(), {"tool": "read",
+    denied = guard({"tool": "read",
                                  "params": {"path": "/app/.env"}})
     assert denied is not None
 
     # M11（2026-12-10 审计修复）：原「已知边界·本次不改」已收紧 —— `_DENY_PATH_RE`
     #   的 `.env` 分支改为 `(^|/|\s)\.env($|/|\s)`，"cat .env" 这类**相对/空格前缀**
     #   也拦；`.env.example`（.env 后跟 `.`）不匹配、仍放行（见下方正/负例）。
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "cat .env"}}) is not None
     # M11 补破坏性缺口：find -delete / chmod 777 / rm 分离式 -r -f 都应拦
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "find . -name x -delete"}}) is not None
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "chmod 777 /"}}) is not None
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "rm -r -f x"}}) is not None
     # `.env.example` 等非敏感样板必须放行（不被 `.env` 分支误伤）
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "cat .env.example"}}) is None
 
     # 无害重定向必须放行
-    assert guard(_FakeSelf(), {"tool": "bash",
+    assert guard({"tool": "bash",
                                "params": {"command": "which python 2>/dev/null"}}) is None
-    assert guard(_FakeSelf(), {"tool": "read",
+    assert guard({"tool": "read",
                                "params": {"path": "src/main.py"}}) is None
 
 
@@ -308,7 +303,7 @@ def test_preselect_query_strips_injection_blocks() -> None:
     问天气却点名 7 个股票工具 ⇒ token +136%。三级来源优先级如下。
     """
     qd_agent = importlib.import_module("app.agent.qd_agent")
-    f = qd_agent.QDAgent._preselect_query
+    f = lambda host, task: PlanService(host)._preselect_query(task)
 
     # ① service 显式挂的原始问题最准
     assert f(_FakeSelf(last_user_query="明天买什么股"),
@@ -343,12 +338,13 @@ def _tier_self(tools: dict, **cfg):
         def get(self, n):
             return self._t[n]
 
-    class _S(ToolFaceMixin):
+    class _S:
         pass
 
     s = _S()
     s.tool_registry = _Reg(tools)
     s.config = SimpleNamespace(on_demand_tools=[], extra_core_tools=[], **cfg)
+    s._tool_face = ToolFaceService(s)
     return s
 
 
@@ -379,7 +375,7 @@ def test_tool_tier_classification() -> None:
         "meta_tool": FnToolAdapter(_f, domain="meta"),
         "fin_tool": FnToolAdapter(_f, domain="finance"),
     })
-    s._sync_tool_tiers()
+    s._tool_face._sync_tool_tiers()
     assert set(s._core_names) == {"bash", "common_tool", "meta_tool"}, s._core_names
     assert s._on_demand_names == ["fin_tool"], s._on_demand_names
 
@@ -397,10 +393,10 @@ def test_tool_map_marks_activated_tools() -> None:
         return ""
 
     s = _tier_self({"fin_tool": FnToolAdapter(_f, domain="finance")})
-    s._sync_tool_tiers()
-    assert "[已激活" not in s._tool_map_text(), "未激活时不该有已激活段"
+    s._tool_face._sync_tool_tiers()
+    assert "[已激活" not in s._tool_face._tool_map_text(), "未激活时不该有已激活段"
     s._activated = ["fin_tool"]
-    text = s._tool_map_text()
+    text = s._tool_face._tool_map_text()
     assert "[已激活" in text, text
     # 只判**这一段**的内容：这段的价值是告诉模型"可以直接调、不用再检索"
     seg = text.split("[已激活")[1].split("[按需")[0]
@@ -415,7 +411,7 @@ def test_budget_accumulates_across_steps() -> None:
     """
     from types import SimpleNamespace
 
-    class _S(BudgetMixin):
+    class _S:
         pass
 
     s = _S()
@@ -425,10 +421,11 @@ def test_budget_accumulates_across_steps() -> None:
     s.messages = []
     s.trace = None
     s.config = SimpleNamespace(run_step_cap=0)
+    budget = BudgetService(s)
 
     s._last_request_tokens = 1000
-    s._account_budget()
-    s._account_budget()
+    budget._account_budget()
+    budget._account_budget()
     assert s._qd_run_tokens == 2000, s._qd_run_tokens
     assert s._qd_run_steps_total == 2, s._qd_run_steps_total
 
@@ -441,13 +438,13 @@ def test_budget_accumulates_across_steps() -> None:
     s._last_request_tokens = 1000
     s._qd_run_tool_calls = 60          # 站在预算线上，下一步 +5 ⇒ 65 > 60
     try:
-        s._account_budget()
+        budget._account_budget()
         raise AssertionError("超预算没熔断 —— 成本记账失效")
     except LimitsExceeded:
         pass
 
 
-def test_aftercare_call_order_is_contract() -> None:
+def test_aftercare_call_order_is_contract(monkeypatch) -> None:
     """收尾顺序 intake → c3p → case 是**契约**，不是实现细节。
 
     · C3P 在 intake 之后：它要吃 intake 产出的 claim（claim.subject 是 p_base 原料）；
@@ -466,7 +463,7 @@ def test_aftercare_call_order_is_contract() -> None:
         def flush(self):
             return 1
 
-    class _S(AftercareMixin):
+    class _S:
         def __init__(self):
             self.calls = []
             self._collector = _Collector()
@@ -474,17 +471,18 @@ def test_aftercare_call_order_is_contract() -> None:
             self.model = SimpleNamespace(token_stats=None, config=None)
             self.trace = None
 
-        def _intake_accountability(self, *a):
-            self.calls.append("intake")
-
-        def _c3p_pipeline(self, *a):
-            self.calls.append("c3p")
-
-        def _record_case(self, *a):
-            self.calls.append("case")
-
+    import app.agent.qd_aftercare as aftercare_module
+    monkeypatch.setattr(aftercare_module, "_TAIL_ASYNC_ON", False)
     s = _S()
-    s._finish_collector("答", "ok")
+    aftercare = AftercareService(s)
+    monkeypatch.setattr(AftercareService, "_plan_lint", lambda *a: None)
+    monkeypatch.setattr(AftercareService, "_intake_accountability",
+                        lambda *a: s.calls.append("intake"))
+    monkeypatch.setattr(AftercareService, "_c3p_pipeline",
+                        lambda *a: s.calls.append("c3p"))
+    monkeypatch.setattr(AftercareService, "_record_case",
+                        lambda *a: s.calls.append("case"))
+    aftercare._spawn_tail("答", "ok", None)
     assert s.calls == ["intake", "c3p", "case"], s.calls
     assert s._collector is None, "收尾后必须摘掉 collector（否则跨 run 串线）"
 
@@ -561,8 +559,33 @@ def test_grounding_violation_returns_none_when_module_missing(monkeypatch) -> No
     # 传明显不可溯源的文本 + 空语料，若模块可用应给出 guide；不可用返回 None。
     # 这里只断言「不抛异常且返回值是 str 或 None」—— 判定质量由 utils/grounding
     # 自己的测试守，本处只守接口契约。
-    out = qd_grounding.GroundingMixin._grounding_violation("沪深300涨了 3.21%", "")
+    out = qd_grounding.GroundingService._grounding_violation("沪深300涨了 3.21%", "")
     assert out is None or isinstance(out, str)
+
+
+def test_grounding_rewrite_uses_injected_runner(monkeypatch) -> None:
+    """重写轮只调用显式注入的内核 runner，不依赖服务类的 MRO。"""
+    host = SimpleNamespace(
+        config=SimpleNamespace(grounding_gate=True, grounding_max_retries=1),
+        messages=[],
+        # 2026-12-19 域门：数字溯源只对 finance/data 生效；给金融语境才触发重写。
+        last_user_query="分析一下贵州茅台明日走势")
+    service = GroundingService(host)
+    verdicts = iter(["补来源", None])
+    monkeypatch.setattr(service, "_observation_corpus", lambda: "原始证据")
+    monkeypatch.setattr(service, "_grounding_violation_timed",
+                        lambda text, corpus: next(verdicts))
+    monkeypatch.setattr(service, "_banned_violation", lambda text: None)
+    calls = []
+
+    def _rewrite(prompt):
+        calls.append(prompt)
+        return "ok", "已重写"
+
+    status, message = service._run_grounding_gate(
+        "ok", "含未溯源数字", run_rewrite=_rewrite)
+    assert (status, message) == ("ok", "已重写")
+    assert len(calls) == 1 and "补来源" in calls[0]
 
 
 def test_observation_corpus_collects_tool_messages() -> None:
@@ -574,5 +597,5 @@ def test_observation_corpus_collects_tool_messages() -> None:
         {"role": "assistant", "content": "分析"},
         {"role": "tool", "content": "成交量 1.2亿"},
     ])
-    corpus = qd_grounding.GroundingMixin._observation_corpus(self)
+    corpus = qd_grounding.GroundingService(self)._observation_corpus()
     assert corpus == "收盘价 10.5\n成交量 1.2亿"

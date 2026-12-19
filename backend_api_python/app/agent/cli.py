@@ -57,7 +57,7 @@ if hasattr(sys.stderr, "reconfigure"):
 #   `rag` 均可被 import，且 **`tools` 裸名与 `app.agent.tools` 是两个不同的
 #   module 对象**（同一份文件加载两遍）= 事故 M-1（模块级单例双份、状态互不可见）
 #   在 CLI 进程里的活跃风险敞口。
-#   ⚠ 残留（解释器行为，改不掉）：直接跑 `python app/agent/cli.py` 时 Python 会
+#   [!] 残留（解释器行为，改不掉）：直接跑 `python app/agent/cli.py` 时 Python 会
 #   自动把脚本所在目录放进 sys.path[0]，裸名仍然可达 —— 所以**统一用
 #   `python -m app.agent.cli`**（docstring 里的用法），别直接跑脚本文件。
 def _find_backend_root() -> str:
@@ -122,7 +122,7 @@ def _import_agent():
     #   `_setup_root_logger()`）——它绕开 root，入口的 basicConfig 与 `log.py`
     #   import 期的收口都管不到它；而它 import 链里（ripgrep / Git 工具链就绪
     #   日志）**当场就往 stdout 写**，晚一步那几行就追不回来。
-    #   ⚠ 顺序不能换：先 import mimoagent 让它把 logger 配完，再收口，
+    #   [!] 顺序不能换：先 import mimoagent 让它把 logger 配完，再收口，
     #   然后才 import agent 包（此时它 import 链里的日志已全部走 stderr）。
     _pin_mimo_log_to_stderr()
 
@@ -183,7 +183,7 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
         if _stop_asked or is_session_stop_requested(str(session_id)):
             if not _stop_asked:
                 pass
-            print("\n⚠ 已请求停止，等 worker 在当前工具/步边界停下…（再按 Ctrl+C 强制退出）")
+            print("\n[!] 已请求停止，等 worker 在当前工具/步边界停下…（再按 Ctrl+C 强制退出）")
             # 等 worker 收尾（探针中止 run → worker set_result('') → result 返回）
             try:
                 content = future.result(timeout=30)
@@ -195,7 +195,7 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
             # 不置位（concurrent.futures 语义），超时后 run 仍烧 token。改为 request_stop
             # 置停止位：孤儿 run 在下一个步/工具边界协作自停（与 Ctrl+C 同链路）。
             _req_stop(session_id)
-            print("\n⚠ 超时，已请求停止，等 worker 在当前工具/步边界停下…")
+            print("\n[!] 超时，已请求停止，等 worker 在当前工具/步边界停下…")
             try:
                 content = future.result(timeout=30)
             except BaseException:
@@ -231,7 +231,7 @@ def _flush_and_exit(code: int = 0) -> None:
 
 def _print_info():
     """显示配置信息。"""
-    # ⚠️ _import_agent() 返回 4 元组 (agent, settings, skills, DEFAULT_SESSION_ID)。
+    # [!] _import_agent() 返回 4 元组 (agent, settings, skills, DEFAULT_SESSION_ID)。
     _, settings, skills, _ = _import_agent()
 
     print("=" * 60)
@@ -289,7 +289,7 @@ def _list_tools():
     print("\n  运行期还会按任务**预选**子集（`plan/tool_plan.py`），"
           "不是每轮全量下发。")
     if warm.get("error"):
-        print(f"\n  ⚠ 能力层预热失败: {warm['error']}")
+        print(f"\n  [!] 能力层预热失败: {warm['error']}")
 
 
 def _list_skills():
@@ -350,14 +350,14 @@ def main():
                                        "session": session_id})
     except Exception as _cap_e:
         # 不静默：探针挂了 = 这轮没有可复放数据，事后无法归因
-        print(f"[rec] ⚠ 录制探针安装失败（本次无录制数据）: {_cap_e}", flush=True)
+        print(f"[rec] [!] 录制探针安装失败（本次无录制数据）: {_cap_e}", flush=True)
 
     if args.message:
         try:
             from app.agent.llm import resolve_provider
             spec = resolve_provider()
             if not spec.api_key:
-                print(f"⚠  警告: {spec.name} API Key 未配置")
+                print(f"[!]  警告: {spec.name} API Key 未配置")
         except Exception:
             pass
 
@@ -403,7 +403,7 @@ def main():
                 request_stop(session_id)
             except Exception:
                 pass
-            print("\n⚠ 已请求停止；再按一次 Ctrl+C 强制退出", flush=True)
+            print("\n[!] 已请求停止；再按一次 Ctrl+C 强制退出", flush=True)
 
         print(f"\n[机器人] QuantDinger Agent CLI")
         print(f"[会话] Session: {session_id}")
@@ -433,7 +433,7 @@ def main():
                 except KeyboardInterrupt:
                     #  Ctrl+C 修复：置取消位让 worker 协作中止；
                     # 连续第二次 Ctrl+C 由 _force_exit 直接 os._exit（计数不再被清零）
-                    print("\n⚠ 已请求中断（再按一次 Ctrl+C 强制退出）", flush=True)
+                    print("\n[!] 已请求中断（再按一次 Ctrl+C 强制退出）", flush=True)
                 except Exception as e:
                     print(f"\n 异常: {e}")
                     import traceback

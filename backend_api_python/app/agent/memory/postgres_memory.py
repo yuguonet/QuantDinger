@@ -18,6 +18,7 @@ PostgreSQL 持久化记忆
 import asyncio
 import logging
 import os
+import threading
 from typing import Optional
 
 from .base import MemoryBase, MemoryMessage
@@ -91,7 +92,9 @@ class PostgresMemory(MemoryBase):
         self._ttl_seconds = ttl_days * 86400
         self._recency_tau_days = recency_tau_days
         self._initialized = False
-        self._init_lock = asyncio.Lock()
+        # 建表在 executor 的同步线程中执行，锁也应是线程锁；asyncio.Lock 会绑定
+        # 首次使用的事件循环，首次 DB 初始化失败后再经 asyncio.run 调用会跨 loop 报错。
+        self._init_lock = threading.Lock()
 
     # 同步 DB 辅助
 
@@ -109,71 +112,77 @@ class PostgresMemory(MemoryBase):
     # 初始化（惰性）
 
     async def _ensure_init(self):
-        """惰性初始化：建表 + 旧数据清理"""
+        """惰性初始化：建表 + 旧数据清理；同步临界区不绑定任何事件循环。"""
         if self._initialized:
             return
-        async with self._init_lock:
-            if self._initialized:
-                return
 
-            from psycopg2 import sql
-            tbl = sql.Identifier(self._table_name)
-            idx = sql.Identifier(f"idx_{self._table_name}_lookup")
+        from psycopg2 import sql
+        tbl = sql.Identifier(self._table_name)
+        idx = sql.Identifier(f"idx_{self._table_name}_lookup")
 
-            def _init():
-                with self._get_connection() as conn:
-                    c = _raw_cursor(conn)
-                    try:
-                        c.execute(sql.SQL("""
-                            CREATE TABLE IF NOT EXISTS {} (
-                                id          BIGSERIAL PRIMARY KEY,
-                                session_id  TEXT NOT NULL,
-                                role        TEXT NOT NULL,
-                                content     TEXT NOT NULL,
-                                created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                            )
-                        """).format(tbl))
-                        c.execute(sql.SQL("""
-                            CREATE INDEX IF NOT EXISTS {} ON {}(session_id, id DESC)
-                        """).format(idx, tbl))
-                        c.execute(sql.SQL("""
-                            DELETE FROM {} WHERE created_at < NOW() - make_interval(secs => %s)
-                        """).format(tbl), (self._ttl_seconds,))
-
-                        # FTS: 为聊天记录全文检索添加 tsvector 列 + GIN 索引
-                        fts_col = sql.Identifier("fts_vector")
-                        fts_idx = sql.Identifier(f"idx_{self._table_name}_fts")
-                        # Python 层检查列是否存在（PL/pgSQL 内 sql.Identifier 引号会导致 information_schema 匹配失败）
-                        c.execute(
-                            "SELECT 1 FROM information_schema.columns "
-                            "WHERE table_name = %s AND column_name = 'fts_vector'",
-                            (self._table_name,),
+        def _init():
+            with self._get_connection() as conn:
+                c = _raw_cursor(conn)
+                try:
+                    c.execute(sql.SQL("""
+                        CREATE TABLE IF NOT EXISTS {} (
+                            id          BIGSERIAL PRIMARY KEY,
+                            session_id  TEXT NOT NULL,
+                            role        TEXT NOT NULL,
+                            content     TEXT NOT NULL,
+                            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         )
-                        if c.fetchone() is None:
-                            c.execute(sql.SQL(
-                                "ALTER TABLE {} ADD COLUMN fts_vector tsvector"
-                            ).format(tbl))
-                        c.execute(sql.SQL("""
-                            CREATE INDEX IF NOT EXISTS {} ON {} USING gin({})
-                        """).format(fts_idx, tbl, fts_col))
-                        # 回填已有数据的 tsvector（P0-5：同 INSERT 口径切 gram——
-                        # SQL 内无 Python 分词函数，fetch+UPDATE 幂等可重跑）
+                    """).format(tbl))
+                    c.execute(sql.SQL("""
+                        CREATE INDEX IF NOT EXISTS {} ON {}(session_id, id DESC)
+                    """).format(idx, tbl))
+                    c.execute(sql.SQL("""
+                        DELETE FROM {} WHERE created_at < NOW() - make_interval(secs => %s)
+                    """).format(tbl), (self._ttl_seconds,))
+
+                    # FTS: 为聊天记录全文检索添加 tsvector 列 + GIN 索引
+                    fts_col = sql.Identifier("fts_vector")
+                    fts_idx = sql.Identifier(f"idx_{self._table_name}_fts")
+                    # Python 层检查列是否存在（PL/pgSQL 内 sql.Identifier 引号会导致 information_schema 匹配失败）
+                    c.execute(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = %s AND column_name = 'fts_vector'",
+                        (self._table_name,),
+                    )
+                    if c.fetchone() is None:
                         c.execute(sql.SQL(
-                            "SELECT id, content FROM {} WHERE fts_vector IS NULL "
-                            "LIMIT 5000").format(tbl))
-                        _rows = c.fetchall()
-                        for _rid, _ct in _rows:
-                            c.execute(sql.SQL(
-                                "UPDATE {} SET fts_vector = to_tsvector('simple', %s) "
-                                "WHERE id = %s").format(tbl),
-                                (_tokenize_chinese(_ct or ""), _rid))
+                            "ALTER TABLE {} ADD COLUMN fts_vector tsvector"
+                        ).format(tbl))
+                    c.execute(sql.SQL("""
+                        CREATE INDEX IF NOT EXISTS {} ON {} USING gin({})
+                    """).format(fts_idx, tbl, fts_col))
+                    # 回填已有数据的 tsvector（P0-5：同 INSERT 口径切 gram——
+                    # SQL 内无 Python 分词函数，fetch+UPDATE 幂等可重跑）
+                    c.execute(sql.SQL(
+                        "SELECT id, content FROM {} WHERE fts_vector IS NULL "
+                        "LIMIT 5000").format(tbl))
+                    _rows = c.fetchall()
+                    for _rid, _ct in _rows:
+                        c.execute(sql.SQL(
+                            "UPDATE {} SET fts_vector = to_tsvector('simple', %s) "
+                            "WHERE id = %s").format(tbl),
+                            (_tokenize_chinese(_ct or ""), _rid))
 
-                        conn.commit()
-                    finally:
-                        c.close()
+                    conn.commit()
+                finally:
+                    c.close()
 
-            await self._run_sync(_init)
-            self._initialized = True
+        def _init_locked():
+            # 连等待锁也放进 executor，避免另一个事件循环线程被同步锁阻塞。
+            with self._init_lock:
+                if self._initialized:
+                    return False
+                _init()
+                self._initialized = True
+                return True
+
+        initialized = await self._run_sync(_init_locked)
+        if initialized:
             logger.info(
                 "PostgresMemory 就绪: table=%s max_messages=%d ttl=%dd",
                 self._table_name, self._max_messages, self._ttl_days,

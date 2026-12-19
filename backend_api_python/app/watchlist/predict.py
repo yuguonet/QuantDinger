@@ -13,7 +13,7 @@
      标定脚本重拟合后必须 `SCORE_VERSION += 1`。
 
 链路：
-    services/kline + market_cn.index.get_index_daily_kline
+    services/kline + data_sources.cn_stock_ext.get_index_daily（经 load_market_klines）
       → extract_* 纯特征
       → model.predict_from_features  （logistic，可手算）
       → {p_up, exp_ret_bp, market, beta, regime, zhuang, ...}
@@ -25,8 +25,9 @@
 from __future__ import annotations
 
 import math
+import threading
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 from app.utils.logger import get_logger
 from app.watchlist import model
@@ -140,10 +141,14 @@ def market_score_from_features(mfeats: Dict[str, Optional[float]]) -> Dict[str, 
 
 
 def load_market_klines(days: int = 120) -> List[Dict[str, Any]]:
-    """上证指数日 K（大盘代理）。失败返回 []（个股降级为仅独立分）。"""
+    """上证指数日 K（CN 大盘代理）——统一从 data_sources 取数。
+
+    走 `data_sources.cn_stock_ext.get_index_daily`（本地 kline_index_5m 聚合三重门控
+    → coord_index 多源兜底）。失败返回 []（个股降级为仅独立分）。
+    """
     try:
-        from app.market_cn.index import get_index_daily_kline
-        raw = get_index_daily_kline("000001", days) or []
+        from app.data_sources.cn_stock_ext import get_index_daily
+        raw = get_index_daily("000001", days) or []
         # 统一成 label 侧 kline 形状: time/close/...
         out = []
         for r in raw:
@@ -195,7 +200,6 @@ def stock_raw_features(klines: Sequence[Dict[str, Any]],
     c = closes[-1]
     rets = _returns(closes)
     ma20 = sum(closes[-20:]) / 20
-    ma60 = sum(closes[-60:]) / 60
     ma5 = sum(closes[-5:]) / 5
 
     s_trend = (c / ma20 - 1) + 0.5 * (ma5 / ma20 - 1) if ma20 > 0 else None
@@ -264,14 +268,17 @@ def stock_raw_features(klines: Sequence[Dict[str, Any]],
         if mv60 > 0 and mv10 is not None:
             s_vr60 = mv10 / mv60
     # s_dd20：20 日最大回撤（风险特征——长持有期的回撤风险）
+    # 逐日推进 running peak（只回看前缀），不得初始化为整窗最高价（否则变成先低后高的振幅）
     s_dd20 = None
     if n >= 20:
-        w_hi20 = max(highs[-20:])
-        peak = w_hi20
+        peak = highs[-20]
         dd = 0.0
         for i in range(20):
-            peak = max(peak, highs[-20 + i])
-            dd = max(dd, (peak - lows[-20 + i]) / peak if peak > 0 else 0.0)
+            h = highs[-20 + i]
+            if h > peak:
+                peak = h
+            if peak > 0:
+                dd = max(dd, (peak - lows[-20 + i]) / peak)
         s_dd20 = -dd
     # s_sharpe20：20 日风险调整收益（收益/波动——长持有期的性价比特征）
     s_sharpe20 = None
@@ -348,7 +355,7 @@ def zhuang_signal(stock_klines: Sequence[Dict[str, Any]],
     """「有庄 / 筹码异动」**代理指标**（不是穿透主力账户，是量价+筹码统计证据）。
 
     证据（可回测、可解释）：
-      1. `vol_bulge`   — 近 20 日均量 / 前 60 日均量，放量而不跌
+      1. `vol_bulge`   — 近 20 日均量 / 前 40 日均量（代码 `vols[-60:-20]`），放量而不跌
       2. `hold_vs_mkt` — 大盘近 5 日收益为负时个股仍能收涨/横盘的次数占比（抗跌/逆市）
       3. `chip_focus`  — 筹码峰强度集中度（top2 peak strength / total）
       4. `profit_jump` — 获利盘快速抬升（吸筹迹象）
@@ -417,6 +424,27 @@ def zhuang_signal(stock_klines: Sequence[Dict[str, Any]],
 # 3. 合成：T+1 P(涨) + 预期收益
 # ═══════════════════════════════════════════════════════════════════
 
+#: 权重全局读写锁：horizon≠1 会临时装载 horizon_N 系数，必须与所有读权重的
+#: 打分路径互斥（同进程内线程并发时防止 T+1 被 horizon 系数污染）。
+_WEIGHTS_LOCK = threading.RLock()
+
+
+def _snapshot_model_weights() -> Dict[str, Any]:
+    """快照 model 模块的系数全局（含 SCORE_VERSION），供 finally 还原。"""
+    return {
+        "PRED_BIAS": model.PRED_BIAS,
+        "MARKET_LOGIT_W": dict(model.MARKET_LOGIT_W),
+        "STOCK_LOGIT_W": dict(model.STOCK_LOGIT_W),
+        "PRED_EXTRA_W": dict(model.PRED_EXTRA_W),
+        "SCORE_VERSION": model.SCORE_VERSION,
+    }
+
+
+def _restore_model_weights(snap: Dict[str, Any]) -> None:
+    for k, v in snap.items():
+        setattr(model, k, v)
+
+
 def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
                      market_klines: Sequence[Dict[str, Any]],
                      chip_core: Optional[Dict[str, Any]] = None,
@@ -425,59 +453,75 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
 
     horizon（2026-12-16 T+N 链）：T+1（默认）/ T+3 / T+5——不同 horizon 语义需要
     **各自标定的系数**（build_samples(horizon) 重标后才能精确）；horizon≠1 时装载
-    pred_weights.json 的 horizon_N 子 dict 临时覆盖系数（调用后还原——单次隔离）。
+    pred_weights.json 的 horizon_N 子 dict 临时覆盖系数（单次调用隔离，try/finally 还原，
+    并与其它读权重的打分互斥）。缺失 horizon_N 时**回退 T+1 并 warning**（不静默）。
 
     Returns:
         None ⇒ 数据不足，不产出（= 空白）。
         dict ⇒
           p_up, exp_ret_bp, score (=p_up*100), horizon,
-          market: {p_up, features...},
+          market: {p_up, logit, breakdown, degraded, features...},
           beta: {beta, corr, regime, mkt_weight},
-          zhuang: {...},
+          zhuang: {..., score, model_score},
           features: {进模型的全部有效特征},
           breakdown: {因子→贡献 logit}
     """
     if not stock_klines or len(stock_klines) < MIN_BARS:
         return None
 
-    # T+N 系数装载（horizon≠1）：pred_weights.json 的 horizon_N 子 dict 临时覆盖，
-    # 预测后还原——单次调用隔离（不影响其他调用方的 T+1 系数）。
-    if horizon != 1:
-        try:
-            import json as _json
-            from pathlib import Path as _P
-            from . import model as _model
-            _wpath = _P(__file__).resolve().with_name("pred_weights.json")
-            if _wpath.is_file():
-                _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
-                _hw = _payload.get("horizon_%d" % max(1, int(horizon)))
-                if isinstance(_hw, dict) and _hw:
-                    _model.load_pred_weights(_hw)
-        except Exception:
-            pass
-
+    hz = max(1, int(horizon or 1))
     m_klines = list(market_klines or [])
-    mfeats = market_raw_features(m_klines) if m_klines else {}
-    mres = market_score_from_features(mfeats) if mfeats else {"p_up": 0.5, "logit": 0.0, "breakdown": {}}
 
+    # ── 特征侧（不读全局权重）：先算完，避免长时间占锁 ──
+    mfeats = market_raw_features(m_klines) if m_klines else {}
     sfeats = stock_raw_features(stock_klines, chip_core)
     br = beta_regime(stock_klines, m_klines)
+    # 模型输入与 calibrate.build_samples 对齐：训练端 chip_core=None ⇒ `zhuang_score`
+    # 只用 vol_bulge / hold_vs_mkt 两项；线上展示仍保留完整 zh（含 chip 分项）。
     zh = zhuang_signal(stock_klines, chip_core, m_klines)
+    zh_model = model.zhuang_score({k: zh.get(k) for k in ("vol_bulge", "hold_vs_mkt")})
+    market_degraded = (not m_klines) or (not mfeats) or not any(
+        v is not None for v in (mfeats or {}).values())
 
-    pred = model.predict_from_features(
-        stock_feats=sfeats,
-        market_feats=mfeats,
-        regime=br.get("regime") or "unknown",
-        zhuang_score=zh.get("score"),
-        beta=br.get("beta"),
-    )
-    # 还原 T+1 系数（单次调用隔离——预测值已产出，含 pred=None 早退路径）
-    if horizon != 1:
+    fallback = False
+    pred = None
+    mres: Dict[str, Any] = {"p_up": 0.5, "logit": 0.0, "breakdown": {}}
+    with _WEIGHTS_LOCK:
+        snap = _snapshot_model_weights() if hz != 1 else None
         try:
-            from . import model as _model
-            _model.load_pred_weights(None)
-        except Exception:
-            pass
+            if hz != 1:
+                _loaded = False
+                try:
+                    import json as _json
+                    from pathlib import Path as _P
+                    _wpath = _P(__file__).resolve().with_name("pred_weights.json")
+                    if _wpath.is_file():
+                        _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
+                        _hw = _payload.get("horizon_%d" % hz)
+                        if isinstance(_hw, dict) and _hw:
+                            model.load_pred_weights(_hw)
+                            _loaded = True
+                except Exception as e:
+                    logger.warning("[label.predict] horizon_%d 系数装载失败，回退 T+1: %s",
+                                   hz, e)
+                if not _loaded:
+                    fallback = True
+                    logger.warning(
+                        "[label.predict] horizon_%d 系数缺失，回退 T+1 系数（结果仍标 horizon=%d）",
+                        hz, hz)
+
+            if mfeats:
+                mres = market_score_from_features(mfeats)
+            pred = model.predict_from_features(
+                stock_feats=sfeats,
+                market_feats=mfeats,
+                regime=br.get("regime") or "unknown",
+                zhuang_score=zh_model.get("score"),
+                beta=br.get("beta"),
+            )
+        finally:
+            if snap is not None:
+                _restore_model_weights(snap)
 
     if pred is None:
         return None
@@ -486,11 +530,14 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
         "score": pred["score"],
         "p_up": pred["p_up"],
         "exp_ret_bp": pred["exp_ret_bp"],
-        "horizon": max(1, int(horizon)),
+        "horizon": hz,
+        "horizon_weight_fallback": bool(fallback),
         "market": {"p_up": mres.get("p_up"), "logit": mres.get("logit"),
-                   "breakdown": mres.get("breakdown"), **{k: mfeats.get(k) for k in mfeats}},
+                   "breakdown": mres.get("breakdown"),
+                   "degraded": bool(market_degraded),
+                   **{k: mfeats.get(k) for k in mfeats}},
         "beta": br,
-        "zhuang": zh,
+        "zhuang": {**zh, "model_score": zh_model.get("score")},
         "features": {**{k: v for k, v in sfeats.items() if v is not None},
                      **{k: v for k, v in (mfeats or {}).items() if v is not None}},
         "breakdown": pred.get("breakdown"),

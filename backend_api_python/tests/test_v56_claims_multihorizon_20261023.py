@@ -57,7 +57,7 @@ def test_label_spec_has_t10_t20_for_mid_term_claims() -> None:
     """通用口径保留 T+10/T+20（≈1M）；screener 不输出但 claims 认。"""
     assert ls.hold_days("T+10") == 10
     assert ls.hold_days("T+20") == 21
-    assert ls.hold_label(10) == "2W" and ls.hold_label(21) == "1M"
+    assert ls.hold_label(10) == "T+10"   # K1 后口径：未登记天数直给 T+n（不再硬套 2W）`r`n    assert ls.hold_label(21) == "1M"
 
 
 @pytest.mark.parametrize(

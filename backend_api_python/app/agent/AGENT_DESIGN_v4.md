@@ -22,6 +22,8 @@
 > **同步记录**
 > - 2026-12-17 全面同步（署名：TeleAgent）：对照 12-14~12-16 战役代码实况更新——**P4-1 断路器 interceptor 化**（`breakers/` 七模块 + `run_context.py` RunContext 容器，`_execute_action_impl` 收敛至百行内）、**pack 层六件落地**（`domain_packs/finance/`：adapter/context_blocks/prompts/backtest_bridge/extractors/vocab，`chain/adapters.py` 已删）、**P4-4 weights 表拆分**（`qd_brew_state`/`qd_run_locks` 两新表）、**P0-2 span 级溯源**（`[tool#N]`/`[算式:…]` 标注协议 + verify_spans）、**P0-3 证据审查默认开 + verdict 结构化**（`parse_evidence_verdict`）、**watchlist 解耦**（`p_base` 冻结模型平移进 `chain/frozen_predict/`，技能去 AUC 打分）、**P1-1 钩子表 run_id 化**、**RunStatus 单源**（`chain/run_status.py`）、**观测度量骨架**（`chain/metrics.py` + `scripts/metrics_readout.py`）、**能力卡系统**（`cards/`，提智 Phase A+B 落地，详见 §3.16）。冲突处以代码为准。
 > - 2026-12-18 同步（署名：TeleAgent）：对照 12-17 两份审计报告 + 12-18 优化方案（v3 代码核对版）更新——**四项 Critical 全修复**：CR-1 `store.upsert_weight` 签名统一（7 处调用补 `cur`，四层权重回写链复活）、CR-2 `run_agent` 直调路径登记 `_active` + `request_stop_run(run_id)` 精确自停（agent.py:377-392）、CR-3 `inject_context` 消费落地（pre_plan/pre_deliver 两口注入，qd_agent.py:1087-1094/1164-1174）、CR-4 anti_pattern 阶梯 level 决策（4 连 advise / 7 block / 10 disable，module.py:81-91）+ **H10 预算口径**（成本计数器按请求归零，回炉轮不放大 3 倍）；**证据审查 hold 改纯标注**（2026-12-18 用户裁定移除重写链，成功率 24% 的旧链已删）；**域门两路信号**（`_evidence_review_applies`：域词面 ∪ 工具域）；**技能检索别名+BM25 已落地**（skills_adapter.py:911，P1-4b 修别名硬编码）；**preselect/ 目录已并 plan/**（空域观测在 `plan/plan_stats.py`）；**QD_TOOL_CONNECT 四态单位**（tool/group/skill/capability，`plan/tool_groups.py`）。后续排期锚点见 `app_agent优化方案_20261218.md`（A1 快照/M7 轨迹库/G1 域包合同化优先）。冲突处以代码为准。
+> - 2026-12-19 同步（署名：TeleAgent）：**K1 内核压平**——mimoagent 从 pip 依赖变为仓内 `app/agent/kernel/`（vendor @ `467f0a19`，MIT，`UPSTREAM_COMMIT` 随仓；上游 23.1k 行裁至约 3.2k 行；`requirements.txt` 去依赖、`pip uninstall` 后照常启动）。**QDAgent 只继承 `MimocodeAgent`**，六能力改 `Service(host)` 显式组合（`_tool_face`/`_plan`/`_guards`/`_qd_budget`/`_aftercare`/`_grounding`），`_CAPABILITY_MIXINS` metaclass 拼接删除；通知型事件与卡片共用 `kernel.hook.HookRegistry`（after_step 预算熔断先于卡片）。`upstream_compat.py` 删除、`mimo_boot.py` 改导入即引导；code 域归域（`domain_profiles/code.py`，coding 特判删除，工具按 `domain` 属性归组）。方案与实施状态见 `去mimoagent_内核自持方案_20261218_TraeCode.md`。同日 **K1 全量对账**（只修 test* 文件）：40 failed 逐条裁决——39 项测试过期/隔离已修（工具迁 kline_tools、模块退役守卫改写、ToolResult 形态归一、私有属性/卡系统隔离、口径迁移），5 项 P1-e 正样本标 xfail（grounding.py `_verify_formula` 被 12-18 覆盖回退，功能待恢复），**1 项真 bug 保留红**（`present/test_scheduler_imports.py`：scheduler 延迟 import 的 `app.market_cn.auto` 缺 `events` 契约名，修法在生产代码待用户裁定）。对账后全量 **2456 passed / 1 failed / 5 xfailed / 19 skipped**。冲突处以代码为准。
+> - 2026-12-19 晚同步（署名：TeleAgent）：**K2 内核瘦身 + K3 混合动作/上下文外置已落地**（总纲 `内核重构_总纲_20261218_TraeCode.md`，K0~K3 批次）——① **K2**：内核行数硬门（≤1.5k）取消（实测保留循环/上下文/子代理边界语义需 3723 行，强压会变重写），改以「内核不反向依赖上层 + 无领域默认规则 + B0 边界行为回归」验收；`AntiHackGuard` 通用规则留 `kernel/antihack.py`，SWE/git/eval 规则迁 `runtime/antihack.py` 由 QDAgentConfig 显式注入；`AftercareService._finish_collector` 退役、`_spawn_tail` 唯一收尾 owner（异步收尾跨轮快照 `_snap` 修复竞态）；② **K3**：`runtime/artifacts.py` artifact 根（原子写+受限读取唯一原语，`read_artifact` 行游标/UTF-8 边界、拒二进制）；`code_call` 混合动作（`tools/code/code_call.py`，domain=common 常驻，子进程 `job_runner`+`_code_call_runner.py` 注入 `call_tool`，只走 ToolProvider 函数面、不开放 write/edit/bash）；预算/步数耗尽共用一次性无工具合成，新增终态 `step_wrapped`（RunStatus 9 终态）；③ 全量 **2491 passed + 1 目录外既有 scheduler 失败**，smoke 359/361；25 题非严格参照 67.1（历史 75.5），code_call 63/65 成功、nested=0。**B4 严格质量门禁状态 needs-verification**（缺 pre-B4 可执行快照与同模型受控 A/B，不得以 +3.7 或局部测试通过替代）。packs/stores（K4/K5）未落地。冲突处以代码为准。
 
 ---
 
@@ -138,15 +140,25 @@ backend_api_python/app/agent/
 ├── cli.py                # CLI 入口
 ├── message_queue.py      # 统一消息队列(Flask/Cron 共用)
 ├── trace_collector.py    # TraceCollector → qd_agent_traces(root/skill/tool 三层)
-├── mimo_boot.py          # mimoagent 依赖引导
-├── upstream_compat.py    # ★ mimoagent 内部契约唯一访问口(F15,2026-10-18)：token_stats/
-│                         #   cache_read_tokens/_do_compact/MIMOCODE_CORE_TOOL_NAMES；
-│                         #   缺失=None/False+WARNING(探测+记痕+问责,非兜底)
+├── mimo_boot.py          # ★ K1 压平后：导入即完成引导（日志收口 stderr + register_kernel_prompts），
+│                         #   无 ensure_mimoagent() 可调——旧 pip 安装解析链已随压平消失
 ├── constants.py          # 全局常量单一事实源(AGENT_MAX_STEPS 等)
 ├── domain_registry.py    # 跨层分类学注册表（2026-10-14 精简：只留有消费方的 4 字段/4 API；
-│                         #   数据域词典**单源**在 preselect/domain_state.py::DATA_DOMAINS
+│                         #   数据域词典**单源**在 plan/domain_state.py::DATA_DOMAINS
 │                         #   ——2026-11-28 P7 后 tool_preselect 仅兼容 re-export）
 ├── log.py
+│
+├── kernel/        [实测 3723 行] ★ K1 压平 + K2 瘦身的内核（2026-12-18/19）：vendor 自 XiaomiMiMo/mimoagent
+│                         #   @ 467f0a19（MIT，UPSTREAM_COMMIT + LICENSE 随仓）；循环/step/工具基座/
+│                         #   上下文压缩/模型/执行环境/子代理/计划工具等通用机制，零领域词；
+│                         #   kernel 不 import 任何 pack/域代码；上游 23.1k 行裁切而来（方案
+│                         #   去mimoagent_内核自持方案_20261218_TraeCode.md）
+│   ├── agent.py / loop.py / step.py   # MimocodeAgent + step 循环（stray tool_call → FormatError）
+│   ├── tool.py / errors.py            # BaseTool/ToolOutput/ToolException；FormatError/LimitsExceeded
+│   ├── hook.py                        # HookRegistry——通知型事件总线（与卡片共用）
+│   ├── model.py / env.py / antihack.py / content.py / context.py / protocols.py / log.py
+│   ├── tools/                         # MimocodeToolRegistry + paths/prompts/read
+│   └── caps/                          # compact / task / actor / plan_tool(UpdatePlanTool) / subagent / state
 │
 ├── tools/        [37 py]  工具层:顶层 13(含 __init__) + finance 21 + knowledge 3
 │   ├── tool_discovery.py     # search_tools / list_tools / activate_tools(两级装载)
@@ -218,7 +230,7 @@ backend_api_python/app/agent/
 │   ├── frozen_predict/       # ★ 冻结基线模型（watchlist 解耦阶段 A，2026-12-16）：
 │   │                         #   predict.py / model.py / pred_weights.json 自包含平移，
 │   │                         #   c3p.p_base_of 走它（红线 R2：零经验信号 import）
-│   ├── run_status.py         # ★ RunStatus 枚举单源（8 终态，qd_agent 主判定点收敛）
+│   ├── run_status.py         # ★ RunStatus 枚举单源（9 终态，K3 增 step_wrapped，qd_agent 主判定点收敛）
 │   ├── metrics.py            # ★ 日更度量骨架 JSONL（aftercare 两采集点 fail-open 接线）
 │   ├── adapter.py            # DomainAdapter 协议（get_daily_bars / kline_1d_tables 最小接口）
 │   ├── domain_adapter.py     # 域 adapter 解析（pack 声明 + 默认回退）
@@ -228,6 +240,16 @@ backend_api_python/app/agent/
 │   ├── maintenance.py        # ★ 盘后维护 runner(2026-12-06)：JOBS 登记+门控,EvalWorker 每轮调一次
 │   ├── skill_forge.py        # ★ 模式F锻造发布器(2026-12-08)：门禁→原子写盘→登记→收工前 refresh
 │   └── experiment_config.json # ★ ②统计层预注册配置(approved+wired 才生效)
+│
+├── runtime/       ★ K2/K3 运行支撑（packs → runtime → kernel 依赖方向的中间层）
+│   ├── artifacts.py    # ★ K3：artifact 根——原子写 + 受限读取唯一原语（read_artifact
+│   │                  #   行游标/UTF-8 边界字节游标，拒二进制；QD_OBS_SUMMARY_* 预算）
+│   ├── antihack.py    # ★ K2：SWE/git/eval 域规则（通用 AntiHackGuard 在 kernel/antihack.py，
+│   │                  #   由 QDAgentConfig 显式注入）
+│   ├── env.py / model.py   # K2：执行环境/模型支撑上移
+│
+├── retrieve/      ★ K2：工具+技能统一索引（两段式检索：域先验→域内 top-k→全局合并）
+│   └── index.py      #   名/别名/关键词(BM25)/历史成功率；常驻核心集不参与检索
 │
 ├── breakers/      [11 py] ★ P4-1 断路器 interceptor 化(2026-12-15)：`_execute_action_impl`
 │                           #   的 7 段判据抽成独立模块，调度体收敛至百行内
@@ -252,6 +274,8 @@ backend_api_python/app/agent/
 │   ├── pack_lint.py          # ★ 体检三面：契约(声明指向真实) / 依赖(不 import 框架私有)
 │   │                         #   / manifest(pack.py 机器可读)
 │   └── wiring.py             # ★ 组合根：PACK_BINDINGS 显式函数表（换 pack=改表一处）
+│                             #   对外 blocks/resolve/require/scan_targets 四函数；
+│                             #   域缺席 = resolve 返回 None → 调用方降级，不是 ImportError
 │
 ├── cards/         [14 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
 │                           #   runtime.py(钩子总线) / registry.py(manifest 动态装载)
@@ -353,16 +377,20 @@ backend_api_python/app/agent/
 
 | 文件 | 职责 | 关键点 |
 |---|---|---|
-| `qd_agent.py` | 执行核（**P6 已拆**） | `execute_action` 分层 fail-open 留在本文件；**P4-1 后 `_execute_action_impl` 只剩拦截器调度**（pre-gates 有序 → super 执行 → post-observers 有序，判据全在 `breakers/`，93 行内）；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2） |
+| `qd_agent.py` | 执行核（**K1 后：只继承 `MimocodeAgent`**，六能力 Service 显式组合） | `execute_action` 分层 fail-open 留在本文件；**P4-1 后 `_execute_action_impl` 只剩拦截器调度**（pre-gates 有序 → super 执行 → post-observers 有序，判据全在 `breakers/`，93 行内）；`get_model_query_kwargs` 拆到 `qd_tool_face.py`、`_maybe_preselect_tools` 拆到 `qd_preselect.py`、收尾三件拆到 `qd_aftercare.py`（落点见 §2.2）；**`_CAPABILITY_MIXINS` metaclass 拼接已删**（六 mixin → 六 Service，通知走 `kernel.hook.HookRegistry` 与卡片同表） |
+| `kernel/` | 压平+瘦身的内核（K1+K2，2026-12-18/19） | vendor 自 mimoagent @ 467f0a19（MIT）：循环/step/工具基座/压缩/模型/环境/子代理/计划工具；零领域词、不 import pack/上层；**行数硬门（≤1.5k）已取消**——实测保留边界语义需 3723 行，验收改「依赖方向 + 无领域默认规则 + B0 行为回归」；`UPSTREAM_COMMIT` 随仓，上游跟进走三方 diff（方案 B5） |
+| `runtime/` | 运行支撑（K2/K3） | `artifacts.py`（artifact 根：原子写+受限读取唯一原语，`read_artifact` 行游标/UTF-8 边界、拒二进制）；`antihack.py`（SWE/git/eval 域规则，通用 guard 在 kernel/ 由 config 注入）；`env.py`/`model.py` 支撑上移 |
+| `retrieve/` | 工具+技能统一索引（K2） | `index.py`：名/别名/BM25/历史成功率；两段式检索（域先验→域内 top-k→全局合并），常驻核心集不参与检索；检索 fail-open（不确定→扩候选集） |
+| `tools/code/code_call.py` | 混合动作（K3） | `code_call`（domain=common 常驻）：组合计算/批处理走代码段；子进程 `job_runner`+`_code_call_runner.py` 注入 `call_tool`，只走 ToolProvider 函数面（不开放 write/edit/bash）；产物全落 artifact |
 | `breakers/` | 断路器模块组（P4-1，七段判据） | 每 breaker 独立单测（构造 action 直测）；文案常量逐字锁；短路序有源码序守卫测试；`RunContext` 容器收 run 级状态 |
 | `domain_packs/finance/` | 金融 pack 六件 | adapter（取数）/ context_blocks（注入块）/ prompts（域规则 md）/ backtest_bridge（回测桥）/ extractors（A 股词表）/ vocab（域词）；`pack_lint` 体检 + `wiring` 组合根 |
 | `cards/` | 提智能力卡（§3.16） | manifest 动态装载 + CardRuntime 钩子总线；shadow 观测/active 应用二分；单测 `pytest app/agent/cards -q` |
 | `qd_tool_face.py` | 工具面 | ★ override `get_model_query_kwargs` **每轮现算**工具面 —— 整套分层的前提；工具面启动期预加载 |
 | `qd_aftercare.py` | 收尾三件 | `_spawn_tail`（后台收尾总入口，QD_TAIL_ASYNC 异步）→ `_intake_accountability`（追责入库）→ `_c3p_pipeline` → `_record_case`（经验留痕） |
 | `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过、`pubfunc + docstring` = 工具；`_domains`（工具→域）由目录扫描派生，是预选域表的唯一输入 |
-| `preselect/tool_preselect.py` | 预选策略轴 + 兼容面 | 加法先于减法；快路由（单标的+finance）+ lint（零相关裁剪/整体作废） |
-| `preselect/domain_state.py` | 域装配 | `init_domain_tables`：按注册表目录分组派生域→候选表；`detect_domains` 恒返回 `[]`——词面路由退役，域判定唯一事实源 = 预选 LLM |
-| `preselect/tool_groups.py` | T7 组注册表 | ★ 2026-10-17 新增：data 组成员**从 `DATA_DOMAIN_TOOLS` 派生**（单一事实源）；展开规则 = 单项优先、组间冲突 `disabled` 最严格胜出 |
+| `plan/tool_preselect.py` | 预选策略轴 + 兼容面 | 加法先于减法；快路由（单标的+finance）+ lint（零相关裁剪/整体作废）（⚠️ preselect/ 已并入 plan/） |
+| `plan/domain_state.py` | 域装配 | `init_domain_tables`：按注册表目录分组派生域→候选表；`detect_domains` 恒返回 `[]`——词面路由退役，域判定唯一事实源 = 预选 LLM |
+| `plan/tool_groups.py` | T7 组注册表 | ★ 2026-10-17 新增：data 组成员**从 `DATA_DOMAIN_TOOLS` 派生**（单一事实源）；展开规则 = 单项优先、组间冲突 `disabled` 最严格胜出；**coding 特判已删**（工具 domain 属性统一归组，kernel 工具 domain="" ⇒ "kernel"） |
 | `tools/skill_tools.py` | 技能读写 + 执行分发 | `read_skill` 读方法论；`run_skill` 跑流水线（子进程） |
 | `scripts/skill_run.py` | 执行型技能子进程入口 | 白名单注册表 + fn 白名单 + 参数校验 + 超时击杀 + 产物落盘 |
 | `chain/claims.py` | 追责抽取 | 纯函数；闸门判不出来就拦（宁漏不脏） |
@@ -371,40 +399,62 @@ backend_api_python/app/agent/
 | `resolvers/bridge.py` | 澄清 / 实体解析 | 挂在取数**之前**；clarify 非空即短路反问 |
 | `qd_service.py` | 会话与预取 | 技能渐进式注入 + 会话级去重 + 执行型技能分发卡片 |
 | `utils/case_memory.py` | 案例记忆（CBR） | `record_case` 写入 / `retrieve_cases` 检索 / `backfill_by_root` 延迟回填；`incorrect` 硬排除、pending 降权 |
-| `preselect/preselect_cooc.py` | 预选共现权重（K） | 缺数据/样本<50/异常一律退回原序（冷启动与纯启发式 bit 级一致）（P9 已从 `tools/` 迁出） |
+| `plan/preselect_cooc.py` | 预选共现权重（K） | 缺数据/样本<50/异常一律退回原序（冷启动与纯启发式 bit 级一致）（P9 已从 `tools/` 迁出） |
 | `scripts/qd_bench.py` | 能力级跑分（C） | coverage/grounding/claims/structure/human 五维确定性打分 |
 
 ---
 
 ## 3 逻辑结构
 
-### 3.1 执行核：mimoagent
+### 3.1 执行核：mimoagent（已 vendor 进 `kernel/`）
 
-**事实（读安装包源码得出）**：
+> **2026-12-18 K1 压平 + 12-19 K2 瘦身**：上游 `mimoagent`（XiaomiMiMo/mimoagent @ `467f0a19`，MIT）已从 pip 依赖
+> **压平进仓**为 `app/agent/kernel/`——vendor + 按域裁切 + 分层装配去 mixin（方案：
+> `去mimoagent_内核自持方案_20261218_TraeCode.md`；总纲 `内核重构_总纲_20261218_TraeCode.md`）。
+> 上游 23.1k 行裁到 **实测 3723 行**（K2 修订：原 ≤1.5k 硬门取消——保留循环/上下文/子代理
+> 边界语义需 3723 行，强压会变重写；验收改「依赖方向 + 无领域默认规则 + B0 行为回归」）；
+> `requirements.txt` 不再含 mimoagent，`pip uninstall mimoagent` 后照常启动。
+> 循环边界行为（FormatError 恢复 / stray tool_call / compact 时机 / limits）**全部沿用上游原实现**——
+> 只裁不重写；`UPSTREAM_COMMIT` + LICENSE 原文随仓，上游跟进走三方 diff（方案 B5），禁止整包覆盖。
+> **K2 antihack 分离**：通用 `AntiHackGuard` 留 `kernel/antihack.py`，SWE/git/eval 域规则迁
+> `runtime/antihack.py`，由 `QDAgentConfig` 显式注入（默认/dict/基类实例/显式空规则均有边界测试）。
+
+**事实（读 kernel 源码得出）**：
 
 | 位置 | 行为 |
 |---|---|
-| `agents/default.py:102` | `self._tool_definitions = registry.get_function_definitions()` —— **init 算一次** |
-| `agents/default.py:197` | `get_model_query_kwargs()` 每轮返回**同一份** + `tool_choice="auto"` |
-| `agents/base.py:255` | `model.query(messages, **kwargs)` ⇒ tools 进请求体，**每轮重发** |
-| `agents/default.py:189` | `get_tool_context()` 返回 `{"env","model","agent":self}` ⇒ `update_plan` 能把计划写回 agent |
+| `kernel/agent.py` | `MimocodeAgent`——QDAgent 唯一基类；循环骨架 `run() → (status, message)` |
+| `kernel/loop.py` / `kernel/step.py` | step 循环 + stray `<tool_call>` → `FormatError` 续跑 |
+| `kernel/tool.py` | `BaseTool` / `ToolOutput` / `ToolException` 工具基座 |
+| `kernel/errors.py` | `FormatError` / `LimitsExceeded` / `TerminatingException` 异常语义 |
+| `kernel/hook.py` | `HookRegistry`——通知型事件总线（与卡片共用，`CardRuntime` 持有） |
+| `kernel/model.py` | `get_model` / `TokenStats` / `OpenAIChatModel` |
+| `kernel/env.py` | `get_environment` 执行环境 |
+| `kernel/caps/` | `compact`（模型自触发压缩）/ `task`（子代理）/ `actor`（并行子代理）/ `plan_tool`（`UpdatePlanTool`）/ `subagent` / `state` |
+| `kernel/tools/` | `MimocodeToolRegistry` + paths/prompts/read |
 
 - **框架不做任何工具筛选/预选/检索**，选谁完全交给模型。
 - 包内无 tool search / 按需激活 / 延迟加载（我们自己在 `tools/tool_discovery.py` 补的）。
 - **我们能做分层的关键**：override `get_model_query_kwargs` 改成每轮现算。
 
-**继承链（实测，安装版 `mimoagent 0.1.0`）**：`BaseAgent → DefaultAgent → MimocodeAgent → QDAgent`。
+**继承链（实测，仓内 kernel）**：`BaseAgent → DefaultAgent → MimocodeAgent → QDAgent`——
+**QDAgent 只继承 `MimocodeAgent`**，六个能力以 `Service(host)` 显式组合
+（`qd_agent.py:215-220`：`_tool_face`/`_plan`/`_guards`/`_qd_budget`/`_aftercare`/`_grounding`），
+**`_CapabilityMeta` / `_CAPABILITY_MIXINS` metaclass 拼接已删除**；服务只持宿主引用，
+不留空 mixin 壳或 `__getattr__` 动态转发。构造/同步决策不依赖 MRO：
+`super()._build_tool_registry` 注入 ToolFace、`super().run` 注入 Grounding 重写轮。
 
 - `BaseAgent`：循环骨架；`run() → (status, message)`；状态 `Idle / LimitsExceeded / ModelQueryError / InfraError`；**空回复也抛 `LimitsExceeded("Empty assistant response")`**；`self.messages` 跨 `run()` 复用（多轮）。
 - `DefaultAgent`：**并行工具调用**（`tool_parallel_workers=8`）；**observation 中截断**（`max_observation_length`，`truncate_middle`）；`wrap_up_hint`（上下文预算催收）；`ActionInterceptor` 预派发钩子。
 - `MimocodeAgent`（**本项目实际基类**）：MiMo-Code lowercase 目录（`bash/read/write/edit/grep/glob/task` + 可选 `actor`/`compact`）；`task` = 子代理（`step_limit=500`，登记进父 agent 的 `subagents`）；`actor` = 并行子代理；`compact` = **模型自触发压缩** + `<context_usage>` 页脚（上游默认窗口 **1,000,000**）；`AntiHackGuard` 以 interceptor 形态挂载（上游默认关）；`_parse_tool_call` 做**入参 schema 硬校验**；`step()` 检测 **stray `<tool_call>`** 转 `FormatError` 续跑。
-- 框架其余：`agents/factory.py`、`models/`（chat / anthropic / responses 三原生协议 + `TokenStats`）、`environments/`、dataset / grader / rollout（`batch.py` / `ray_batch.py`）。
+- **裁掉未搬**：CLI/TUI 入口、docker/e2b/远端环境、多 provider 模型、codeagent/codex、dataset/grader/rollout（评测走自建 `scripts/qd_bench.py` 三尺）。
 
 **框架给了、本项目用没用/改没改口径的原语**：
 
 | 框架原语 | 本项目处置 | 依据 |
 |---|---|---|
 | `task` 子代理 / `actor` 并行子代理 | `task` 进必注入；`actor` 默认降级为按需 | `qd_agent.py` |
+| **2026-12-19 对账补充** | `task` 实为任务账本，不是子代理；唯一同进程子代理是 `actor`。其通用角色资产已收归 `kernel/caps/prompts/`，`operation.tools` 支持父代理可用工具白名单，explore 仍只能收缩只读面。 | `kernel/caps/actor.py` / `subagent.py` |
 | `compact` + `<context_usage>` | 沿用；并把窗口从上游默认 **1M** 改回**真实窗口** | `qd_agent.py` |
 | `wrap_up_hint` | **关**（避免与 `<context_usage>` 双重催收） | `qd_agent.py` |
 | `AntiHackGuard` | **显式开启**（上游默认关） | `qd_agent.py` |
@@ -691,10 +741,12 @@ skill/factor/tool/chain 由旧 `evaluator.update_weights`（traces 侧）负责�
 > set_skill_low_streak）已切新表；chain/ 内 `layer='brew_state'/'run_lock'` 残留清零。
 > 裁定：chain/domain 层留表（同为权重语义）、skill 修订史不拆（无痛点）。
 
-**状态字面量单源**：`chain/run_status.py::RunStatus`（8 终态：IDLE/TRUNCATED/EMPTY/
-BUDGET_WRAPPED/GROUNDING_FAILED/LIMITS_EXCEEDED/INTERRUPTED/ERROR）——qd_agent 两处主判定点
-（回炉 `_failed`、收尾过滤）与 `qd_aftercare._ABNORMAL_RUN_STATUS` 收敛到枚举，
-不再散落字符串字面量（trace 字段写入/报告文案等展示面保留字符串，不属状态机判定点）。
+**状态字面量单源**：`chain/run_status.py::RunStatus`（**9 终态**：IDLE/TRUNCATED/EMPTY/
+BUDGET_WRAPPED/**STEP_WRAPPED**(K3 新增)/GROUNDING_FAILED/LIMITS_EXCEEDED/INTERRUPTED/ERROR）——
+qd_agent 两处主判定点（回炉 `_failed`、收尾过滤）与 `qd_aftercare._ABNORMAL_RUN_STATUS`
+收敛到枚举，不再散落字符串字面量（trace 字段写入/报告文案等展示面保留字符串，不属状态机判定点）。
+预算/步数耗尽共用一次性无工具合成：分别 `budget_wrapped`/`step_wrapped`，合成失败才 `truncated`——
+三者均为外层 run 终态，不 replan、不重复消耗工具或 grounding 重写。
 
 **判定两阶段**：阶段 A 代码算数（取真实 K 线）；阶段 B LLM judge（默认关，`QD_CLAIM_JUDGE` 开）。
 
@@ -742,7 +794,7 @@ hold 只加标注（`_label_hold`：`【证据强度提示】本轮部分结论�
 `update_plan` 的清单若收尾时仍留 `in_progress`/`pending`，通常是跑偏/被截断的信号。
 `_plan_lint()` 在 run 收尾落 `plan_lint` trace 事件 + warning，**只告警不拦截**。
 `current_plan` 是 **per-run** 的（与步数同生命周期，run 开头归 `None`）。
-⚠️ **落点（2026-10-15 拆分后）**：`qd_aftercare.py::AftercareMixin._plan_lint`；`qd_agent.py` 只保留 run 主干与 `execute_action`（§2.3）。
+⚠️ **落点（2026-10-15 拆分后；K1 后为 Service）**：`qd_aftercare.py::AftercareService._plan_lint`（B4 去 mixin 后不再是 AftercareMixin）；`qd_agent.py` 只保留 run 主干与 `execute_action`（§2.3）。
 
 ### 3.9 观测计数器（只观测，不改行为）
 
@@ -920,6 +972,33 @@ SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 
 **trace 快照**：`run_finish` 落 `cards_active`/`cards_injected`（本 run 实际生效/注入卡 id）——
 卡级对照基线（`card_baseline.py --split-by`）的原料，准入判定（kill_criteria）的对照面。
 单测：`pytest app/agent/cards -q`（26 passed）；指标 JSONL `tmp/card_metrics.jsonl`。
+
+### 3.17 混合动作与上下文外置（`code_call` + artifact，K3）
+
+> 总纲 `内核重构_总纲_20261218_TraeCode.md` H 节落地：**动作表示用混合式**——确定性操作走结构化
+> tool_call（schema 强校验 + 可审计），组合/计算/批处理走代码段；两者都进 trace，产物落 artifact store。
+
+**artifact 一等公民**（`runtime/artifacts.py`，根沿用 `tmp/tool_output/run_<run_id>/`）：
+
+- 小结果保留原文；大结果落盘后上下文只收**结构摘要 + 512-byte 预览 + 续读游标**——
+  `read_artifact` 支持 JSONL/TXT 行游标与 UTF-8 边界字节游标，拒绝非法 UTF-8/NUL 二进制；
+  长键/摘要分别受 `QD_OBS_SUMMARY_KEY_BYTES` / `QD_OBS_SUMMARY_BYTES` 约束。
+- snippet 用 `snippet.py.txt` / `snippet.executed.py.txt`（CPython 可直接执行，避免被
+  compileall/源码守卫当生产源码）；墙钟/停滞异常携带完整双路输出供原样落盘。
+- **上下文只做外置不做丢弃**：被截断/压缩的证据必须可经 artifact 句柄取回（红线 I.2）。
+
+**`code_call`**（`tools/code/code_call.py`，domain=common 常驻）：
+
+- 经 `job_runner.run_job()` 启动子进程；`_code_call_runner.py` 注入 `call_tool(name, **params)`，
+  只走 `_runner` 的 ToolProvider **函数面**——不开放 write/edit/bash，带确认闸的函数工具仍被拒绝。
+  **code_call 不是安全边界或 import 沙箱**。
+- Aftercare 从 `calls.jsonl` 逐条补记嵌套工具调用（不回放 observation 进父 messages）；
+  `code_call_result` 事件只含 success/qd_run_id/嵌套数/失败数，供 `metrics_readout` 算成功率与省步估算。
+
+**终止收尾**（RunStatus 9 终态）：预算与步数耗尽**共用一次性无工具合成**——分别返回
+`budget_wrapped` / `step_wrapped`，合成失败才 `truncated`；三者均为外层 run 终态，不 replan、
+不重复消耗工具或 grounding 重写，两类成功收尾不进证据审查，`_spawn_tail` 恰好执行一次。
+**自适应规划沿用现有 `qd_plan` 预选与激活面**（K3 不新增第二套规划器）。
 
 ---
 
@@ -1286,7 +1365,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | **模块导入失败 = 静默降级** | 只 warning 没人看 ⇒ 落 `_TOOL_MODULE_IMPORT_FAILURES`，由 smoke test_30 断言为空 |
 | **★ 工具描述就是给 LLM 的契约** | docstring 首行承诺了实现不返回的字段 = 教模型承诺拿不到的数据（2026-10-17 实锤两例：`get_realtime_quote` 承诺换手率/量比/PE/PB/总市值、`get_order_book` 承诺换手率/PE/市值，返回里都没有）。**改实现必须同步描述**；撤承诺要**同时给出路**（该口径去哪个工具取），否则模型只能写"未获取"。守卫对着 `func_to_openai_schema(...)["function"]["description"]` 验 |
 | **★ 声明 ≠ 存在：frontmatter 的 `tools:` 要对着"可调全集"核** | 技能声明的是 **agent 工具**；执行型技能的 `run.py` 导出函数（`why_strategy` 等）**不在注册表里**，声明它们等于制造幻觉。判"死名"要用**三来源并集**（agent 注册表 ∪ `ToolProvider.list_tools()` ∪ `capabilities.load_admitted()`）——⚠️ 单用注册表会因能力层挂载时序**单跑绿全量红**。✅ **2026-11-28 P6 已合同化**：加载期逐名强校验 + 正文 lint（§3.4），幽灵名技能直接 unavailable，不再依赖人工核对 |
-| **★ 读上游内部契约会静默失效（F15）** | `getattr(model, "token_stats", None)` / `hasattr(agent, "_do_compact")` 这类访问，上游改名**不报错、只拿默认值** ⇒ cached 落库恒 NULL（F10）、轮界压缩静默不触发（F12），**无人知**。全部改走 `upstream_compat.py`（唯一入口，探测+记痕+问责）；守卫 `test_v36` 用 AST 禁生产码（`app/agent` 除 `scripts/`）出现这 5 个字段名的读取/导入。结构性 import（`MimocodeAgent` 等）会响亮 ImportError，**不在收口范围** |
+| **★ 读内核内部契约会静默失效（F15）** | `getattr(model, "token_stats", None)` / `hasattr(agent, "_do_compact")` 这类访问，内核改名**不报错、只拿默认值** ⇒ cached 落库恒 NULL（F10）、轮界压缩静默不触发（F12），**无人知**。K1 压平前走 `upstream_compat.py`（唯一入口，探测+记痕+问责）——**该文件已随压平删除**，契约访问现直接落 `kernel/`（仓内可控，升级走 B5 三方 diff）；守卫 `test_v36` 用 AST 禁生产码（`app/agent` 除 `scripts/`）出现这 5 个字段名的读取/导入。结构性 import（`MimocodeAgent` 等）会响亮 ImportError，**不在收口范围** |
 | **★ ToolResult 的 `output` 一字段两用（F16）** | 改造前 `output: Any` 同时承载结构化数据与给模型的文本（`to_str()` 同字段转换）⇒ **trace 记的 ≠ 模型拿到的**。现 `ToolResult.metadata` 承载结构化元数据、`to_str()` 不序列化它；`_fn_adapter` 经 `from_raw()` 构造并把 `result.metadata` 合并进 `ToolOutput.metadata`。改执行出口必须守**逐字等价**（v37 用 13 样本 oracle 冻结改造前后文本） |
 
 ### 7.3 数据库与统计
@@ -1424,6 +1503,21 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 **全量 pytest**：`python -m pytest -q --ignore=del`。⚠️ ① 不加 `--ignore=del` 会收集归档目录并因
 `app.agentcore` 已退役而 collection error（`Interrupted`，易误判"全崩"）；② **跑全量期间不要改源文件**
 ——`inspect.getsource` 类守卫会读到半新半旧的文件而假红（2026-10-17 实踩：单跑绿、全量红）。
+**K1 后口径（2026-12-18）**：mimoagent 压平进 `kernel/` 后不再有"缺 mimoagent 依赖"的环境类失败；
+全量实测 **2430 passed / 40 failed / 19 skipped / 2 errors**（实施方口径）。
+**2026-12-19 全量对账（署名 TeleAgent，只修 test* 文件）**：40 failed 逐条对账——
+**39 项为测试过期/隔离问题已修**（K1/B4 重构后测试引用已删模块/改名/私有属性/签名变更：
+tool_fail_ban/format_error_ban 私有属性与卡系统隔离、v17d/v6_llm/v6_market_screener_rt 工具迁 kline_tools、
+v17/v9 模块退役守卫改写、v8 ToolResult 形态归一、v46/v56/v58/v6_skills/v6_domain 等断言迁移），
+**5 项 P1-e 正样本标 xfail**（grounding.py 的 `_verify_formula` 在 12-18 18:21 被覆盖回退，
+功能待恢复，恢复后自动转绿）；**1 项为真 bug 保留红**——`present/test_scheduler_imports.py`：
+scheduler 延迟 import 的 `app.market_cn.auto` 缺 `events` 契约名（修法在生产代码，
+超出"只改 test*"授权，待裁）。对账后全量：**2456 passed / 1 failed / 5 xfailed / 19 skipped**。
+**K2/K3 后口径（2026-12-19 晚，实施方总纲 §七/§九）**：全量 **2491 passed + 1 个目录外既有
+scheduler 失败**（即上条真 bug，测试侧无法修），smoke 359/361（2 skip 为未注入真实凭据的环境切片，
+不记生产通过）；25 题非严格参照 67.1（历史 75.5），code_call 63/65 成功、nested=0。
+**B4 严格质量门禁状态 needs-verification**：缺 pre-B4 可执行快照、同模型受控 A/B 与隔离 corpus/trace，
+不得以 +3.7 或局部测试通过替代该门禁。
 
 ---
 
@@ -2004,13 +2098,16 @@ U = w1·格子样本缺口(max(0, 1 − n_eff/30))
 | **能力卡系统** | ✅ Phase A（宿主+四样板卡）+ Phase B 三批 11 卡 + Phase C failure_report 裁决 | `cards/`（§3.16） |
 | **P0-e domain_calib 死代码** | ✅ 消费侧统一 float 消费（形状契约修复） | `qd_agent.py` |
 | **P1-f 卡对照基线** | ✅ 阶段 A 落地：`card_baseline.py --split-by cards_active --card-id <卡>` 出 A/B 两组对照指标 + kill_criteria 裁决输出；**实测裁决：A 组样本 0**（卡 active 后进程未重启、cards_active 尚无 active 记录）→ 基线不可判定，继续影子运行积累。trace 全量 982 runs：B 组 success_rate 0.8187 / steps_mean 2.14 | `scripts/card_baseline.py`、`trace_adapter.py` |
-| **P1-e 算式重算** | ✅ 已落地：`_verify_formula` 纯函数（四则结果在等号左/右、百分比加成 `B×(1±r%)`、变化率 `(B−C)/C`、操作数须在语料、复杂表达式拒）；算式 span 扩展 span 后首数（中文标签夹数字）；黄金样本 11 例双向验证全绿 + 变异自检有 bite | `utils/grounding.py`、`tests/test_p1_e_formula_recompute_20261217.py` |
+| **P1-e 算式重算** | ⚠️ 实现曾落地（`_verify_formula` 纯函数 + `_NEXT_VALUE_RE` 放宽，黄金样本 11 例双向验证全绿）——**2026-12-18 18:21 内核压平期间被覆盖回退**（grounding.py 只剩旧 ×/÷ 内联实现），黄金样本 5 正样本标 xfail 待恢复；负样本在旧实现下仍全拦 | `utils/grounding.py`、`tests/test_p1_e_formula_recompute_20261217.py` |
 | **P2-d 规划器延迟对拍** | 🟨 离线分布已出（近 7 日 746 runs）：**preselect 耗时 trace 不可测**（tool_plan 与 run_start 同刻落盘，需 plan_stats 落盘或真实对拍）；grounding 段 p50 0.12s / **p90 25.5s**（证据审查 LLM 调用是长尾主因）。真实对拍（双模型同 query）成本待用户裁定 | `tmp/planner_latency_profile.py`（复跑工具） |
 | **12-17 审计四 Critical 修复** | ✅ CR-1 upsert_weight 签名统一（7 处调用补 cur，四层权重回写复活）；CR-2 直调路径登记 `_active` + `request_stop_run(run_id)` 精确自停；CR-3 inject_context 两口消费（pre_plan 工作记忆/pre_deliver 台账摘要）；CR-4 anti_pattern 阶梯 level 决策（4 advise/7 block/10 disable）；附 H10 预算口径（成本计数器按请求归零） | `chain/store.py`、`agent.py`、`qd_agent.py`、`cards/anti_pattern/module.py`（详见 `app_agent审计报告_20261217.md`） |
 | **12-18 证据审查降级** | ✅ hold 改纯标注 `_label_hold`（用户裁定移除重写链：旧链成功率 24%，97 次交付退化固定文案）；域门两路信号 `_evidence_review_applies`；`QD_EVIDENCE_REVIEW_REWRITE/_RETRIES` 退役 | `qd_agent.py:1510-1535`、`qd_grounding.py:376-440` |
 | **技能检索别名+BM25** | ✅ 精确名+别名+BM25（语义对齐 MiMo-Code）；P1-4b 修复 metadata.aliases 硬编码永不生效 | `skills_adapter.py:911-919,65-67` |
+| **K1 内核压平（去 mimoagent）** | ✅ vendor 进 `kernel/`（@467f0a19，MIT，23.1k→实测 3723 行）；QDAgent 只继承 MimocodeAgent + 六 Service 组合（metaclass 拼接删除）；通知与卡片共用 HookRegistry；`upstream_compat.py` 删除、code 域归域（coding 特判删除）；全量对账 40 failed → 1 failed（scheduler events 真 bug 待裁）+ 5 xfailed（P1-e 待恢复） | `kernel/`、`qd_agent.py:203-220`、`去mimoagent_内核自持方案_20261218_TraeCode.md` |
+| **K2 内核瘦身 + 分层装配** | ✅ 行数硬门（≤1.5k）取消（实测 3723 行，验收改依赖方向+无领域默认规则+B0 回归）；antihack 分离（通用 kernel/ + 域规则 runtime/，config 显式注入）；`_finish_collector` 退役、`_spawn_tail` 唯一收尾 owner（异步跨轮快照 `_snap` 修复竞态）；`retrieve/index.py` 两段式检索 | `kernel/antihack.py`、`runtime/antihack.py`、`retrieve/index.py`、`内核重构_总纲_20261218_TraeCode.md` |
+| **K3 混合动作 + 上下文外置** | ✅ `runtime/artifacts.py` artifact 根（原子写+受限读取，`read_artifact` 行游标/UTF-8 边界、拒二进制）；`code_call`（common 常驻，子进程 job_runner+`_code_call_runner.py`，只走 ToolProvider 函数面）；RunStatus 增 `step_wrapped`（9 终态）；25 题非严格参照 67.1（历史 75.5）、code_call 63/65 成功、nested=0；**B4 严格质量门禁 needs-verification**（缺 pre-B4 快照与同模型受控 A/B） | `runtime/artifacts.py`、`tools/code/code_call.py`、`K3_混合动作与上下文外置_实施方案_20261219_TraeCode.md` |
 
-**剩余欠账（诚实清单）**：fewshot/memory_loop 卡准入对照基线（重启进程积累 active 卡样本后按 `--split-by` 裁决）；P2-d 真实对拍成本确认后执行；`[工具输出改造规则]` 与 span 协议采纳率的月度读数；12-17 审计 High 级 12 项（H1 MCP in_flight 泄漏 / H5 系数覆盖无锁 / H6 租约无属主校验 / H7 verdict 三套标度等，见 `app_agent审计报告_20261217.md`）；后续排期以 `app_agent优化方案_20261218.md` 为锚（优先级：D2 pin+冒烟 / C1 读数 / M7 轨迹库 → A1 快照 / A2 预算 → B1 教训双口 → G1 域包合同化）。
+**剩余欠账（诚实清单）**：fewshot/memory_loop 卡准入对照基线（重启进程积累 active 卡样本后按 `--split-by` 裁决）；P2-d 真实对拍成本确认后执行；`[工具输出改造规则]` 与 span 协议采纳率的月度读数；12-17 审计 High 级 12 项（H1 MCP in_flight 泄漏 / H5 系数覆盖无锁 / H6 租约无属主校验 / H7 verdict 三套标度等，见 `app_agent审计报告_20261217.md`）；**scheduler events 契约缺失**（`app.market_cn.auto` 缺 `events`，scheduler 延迟 import 目标，每次触发 ImportError——修法在生产代码，2026-12-19 对账发现）；**P1-e `_verify_formula` 恢复**（grounding.py 被覆盖回退，黄金样本已标 xfail）；evaluation_store.py:913 JSONL 重复读取改用 `chain/_jsonl.read_jsonl`；`cards/self_check/__init__.py` 带 BOM（测试侧已容忍，生产待清理）；**K4/K5 未落地**（packs/ 三域 pack + 卡片按域装配 + 技能取优闭环，总纲批次表）；**B4 严格质量门禁 needs-verification**（冻结 pre/post 快照同模型成对 A/B 后才能签）。后续排期以 `app_agent优化方案_20261218.md` 与 `内核重构_总纲_20261218_TraeCode.md` 为锚（优先级：D2 pin+冒烟 / C1 读数 / M7 轨迹库 → A1 快照 / A2 预算 → B1 教训双口 → G1 域包合同化）。
 
 ### 21.3 分层配额（v5 §19.2 拍板，已落代码）
 
@@ -2196,7 +2293,7 @@ N=500 时目录本身 36.7k 字符、占预选输入 99% —— 这确实是个�
 | **preselect 元数据/preexec 已退役** | 域表吃 `provider.get_domain()`（目录派生）；多工具取数走主循环 bash 脚本（qd_system.txt 指引），不再有框架代跑机制。想恢复先问：代跑声明 = 又一份手维护名单 |
 | **docstring 就是契约** | 工具改实现同步改 docstring；撤承诺必须同给出路（该口径去哪个工具取），否则模型只能写"未获取" |
 | **frontmatter tools: 对可调全集核** | 技能声明的是 agent 工具；执行型技能的 `run.py` 导出函数不在注册表，声明等于制造幻觉。三来源并集判据（注册表 ∪ ToolProvider ∪ capabilities） |
-| **读上游内部契约会静默失效** | `getattr(model,"token_stats")` / `hasattr(agent,"_do_compact")` 上游改名不报错只拿默认值 ⇒ cached 恒 NULL、压缩静默不触发。全部走 `upstream_compat.py`（唯一入口，探测+记痕+问责） |
+| **读内核内部契约会静默失效** | `getattr(model,"token_stats")` / `hasattr(agent,"_do_compact")` 内核改名不报错只拿默认值 ⇒ cached 恒 NULL、压缩静默不触发。K1 压平前走 `upstream_compat.py`（唯一入口，探测+记痕+问责）——该文件已随压平删除，契约访问现直接落 `kernel/`（仓内可控，升级走 B5 三方 diff） |
 | **模块导入失败 = 静默降级** | 导入挂了只 warning 没人看 ⇒ 落 `_TOOL_MODULE_IMPORT_FAILURES`，smoke test_30 断言为空 |
 | **非工具模块 `_` 前缀** | 不是工具就改下划线前缀，扫描器天然跳过。列出 `_NOT_TOOLS` 名单 = 回退旧病 |
 

@@ -46,24 +46,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import label_spec
 from ..domain_profiles import ProfileCoverageError, epoch as _registry_epoch, load_profile, registered_domains
 from ..domain_profiles import _policy as _dom_policy
+# 词面域路由已下沉中性层（2026-12-19 P3 边界收口）：本文件薄再导出，
+# 历史调用方（qd_service / qd_grounding / intake / weight_hints / plan_cooc）零改动。
+from ..routing import classify_domain, hit_domains
 from ..log import logger
 
 GATE_VER = "v1.1"
 EXTRACTOR_VER = "v1.1"
 DISABLED_CLAIM_TYPES = frozenset({"magnitude"})
-
-# 域判定路由词（设计坑 2：跨域路由词留框架作路由基础设施，不进单卡）。
-# 各域的**域内容词**住卡片 `domain_keywords`（finance 行已迁 domain_profiles/finance.py）；
-# 本表只留无卡片域的路由行（code/data 以 enabled=False 预留，翻开关时补卡片即可）。
-# 词面计分唯一事实源 = 各卡 domain_keywords ∪ 本表（classify_domain/_hit_scores）。
-# 判定规则（逐字保留旧口径）：命中多域时按命中数计分取最大；同分时卡片域在前
-#（旧 dict 序 finance→code→data）；finance 与 data 同分时 finance 优先。
-_ROUTING_KEYWORDS: Dict[str, Tuple[str, ...]] = {
-    "code": ("写代码", "写个", "函数", "脚本", "跑马灯", "报错", "bug", "实现一下",
-             "python", "javascript", "vue", "组件", "接口", "重构"),
-    "data": ("查一下", "查询", "是多少", "多少钱", "获取数据", "最新价", "现在多少",
-             "帮我看看", "显示"),
-}
 
 # 域策略：本体已迁 `domain_profiles/_policy.py`（运维开关留框架，不进卡片，坑 1）。
 # ★ dict 本体整份保留：account_store/intake 的兜底路径 import 完整 DOMAIN_POLICY，
@@ -112,31 +102,6 @@ def _rules_for(domain: str) -> Dict[str, Any]:
     _RULES_CACHE[domain] = rules
     return rules
 
-
-def _hit_scores(text: str) -> Dict[str, int]:
-    """词面计分（路由唯一事实源）：各卡 domain_keywords + 框架路由词（坑 2）。
-
-    计分口径逐字保留旧 `_DOMAIN_KEYWORDS` 实现：每域命中**去重词数**；
-    域顺序 = 卡片序（文件名升序）→ 路由词典序，兼容旧 tie-break。
-    """
-    t = text or ""
-    scores: Dict[str, int] = {}
-    for dom in registered_domains():
-        try:
-            kws = load_profile(dom).domain_keywords
-        except ProfileCoverageError:
-            continue
-        if kws:
-            scores[dom] = sum(1 for k in kws if k in t)
-    for dom, kws in _ROUTING_KEYWORDS.items():
-        scores[dom] = sum(1 for k in kws if k in t)
-    return scores
-
-
-def hit_domains(text: str) -> List[str]:
-    """词面命中域集合（分数降序，同分按登记序）；只含命中数 > 0 的域。"""
-    scores = _hit_scores(text)
-    return [d for d, s in sorted(scores.items(), key=lambda kv: -kv[1]) if s > 0]
 
 # 概率契约：claim 携带与 horizon 对应的概率
 # 两个来源严格分开（勿合并）：
@@ -290,28 +255,6 @@ _CONF_PCT_RE = re.compile(r"(?:概率|把握|胜率)\s*[约]?\s*(\d{1,3})\s*%")
 #   改一处忘两处 = 静默漂移；现三者已统一为一张表（1M=21，与 1Y=252 自洽）。
 #   `n/a: 0` 表示"无到期日"（不是"持有 0 天"），见 label_spec。
 _HORIZON_DAYS: Dict[str, int] = label_spec.HOLDS
-
-
-#  一、域判定
-def classify_domain(query: str, answer: str = "") -> str:
-    """粗粒度域判定（整篇视图）：finance / code / data / general。
-
-    ★ 只分领域，不分类别（P1）——大盘与个股的差异在 `subject`，不在这里。
-    ★ 域拔插化：词面计分事实源 = 各卡 `domain_keywords` ∪ `_ROUTING_KEYWORDS`
-      （坑 2）；本函数是**整篇视图**（决策头/qd_service 路由提示用），抽取链路的
-      权威归属是 `attribute_domains` 的 per-claim 判定（不留双路由事实源）。
-    """
-    text = f"{query or ''}\n{answer or ''}"
-    if not text.strip():
-        return "general"
-    scores = _hit_scores(text)
-    best = max(scores.items(), key=lambda kv: kv[1]) if scores else ("general", 0)
-    if best[1] == 0:
-        return "general"
-    # finance 与 data 同分时 finance 优先（有没有预测由 gate 判，不由域名判）
-    if best[0] == "data" and scores.get("finance", 0) >= best[1]:
-        return "finance"
-    return best[0]
 
 
 def domain_enabled(domain: str, policy: Optional[Dict[str, Dict[str, Any]]] = None) -> bool:

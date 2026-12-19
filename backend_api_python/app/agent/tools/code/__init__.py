@@ -9,6 +9,8 @@
 `MimocodeToolRegistry.from_config(..., extra_classes=)` 装配（DI）。
 → 内核不认识任何 code 工具、无全局注册表、无 bootstrap 注入；依赖方向 app → kernel。
 新增编码工具 = 本目录加一个文件（文件名不以 `_` 开头），无需改内核。
+`code_call.py` 虽由本目录发现，但它是跨域混合动作入口，`domain="common"` 常驻；
+`_code_call_runner.py` 是其子进程 bootstrap，只经 `_runner` 调用函数工具。
 
 【通道 2：函数工具（`code_tools.py`）】
 域 = 本子目录名 `code`（`ToolProvider` 扫描 `tools/code/*.py` 的公共函数自动注册）。

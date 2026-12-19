@@ -12,7 +12,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.agent.tools.finance import data_tools as dt  # noqa: E402
+from app.agent.tools.finance import kline_tools as kt  # noqa: E402  # get_realtime_quote 已迁 kline_tools（K1）
+from app.agent.tools.finance import data_tools as dtr  # noqa: E402  # _tencent_quote_raw 仍住 data_tools
 from app.agent.tools._base import ToolResult  # noqa: E402
 
 
@@ -36,13 +37,13 @@ class _FakeDS:
 
 
 def _patched(codes="600519"):
-    orig_ds, orig_qq = dt._get_ds, dt._tencent_quote_raw
-    dt._get_ds = lambda market: _FakeDS()
-    dt._tencent_quote_raw = lambda cs: {}
+    orig_ds, orig_qq = kt._get_ds, kt._tencent_quote_raw
+    kt._get_ds = lambda market: _FakeDS()
+    kt._tencent_quote_raw = lambda cs: {}
     try:
-        return dt.get_realtime_quote(codes)
+        return kt.get_realtime_quote(codes)
     finally:
-        dt._get_ds, dt._tencent_quote_raw = orig_ds, orig_qq
+        kt._get_ds, kt._tencent_quote_raw = orig_ds, orig_qq
 
 
 def test_volume_unit_annotated_on_success():
@@ -60,7 +61,7 @@ def test_volume_unit_survives_multi_and_error_paths():
     for code, q in r["data"].items():
         assert q["volume_unit"] == "股", (code, q)
     # 取不到行情的 code 不带 volume_unit（没有 volume 可标注，不造假单位）
-    bad = dt.get_realtime_quote("")
+    bad = kt.get_realtime_quote("")
     assert _has_error(bad), bad
 
 
@@ -73,11 +74,11 @@ def test_provider_self_unit_key_cannot_override_tool_contract():
                 row["volume_unit"] = "手"       # 模拟上游漂移
             return rows
 
-    orig_ds, orig_qq = dt._get_ds, dt._tencent_quote_raw
-    dt._get_ds = lambda market: _DriftDS()
-    dt._tencent_quote_raw = lambda cs: {}
+    orig_ds, orig_qq = kt._get_ds, kt._tencent_quote_raw
+    kt._get_ds = lambda market: _DriftDS()
+    kt._tencent_quote_raw = lambda cs: {}
     try:
-        r = dt.get_realtime_quote("600519")
+        r = kt.get_realtime_quote("600519")
     finally:
-        dt._get_ds, dt._tencent_quote_raw = orig_ds, orig_qq
+        kt._get_ds, kt._tencent_quote_raw = orig_ds, orig_qq
     assert r["data"]["600519"]["volume_unit"] == "股", r

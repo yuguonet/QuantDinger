@@ -372,7 +372,11 @@ class TimeResolver(EntityResolver):
             if rel == "下":
                 next_mon = dt_today - timedelta(days=dt_today.weekday()) + timedelta(days=7)
                 return _next_weekday_after((next_mon - timedelta(days=1)).strftime("%Y-%m-%d"), wd)
-            return (dt_today + timedelta(days=(wd - dt_today.weekday()) % 7)).strftime("%Y-%m-%d")
+            # rel == "本"：本周内的那个 X（可能已过也可能未到）。旧式
+            # `(wd - today.weekday()) % 7` 恒向前取——周四问"本周三"会算成下周三，
+            # 分析窗口整体推后一周且无澄清（P1-4，2026-12-19）。
+            monday = dt_today - timedelta(days=dt_today.weekday())
+            return (monday + timedelta(days=wd)).strftime("%Y-%m-%d")
 
         if kind == "weekday_abs":
             wd = _WEEKDAY_CN.get(g, 0)
