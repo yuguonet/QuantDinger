@@ -67,6 +67,68 @@ def _sha(obj: Any) -> str:
 # 原先按文件的进程内锁 _lock_for / _TRACE_FILE_LOCKS 已退役删除（无其它调用方）。
 
 
+# 纳入 prompt_sha 的文件后缀（扫描 app/agent/prompts/ 时用）
+_PROMPT_SUFFIXES = (".txt", ".yaml", ".yml", ".md")
+
+
+def code_version() -> str:
+    """代码版本标识（run 级可复现字段的唯一口径）。
+
+    **只有一个来源：构建期注入的 `QD_CODE_VERSION`。** 不在运行期读 `.git`：
+    `.dockerignore` 排除了 `.git`（镜像里没有仓库），本地读 `.git` 又会与容器口径
+    分叉（同一概念两个来源 = 复盘时对不上）。Docker 构建由
+    `Dockerfile` 的 `ARG QD_CODE_VERSION` → `ENV` 落地，`docker-compose` 透传；
+    未注入时为 `unknown`（明确表示"不知道"，不假装有）。
+    """
+    return (os.getenv("QD_CODE_VERSION") or "").strip() or "unknown"
+
+
+def repro_meta(tool_manifest=None) -> dict:
+    """run 级可复现指纹：prompt 哈希 + 模型/温度/seed + 工具清单哈希 + 代码版本。
+
+    【来源】2026-12-19 从 `utils/tracing._repro_meta` 迁入：legacy 追踪链
+    （AgentTraceRecorder）退役，但 `chain/evidence._prompt_sha` 仍按这个口径取
+    指纹，不能出现两套 hash。复盘一个决策至少要能回答"这单结论是哪套配置给出的"。
+
+    `code_version` 与 `TraceAdapter.build_repro` 共用 `code_version()` 单一口径
+    （构建期 env 注入；不读 `.git`，容器里没有仓库）。
+    """
+    from ..paths import AGENT_ROOT
+
+    def _sha_file(path: Path) -> str:
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        except Exception:
+            _warn_once("trace.repro.prompt_unreadable",
+                       "[Trace] prompt 无法读取 %s", path)
+            return "missing"
+
+    prompts = AGENT_ROOT / "prompts"
+    # 扫描目录而非硬编码文件名：删/加 prompt 自动跟随，结构上不会再出现"恒 missing"。
+    # QD_PROMPT_SHA_FILES 可显式指定（逗号分隔），用于只关心部分文件时收窄。
+    listed = os.getenv("QD_PROMPT_SHA_FILES", "").strip()
+    if listed:
+        files = [prompts / n.strip() for n in listed.split(",") if n.strip()]
+    else:
+        files = sorted(p for p in prompts.glob("*")
+                       if p.is_file() and p.suffix.lower() in _PROMPT_SUFFIXES)
+    if not files:
+        _warn_once("trace.repro.no_prompts",
+                   "[Trace] prompts 目录未扫到任何 prompt 文件: %s", prompts)
+    meta = {
+        "prompt_sha": {p.name: _sha_file(p) for p in files},
+        "model": os.getenv("OPENAI_MODEL", ""),
+        "temperature": os.getenv("AGENT_LLM_TEMPERATURE", ""),
+        "seed": os.getenv("AGENT_LLM_SEED", ""),
+    }
+    if tool_manifest:
+        _m = ",".join(sorted(tool_manifest)).encode("utf-8", "ignore")
+        meta["tools_sha"] = hashlib.sha256(_m).hexdigest()[:16]
+        meta["tool_count"] = len(tool_manifest)
+    meta["code_version"] = code_version()
+    return meta
+
+
 class TraceAdapter:
     """轻量事件落盘器。每个 run 一个实例。"""
 
@@ -95,7 +157,7 @@ class TraceAdapter:
             "temperature": getattr(mcfg, "temperature", None),
             "seed": getattr(mcfg, "seed", None),
             "tool_list_hash": _sha([t.get("function", {}).get("name") for t in tool_defs]),
-            "code_version": os.getenv("QD_CODE_VERSION", "unknown"),
+            "code_version": code_version(),
         }
 
     # 事件

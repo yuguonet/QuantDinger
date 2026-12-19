@@ -3,8 +3,8 @@
 
 ## 为什么放 utils（叶子层）
 链路上多处追加/整写 JSONL（aggregator、context_frame、plan_stats、qd_aftercare、
-utils.tracing、evaluator…），gunicorn 多 worker / 多进程并发写时「读全→改→整文件重写」
-会**静默丢行**。统一在此收口：跨线程 + 跨进程文件锁 + 原子写。
+evaluator…；旧的 utils.tracing 已于 2026-12-19 退役），gunicorn 多 worker / 多进程
+并发写时「读全→改→整文件重写」会**静默丢行**。统一在此收口：跨线程 + 跨进程文件锁 + 原子写。
 
 放在 `utils`（叶子，不 import chain/plan）而非 `chain/_jsonl`，是为了让 chain / plan /
 agent 各层都能复用而不产生 `utils → chain` 的反向依赖（否则与 chain→utils 成环）。

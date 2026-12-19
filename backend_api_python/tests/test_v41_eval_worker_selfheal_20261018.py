@@ -330,14 +330,14 @@ def test_cli_catchup_plan_is_read_only(monkeypatch, capsys):
     assert out["mode"] in ("wait", "run_now", "none")
 
 
-# ── tracing.anchored_path（C 复用的路径锚定收口）────────────────────────
+# ── paths.anchored_path（C 复用的路径锚定收口；2026-12-19 从 utils/tracing 迁入）──
 
 def test_anchored_path_relative_anchors_to_agent_dir(monkeypatch, tmp_path):
     """相对路径锚定 app/agent/（不随 CWD 漂移）；绝对路径原样使用。"""
-    from app.agent.utils import tracing as T
+    from app.agent import paths as T
     monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", "traces/x.jsonl")
     assert T.anchored_path("AGENT_EVAL_HEALTH_FILE", "traces/x.jsonl") \
-        == T._AGENT_DIR / "traces" / "x.jsonl"
+        == T.AGENT_ROOT / "traces" / "x.jsonl"
     monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", str(tmp_path / "abs.jsonl"))
     assert T.anchored_path("AGENT_EVAL_HEALTH_FILE", "traces/x.jsonl") \
         == tmp_path / "abs.jsonl"
@@ -345,7 +345,7 @@ def test_anchored_path_relative_anchors_to_agent_dir(monkeypatch, tmp_path):
 
 def test_anchored_path_unset_uses_default(monkeypatch):
     """未设 env ⇒ 用调用方给的默认相对路径（锚定后同规则）。"""
-    from app.agent.utils import tracing as T
+    from app.agent import paths as T
     monkeypatch.delenv("AGENT_EVAL_HEALTH_FILE", raising=False)
     assert T.anchored_path("AGENT_EVAL_HEALTH_FILE", "traces/h.jsonl") \
-        == T._AGENT_DIR / "traces" / "h.jsonl"
+        == T.AGENT_ROOT / "traces" / "h.jsonl"

@@ -54,3 +54,30 @@ def test_update_plan_description_matches_execution_contract():
     assert "replaces the whole plan" in description
     assert "milestones, not individual tool calls" in description
     assert "At most one step can be in_progress" in description
+
+
+def test_update_plan_appends_step_budget_hint_from_context():
+    """P1-b：`context["step_budget"]` 有值才回注；未注入时输出逐字不变（向后兼容）。"""
+    tool = UpdatePlanTool({})
+    plan = [
+        {"step": "取数", "status": "completed"},
+        {"step": "汇总", "status": "in_progress"},
+    ]
+
+    # 未给 step_budget ⇒ 旧行为
+    assert tool.execute({"plan": plan}, context={"agent": SimpleNamespace()}).output == "Plan updated"
+
+    # 有预算 ⇒ 附"已用/剩余 + 未完成项数"
+    out = tool.execute({"plan": plan},
+                       context={"step_budget": {"used": 3, "cap": 10}}).output
+    assert out.startswith("Plan updated\n")
+    assert "已用 3/10" in out and "剩余 7" in out and "未完成 1 项" in out
+
+    # 预算耗尽 ⇒ 追加收尾指令（不再继续探索）
+    out = tool.execute({"plan": plan},
+                       context={"step_budget": {"used": 10, "cap": 10}}).output
+    assert "剩余 0" in out and "收尾交付" in out
+
+    # 非法口径（缺键/非整数/cap<=0）⇒ 不注入，不抛错
+    for bad in ({"used": 1}, {"used": "x", "cap": 5}, {"used": 1, "cap": 0}):
+        assert tool.execute({"plan": plan}, context={"step_budget": bad}).output == "Plan updated"

@@ -30,7 +30,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from ._schema_gen import _is_tool_function, func_to_openai_schema
+from ._schema_gen import _is_tool_function, func_to_openai_schema, tool_decl_issues
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,25 @@ _MUST_HAVE = {"web_search_tools"}
 #   re-export（不是重建 list），否则登记与读取落到两个对象 ⇒ 登记表永远为空
 #   ⇒ 工具模块导入失败再也不会被发现。
 _TOOL_MODULE_IMPORT_FAILURES: list = []
+
+# 工具**声明期体检**登记表（P2-a，2026-12-19）：与导入失败同款通道、同一治理方式。
+# 登记两类事：
+#   ① docstring 缺 Args 段 / 缺个别参数描述（`_schema_gen.tool_decl_issues`）——
+#      当前只 warning 都不发，schema 里静静少一个 description，模型只能猜参数语义；
+#   ② 同名工具覆盖（后加载者胜出）——旧实现只 warning，先者被无声吃掉。
+# 由 `qd_smoke.py::test_30_toolface_import_health` 断言为空。
+# ★ 同样是**可变共享状态**：`tools/_base.py` 必须 `from ._provider import` 原样
+#   re-export，重建 list 即静默失效（参见 `_TOOL_MODULE_IMPORT_FAILURES` 注释）。
+_TOOL_DECL_ISSUES: list = []
+
+
+def _note_decl_issue(entry: str) -> None:
+    """登记一条声明期问题（去重）。**只登记不打断**：注册照旧（fail-open）。"""
+    try:
+        if entry not in _TOOL_DECL_ISSUES:
+            _TOOL_DECL_ISSUES.append(entry)
+    except NameError:          # 兜底：列表未定义时不因护栏打断注册
+        pass
 
 # C4 收口（2026-12-17 审计·run_skill 能力标记化）：执行类技能分发工具名**单一常量**。
 # 此前 "run_skill" 字符串在框架 8 文件 ~29 处硬编码——C4 改名演练必失败（改名需同步全部点），
@@ -259,15 +278,23 @@ class ToolProvider:
 
         零名单（2026-10-22 AP.8）：本方法不再有任何名单判定——`_is_tool_function`
         是唯一判据（`_` 前缀函数天然不注册），tools/ 目录（含子目录）全部自发现。
+
+        声明期体检（P2-a）：`_is_tool_function` 决定"注册不注册"，`tool_decl_issues`
+        只决定"报不报警"——两者解耦，体检发现问题**不改变注册结果**（fail-open）。
         """
         for attr_name in dir(module):
             obj = getattr(module, attr_name)
             if not _is_tool_function(obj, module):
                 continue
+            for _issue in tool_decl_issues(obj):
+                _note_decl_issue(f"{module.__name__}.{attr_name}: {_issue}")
             if attr_name in self._tools and self._tools[attr_name] is not obj:
                 # H6：同名工具静默覆盖——两模块定义了同一公开函数名，后加载者生效、
                 # 先者被无声吃掉（schema 仍可见、执行走后加载者）。显式告警而非静默。
+                _prev_mod = getattr(self._tools[attr_name], "__module__", "?")
                 logger.warning("[ToolProvider] 工具同名覆盖 %s（后加载者生效）", attr_name)
+                # P2-a：告警不够（没人盯日志时依旧静默），同时登记给 smoke 断言。
+                _note_decl_issue(f"同名覆盖: {attr_name}（{_prev_mod} → {module.__name__}）")
             self._tools[attr_name] = obj
             self._domains[attr_name] = domain
         self._schema_cache = None

@@ -1,4 +1,13 @@
-"""Codex ``update_plan``: maintain a checklist for the current agent turn."""
+"""Codex ``update_plan``: maintain a checklist for the current agent turn.
+
+★ 步数预算回注（P1-b，2026-12-19）：`execute` 读 `context["step_budget"]`
+  （`{"used": int, "cap": int}`），有则在结果尾部附「已用/剩余 + 清单未完成项数」。
+  **口径由上层注入**（QD 在 `qd_agent.get_tool_context` 里按 run_step_cap 给数字），
+  本模块不做任何预算推导——内核保持领域无关，未注入时行为与旧版逐字一致。
+  出处：smolagents 把 `remaining_steps` 写进规划模板（`agents.py:707`），
+  让"收敛"是可计算的约束而非感觉；本内核的 plan 是执行期清单工具，
+  同一信息只有放在**结果**里才被看到。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +17,20 @@ from ..tool import BaseTool, ToolException, ToolOutput
 
 _STATUSES = ("pending", "in_progress", "completed")
 _STATUS_SET = set(_STATUSES)
+
+
+def _step_budget_hint(context: dict[str, Any] | None, plan: list[dict[str, str]]) -> str:
+    """步数预算回注文案；`context` 未带合法 `step_budget` 时返回 ""（零输出）。"""
+    budget = (context or {}).get("step_budget") or {}
+    used, cap = budget.get("used"), budget.get("cap")
+    if not isinstance(used, int) or not isinstance(cap, int) or cap <= 0:
+        return ""
+    remaining = max(0, cap - used)
+    pending = sum(1 for item in plan if item.get("status") != "completed")
+    hint = f"步数预算：已用 {used}/{cap}，剩余 {remaining}；清单未完成 {pending} 项。"
+    if remaining <= 0:
+        hint += "剩余预算为 0：立即停止探索，用已有结果收尾交付。"
+    return hint
 
 
 class UpdatePlanTool(BaseTool):
@@ -82,4 +105,8 @@ class UpdatePlanTool(BaseTool):
         metadata = {"plan": normalized}
         if explanation is not None:
             metadata["explanation"] = explanation
-        return ToolOutput(output="Plan updated", metadata=metadata)
+        output = "Plan updated"
+        hint = _step_budget_hint(context, normalized)
+        if hint:
+            output += "\n" + hint
+        return ToolOutput(output=output, metadata=metadata)

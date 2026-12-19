@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from .plan import build_catalog_grouped, build_plan_messages, parse_plan, lint_selection, apply_lint, get_tool_index, capability_domain, fallback_domain_tools, shrink_catalog, _plan_catalog_limit, single_target_default_tools
+from .plan import build_catalog_grouped, build_plan_messages, parse_plan, lint_selection, apply_lint, get_tool_index, fallback_domain_tools, shrink_catalog, _plan_catalog_limit, single_target_default_tools
 #  skill 进预选：技能目录 + 两个 env 旋钮（QD_PRESELECT_SKILL /
 # QD_PRESELECT_SKILL_TOOLS_MAX），关停时整段不出现（见 _preselect_skill_on）
 #  阶段3：Top-K 渐进披露为单一入口（QD_PRESELECT_SKILL_TOPK ≤0 时
@@ -387,19 +387,13 @@ class PlanService:
         report["query"] = query[:200]
 
         # 路由结论由 plan_prerun 传入（route 参数）；本函数不再自行跑旁路。
-        # 三级分级：**域内优先于能力层**。
-        # 能力层（capabilities/ 准入函数）是兜底：目录里排在域内之后并明确标注
-        # "仅当域内无覆盖时才选"；即便模型仍选了它，lint 的 R0 也会让位裁掉。
         # ★ 域特征闸门已退役（ 用户裁定：简洁性优先，宁可每问多付一次
         #   预选 LLM）——词表属框架层领域硬编码（约束第 3 条）。
         #   退役登记见 plan/domain_state.py 四。
         # ★ 空手兜底已接线（2026-12-17 审计 §3 P1-1）：不再依赖已退役的
         #   `detect_domains`（恒 []），改由 `_finish_preselect` 读**本函数的
         #   plan 声明域**补核心子集（见 plan/tool_plan.fallback_domain_tools）。
-        cap_domain = capability_domain()
-        cap_names = [n for n in on_demand if self._host._tool_face._tool_domain(n) == cap_domain]
-        dom_names = [n for n in on_demand if n not in set(cap_names)]
-        report["capability_candidates"] = len(cap_names)
+        dom_names = list(on_demand)
 
         # 差距 K（共现权重排序）：分数 = 启发式 × 权重
         # 周级离线攒「任务→实际调用工具」对算共现（plan/plan_cooc.py），
@@ -415,28 +409,17 @@ class PlanService:
             logger.debug("[plan-cooc] 共现排序跳过(fail-open): %s: %s",
                          type(e).__name__, e)
 
-        # ★ 设计 §3.2「域内优先」三处落实的**第①处**：目录分两段，能力层垫底。
-        #    曾为省 token 把第三参改成 []（能力层不进目录，只留一行计数
-        #   指针），  已回退——理由是它造成**功能性断裂**，不只是优先级
-        #   退化：PLAN_SYSTEM 明写「目录里找不到对应工具就删掉该交付要素」，而
-        #   指针行只说"另有 N 个"、不列名字 ⇒ 模型既无法按名调用、也会把只能由能力层
-        #   支撑的交付要素删掉。能力层是**域内无覆盖时的唯一兜底**，不可见即不可用。
-        #   代价实测：目录 4,144 → 6,946 字符（+2,802，+67.6%），仅发生在预选那一轮；
-        #   相对全量 schema 49,507 字符仍是量级优势（§22.4）。
-        #   —— 这是"省 token"与"能力可达"的取舍，本项目取后者：省下的 token 换不来
-        #      一条被误删的交付要素。
         # ★★  目录预过滤接线（用户点破"所有工具+描述都喂给 LLM，300 个爆掉"）：
-        #   `shrink_catalog` 现按 QD_PRESELECT_CATALOG_MAX（默认 24）收窄**域内段**：
+        #   `shrink_catalog` 现按 QD_PRESELECT_CATALOG_MAX（默认 24）收窄按需层段：
         #   有唯一标的锚点（「分析600519」）⇒ 单股十域代表集；
         #   无锚点 ⇒ 原样返回（fail-open：空目录比冗余更致命）。
         #   ★ 2026-12-17：原"域词命中 ⇒ 命中域全收"分支随 detect_domains 退役删除
         #     （缩目录发生在预选 LLM 之前，拿不到 plan 声明域，无法真接线）。
-        #   能力层段**保持全量**（裁定的不可见即不可用；其 O(N) 治理另行拍板）。
         #   ⚠ 分离原则：缩的只是**目录呈现**，`parse_plan`/`lint_selection`/域兜底
         #   的合法点名集仍是全量按需层（`valid`）——目录外的工具模型从正文/历史
         #   捞到名字照样能激活，lint R1 补位也全网可补。300 工具场景预选输入
         #   恒定 ≈2k 字符，与工具总数脱钩；未进目录的工具仍可 search_tools 发现。
-        valid = list(dom_names) + list(cap_names)   # 合法点名集（全网）
+        valid = list(dom_names)   # 合法点名集（全网）
         catalog_cap = _plan_catalog_limit()
         # ★  F14（E3）：O-14「分级目录」的触发条件由「工具面破 120 个」
         #   改为 **schema 总字符数**（`QD_PRESELECT_TIER_CHARS`，默认 60000）。
@@ -452,11 +435,11 @@ class PlanService:
                 query, dom_names, limit=catalog_cap, defaults=defaults)
         report["catalog"] = {
             "cap": catalog_cap, "pre_size": len(dom_names),
-            "post_size": len(cat_dom_names), "capability_size": len(cap_names),
+            "post_size": len(cat_dom_names),
             "tier": tier_on,
         }
         catalog, names = build_catalog_grouped(
-            self._host._defs_by_name, cat_dom_names, cap_names, max_desc=60)
+            self._host._defs_by_name, cat_dom_names, max_desc=60)
         report["catalog_size"] = len(names)
         if not names:
             report["reason"] = "目录为空"
@@ -621,18 +604,17 @@ class PlanService:
                 # 【技能声明工具受保护】R4 零相关裁剪的判据是"plan 正文/域词典
                 # 是否提到它"，而技能正文（模型没读到）才是提到它的地方 ⇒
                 # 不护住就会被 R4 裁掉（补了等于没补）。护住≠免检：它仍参与
-                # R0 能力层让位、R2/R3 等其他规则（见 lint_selection）。
+                # R2/R3 等其他规则（见 lint_selection）。
                 protected_names=list(self._host.config.extra_core_tools or [])
                 + [t for t in declared_added if t in selected],
                 parsed=bool(plan.get("parsed")),
-                capability_names=cap_names,
                 domain_names=dom_names,
                 # plan 声明/派生域喂 R1 加法路径（R4 只认
                 # 证据，见 lint_selection 头注）。
                 plan=plan,
             )
             report["lint"] = lint.to_trace()
-            selected = apply_lint(selected, lint, capability_names=cap_names)
+            selected = apply_lint(selected, lint)
         except Exception as e:
             # lint 出错不阻断：原样放行（fail-open 一致性）
             logger.warning("[preselect] lint 异常(fail-open): %s", e)
@@ -672,7 +654,7 @@ class PlanService:
 
         Args:
             names: **合法点名集（全网按需层）**——2026-10-17 目录预过滤后，调用方
-                一律传 shrink 前的全集（`dom_names + cap_names`），兜底/计数都不受
+                一律传 shrink 前的全集（`dom_names`），兜底/计数都不受
                 目录裁剪影响（缩的只是 LLM 能看到的目录呈现）。
             plan: 规划器的解析结果。**域兜底的唯一域来源**（`plan["domains"]`，
                 由预选 LLM 在 `## 规划元信息 领域=X` 声明）——一级域化后

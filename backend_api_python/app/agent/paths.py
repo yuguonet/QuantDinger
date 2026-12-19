@@ -64,3 +64,19 @@ def backend_root() -> Path:
 def agent_path(*parts: str) -> Path:
     """agent 内运行产物路径：`agent_path("data", "pairs")` → `AGENT_ROOT/data/pairs`。"""
     return AGENT_ROOT.joinpath(*parts)
+
+
+def anchored_path(env_name: str, default_rel: str) -> Path:
+    """`AGENT_*_FILE` 类路径解析：绝对路径原样用，相对路径锚定 `AGENT_ROOT`。
+
+    【为什么必须锚定】同一份配置在不同 CWD 下会落到两个文件：
+      CLI（cwd=backend_api_python/）→ backend_api_python/traces/…
+      Flask（cwd=app/agent）→ app/agent/traces/…
+    实测踩坑：E2E 新 run 写在一处，核对脚本却读到另一处 6 小时前的旧 run。
+
+    2026-12-19 从 `utils/tracing.py` 迁入：legacy 追踪链（AgentTraceRecorder）退役，
+    但 evaluator 的健康探针落盘仍需要这个锚定口径，所以 helper 留在层中性的 paths。
+    """
+    raw = (os.getenv(env_name) or "").strip() or default_rel
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else AGENT_ROOT / p

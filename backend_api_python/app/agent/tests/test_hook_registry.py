@@ -59,6 +59,9 @@ def test_native_limit_exception_survives_card_fail_open(monkeypatch):
         trace=None,
         config=SimpleNamespace(step_limit=0),
         _steps_taken=0,
+        # K4 起 _card_emit 会注入 domains；SimpleNamespace 缺这个方法会在
+        # ctx.setdefault 之前抛 AttributeError，被 fail-open 吞掉 ⇒ 用例假失败。
+        _run_domains=lambda: [],
     )
 
     with pytest.raises(LimitsExceeded, match="budget gone"):

@@ -144,9 +144,10 @@ def rank_tool_names(provider, query: str, limit: int = 0,
     Args:
         query: 相关性依据（用户消息 / 任务描述 / 实体信息），中文可用。
         limit: 最多返回多少个。
-        domain: 只统计该来源域的工具（2026-09-18 新增）。能力层（CAPABILITY_DOMAIN）
-            从 20 项扩至 70 项后，plan 提示的能力段必须按相关度裁剪，否则全量注入
-            会让 plan 输入膨胀 ~10k 字符——补 L7 审计遗留的"能力段不截断"缺口。
+        domain: 只统计该来源域的工具（2026-09-18 新增）。历史上按能力层来源域
+            （capability）过滤：能力从 20 项扩至 70 项后，plan 提示的能力段必须按
+            相关度裁剪，否则全量注入会让 plan 输入膨胀 ~10k 字符——补 L7 审计遗留
+            的"能力段不截断"缺口。
     """
     names = provider.get_tool_names()
     if domain:

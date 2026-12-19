@@ -151,10 +151,10 @@ def _evidence_class(discriminators: Sequence[Any], falsifiers: Sequence[Any]) ->
 
 
 def _prompt_sha() -> str:
-    """取当前 prompt 指纹（复用 `utils.tracing._repro_meta`，与留痕同一口径）。"""
+    """取当前 prompt 指纹（复用 `audit.trace_adapter.repro_meta`，与留痕同一口径）。"""
     try:
-        from ..utils.tracing import _repro_meta
-        meta = _repro_meta()
+        from ..audit.trace_adapter import repro_meta
+        meta = repro_meta()
         sha = meta.get("prompt_sha") or {}
         return json.dumps(sha, ensure_ascii=False, sort_keys=True)[:200]
     except Exception as e:

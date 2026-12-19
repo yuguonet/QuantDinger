@@ -6,8 +6,9 @@ r"""A-04：运行记录里的用户输入脱敏（2026-10-14，审计报告 A-04
 （用户输入会进 JSONL + `qd_agent_traces` 表 + 评测侧车）。
 
 契约：**用户输入只在 `utils.mask.mask_user_text` 这一个入口脱敏**，
-tracing 与 preselect 两个 sink 共用它 ⇒ 不允许出现"半边脱敏"
-（漏一个出口 = 等于没脱）。口径开关 `QD_TRACE_MASK_USER_INPUT`（默认开）。
+所有落盘 sink（现为 preselect；旧 tracing 链已于 2026-12-19 退役）共用它
+⇒ 不允许出现"半边脱敏"（漏一个出口 = 等于没脱）。口径开关
+`QD_TRACE_MASK_USER_INPUT`（默认开）。
 
 ★ 反向对照不可省：只测"敏感串被抹"的话，一个 `return "***"` 的假实现也能全绿
   ⇒ 必须同时证明**正常问句零改动**（脱敏不能毁掉 preselect 的离线共现原料）。
@@ -19,7 +20,6 @@ import os
 
 import pytest
 
-from app.agent.utils import tracing as tracing_mod
 from app.agent.plan import plan_stats as ps_mod
 from app.agent.utils.mask import mask_user_text, user_input_mask_enabled
 
@@ -60,25 +60,9 @@ def test_mask_user_text_is_env_toggleable(monkeypatch):
     assert PHONE not in mask_user_text(f"电话 {PHONE}")
 
 
-# ── sink 一：tracing（JSONL 的 user_input + DB 的 user_query 两列）──
-
-def test_trace_masks_user_input_in_run_start_event():
-    rec = tracing_mod.AgentTraceRecorder(
-        agent_type="TaskAgent", session_id="s1",
-        user_input=f"我的电话 {PHONE}，{NORMAL_Q}")
-    payload = rec.events[0]["payload"]
-    assert PHONE not in payload["user_input"]
-    assert NORMAL_Q in payload["user_input"]      # 正常问句保留
-
-
-def test_trace_user_input_attr_is_masked():
-    """`self.user_input` 同时供 finish() 写两处 DB 列（input_params.user_query
-    与 user_query）⇒ 必须在入口处就脱敏，不能只脱事件。"""
-    rec = tracing_mod.AgentTraceRecorder(
-        agent_type="TaskAgent", session_id="s1",
-        user_input=f"api_key=abcdef123456 {NORMAL_Q}")
-    assert "abcdef123456" not in rec.user_input
-    assert NORMAL_Q in rec.user_input
+# ── sink 一：tracing（已退役，2026-12-19）──
+# 旧 `utils/tracing.AgentTraceRecorder` 链路（JSONL user_input + DB user_query 两列）
+# 已归档到 `del/`，对应的两个用例随链删除；脱敏入口本身的覆盖见上方 mask 用例。
 
 
 # ── sink 二：preselect（pairs JSONL 的 query + 内存样本的 q）──
@@ -104,20 +88,19 @@ def test_preselect_empty_face_sample_is_masked():
 
 # ── 结构守卫：两个 sink 必须共用同一个入口 ──
 
-def test_both_sinks_share_the_same_mask_entry():
-    """★ 防「半边脱敏」：tracing 与 preselect 必须是同一个函数对象。
+def test_sink_uses_the_shared_mask_entry():
+    """★ 脱敏入口唯一：preselect sink 必须直接用 `utils.mask.mask_user_text`，
+    不许自建一份（自建 = 开关对某一路失效，而两路都写 `traces/`）。
 
-    各自 `from ..utils.mask import mask_text` 的话，开关对某一路失效，
-    而两路都写 `traces/` ⇒ 一半脱了等于没脱。
+    2026-12-19 旧 tracing sink 退役后只剩 preselect 一个落盘出口，本守卫仍有效。
     """
-    assert tracing_mod._mask_user_text is ps_mod._mask_user_text
-    assert tracing_mod._mask_user_text is mask_user_text
+    assert ps_mod._mask_user_text is mask_user_text
 
 
 def test_no_sink_calls_raw_mask_text_directly():
     """源码层守卫：sink 里不许出现绕过开关的裸 `mask_text(` 调用。"""
     import ast
-    for rel in ("app/agent/utils/tracing.py", "app/agent/plan/plan_stats.py"):
+    for rel in ("app/agent/plan/plan_stats.py",):
         src = (os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/" + rel)
         with open(src, encoding="utf-8") as f:
             tree = ast.parse(f.read())

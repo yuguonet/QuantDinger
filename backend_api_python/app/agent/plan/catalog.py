@@ -2,7 +2,7 @@
 """catalog.py — 工具/技能目录呈现 · 缩目录 · 分级（2026-11-29 P7 拆分）。
 
 【职责】"模型能看到什么"的全部呈现逻辑：工具目录（build_catalog[_grouped]）、
-能力层折叠、按问题缩目录（shrink_catalog）、O-14 分级与字符预算、技能目录
+按问题缩目录（shrink_catalog）、O-14 分级与字符预算、技能目录
 （build_skill_catalog[_topk] + §14.4 单一字符预算）。变更驱动：呈现策略
 （token 预算/折叠口径/Top-K 治理）随治理决策变，与 lint 规则无关。
 
@@ -24,8 +24,8 @@ from ..log import logger
 from .plan_io import _PLAN_FIXED_CHARS
 
 __all__ = [
-    "build_catalog", "build_catalog_grouped", "capability_domain",
-    "CAP_SECTION_NOTE", "shrink_catalog", "_plan_catalog_limit",
+    "build_catalog", "build_catalog_grouped", "shrink_catalog",
+    "_plan_catalog_limit",
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
     "build_skill_catalog", "build_skill_catalog_topk", "plan_catalog_chars",
 ]
@@ -88,97 +88,16 @@ def _one_line(text: str, limit: int) -> str:
         return ""
     return first[:limit]
 
-#  三之二、能力层（第三级：域内工具无覆盖时才用）
-# 分级口径：
-#   一级 必选 = tools/ 顶层（common 域）+ mimo 原生 + 元工具，每轮全量下发；
-#   二级 域内 = tools/<子目录>（finance / knowledge…），按任务筛选后激活；
-#   三级 能力层 = capabilities/admission.json 准入函数，**域内工具优先**——
-#                只有域内确实没有同功能工具时才轮到能力层。
-# 让位判据复用能力层唯一实现（near_dup_tool_names），不在这里另写一套。
-
-CAP_SECTION_NOTE = (
-    "## 能力层（低优先级）\n"
-    "仅当上面的域内工具**确实无法覆盖**某条交付信息时才从这里选；"
-    "域内已有同功能工具时**不要重复选**。"
-)
-
-
-def _capability_symbol(name: str):
-    """取能力层符号（**唯一导入点**），不可用时返回 None。
-
-    ★ 2026-10-13 P9：此前 `capability_domain` 与 `_near_dup` 各写了一份
-    **逐字相同的双层 try/except**（复制残留，第二层永远不会走到不同结果）。
-    收敛成一个入口：导入只有一处，退化语义由调用方各自声明。
-    """
-    try:
-        from ..capabilities import loader as _loader
-    except Exception as exc:                      # 能力层不可导入 ⇒ 本就是空的
-        logger.debug("[preselect] 能力层不可用(fail-open): %s: %s",
-                     type(exc).__name__, exc)
-        return None
-    return getattr(_loader, name, None)
-
-
-def capability_domain() -> str:
-    """能力层的来源域名（唯一事实源：`capabilities/loader.CAPABILITY_DOMAIN`）。
-
-    硬编码兜底只为 capabilities 包不可导入时仍能跑（此时能力层本就是空的）。
-    """
-    dom = _capability_symbol("CAPABILITY_DOMAIN")
-    return dom if isinstance(dom, str) and dom else "capability"
-
-
-
-def _capability_folded_text(caps: Sequence[str], reps: int = 6) -> str:
-    """能力层**组面折叠**（2026-10-17，对齐 OpenAI namespace 目录形态）。
-
-    动机（O2 残留）：能力层 40 行全列 ≈2k 字符，工具数涨到 300 时爆的就是它；
-    但 2026-10-11 试过缩成"另有 N 个"裸指针行 ⇒ 功能性断裂被 P14 回退
-    （`PLAN_SYSTEM` 要求"目录里找不到工具就删交付要素"，指针行不列名字
-    ⇒ 模型既无法按名调用、又会删掉只能由能力层支撑的交付要素）。
-
-    ★ 组面形态是两端之间的第三解：组名+计数+描述+**代表名仍列**（模型可点）
-    + **可行动检索指针**（list_tools/search_tools 真实存在，按需取全量）。
-      P14 不变量由此保住：名字可见 + 兜底可达。
-    ★ 代表取排序前 N（确定性，守卫测试可钉）；真正发现路径是指针+search_tools。
-    ★ env `QD_PRESELECT_CAP_FOLD=0` 整体回退全列（回退路径有守卫测试）。
-    """
-    shown = ", ".join(sorted(caps)[:reps])
-    return (f"capability（{len(caps)} 个）外部能力包——仅当上面的域内工具确实无法"
-            f"覆盖某条交付信息时才从这里选；例：{shown}；完整名单用 "
-            f"search_resources(query, kind='capability') 检索后点名。")
-
-
 def build_catalog_grouped(
     defs_by_name: Dict[str, dict],
     domain_names: Sequence[str],
-    capability_names: Sequence[str] = (),
     max_desc: int = 100,
 ) -> tuple:
-    """两段目录：**域内在前（优先），能力层在后（兜底）**。
-
-    能力层为空（admission.json 缺失 ⇒ 0 准入）时**不生成第二段**——
-    既不浪费 token，也不给模型凭空多一段可幻觉的空间。
+    """单段目录：只列域内（按需层）工具，附不完整尾注。
     """
     dom_txt, dom_kept = build_catalog(defs_by_name, only_names=domain_names,
                                       max_desc=max_desc)
-    # 与全列路径同口径：只收 defs 里真实存在的能力层名（上游可能给过期名单）
-    caps = [n for n in (capability_names or ()) if n in defs_by_name]
-    if not caps:
-        return _with_incomplete_note(dom_txt, dom_kept, defs_by_name)
-    fold = (os.getenv("QD_PRESELECT_CAP_FOLD") or "1").strip() not in ("0", "false", "False")
-    if fold:
-        # 组面折叠：只缩**呈现**，合法点名集（cap_kept）保持全量 ⇒ lint R0/R1、
-        # parse_plan、catalog_size 口径全不变（守卫测试钉这两条）。
-        return _with_incomplete_note(
-            dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n" + _capability_folded_text(caps),
-            dom_kept + list(caps), defs_by_name)
-    cap_txt, cap_kept = build_catalog(defs_by_name, only_names=caps, max_desc=max_desc)
-    if not cap_kept:
-        return _with_incomplete_note(dom_txt, dom_kept, defs_by_name)
-    return _with_incomplete_note(
-        dom_txt + "\n\n" + CAP_SECTION_NOTE + "\n" + cap_txt,
-        dom_kept + cap_kept, defs_by_name)
+    return _with_incomplete_note(dom_txt, dom_kept, defs_by_name)
 
 
 def _with_incomplete_note(text: str, shown_names, defs_by_name) -> tuple:

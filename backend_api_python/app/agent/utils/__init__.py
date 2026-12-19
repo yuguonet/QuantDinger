@@ -2,7 +2,6 @@
 
 from .logger import get_logger
 from .json_parser import safe_parse_json
-from .tracing import AgentTraceRecorder
 
 
 def detect_market(stock_code: str) -> str:
@@ -30,4 +29,4 @@ def detect_market(stock_code: str) -> str:
     return "CNStock"
 
 
-__all__ = ["get_logger", "safe_parse_json", "AgentTraceRecorder", "detect_market"]
+__all__ = ["get_logger", "safe_parse_json", "detect_market"]

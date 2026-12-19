@@ -34,7 +34,7 @@ from typing import Any, Callable, List, Optional
 
 from .kernel.tools import MimocodeToolRegistry
 from .tools._fn_adapter import FnToolAdapter
-from .plan import capability_domain, expand_overrides, group_members
+from .plan import expand_overrides, group_members
 from .qd_config import (
     CORE_TOOL_DOMAINS,
     _activate_priority_enabled,
@@ -66,45 +66,9 @@ _DEFERRED_EXAMPLE_MAX = 6
 #  工具面预加载—— 复刻旧系统「启动时筛一次，消息路径不扫」
 # 工具面预加载由 `QDAgent._build_tool_registry` 在
 #   会话首建时一次性完成。进程内缓存还在，但**首条消息**要承担冷路径：实测
-#   `ToolProvider.get_or_build()` 冷启动 3.11s（import 76 个工具模块）+ 能力层注册
-#   0.11s。用户等的是这一条消息，不是启动日志。
-# 【为什么能力层要幂等】provider 是进程单例，而 `_maybe_register_capabilities` 挂在
-#   agent 构造路径上 ⇒ 每个会话都重跑一遍（并重复刷 29 项让位日志）。注册一次即可。
-_WARM_STATE: dict = {"done": False, "tools": 0, "capabilities": 0,
-                     "elapsed": 0.0, "error": ""}
-
-
-def _ensure_capabilities(provider) -> int:
-    """把 capabilities/ 准入函数注册进 provider（分级第三级），**按 provider 幂等**。
-
-    幂等标记挂在 provider 实例上（`_qd_caps_registered`）而不是全局变量：provider
-    本就是进程单例，换 provider（测试里新建的）会重新注册，不会漏注册；同一 provider
-    重复构造 agent 则直接返回缓存的注册数。
-
-    ★ 准入清单为空 ⇒ 注册 0 个，零副作用；`QD_CAPABILITIES=0` 可彻底关闭。
-    """
-    if os.getenv("QD_CAPABILITIES", "1").strip().lower() in ("0", "false", "no", "off"):
-        return 0
-    if getattr(provider, "_qd_caps_registered", None):
-        return int(getattr(provider, "_qd_caps_count", 0) or 0)
-    try:
-        from .capabilities import register_capabilities
-    except ImportError:
-        return 0
-    try:
-        n = int(register_capabilities(provider) or 0)
-    except Exception as e:
-        # fail-open：能力层是兜底取数面，注册失败只降级不影响主链
-        logger.warning("[capabilities] 注册失败(忽略): %s: %s", type(e).__name__, e)
-        return 0
-    try:
-        setattr(provider, "_qd_caps_registered", True)
-        setattr(provider, "_qd_caps_count", n)
-    except Exception:
-        pass
-    if n:
-        logger.info("[capabilities] 注册 %d 个能力层工具（三级·域内优先）", n)
-    return n
+#   `ToolProvider.get_or_build()` 冷启动 3.11s（import 76 个工具模块）。
+#   用户等的是这一条消息，不是启动日志。
+_WARM_STATE: dict = {"done": False, "tools": 0, "elapsed": 0.0, "error": ""}
 
 
 def warmup_tool_face() -> dict:
@@ -114,7 +78,7 @@ def warmup_tool_face() -> dict:
     不阻断启动，首条消息会走原懒加载路径（代价是多等几秒，行为不变）。
 
     Returns:
-        {"done","tools","capabilities","elapsed","error"}
+        {"done","tools","elapsed","error"}
     """
     if _WARM_STATE["done"]:
         return dict(_WARM_STATE)
@@ -122,17 +86,14 @@ def warmup_tool_face() -> dict:
     try:
         from .tools._base import ToolProvider
         provider = ToolProvider.get_or_build()
-        n = _ensure_capabilities(provider)
         _WARM_STATE.update({
             "done": True,
             "tools": len(provider.get_functions()),
-            "capabilities": n,
             "elapsed": round(_time.perf_counter() - t0, 3),
             "error": "",
         })
-        logger.info("[启动] 工具面已预热：%d 个工具（含能力层 %d），耗时 %.2fs",
-                    _WARM_STATE["tools"], _WARM_STATE["capabilities"],
-                    _WARM_STATE["elapsed"])
+        logger.info("[启动] 工具面已预热：%d 个工具，耗时 %.2fs",
+                    _WARM_STATE["tools"], _WARM_STATE["elapsed"])
     except Exception as e:
         _WARM_STATE.update({"done": False, "error": f"{type(e).__name__}: {e}"})
         logger.warning("[启动] 工具面预热失败（首条消息将懒加载）: %s", e)
@@ -175,7 +136,6 @@ class ToolFaceService:
           override = QD_TOOL_CONNECT 覆盖（**组级条目先经 tool_groups
                      expand_overrides 展开到成员**，单项优先、组间冲突
                      disabled 最严格胜出；再赢过 base）
-          cap_off  = domain==capability 且 QD_CAPABILITIES=0 ⇒ disabled
           之后     = resident 走既有规则（extra_core→core / BaseTool 按 domain
                      （""/common/meta→core，业务域→on_demand）/
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
@@ -184,8 +144,6 @@ class ToolFaceService:
         forced_on_demand = set(self._host.config.on_demand_tools or ())
         overrides = expand_overrides(tool_connect_overrides(),
                                      group_members(self._host.tool_registry))
-        cap_off = (os.getenv("QD_CAPABILITIES") or "1").strip() in ("0", "false", "False")
-        cap_dom = capability_domain()
         core: List[str] = []
         on_demand: List[str] = []
         disabled: List[str] = []
@@ -207,8 +165,6 @@ class ToolFaceService:
             domain = getattr(tool, "domain", "") or ""
             state = overrides.get(name.lower()) or (
                 "deferred" if name in forced_on_demand else "resident")
-            if state == "resident" and cap_off and domain == cap_dom:
-                state = "disabled"      # 能力层总闸：QD_CAPABILITIES=0 整域下线
             states[name] = state
             # M8（2026-12-10 审计）：启动期实测不可用的探测工具（web_search 引擎
             # 全缺）**从面里摘除**——core schema 与工具地图同步消失，杜绝
@@ -220,7 +176,7 @@ class ToolFaceService:
             if state == "disabled":
                 disabled.append(name)   # 注册表与 defs 仍在 ⇒ 回退可救（§8.3）
                 continue
-            if state in ("deferred", "capability"):
+            if state == "deferred":
                 on_demand.append(name)
                 continue
             # resident：既有规则不动（故障的直接机制就是原生工具掉出必注入）
@@ -368,7 +324,7 @@ class ToolFaceService:
     #    "适配场景"必须写清用途，而不是罗列工具名。
     #  ★ 名单在加载时刻生成，不硬编码任何文件名/命令。
     #  ⚠ 名单长度：小组（≤ `_DEFERRED_FULL_LIST_MAX`）全列并带参数签名；大域
-    #    （finance 37 / capability 40）沿用"例：…"口径省 token，精确检索交给
+    #    （finance 37）沿用"例：…"口径省 token，精确检索交给
     #    search_resources。
     #  ★ 2026-12-18 去 coding 特判：编码工具已归入 code 域（`tools/code/` +
     #    `domain_profiles/code.py` + `DATA_DOMAIN_TOOLS["code"]`），地图按工具自身
@@ -378,7 +334,6 @@ class ToolFaceService:
     # 约束第 5 条）。旧版此处硬编码 finance/knowledge 两句领域文案， 清理。
     _DEFERRED_DOMAIN_HINTS = {
         "common": "通用技能执行入口",
-        "capability": "外部能力包",
         "kernel": "内核机制工具（读文件/子任务/压缩/计划）",
         "other": "其他未分域工具",
     }
@@ -410,7 +365,7 @@ class ToolFaceService:
             group, "%s 域工具" % group if group and group != "other" else "其他未分域工具")
 
     def _tool_domain(self, name: str) -> str:
-        """工具的来源域（common / finance / knowledge / capability …）。"""
+        """工具的来源域（common / finance / knowledge …）。"""
         try:
             return getattr(self._host.tool_registry.get(name), "domain", "") or ""
         except Exception:
@@ -490,27 +445,9 @@ class ToolFaceService:
             return [(fn, "common") for fn in explicit]
         from .tools._base import ToolProvider
         provider = ToolProvider.get_or_build()
-        self._maybe_register_capabilities(provider)
         out = [(f, provider.get_domain(n)) for n, f in provider.get_functions().items()]
         out += [(f, "meta") for f in (provider.get_meta_functions() or {}).values()]
         return out
-
-    def _maybe_register_capabilities(self, provider) -> int:
-        """把 capabilities/ 准入函数注册进 provider（分级**第三级**，fail-open）。
-
-        【为什么要补这个调用点·2026-10-01】
-        `capabilities/loader.register_capabilities` 写好了却**没有任何调用方** ⇒
-        能力层长期空转（叠加 admission.json 本就不在仓库里，等于双重死代码）。
-        分级口径要求"域内工具 + 能力层工具"一起筛选，能力层必须先能注册：
-        注册后 domain=capability ∉ CORE_TOOL_DOMAINS ⇒ 自动落在按需层，由预选
-        或 search_resources 激活，且 lint R0 保证它让位于域内同功能工具。
-
-        ★ 准入清单为空 ⇒ 注册 0 个，零副作用；`QD_CAPABILITIES=0` 可彻底关闭。
-
-        【幂等·2026-10-01】本方法位于 agent 构造路径上，每个会话都会跑；实际注册
-        动作收敛到模块级 `_ensure_capabilities`（按 provider 标记只做一次）。
-        """
-        return _ensure_capabilities(provider)
 
     # 每轮动态上下文（注入本轮 task，不进 system）
     def _dynamic_context_text(self, task):
@@ -596,11 +533,9 @@ class ToolFaceService:
                               for n in activated)]
             lines.append("[延迟·需先 activate_tools 点名激活；不确定名字用 search_resources 检索]")
             if groups:
-                cap_domain = capability_domain()
                 for dom, names in sorted(groups.items()):
                     names = sorted(names)
                     desc = self._deferred_group_desc(dom)
-                    low = "，低优先级" if dom == cap_domain else ""
                     if len(names) <= _DEFERRED_FULL_LIST_MAX:
                         # ★ 参数签名进地图（write 螺旋根因修复）：按需层工具的
                         #   schema 不在上下文里，模型凭训练先验编造参数名（实测
@@ -609,10 +544,10 @@ class ToolFaceService:
                         #   签名只取参数名+类型（≈40 字符/工具），不注入完整 schema。
                         #   ★ 2026-12-18：口径从"仅 coding 组"推广到所有小组
                         #   （code=5 个 / kernel ≤5 个），大域仍用"例：…"省 token。
-                        lines.append(f"  - {dom}（{len(names)} 个{low}）{desc}："
+                        lines.append(f"  - {dom}（{len(names)} 个）{desc}："
                                      f"{', '.join(self._deferred_with_sigs(names))}")
                     else:
-                        lines.append(f"  - {dom}（{len(names)} 个{low}）{desc} —— 例："
+                        lines.append(f"  - {dom}（{len(names)} 个）{desc} —— 例："
                                      f"{', '.join(names[:_DEFERRED_EXAMPLE_MAX])}")
             else:
                 lines.append("（本会话无按需层工具）")

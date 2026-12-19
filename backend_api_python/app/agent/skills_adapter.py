@@ -348,7 +348,7 @@ class QDSkillAdapter:
         self._skill_issues: Dict[str, List[str]] = {}  # SKILL.md 规范校验告警（S4）
         # 依赖合同告警（修法 1 缺名 / 修法 2 正文引用 lint），供运行时自检读出
         self._contract_issues: Dict[str, List[str]] = {}
-        # C2：合同校验时的注册表快照（能力层后段注册 ⇒ 出口幂等重验）
+        # C2：合同校验时的注册表快照（注册表后段变化 ⇒ 出口幂等重验）
         self._contract_registry_seen: Optional[set] = None
         dirs = skills_dirs or self._default_dirs()
         for d in dirs:
@@ -444,7 +444,7 @@ class QDSkillAdapter:
         """P6（2026-11-28）依赖合同校验：frontmatter `tools:` 逐名对注册表。
 
         【合同口径（2026-11-29 复查定案）】`tools:` = **agent 工具依赖合同**，
-        只写注册表工具名；脚本内部函数 / market_cn hub 函数 / 能力层名**不写**
+        只写注册表工具名；脚本内部函数 / market_cn hub 函数 / 外部能力函数**不写**
         （它们不是本技能对 agent 工具面的依赖）。实测教训：auto-agent 把
         daily_live / get_dividend 两个脚本内部函数写进 tools: ⇒ 整技能被误伤
         unavailable（主力分析链路受累），已按 B 方案修声明。
@@ -454,8 +454,8 @@ class QDSkillAdapter:
         修法 2：正文引用 lint（`lint_body_tool_refs`，只告警）。
         【fail-open 边界】注册表拿不到 ⇒ 整体跳过（只对加载器自身 fail-open，
         不阻断包导入/技能装载）；技能级合同违规一律 fail-loudly。
-        【幂等】本方法**先复位**再重算（C2，2026-11-29）：能力层在启动后段才
-        注册进 provider，出口处重跑时必须从干净态重算，否则旧 verdict 粘连。
+        【幂等】本方法**先复位**再重算（C2，2026-11-29）：注册表在启动后段才
+        可能变化，出口处重跑时必须从干净态重算，否则旧 verdict 粘连。
         """
         registry = _registry_tool_names()
         if registry is None:
@@ -502,9 +502,9 @@ class QDSkillAdapter:
     def _refresh_contract_if_registry_changed(self) -> None:
         """C2（2026-11-29）：注册表变了就幂等重验依赖合同。
 
-        【为什么需要】能力层在 `qd_tool_face._maybe_register_capabilities`（启动后段）
-        才注册进 provider，而本适配器在服务装配期就建好了——技能若声明能力层
-        工具，首次校验会误判幽灵名。凡目录/清单**出口**（get_catalog_text /
+        【为什么需要】provider 注册表在启动后段仍可能变化（装配/DI），而本适配器在
+        服务装配期就建好了——技能若声明后注册的工具，首次校验会误判幽灵名。
+        凡目录/清单**出口**（get_catalog_text /
         list_skills）都先看一眼注册表指纹，变了才重跑（成本一次 set 比较）。
         """
         try:

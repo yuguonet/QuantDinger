@@ -7,8 +7,14 @@ TraceCollector — Agent 执行追踪器（mimo 新系统的决策树写入侧�
 
 【2026-10-01 更正】文件头曾被打上 "DEPRECATED / 全后端零引用" 审计标记，
 但 `qd_agent.py::_make_collector` 实际在引用本模块（mimo 迁移后唯一写入侧），
-标记失准已撤；另注：`utils/tracing.py` 的 AgentTraceRecorder 是**旧 smolagents**
-链路的写入侧，两条链并存，改任一侧都要回读另一侧。
+标记失准已撤。
+
+【2026-12-19 旧链退役】`utils/tracing.py`（`AgentTraceRecorder`，旧 smolagents
+写入侧）已归档到 `del/`：`anchored_path` 迁至 `paths.py`，`_repro_meta` 迁至
+`audit/trace_adapter.repro_meta`。现役追踪只剩两条**不同层**的链，不再有"改一侧
+要回读另一侧"的问题：
+  · `audit/trace_adapter.py` → `traces/qd_agent_runs.jsonl`（事件流，按时间 append）
+  · 本模块 → PG `qd_agent_traces`（chain/skill/tool 三层树，供评估/酿造消费）
 
 【2026-10-01 实测修复：结构化预测字段假填充】
 落库后 `qd_agent_traces`（layer='chain' 根节点 954 条）实测：
@@ -342,7 +348,8 @@ class TraceCollector:
             # （补断点，随 F10 一并修）此前三个形参
             # total_steps/total_tokens/model **只收不用** ⇒ 走本主链
             # （qd_aftercare → TraceCollector → store）的根节点 model/total_tokens
-            # 恒为 NULL，只有 `utils/tracing.AgentTraceRecorder` 那条支链在写这两列。
+            # 恒为 NULL，只有旧 `utils/tracing.AgentTraceRecorder` 支链在写这两列
+            # （该支链已于 2026-12-19 退役归档，现在这两列只有本主链在写）。
             # 后果：F10 的 cached_tokens 若单独落库，比率分母缺失 ⇒ 缓存率算不出来。
             model=str(model or ""),
             total_tokens=(int(total_tokens) if total_tokens else None),
@@ -587,7 +594,7 @@ def tool_face_snapshot(agent: Any) -> dict:
     # connect_invalid：fail-loud 登记的非法条目（G4）——非空即说明有配置笔误，
     #   必须修 env 而非容忍。
     states = dict(getattr(agent, "_connect_states", None) or {})
-    state_counts = {s: 0 for s in ("resident", "deferred", "capability", "disabled")}
+    state_counts = {s: 0 for s in ("resident", "deferred", "disabled")}
     for st in states.values():
         state_counts[st] = state_counts.get(st, 0) + 1
     return {

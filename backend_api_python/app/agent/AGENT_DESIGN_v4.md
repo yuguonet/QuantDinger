@@ -445,7 +445,7 @@ backend_api_python/app/agent/
 `super()._build_tool_registry` 注入 ToolFace、`super().run` 注入 Grounding 重写轮。
 
 - `BaseAgent`：循环骨架；`run() → (status, message)`；状态 `Idle / LimitsExceeded / ModelQueryError / InfraError`；**空回复也抛 `LimitsExceeded("Empty assistant response")`**；`self.messages` 跨 `run()` 复用（多轮）。
-- `DefaultAgent`：**并行工具调用**（`tool_parallel_workers=8`）；**observation 中截断**（`max_observation_length`，`truncate_middle`）；`wrap_up_hint`（上下文预算催收）；`ActionInterceptor` 预派发钩子。
+- `DefaultAgent`：**并行工具调用**（`tool_parallel_workers=8`）；**observation 中截断**（`max_observation_length`，`truncate_middle`）；`wrap_up_hint`（上下文预算催收）；`ActionInterceptor` 预派发钩子；**异常 outcome 追加恢复纪律**（`tool_error_discipline`，2026-12-19 P2-b：仅 `NonTerminatingException` 非 `FormatError`、每步至多一次；`success=False` 的 dict 仍归 breakers/tool_fail）。
 - `MimocodeAgent`（**本项目实际基类**）：MiMo-Code lowercase 目录（`bash/read/write/edit/grep/glob/task` + 可选 `actor`/`compact`）；`task` = 子代理（`step_limit=500`，登记进父 agent 的 `subagents`）；`actor` = 并行子代理；`compact` = **模型自触发压缩** + `<context_usage>` 页脚（上游默认窗口 **1,000,000**）；`AntiHackGuard` 以 interceptor 形态挂载（上游默认关）；`_parse_tool_call` 做**入参 schema 硬校验**；`step()` 检测 **stray `<tool_call>`** 转 `FormatError` 续跑。
 - **裁掉未搬**：CLI/TUI 入口、docker/e2b/远端环境、多 provider 模型、codeagent/codex、dataset/grader/rollout（评测走自建 `scripts/qd_bench.py` 三尺）。
 
@@ -989,8 +989,10 @@ SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 
 
 **`code_call`**（`tools/code/code_call.py`，domain=common 常驻）：
 
-- 经 `job_runner.run_job()` 启动子进程；`_code_call_runner.py` 注入 `call_tool(name, **params)`，
-  只走 `_runner` 的 ToolProvider **函数面**——不开放 write/edit/bash，带确认闸的函数工具仍被拒绝。
+- 经 `job_runner.run_job()` 启动子进程；`_code_call_runner.py` 注入两个 helper（2026-12-19 提智 P0）：
+  `tools.<工具名>(**params)`（惰性命名空间，返回解析后的 payload，失败抛异常，`dir(tools)` 可发现）
+  与 `call_tool(name, **params)`（显式派发，返回 `{ok, payload, observation, out_file, error}`，不抛）。
+  两者只走 `_runner` 的 ToolProvider **函数面**——不开放 write/edit/bash，带确认闸的函数工具仍被拒绝。
   **code_call 不是安全边界或 import 沙箱**。
 - Aftercare 从 `calls.jsonl` 逐条补记嵌套工具调用（不回放 observation 进父 messages）；
   `code_call_result` 事件只含 success/qd_run_id/嵌套数/失败数，供 `metrics_readout` 算成功率与省步估算。
@@ -1450,7 +1452,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 | `QD_EVIDENCE_REVIEW` | 1 | 证据自审总开关（默认开；`_REWRITE`/`_RETRIES` 已随 2026-12-18 重写链移除而退役） |
 | **`QD_CARD_*`** | shadow | 能力卡单卡开关（`QD_CARD_LEDGER` 等，值 shadow/active/off；`QD_CARD_CTX_BUDGET`=4000 token、`QD_CARD_CALLS_BUDGET`=4 为全局预算，见 §3.16） |
 | `QD_POST_MARKET_BATCH_EVENT` | post_market_batch | 盘后批次事件名（env 可覆盖，scheduler 门控收敛常量） |
-| `QD_PROVIDER_MAP` / `QD_CODE_VERSION` | - / unknown | 供应商映射 / 版本标识 |
+| `QD_PROVIDER_MAP` / `QD_CODE_VERSION` | - / unknown | 供应商映射 / 版本标识（**构建期注入**：Dockerfile `ARG`→`ENV`，运行期不读 `.git`） |
 | `QD_PRESELECT_PAIRS_FILE` / `_COOC_FILE` / `_MIN_PAIRS` | - / - / 50 | K：配对落盘 / 共现权重 / 加权生效最小样本 |
 | `QD_BENCH_DIR` | - | 评测与对照报告存档目录 |
 | `QD_DISPATCH_COST_MAX` / `QD_DISPATCH_QUALITY_TOL` | 0.40 / 5 | B 对照判定阈值 |
@@ -1713,7 +1715,7 @@ H1: 一致性 > 0.5，且按聚类折算后显著
   "violations": [],                          // R1 拦截记录
   "provenance": {
     "producer_ver": "ev1-producer",
-    "prompt_sha": "...",                     // 与 utils.tracing._repro_meta 同一口径
+    "prompt_sha": "...",                     // 与 audit/trace_adapter.repro_meta 同一口径
     "evidence_class": "live",                // ★ 见 §10.7 三值
     "bar_freq": "1d",                        // label_spec.bar_freq()
     "as_of": "2026-10-12"
@@ -2059,7 +2061,7 @@ U = w1·格子样本缺口(max(0, 1 − n_eff/30))
 | P1-1 `label_spec.py` | ✅ 已落地（ls2） | 口径已统一为单一 `HOLDS` 表，见附录 C |
 | P1-2 `record_case` 扩展 EV-1 | ✅ **已接通（含写侧）** | `qd_agent._record_case()` 现在传 `evidence=`（取自 `_c3p_pipeline`）；守卫 `qd_smoke` test_40 ③ 断言实参**不是常量** `None` |
 | P1-3 注入块升级 | ✅ 已落地 | `tests/test_v5_case_injection.py` |
-| P1-4 `prompt_sha` | ✅ 已落地 | `tests/test_v5_prompt_sha.py`；`utils/tracing._repro_meta` 同口径 |
+| P1-4 `prompt_sha` | ✅ 已落地 | `tests/test_v5_prompt_sha.py`；`audit/trace_adapter.repro_meta` 同口径 |
 | P2-1 `aggregator.py` | ✅ **已接线** | `chain/c3p.py` 调 `aggregate()`；不再只被 `tests/` import |
 | P2-2 `p_base` 复用 | ✅ **已接线** | `c3p.p_base_of()` → `kline_feed` → `predict_next_day`；`_MIN_BARS` 与 `predict.MIN_BARS` 有守卫测试绑死 |
 | P2-3 `record_pair` | ✅ **已接线** | 按 **claim_id** 落三条（p_base / p_final / Δp），写 JSONL |

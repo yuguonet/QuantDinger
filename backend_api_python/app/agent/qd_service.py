@@ -687,6 +687,21 @@ def _canonical_skill_name(skills, name: str) -> str:
 _DISPATCH_CARD_TPL = _load_prompt("dispatch_card")
 
 
+def _with_fragment_patch(text: str, name: str, catalog=None) -> str:
+    """片段呈现文本后附片段补丁（A1）。
+
+    仅 `QD_FRAGMENT_PATCH=active` 且有命中时才有内容；默认 shadow 下返回原文，
+    保证与旧行为逐字节一致（`qd_smoke.test_38` 的卡片断言不受影响）。
+    任何异常 fail-open 返回原文 —— 补丁是增益层，不能影响片段注入。
+    """
+    try:
+        from .fragment_patch import render
+        hint = render(name, catalog)
+    except Exception:
+        hint = ""
+    return f"{text}\n\n{hint}" if hint else text
+
+
 def _dispatch_card(name: str, spec) -> str:
     """执行型技能 → 分发卡片（2026-10-10）：不注方法论正文，只注
     「何时派 / 怎么派 / 入口 / 结果怎么读」。
@@ -708,8 +723,9 @@ def _dispatch_card(name: str, spec) -> str:
         entries, default_fn = (), "run"
     entries = list(entries or ())
     fn_note = "、".join(entries) if entries else str(default_fn or "run")
-    return _DISPATCH_CARD_TPL.format(
+    card = _DISPATCH_CARD_TPL.format(
         name=name, fn_note=fn_note, default_fn=str(default_fn or "run"))
+    return _with_fragment_patch(card, name)
 
 
 def _extract_declared_calls(body: str) -> dict:
@@ -757,7 +773,7 @@ def _skill_block(name: str, body: str, skills) -> str:
     的兜底（不截断整篇、不截断决策段）。
     """
     if len(body) <= _SKILL_BODY_CAP:
-        return body
+        return _with_fragment_patch(body, name, skills)
     sections = []
     try:
         sections = skills.load_sections(name) or []
@@ -802,12 +818,12 @@ def _skill_block(name: str, body: str, skills) -> str:
                          f'resource="references/<文件>")')
     except Exception:
         _res_hint = ""
-    return (
+    return _with_fragment_patch(
         f"{scenario}\n\n"
         f"[技能大纲] 正文共 {len(body)} 字符，分 {len(headings)} 节：{outline}\n"
         f"[按需读取] 要完整正文用 read_skill(name=\"{name}\")；"
-        f"只看某小节用 read_skill(name=\"{name}\", heading=\"<小节关键词>\"){_res_hint}。"
-    )
+        f"只看某小节用 read_skill(name=\"{name}\", heading=\"<小节关键词>\"){_res_hint}。",
+        name, skills)
 
 # 领域闸门：范围/意图加分**只在域语境下生效**。
 # 没有它会出现实测到的误伤：'写个跑马灯页面' 因"无标的 ⇒ 全市场筛选类 +2"

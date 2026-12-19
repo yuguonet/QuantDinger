@@ -69,26 +69,60 @@ def truncate_middle(text: str, max_chars: int) -> str:
 """Rough, tokenizer-free message size estimation.
 
 Used to drive the context-usage signal shown to the model (see the
-``<context_usage>`` footer in ``CCAgent._format_observation``) and the
-pre-compaction token count recorded on the compact boundary. It is a cheap
-~4-bytes/token heuristic — deliberately not a real tokenizer — because it runs
-on the whole history every step and only needs to be good enough to tell the
-model "the window is getting full".
+``<context_usage>`` footer), the pre-compaction token count recorded on the
+compact boundary, and QD's turn-boundary compaction threshold. Deliberately
+not a real tokenizer — it runs on the whole history every step — but it must be
+**CJK-aware**: a bare ``len(text) / 4`` counts every Chinese character as a
+quarter token, underestimating Chinese-heavy histories by 3~4x（2026-12-19 实测
+登记）。低估的代价不是显示难看：用量 footer 会把快满的窗口说成几乎空闲，
+轮界压缩也迟迟不触发 —— 正是它本该防的溢出。
+
+口径（单一事实源，改这里就够）：
+  · CJK 字符（含全角标点）：1 字符 ≈ 1 token（中文 BPE 实测 0.6~1.0 token/字符，
+    取上限防低估 —— 低估会溢出，高估只多压一次）；
+  · 其余字符：4 字符/token（英文/JSON/代码的既有口径，本次不动）；
+  · 权威用量仍是模型 usage block（`kernel/loop.py::_last_request_tokens`），
+    本函数只服务"历史有多大"这类拿不到 usage 的场合。
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from math import floor
 from typing import Any
 
 MEDIA_BLOCK_TOKEN_ESTIMATE = 2000
 
+# CJK 判定：部首、CJK 标点、假名、扩展 A、基本区、兼容表意、全角/半角形式。
+_CJK_CHAR_RE = re.compile(
+    r"[\u2e80-\u2eff\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf"
+    r"\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]"
+)
+# CJK 每字符 token 数（见模块头口径）。
+_CJK_TOKENS_PER_CHAR = 1.0
+# 非 CJK 字符每 token 的字符数。
+_NON_CJK_CHARS_PER_TOKEN = 4.0
+
 
 def rough_token_count_estimation(content: str, bytes_per_token: float = 4) -> int:
-    """Estimate token count using a simple characters-per-token heuristic."""
+    """Estimate token count, CJK-aware.
+
+    Args:
+        content: 待估文本。
+        bytes_per_token: **非 CJK** 字符的"字符/token"口径。形参名是历史遗留
+            （原本按 UTF-8 字节理解），实为字符口径；CJK 字符恒按
+            ``_CJK_TOKENS_PER_CHAR`` 计，不受此参数影响。
+    """
     if bytes_per_token <= 0:
         raise ValueError("bytes_per_token must be greater than 0")
-    return floor(len(content) / bytes_per_token + 0.5)
+    if not content:
+        return 0
+    # 纯 ASCII（英文/JSON/代码工具输出）走原口径，零额外开销。
+    if content.isascii():
+        return floor(len(content) / bytes_per_token + 0.5)
+    cjk = sum(1 for _ in _CJK_CHAR_RE.finditer(content))
+    other = len(content) - cjk
+    return floor(cjk * _CJK_TOKENS_PER_CHAR + other / bytes_per_token + 0.5)
 
 
 def rough_token_count_estimation_for_messages(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -198,8 +232,6 @@ def filter_dataclass_kwargs(config_class: type, kwargs: dict) -> dict:
 
 """Prompt helpers for conversation compaction."""
 
-
-import re
 
 NO_TOOLS_PREAMBLE = """CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
 
@@ -499,14 +531,29 @@ def _message_text(message: dict) -> str:
     return str(content or "")
 
 
+def _take_text_for_tokens(text: str, tokens: int) -> str:
+    """按 ``rough_token_count_estimation`` 的同一口径截取文本。
+
+    旧实现是 ``text[: tokens * 4]``（字符），对中文等于按 4 倍预算保留 ——
+    压缩后"保留最近几条 user 消息"会直接超预算，与估算口径自相矛盾。
+    """
+    if tokens <= 0 or not text:
+        return ""
+    if text.isascii():
+        return text[: max(1, int(tokens * _NON_CJK_CHARS_PER_TOKEN))]
+    used = 0.0
+    for index, char in enumerate(text):
+        used += (_CJK_TOKENS_PER_CHAR if _CJK_CHAR_RE.match(char)
+                 else 1.0 / _NON_CJK_CHARS_PER_TOKEN)
+        if used > tokens:
+            return text[:index]
+    return text
+
+
 def _truncate_message_to_tokens(message: dict, tokens: int) -> dict:
     """Approximate token truncation while preserving the chat message shape."""
     text = _message_text(message)
-    if tokens <= 0:
-        return {"role": "user", "content": ""}
-    # The project intentionally uses a tokenizer-free 4 chars/token estimate.
-    text = text[: max(1, tokens * 4)]
-    return {"role": "user", "content": text}
+    return {"role": "user", "content": _take_text_for_tokens(text, tokens)}
 
 
 def build_local_compacted_history(

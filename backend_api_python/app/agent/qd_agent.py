@@ -65,6 +65,7 @@ from .trace_collector import tool_face_snapshot
 from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
                         _compaction_threshold, compute_run_step_cap,
                         is_transient_control, is_budget_wrapup,
+                        control_message, M_PLAN_EXEC,
                         _safe_env_int, _safe_env_float)
 from .run_context import RunContext
 from .breakers import breaker_env as _breaker_env
@@ -667,6 +668,17 @@ class QDAgent(MimocodeAgent):
             if not hasattr(self, "_qd_spiral_banned_skills"):
                 self._qd_spiral_banned_skills = set()
             self._qd_spiral_banned_skills.add(_bsk)
+            # A1：纠偏归因——同名换参连续失败被判死螺旋，说明该片段的入口/参数
+            # 口径容易误用，记一条 quirk 供下次注入时提示（shadow 默认只观测）。
+            try:
+                from .fragment_patch import record_quirk
+                _streak = int((((_sr.get("block") or {}).get("metadata") or {})
+                               .get("streak", 0)) or 0)
+                record_quirk(
+                    _bsk, f"换参连续失败被判死螺旋（streak={_streak}）："
+                          "入口/参数口径可能有歧义，派发前先对齐声明用法")
+            except Exception:
+                pass
         self._qd_force_replan = _sr.get("replan_reason") or getattr(self, "_qd_force_replan", "")
         try:
             self._emit("spiral_replan", tool=_SKILL_DISPATCH_TOOL, skill=_bsk,
@@ -680,6 +692,31 @@ class QDAgent(MimocodeAgent):
         """bash 末级（bash_spiral kill）：disable 已生效，补置回炉理由。"""
         self._qd_force_replan = (getattr(self, "_qd_force_replan", "") or
             "bash 连续调用未收敛已被禁用——改走非 shell 路径，或用已取结果收尾写结论")
+
+    def get_tool_context(self) -> dict:
+        """工具上下文 + `step_budget`（P1-b，2026-12-19）。
+
+        对齐 smolagents 把 `remaining_steps` 写进规划模板的做法（`agents.py:707`）：
+        让"还能跑几步"成为**可计算**的约束，而不是模型的感觉。内核 `update_plan`
+        只认 `context["step_budget"]`（`kernel/caps/plan_tool.py`），不知道 QD 的
+        env/预算推导——数字口径在这里给，内核保持领域无关。
+
+        口径：`used` = `_qd_run_steps_total`（`qd_budgeting._account_budget` 每步 +1，
+        与 `run_step_cap` 硬闸**同一计数器**；不用 `_steps_taken`，后者在空回复轻推
+        轮会被归零，算出来的"剩余"会虚高）。`cap=0`（未设上限）时不注入。
+
+        env：`QD_PLAN_REFLOW=0` 关闭（连同计划角色切换一起回退旧行为）。
+        """
+        ctx = super().get_tool_context()
+        if not _safe_env_int("QD_PLAN_REFLOW", 1):
+            return ctx
+        cap = int(getattr(self.config, "run_step_cap", 0) or 0)
+        if cap > 0:
+            ctx["step_budget"] = {
+                "used": int(getattr(self, "_qd_run_steps_total", 0) or 0),
+                "cap": cap,
+            }
+        return ctx
 
     def _capture_skill_fp(self, name: str, result) -> None:
         """记录最近一次成功 run_skill 的 full_path（回炉 hint 复用锚点，勿整段重跑）。"""
@@ -1563,7 +1600,20 @@ class QDAgent(MimocodeAgent):
                              "**禁止**转读源码/翻目录排查——那是 15 分钟级螺旋"
                              "（实测 grep 螺旋把上下文滚到 91k）；改代码/换策略/重试"
                              "一律由你（主 agent）决定。")
-            self.add_message("user", "（技能·本轮）\n" + "\n".join(lines))
+            # P1-b（2026-12-19）：计划回流——本轮技能/计划以 **assistant 身份**在场，
+            # 紧跟一条 user「按此执行」做角色切换（对齐 smolagents `memory.py:174-183`：
+            # 计划若只以 user 消息贴入，模型容易把它当"用户的要求"继续复述，而不是
+            # "自己承诺过的清单"去逐条清账）。只注入一次，不按 interval 重复；
+            # `QD_PLAN_REFLOW=0` 回退旧行为（单条 user 消息，逐字不变）。
+            _plan_msg = "（技能·本轮）\n" + "\n".join(lines)
+            if _safe_env_int("QD_PLAN_REFLOW", 1):
+                self.add_message("assistant", _plan_msg)
+                self.add_message("user", control_message(
+                    M_PLAN_EXEC,
+                    "现在按上面的技能/计划执行（步骤顺序可按数据实况调整）；"
+                    "交付前逐条核对交付要求，未获取的维度如实标注。"))
+            else:
+                self.add_message("user", _plan_msg)
         if self.trace is not None:
             try:
                 self.trace.emit("tool_plan", **self.last_plan_report)

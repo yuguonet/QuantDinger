@@ -70,7 +70,7 @@ def test_base_is_thin_now() -> None:
 def test_base_reexports_public_surface(name: str) -> None:
     """`from tools.base import X` 必须照旧可用。
 
-    `tools/__init__.py` 与 20+ 个消费方（capabilities/loader、resolvers/*、
+    `tools/__init__.py` 与 20+ 个消费方（resolvers/*、
     tools/finance/*、qd_tool_face…）都走这条路径。
     """
     assert hasattr(tools_base, name), f"tools._base 丢失导出 {name}"

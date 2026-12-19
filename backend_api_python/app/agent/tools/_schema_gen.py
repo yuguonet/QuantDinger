@@ -21,6 +21,10 @@
      判据**。故本文件名为 `_schema_gen.py`（下划线前缀）：扫描器天然跳过，
      不依赖任何名单。
   3. `_is_tool_function` 的判据**只看函数本身**，不看模块级名单。
+     ★ P2-a（2026-12-19）：判据本身不变，但"声明期体检"由 `tool_decl_issues`
+       承担——缺 Args 段/缺个别参数描述不再静默生成无 description 的 schema，
+       由 `_provider.py` 登记到 `_TOOL_DECL_ISSUES`、smoke 断言为空。
+       体检与判据分开：判据决定"注册不注册"，体检只决定"报不报警"，互不改写。
      ★ 2026-10-13 P10：此前两套模块级逃生门均已删除 —— `_NOT_TOOLS`（P9 后
      零声明者）与 `_ENTRY_NAME_DENY`（唯一命中在被跳过的模块）。非工具模块靠
      `_` 前缀退出扫描，而不是靠名单：名单要手工同步，忘了是静默的。
@@ -70,15 +74,28 @@ def _python_type_to_json(tp) -> Dict[str, Any]:
 
 
 def _parse_docstring_params(doc: str) -> Dict[str, str]:
-    """解析 docstring 中的参数描述。"""
+    """解析 docstring 中的参数描述（无 Args 段与空 Args 段同返回 {}）。"""
+    return _doc_args_section(doc) or {}
+
+
+def _doc_args_section(doc: str) -> Dict[str, str] | None:
+    """解析 Args 段 → {参数名: 描述}；**没有 Args 段**返回 None。
+
+    为什么要区分 None 与 {}（P2-a 声明期体检）：`_parse_docstring_params` 的调用
+    方只关心"有哪些描述"，两者等价；但体检要判"有没有写 Args 段"，零参数的函数
+    （合法、无需 Args）与"有参数却忘写 Args"必须分开——混成一个空 dict 就会把
+    后者也当成合格。
+    """
     if not doc:
-        return {}
+        return None
     param_descs: Dict[str, str] = {}
     in_args = False
+    found = False
     for line in doc.strip().split("\n"):
         stripped = line.strip()
         if stripped.lower().rstrip(":") in ("args", "parameters", "参数"):
             in_args = True
+            found = True
             continue
         if in_args:
             if stripped and not line[0].isspace() and ":" not in stripped:
@@ -91,7 +108,7 @@ def _parse_docstring_params(doc: str) -> Dict[str, str]:
                 if pname:
                     param_descs[pname] = pdesc
                 continue
-    return param_descs
+    return param_descs if found else None
 
 
 def _compress_returns(text: str, max_chars: int = _RETURNS_MAX_CHARS) -> str:
@@ -313,3 +330,43 @@ def _is_tool_function(obj, module) -> bool:
     if getattr(obj, "__module__", "") != module.__name__:
         return False
     return not getattr(obj, "__name__", "_").startswith("_")
+
+
+def tool_decl_issues(func: Callable) -> List[str]:
+    """工具声明期体检（P2-a，2026-12-19）：docstring 是否把签名讲清楚。
+
+    返回问题清单（空 = 合格）。**只报不拦**：注册照旧进行，缺口由
+    `_provider.py` 记进 `_TOOL_DECL_ISSUES`，再由 `qd_smoke.py::test_30` 断言为空。
+
+    为什么需要（对照 smolagents `validate_arguments` / DocstringParsingException）：
+    `func_to_openai_schema` 对"缺参数描述"是**静默无 description**（`_parse_docstring_params`
+    取不到就跳过），模型只能靠参数名猜语义；一旦有人新增工具忘写 Args，schema 表面
+    完整、实际缺语义，属工具面漂移的入口。上游对此直接抛异常，本项目取"登记 + smoke
+    断言"（与 `_TOOL_MODULE_IMPORT_FAILURES` 同款），不打断注册（fail-open）。
+    """
+    sig = inspect.signature(func)
+    params = [
+        p.name for p in sig.parameters.values()
+        if p.name not in ("self", "cls")
+        and not p.name.startswith("_")
+        and p.kind not in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+    ]
+    doc = inspect.getdoc(func) or ""
+    args = _doc_args_section(doc)
+
+    issues: List[str] = []
+    if not params:
+        # 无参函数：Args 段可有可无，不做要求（写了空段也不报）。
+        return issues
+    if args is None:
+        issues.append("缺 Args 段")
+        return issues
+    missing = [p for p in params if p not in args]
+    if missing:
+        issues.append("缺参数描述: " + ", ".join(missing))
+    # 为什么**不**查"Args 段里有、签名里没有"的参数（2026-12-19 实测 20 条里 18 条
+    # 全是它）：`_doc_args_section` 的段边界只认"无冒号的行"，`Returns:` 这类
+    # 带冒号的段头会被当成一条参数读进来（实测读出 `Returns`、`{"name"`、`常用 ETF`）。
+    # 那属于解析器边界问题，不是工具作者的错；拿它去报警只会训练人忽略这条检查。
+    # 缺描述（本函数的 only issue）不受影响：泄漏出来的键只会**多**、不会少。
+    return issues

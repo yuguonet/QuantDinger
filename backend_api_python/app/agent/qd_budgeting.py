@@ -59,19 +59,46 @@ class BudgetService:
             # Phase A：on_compact（ledger 等卡可在压缩时提供摘要；shadow 只观测）
             # CR-3 修复（2026-12-17 审计）：先取 inject 再压缩——台账摘要须**先注入
             # 进 messages 再压缩**（压掉旧的工具结果，保留外置工作记忆）。
+            ledger = ""
             try:
                 _cblock, _cinj = self._host._card_dispatch("on_compact",
                                                       pre_tokens=int(pre),
                                                       messages=len(msgs))
                 if _cinj:
+                    ledger = str(_cinj)
                     self._host.add_message("user",
-                        "【工作记忆（压缩保全）】\n" + _cinj + "\n"
+                        "【工作记忆（压缩保全）】\n" + ledger + "\n"
                         "以上为压缩前积累的外置工作记忆——继续任务时参考，不重复上面已记录的探索。")
             except Exception:
                 pass
             # 轮界压缩：内核 agent 原生方法（K1 压平后无"上游可能缺失"面）；
             # 失败由外层 except 记 warn，不静默吞。
+            before = len(self._host.messages)
             self._host._do_compact()
+            # 观测埋点（2026-12-19，**零行为改动**）：压缩是数据指针丢失点——内核只留
+            # 自然语言摘要，K 线/资金流/涨停清单的 <path> 随消息一起被抹掉，模型想续算
+            # 只能重取（重付 token + 重等 + 时点不一致）。这里只记"压了多少、台账几行、
+            # 是否真压成"：一周后按 run_id 关联 traces/tool_io，统计"压缩之后同
+            # (tool,args) 再取"的比例 —— >5% 才考虑把台账挂回历史，≤5% 说明摘要够用。
+            after = len(self._host.messages)
+            try:
+                if self._host.trace is not None:
+                    # tool_run_id 必须与**观测层同源**（current_run_id），才能与
+                    # traces/tool_io/<run_id>.jsonl 关联；trace.run_id 是 TraceAdapter
+                    # 自生成的 12 位 id，与 tool_io 的 run_id 不是同一个（实测前缀不同）。
+                    from .qd_hooks import current_run_id
+                    self._host.trace.emit(
+                        "turn_compact",
+                        tool_run_id=str(current_run_id() or ""),
+                        pre_tokens=int(pre),
+                        ledger_lines=(ledger.count("\n") + 1) if ledger else 0,
+                        ledger_chars=len(ledger),
+                        msgs_before=before,
+                        msgs_after=after,
+                        compacted=after < before,
+                    )
+            except Exception:
+                pass
             return int(pre)
         except Exception as e:
             logger.warning("[turn_compact] 主动压缩失败(fail-open): %s", e)

@@ -37,10 +37,8 @@ logger = logging.getLogger(__name__)
 # T7 快速接入/断开：统一读口（； 接线 + fail-loud）
 # 【设计口径】方案 §8.3 要的是"接入=加一行、断开=置位"的三态开关：
 #   resident（常驻）/ deferred（注册但延迟暴露）/ disabled（不注册）。
-#   ★  补第四态 capability（方案 §8.3 示例第 4 行 / §8.4"按域暴露"）：
-#     注册、按需激活、目录里按组呈现——能力层的正式状态名（与 deferred 同路径）。
 # 【落地取舍】**不新建平行体系** —— 本项目各域早已各有关闭/延迟开关
-#   （provider：不注册 / 能力层：admission.json / 工具：on_demand_tools /
+#   （provider：不注册 / 工具：on_demand_tools /
 #    技能：skills_adapter 的 env）。故此处只做**统一读口**：
 #     `QD_TOOL_CONNECT` 一份覆盖表（`name=state`，用 ; 或 , 分隔）；
 #     未覆盖的项由既有 env 派生（默认口径与现状一致）；
@@ -53,7 +51,7 @@ logger = logging.getLogger(__name__)
 #   + 登记进 `tool_connect_invalid()` 供 tool_face 快照审计，该条被忽略。
 #   不 raise：这是请求级运行时读取，raise 会把配置笔误升级成 500；
 #   "留痕可观测"即是修（与 grounding/T2 那轮 None 不回落 0 同一条纪律）。
-_TOOL_CONNECT_STATES = ("resident", "deferred", "disabled", "capability")
+_TOOL_CONNECT_STATES = ("resident", "deferred", "disabled")
 
 # 非法 state 登记表（进程级，逐条一次）：供 tool_face_snapshot 的 connect_invalid
 _TOOL_CONNECT_INVALID: set = set()
@@ -120,12 +118,11 @@ def tool_connect_invalid() -> tuple:
 
 
 def tool_connect(name: str) -> str:
-    """查某工具/域/能力/技能单位的暴露状态（env-only 读口，回答"默认配置下"）。
+    """查某工具/域/技能单位的暴露状态（env-only 读口，回答"默认配置下"）。
 
-    `QD_TOOL_CONNECT="coding=deferred;ability=disabled"` 可覆盖（也接受逗号分隔；
+    `QD_TOOL_CONNECT="coding=deferred;edit=disabled"` 可覆盖（也接受逗号分隔；
     大小写/空格容差）。未覆盖时按既有开关派生，保证**默认行为与改造前逐位一致**：
       · 在 `QD_ON_DEMAND_TOOLS` 名单里 ⇒ deferred
-      · 能力层且 `QD_CAPABILITIES=0` ⇒ disabled
       · 其余 ⇒ resident
     ★ 与 live 面的关系：真实分层（`_partition_tools`）以 **config.on_demand_tools
     为基座**、本覆盖表赢之；本函数是无 config 时的回答者（测试/探针/smoke 用）。
@@ -140,9 +137,6 @@ def tool_connect(name: str) -> str:
         return ov[key]
     if key in set(_tool_connect_defaults()):
         return "deferred"
-    if key in ("capability", "capabilities", "ability", "abilities"):
-        if (os.getenv("QD_CAPABILITIES") or "1").strip() in ("0", "false", "False"):
-            return "disabled"
     return "resident"
 
 def _load_system_template() -> str:
@@ -243,6 +237,10 @@ QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob", "code_call")
 #   `qd_agent._run_inner` 开轮前从 `self.messages` 清除（防跨轮泄漏）；
 #   `qd_service._should_store_assistant` 跳过 assistant 记忆写入（防入库污染）。
 # ⚠ 只认**固定前缀/整体**：宁可漏判（当普通文本）也不误判用户问题（会静默丢输入）。
+# 计划回流「按此执行」角色切换（P1-b）：单独成常量，注入点引用常量而不是裸字符串——
+# 表与调用点共用同一个对象，改名只改一处（避免 P1-b 那种"表登记了、调用点又写一遍"）。
+M_PLAN_EXEC = "（按计划执行）"
+
 TRANSIENT_CONTROL_MARKERS = (
     "（本轮已触及成本上限：",       # utils/budget.budget_wrapup_hint（成本熔断）
     "（本轮达到步数上限被截断",     # qd_agent._run_inner 步数耗尽兜底文案
@@ -265,6 +263,10 @@ TRANSIENT_CONTROL_MARKERS = (
     "【技能·本轮】",           # qd_agent 技能本轮注入（两类变体均已登记）
     "【技能·本轮·大规划分节披露】",  # 同上：大规划分节披露变体
     "（技能·本轮）",           # 同上：全角括号变体（qd_agent 实测）
+    # P1-b（2026-12-19）计划回流：计划正文以 assistant 身份注入（前缀同上「（技能·本轮）」），
+    # 紧跟的角色切换 user 消息用独立前缀——否则这条 user 消息**不在瞬态表里**，
+    # 下一轮会以"现在按上面的计划执行"面目残留在历史里污染新任务。
+    M_PLAN_EXEC,              # qd_agent 计划回流"按此执行"user 消息
     # D2：以下为实际会进入 user/assistant 历史、下一轮前必须撤回的控制消息。
     # tool 角色的阻断输出属于本轮证据，不在该登记表中。
     "（参数熔断）",             # breakers/format_error 首偏/二偏纠正
@@ -280,17 +282,55 @@ TRANSIENT_CONTROL_MARKERS = (
     "【内核工具调用终止】",     # kernel/loop TerminatingException
 )
 
+# 运行时自动登记的前缀（`control_message` 发现未静态登记时追加）。
+# 语义：**自愈优先于报错**——先保证这条控制消息下一轮一定被清掉（不污染），
+# 再把"你忘了补表"留痕出来；`tests/test_control_message.py` 断言本表为空。
+_EXTRA_CONTROL_MARKERS: list = []
+
 
 def is_transient_control(text: Any) -> bool:
     """一段文本是否是**内部瞬态控制消息**（不得跨轮/入库）。
 
-    只看开头是否命中 `TRANSIENT_CONTROL_MARKERS` —— 这几个文案全部由系统生成，
-    不会以它们开头出现在真实用户提问或正常答复里。
+    只看开头是否命中 `TRANSIENT_CONTROL_MARKERS`（+ 运行时自动登记的 extras）——
+    这几个文案全部由系统生成，不会以它们开头出现在真实用户提问或正常答复里。
     """
     s = str(text or "").strip()
     if not s:
         return False
-    return s.startswith(TRANSIENT_CONTROL_MARKERS)
+    if s.startswith(TRANSIENT_CONTROL_MARKERS):
+        return True
+    return bool(_EXTRA_CONTROL_MARKERS) and s.startswith(tuple(_EXTRA_CONTROL_MARKERS))
+
+
+def control_message(marker: str, body: str = "") -> str:
+    """系统注入**瞬态控制消息**的唯一拼接入口（2026-12-19）。
+
+    为什么需要：瞬态表是**字符串契约**——注入点写了新前缀却忘记登记，就变成跨轮污染
+    （H13 已复发一次：「（技能·本轮）」漏登记，下一轮把"已停止探索"当成本轮约束）。
+    本函数把"忘记"从**静默**变成**自愈 + 留痕**：
+
+      · 前缀已在 `TRANSIENT_CONTROL_MARKERS` ⇒ 原样拼接，零副作用；
+      · 未登记 ⇒ 自动并入 `_EXTRA_CONTROL_MARKERS`（`is_transient_control` **立即可见**，
+        该消息下一轮必被清掉，污染在结构上不可能发生），并 warning 提示补静态表；
+      · `app/agent/tests/test_control_message.py` 断言 extras 为空 ⇒ 自动登记不会长期漂着。
+
+    ⚠ 内核（`kernel/`）不得 import 本模块（领域无关约束）：内核的两条注入前缀
+      （`【内核工具调用纠正】` / `【内核工具调用终止】`）仍由本静态表登记，不要反向接线。
+
+    Args:
+        marker: 固定前缀（全角括号 / 方头括号开头，写法与静态表一致）。
+        body: 前缀之后的正文；空串表示整条消息就是前缀。
+
+    Returns:
+        marker + body。
+    """
+    m = str(marker or "")
+    if not m:
+        raise ValueError("control_message: marker 不能为空")
+    if not is_transient_control(m):
+        _EXTRA_CONTROL_MARKERS.append(m)
+        logger.warning("[控制消息] 瞬态前缀未静态登记，已运行时登记（请补 qd_config 表）: %r", m)
+    return m + str(body or "")
 
 
 # 成本熔断软收尾提示的固定前缀（= TRANSIENT_CONTROL_MARKERS 首项）。
@@ -390,8 +430,17 @@ def _compaction_threshold() -> Optional[int]:
 def _turn_compact_threshold() -> int:
     """轮界主动压缩阈值（F12，C2）。
 
-    优先级：QD_TURN_COMPACT_THRESHOLD > QD_TURN_COMPACT_RATIO*窗口 > 默认 0.30。
+    优先级：QD_TURN_COMPACT_THRESHOLD > QD_TURN_COMPACT_RATIO*窗口 > 默认 0.40。
     QD_TURN_COMPACT=0 时返回 0（关闭）。
+
+    为什么是 0.40（2026-12-19 由 0.30 上调，配合 `kernel/context.py` 的 CJK 感知估算）：
+      · 旧 0.30 是按"低估 3~4 倍"的字符估算校准的，中文实际要到 1.1 倍窗口才触发
+        ⇒ 等于永不触发。估算修正后名义比例直接等于真实占用比例，0.30 会在
+        ~20k tokens 就强压，对多源取数的长轮次过频（每轮多一次摘要调用 + 丢细节）。
+      · 不变式：**轮界强压必须早于模型自查压缩阈值（0.55）**，且给单轮增量留余量。
+        0.40 与 0.55 之间留 15pp（65k 窗口 ≈ 9.8k tokens），够一轮正常取数。
+      · 估算本身仍偏保守（CJK 取 1 token/字符，比真实高 10~40%）⇒ 名义 0.40
+        实际约等于真实占用的 0.45~0.55，仍在自查阈值之下。
     """
     # 一键回退
     if str((os.getenv("QD_TURN_COMPACT") or "").strip()).lower() == "0":
@@ -403,7 +452,7 @@ def _turn_compact_threshold() -> int:
             return max(0, v)
         except ValueError:
             logger.warning("[ctx] QD_TURN_COMPACT_THRESHOLD 非整数，忽略: %r", raw_thr)
-    ratio = _safe_env_float("QD_TURN_COMPACT_RATIO", 0.30)
+    ratio = _safe_env_float("QD_TURN_COMPACT_RATIO", 0.40)
     ratio = min(max(ratio, 0.05), 0.95)
     return max(0, int(_context_window() * ratio))
 
@@ -485,6 +534,11 @@ class QDAgentConfig(MimocodeAgentConfig):
     # step_limit 也为 0 ⇒ 保持 0（不限制）——不拿 grace 单独凑出一个人造上限。
     run_step_cap: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_CAP", 0))
     run_step_grace: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_GRACE", 3))
+    # P2-b（2026-12-19）：运行期工具**异常**后的恢复纪律（kernel/step.py
+    # `_TOOL_ERROR_DISCIPLINE`）。1=开（默认）/0=关。开关留给 A/B：kill 判据 =
+    # 同工具同参重复调用率不降即撤（台账 calls.jsonl，不新建指标体系）。
+    tool_error_discipline: bool = field(
+        default_factory=lambda: _safe_env_int("QD_TOOL_ERROR_DISCIPLINE", 1) != 0)
     # 闭环③：交易人工确认闸（interceptor；函数内 confirm 硬闸保留）
     trading_confirm: bool = True
     # 危险面守卫

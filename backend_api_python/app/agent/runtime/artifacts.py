@@ -92,6 +92,26 @@ def write_artifact_bytes(path, data: bytes) -> dict:
     return {"path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def artifact_pointer(path: str, root=None) -> str:
+    """把 out_file 收敛成 ``read_artifact`` **可解析**的句柄：根内回相对路径，否则原样。
+
+    【为什么需要它】压缩只保留自然语言摘要，模型手里若只剩 basename（旧台账写法），
+    `resolve_artifact` 按 artifact 根解析后必然找不到 ⇒ 只能重查数据（重付 token +
+    重等）。指针必须是一个**能直接喂回 read_artifact** 的字符串。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        base = artifact_root(root)
+        try:
+            return str(Path(raw).resolve().relative_to(base))
+        except ValueError:
+            return raw
+    except Exception:
+        return raw
+
+
 def resolve_artifact(path: str, root=None) -> Path:
     """把句柄解析为根内已存在文件；相对路径按 artifact 根解释，拒绝逃逸。"""
     base = artifact_root(root)

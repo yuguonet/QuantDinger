@@ -77,11 +77,10 @@ from .plan_io import (  # noqa: F401
     build_plan_messages, parse_plan, parse_tool_names, parse_skill_field,
 )
 from .catalog import (  # noqa: F401
-    CAP_SECTION_NOTE, _capability_folded_text, _capability_symbol,
     _plan_catalog_limit, _preselect_skill_on, _preselect_skill_tools_max,
     _preselect_skill_topk, _preselect_tier_chars, _render_skill_section,
     _SKILL_LINE, _SKILL_POINTER, build_catalog, build_catalog_grouped,
-    build_skill_catalog, build_skill_catalog_topk, capability_domain,
+    build_skill_catalog, build_skill_catalog_topk,
     plan_catalog_chars, schema_chars_of, shrink_catalog,
     tier_catalog_enabled,
 )
@@ -92,7 +91,7 @@ __all__ = [
     "build_catalog", "build_catalog_grouped",
     "build_plan_messages", "parse_tool_names", "parse_plan",
     "LintReport", "lint_selection", "apply_lint",
-    "capability_domain", "CAP_SECTION_NOTE", "fallback_domain_tools",
+    "fallback_domain_tools",
     # T5 确定性快路由
     "single_target_anchor",
     "shrink_catalog", "_plan_catalog_limit",
@@ -204,18 +203,6 @@ def fallback_domain_tools(available_names: Iterable[str],
 # 指数治理表与 guard 亦已整体退役——docstring 已说清口径（_technical_analysis
 # 入参只收股票代码；get_index_quote 写明指数入口），预选 LLM 看全域目录自判。
 # 仍保留的 `single_target_anchor` 是通用锚点识别（供目录保底等使用），非快路由。
-
-def _near_dup(a: str, b: str) -> bool:
-    """近重名判定（让位用）——复用能力层实现，失败退化为同名判定。"""
-    fn = _capability_symbol("near_dup_tool_names")
-    if fn is None:
-        return a == b
-    try:
-        return bool(fn(a, b))
-    except Exception as exc:
-        logger.debug("[preselect] near_dup 失败(退化为同名判定): %s: %s",
-                     type(exc).__name__, exc)
-        return a == b
 
 # 单标的（个股）分析的代表域：域词典里**面向个股**的细粒度域。
 # 出处 = 单股分析技能任务书的取数维度（行情/K线/技术面/资金流/
@@ -361,7 +348,7 @@ class LintReport:
     记录"该往哪加/该裁什么"，`misselected` = 整体误判作废标记。"""
 
     __slots__ = ("coverage", "additions", "pruned", "misselected",
-                 "index_candidates", "capability_yield", "warnings")
+                 "index_candidates", "warnings")
 
     def __init__(self) -> None:
         self.coverage: List[dict] = []      # {domain, tool, auto_added}
@@ -369,22 +356,18 @@ class LintReport:
         self.pruned: List[str] = []         # 零相关裁剪
         self.misselected: bool = False      # 整体误判 → 全部作废
         self.index_candidates: List[str] = []   # 低置信候选（仅告警）
-        # 能力层让位：{capability, yielded_to} —— 域内已有同功能工具（域内优先）
-        self.capability_yield: List[dict] = []
         self.warnings: List[str] = []
 
     @property
     def dirty(self) -> bool:
         return bool(self.coverage or self.pruned or self.warnings
-                    or self.misselected or self.index_candidates
-                    or self.capability_yield)
+                    or self.misselected or self.index_candidates)
 
     def to_trace(self) -> dict:
         return {
             "coverage": self.coverage, "additions": self.additions,
             "pruned": self.pruned, "misselected": self.misselected,
             "index_candidates": self.index_candidates,
-            "capability_yield": self.capability_yield,
             "warnings": self.warnings,
         }
 
@@ -406,7 +389,6 @@ def lint_selection(
     plan_text: str = "",
     protected_names: Sequence[str] = (),
     parsed: bool = True,
-    capability_names: Sequence[str] = (),
     domain_names: Sequence[str] = (),
     plan: Optional[dict] = None,
 ) -> LintReport:
@@ -422,8 +404,7 @@ def lint_selection(
         protected_names: 永不裁剪名单。
         parsed: LLM 是否真的输出了结构化 plan。False ⇒ 无可靠语义基准，
             走**保守**路径（见下）。
-        capability_names: 能力层工具名（三级）。域内已有同功能工具 ⇒ 让位裁掉。
-        domain_names: 域内工具名全集（二级），作为让位的比对基准。
+        domain_names: 域内工具名全集。
         plan: 解析后的 plan 字典——**语义域的唯一来源**（`_plan_domains`：
             R1 补位与 R4 相关性证据都吃它的声明域）。None/未声明域 ⇒ 不补位、
             R4 只认正文/索引证据（行为与一级域化前不传 plan 时一致）。
@@ -447,24 +428,6 @@ def lint_selection(
     rep = LintReport()
     avail = set(available_names or ())
     face = set(selected or ())
-
-    # R0：能力层让位（**域内工具优先**）
-    # 能力层是三级兜底：只要域内（二级）存在同功能工具，模型却选了能力层，就让位。
-    # 判据复用能力层自己的 near_dup_tool_names（功能等价，不只看名字），与
-    # capabilities/func_overlap.py 的"工具层 > 能力层"同一口径——区别是那里在
-    # **注册期**去重（能力根本不注册），这里在**预选期**去重（已注册但本轮不该选）。
-    caps = [t for t in (selected or []) if t in set(capability_names or ())]
-    if caps:
-        dom_all = [n for n in (domain_names or []) if n in avail and n not in caps]
-        for c in caps:
-            shadow = next((d for d in dom_all if _near_dup(c, d)), None)
-            if shadow:
-                rep.capability_yield.append({"capability": c, "yielded_to": shadow})
-        if rep.capability_yield:
-            rep.warnings.append(
-                "R0 能力层让位 %d 个（域内已有同功能工具，域内优先）：%s"
-                % (len(rep.capability_yield),
-                   [f"{x['capability']}→{x['yielded_to']}" for x in rep.capability_yield]))
 
     # R1：数据域覆盖（plan 声明域，高置信·加法）
     # 【域源·2026-12-17 接线修复】一级域化后 `detect_domains` 恒 []（词面路由退役）
@@ -539,16 +502,10 @@ def lint_selection(
     return rep
 
 
-def apply_lint(selected: List[str], report: LintReport,
-               capability_names: Sequence[str] = ()) -> List[str]:
+def apply_lint(selected: List[str], report: LintReport) -> List[str]:
     """按报告就地落实：先加法后减法，整体作废时返回空。
 
     加法先于减法：被补位的工具源于域命中，本就不会进裁剪名单。
-
-    Args:
-        capability_names: 能力层工具名。用于**排序**：域内工具在前、能力层在后
-            （域内优先不只是"该不该选"，也体现在工具面的呈现顺序上——模型按
-            目录顺序取用，把能力层放最后等于把它当兜底）。
     """
     if report.misselected:
         return []
@@ -557,11 +514,7 @@ def apply_lint(selected: List[str], report: LintReport,
         if t not in out:
             out.append(t)
     drop = set(report.pruned or ())
-    drop |= {x.get("capability") for x in (report.capability_yield or [])}
     kept = [t for t in out if t not in drop]
     # 兜底：减法不得把工具面清空（空面比冗余更致命）
     kept = kept or out
-    cap_set = set(capability_names or ())
-    if cap_set:
-        kept = [t for t in kept if t not in cap_set] + [t for t in kept if t in cap_set]
     return kept

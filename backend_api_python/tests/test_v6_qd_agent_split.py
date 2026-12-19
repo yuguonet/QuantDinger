@@ -60,7 +60,7 @@ REQUIRED_MEMBERS = (
 SERVICE_MEMBERS = {
     "_tool_face": (ToolFaceService, (
         "_build_tool_registry", "_sync_tool_tiers", "_tool_domain",
-        "_collect_tool_functions", "_maybe_register_capabilities", "_tool_map_text",
+        "_collect_tool_functions", "_tool_map_text",
         "_tool_availability_text", "_active_tool_definitions", "activate_tools",
         "active_tool_names", "reset_run_activation", "get_model_query_kwargs")),
     "_plan": (PlanService, (
@@ -524,8 +524,6 @@ def test_warmup_is_idempotent(monkeypatch) -> None:
     class _P:
         def __init__(self):
             self.calls = 0
-            self._qd_caps_registered = True
-            self._qd_caps_count = 3
 
         def get_functions(self):
             self.calls += 1
@@ -543,14 +541,14 @@ def test_warmup_is_idempotent(monkeypatch) -> None:
     import app.agent.tools._base as tb
     monkeypatch.setattr(tb, "ToolProvider", _TP, raising=True)
     qd_tool_face._WARM_STATE.update(
-        {"done": False, "tools": 0, "capabilities": 0, "elapsed": 0.0, "error": ""})
+        {"done": False, "tools": 0, "elapsed": 0.0, "error": ""})
 
     r1 = qd_tool_face.warmup_tool_face()
     r2 = qd_tool_face.warmup_tool_face()
     assert r1["done"] is True and r2["done"] is True
     assert r1["tools"] == 2 and r2["tools"] == 2
     assert holder["p"].calls == 1, "预热不幂等：provider 被构建/扫描了多次"
-    assert set(r1) == {"done", "tools", "capabilities", "elapsed", "error"}
+    assert set(r1) == {"done", "tools", "elapsed", "error"}
 
 
 def test_grounding_violation_returns_none_when_module_missing(monkeypatch) -> None:

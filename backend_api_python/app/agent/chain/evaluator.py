@@ -1154,7 +1154,7 @@ def _stall_grace_hours() -> float:
 
 def _health_file_path():
     """健康落盘路径：AGENT_EVAL_HEALTH_FILE 相对路径锚定 app/agent/（对齐 trace 机制）。"""
-    from app.agent.utils.tracing import anchored_path
+    from app.agent.paths import anchored_path
     return anchored_path("AGENT_EVAL_HEALTH_FILE", "traces/eval_worker_health.jsonl")
 
 

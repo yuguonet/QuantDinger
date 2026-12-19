@@ -87,7 +87,7 @@ def _fn_tools(*specs):
 @pytest.fixture(autouse=True)
 def _clean_connect_env(monkeypatch):
     """每个用例从"无 T7 env"的干净态开始；invalid 登记表逐例重置（进程级 set）。"""
-    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS", "QD_CAPABILITIES"):
+    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS"):
         monkeypatch.delenv(var, raising=False)
     from app.agent import qd_config
     # raising=False：属性尚未实现时让红落在**断言**上（功能缺失的红），

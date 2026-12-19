@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """code_call：把组合/计算/批处理放进可杀树的 CPython 子进程。
 
-不是安全边界，不使用 AST import 白名单。AST 仅用于隔离 call_tool 保留名赋值。
-嵌套函数工具复用 _runner；BaseTool 的 write/edit/bash 不在该辅助面，requires_confirm
-继续由 _runner 拒绝。原始/执行 snippet、输出与逐调用 manifest 全部外置。
+不是安全边界，不使用 AST import 白名单。AST 仅用于隔离 `call_tool`/`tools`
+保留名赋值。嵌套函数工具复用 _runner；BaseTool 的 write/edit/bash 不在该辅助面，
+requires_confirm 继续由 _runner 拒绝。原始/执行 snippet、输出与逐调用 manifest 全部外置。
 """
 from __future__ import annotations
 
@@ -23,20 +23,41 @@ from ...runtime.artifacts import create_artifact_dir, write_artifact_text
 from .._observe import _resolve_run_id
 
 
-def _preclean_reserved_assignment(code: str, reserved: str = "call_tool") -> str:
-    """若用户给 helper 名赋值，则一致改名用户变量；helper 本身保持可用。"""
+_RESERVED_HELPERS = ("call_tool", "tools")
+
+
+def _preclean_reserved_assignment(code: str,
+                                  reserved=_RESERVED_HELPERS) -> str:
+    """若用户给 helper 名赋值，则改名用户变量；**调用/属性访问**仍指向真 helper。
+
+    模型把保留 helper 名当变量赋值是高频行为 bug（`tools = [...]` / `call_tool = r`）。
+    清洗规则（两级，改写范围最小）：
+      · 赋值目标与**裸引用** → `_qd_<name>_value`（runner 预置别名，初始指向真 helper）；
+      · `tools.x(...)` 的属性基名、`call_tool(...)` 的直接被调名 → **保持原样**。
+    这样 `tools = [...]` 之后，`print(tools)` 打印用户列表，而 `tools.get_kline(...)`
+    仍可用——旧实现把调用点一并改名，赋值后再调用就 `'list' object is not callable`。
+    """
+    if isinstance(reserved, str):
+        reserved = (reserved,)
     tree = ast.parse(code)
-    assigned = any(isinstance(node, ast.Name) and node.id == reserved
-                   and isinstance(node.ctx, (ast.Store, ast.Del))
-                   for node in ast.walk(tree))
+    assigned = {node.id for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and node.id in reserved
+                and isinstance(node.ctx, (ast.Store, ast.Del))}
     if not assigned:
         return code
 
+    keep = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            keep.add(id(node.func))
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            keep.add(id(node.value))
+
     class RenameReserved(ast.NodeTransformer):
         def visit_Name(self, node):
-            if node.id == reserved:
+            if node.id in assigned and id(node) not in keep:
                 return ast.copy_location(
-                    ast.Name(id="_qd_call_tool_value", ctx=node.ctx), node)
+                    ast.Name(id=f"_qd_{node.id}_value", ctx=node.ctx), node)
             return node
 
     return ast.unparse(ast.fix_missing_locations(RenameReserved().visit(tree))) + "\n"
@@ -81,10 +102,11 @@ class CodeCallTool(BaseTool):
     def description(self) -> str:
         return (
             "Execute a Python snippet for composition, exact calculation and batch reads. "
-            "Use the pre-injected call_tool(name, **params) for function tools; "
-            "`from call_tool import call_tool` is also supported and resolves to the same helper. "
-            "It returns ok/out_file/error without printing the full observation. "
-            "Read out_file with json/open inside the "
+            "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
+            "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names. "
+            "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
+            "returns {ok, payload, observation, out_file, error}. payload is a convenience view; "
+            "the full original stays in out_file. Read out_file with json/open inside the "
             "snippet and print only the final compact result. snippet/stdout/stderr/calls "
             "manifest are saved as artifacts; only a small output tail is returned. "
             "write/edit/bash and confirmation-gated business writes are not available through "

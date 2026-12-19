@@ -13,7 +13,6 @@ from ...paths import AGENT_ROOT, backend_root
 
 from typing import Any, Dict, List, Tuple
 import json
-import os
 import time
 import threading
 from pathlib import Path
@@ -99,6 +98,22 @@ def _toolio_rows(run_id: str) -> List[dict]:
     return rows
 
 
+def _pointer(out: str) -> str:
+    """out_file → ``read_artifact`` 可解析句柄（实现见 runtime.artifacts 单一口径）。
+
+    【为什么不能用 basename】台账是压缩后的"数据指针地图"：2026-12-19 前这里只写
+    basename，而原件在 ``<artifact_root>/run_<id>/`` 下，``read_artifact`` 的相对路径
+    按 artifact 根解析 ⇒ 模型拿着 basename 根本打不开，只能重查（重付 token + 重等）。
+    """
+    if not out:
+        return "inline"
+    try:
+        from ...runtime.artifacts import artifact_pointer
+        return artifact_pointer(out) or str(out)
+    except Exception:
+        return str(out)
+
+
 def _summary(st: dict, rows: List[dict]) -> str:
     lines = ["【分析台账（本轮已取事实）】"]
     seen = 0
@@ -108,7 +123,9 @@ def _summary(st: dict, rows: List[dict]) -> str:
         tool = str(r.get("tool") or "?")
         rec = r.get("records")
         out = str(r.get("out_file") or "")
-        lines.append(f"- {tool} | records={rec} | {os.path.basename(out) if out else 'inline'}")
+        ts = str(r.get("ts") or "")
+        stamp = ts[11:16] if len(ts) >= 16 else ""     # HH:MM，数据时点是量化取数的关键口径
+        lines.append(f"- {tool} | {stamp} | records={rec} | {_pointer(out)}")
         seen += 1
     for s in (st.get("supp") or [])[:8]:
         kind = s.get("kind")
@@ -197,11 +214,11 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
 
 
 def _on_compact(ctx: dict) -> List[Effect]:
+    # 每次压缩都**重算**：缓存只在首次压缩时是对的；同轮第二次压缩（模型自查 +
+    # 轮界强压）若复用旧 summary，压缩后挂回的台账会缺后段新取的数据。
     st = _state(_run_id(ctx))
-    if not st.get("summary"):
-        rows = _toolio_rows(_run_id(ctx))
-        st["summary"] = _summary(st, rows)
-    return [Effect("inject_context", st.get("summary") or "")]
+    st["summary"] = _summary(st, _toolio_rows(_run_id(ctx)))
+    return [Effect("inject_context", st["summary"])]
 
 
 def _on_replan(ctx: dict) -> List[Effect]:

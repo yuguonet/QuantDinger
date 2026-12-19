@@ -28,10 +28,10 @@ schema（token 回升），且模型真可能去调它——`plan_stats.reset` �
 from __future__ import annotations
 
 from .tool_plan import (
-    CAP_SECTION_NOTE, DATA_DOMAINS, DATA_DOMAIN_TOOLS, MIN_FACE,
+    DATA_DOMAINS, DATA_DOMAIN_TOOLS, MIN_FACE,
     PLAN_PROMPT, PLAN_SYSTEM,
     LintReport, apply_lint, build_catalog, build_catalog_grouped,
-    build_plan_messages, build_tool_index, capability_domain,
+    build_plan_messages, build_tool_index,
     check_domain_dict, detect_domains, fallback_domain_tools,
     get_tool_index, index_candidates,
     lint_selection, names_in_text, parse_plan, parse_tool_names,
@@ -68,10 +68,10 @@ from .tool_groups import (
 
 __all__ = [
     # 管线主体
-    "CAP_SECTION_NOTE", "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE",
+    "DATA_DOMAINS", "DATA_DOMAIN_TOOLS", "MIN_FACE",
     "PLAN_PROMPT", "PLAN_SYSTEM",
     "LintReport", "apply_lint", "build_catalog", "build_catalog_grouped",
-    "build_plan_messages", "build_tool_index", "capability_domain",
+    "build_plan_messages", "build_tool_index",
     "check_domain_dict", "detect_domains", "fallback_domain_tools",
     "get_tool_index", "index_candidates",
     "lint_selection", "names_in_text", "parse_plan", "parse_tool_names",

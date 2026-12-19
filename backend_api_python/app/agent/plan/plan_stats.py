@@ -43,7 +43,7 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence
 
-# ★ A-04：用户输入落盘前统一脱敏，与 `utils/tracing.py` 共用
+# ★ A-04：用户输入落盘前统一脱敏，与 tracing 等 sink 共用同一入口（`utils.mask`）
 #   同一个入口（`utils.mask.mask_user_text`）——两个 sink 必须同一个开关，
 #   否则会出现「traces 脱了、preselect 没脱」的半边脱敏。
 from ..utils.mask import mask_user_text as _mask_user_text

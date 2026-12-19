@@ -13,9 +13,9 @@ Task 5 / Task 8，§5.7，2026-10-15）。
 合并后 22 个参数全暴露给 LLM，每次调用都要面对另一泳道的无关参数（P0 治理）。
 拆分只动工具面：两条泳道的业务实现本就是独立函数，逻辑零改动。
 
-命名红线：公开函数名避开 capabilities/scanner.WRITE_PREFIXES（run_/apply_ 等），
-历史：两泳道原名即 agent_backtest_strategy / agent_backtest_svc，因 admission 的
-「run_ 前缀硬拒」而用 agent_ 前缀（§5.6 坑表）；2026-12-12 短暂合并为 agent_backtest，
+命名红线：历史上公开函数名须避开写操作前缀（run_/apply_ 等）。
+历史：两泳道原名即 agent_backtest_strategy / agent_backtest_svc，因 run_ 前缀硬拒
+而用 agent_ 前缀（§5.6 坑表）；2026-12-12 短暂合并为 agent_backtest，
 2026-12-15 恢复两名。历史 trace 已由 tmp/migrate_tool_names_20261213.py 合并且不回退。
 
 易错点：

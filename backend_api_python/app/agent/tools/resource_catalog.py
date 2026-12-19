@@ -1,32 +1,27 @@
 # -*- coding: utf-8 -*-
 """list_resources / search_resources —— 统一发现层（v52，2026-10-22 方案 §1-§8 + §12 v2）。
 
-【定位】把 list_tools/search_tools/list_skills/list_capabilities/search_capabilities
-五套发现动词收敛为 2 个统一口：LLM 事先不必决定调的是 skill/tool/capability 层，
-由本模块内部级联 skill→tool→capability。
+【定位】把 list_tools/search_tools/list_skills 等旧发现动词收敛为 2 个统一口：
+LLM 事先不必决定调的是 skill/tool 层，由本模块内部级联 skill→tool。
 
 【边界（方案裁定，不得越界）】
-  - 执行层动词完全不动：run_skill/read_skill/call_capability/activate_tools 照旧
+  - 执行层动词完全不动：run_skill/read_skill/activate_tools 照旧
     （已合并至 tools/exec_tools.py，AP.7）；
   - 各层内部排序/评分不动：只**消费**各层既有已排序输出（provider 原评分域序 /
-    skills priority 降序 / capability admission 序），绝不二次排序；
-  - 注册表原生工具、admission.json 准入语义、能力层三闸门均不动。
+    skills priority 降序），绝不二次排序；
+  - 注册表原生工具语义不动。
 
 【级联语义】
-  - search_resources：依次 skill→tool→capability，命中即返回首非空层（不跨层混排）；
+  - search_resources：依次 skill→tool，命中即返回首非空层（不跨层混排）；
     kind 显式指定单层时只查该层（不下探）。query 空/全空白 → 直接返回用法提示
-    （P0-2 fail-fast，不级联）——否则 skill 层恒非空，tool/capability 永不可达。
-  - list_resources：三层按 skill→tool→capability 合并浏览；每层先截 top-N
-    （QD_DISCOVERY_LAYER_TOPN，默认 20，P0-3 防三层量级悬殊把 capability 挤出
+    （P0-2 fail-fast，不级联）——否则 skill 层恒非空，tool 永不可达。
+  - list_resources：两层按 skill→tool 合并浏览；每层先截 top-N
+    （QD_DISCOVERY_LAYER_TOPN，默认 20，P0-3 防两层量级悬殊把 tool 挤出
     分页视野）再对合并扁平序列统一分页；头部标注各层总数与是否截断。
 
 【P0-1 skill 层过滤职责】skills_adapter.list_skills() 无 query 参数 ⇒ skill 层的
 query 过滤由本模块做：对 name/description/tags 子串匹配、大小写不敏感。
 过滤≠排序：priority 序原样保留（对拍守卫 tests/test_v52_unified_discovery_20261022.py 锁死）。
-
-【同名去重（唯一新增逻辑）】capability 的 name 已存在于工具层 provider ⇒ 丢弃该
-capability 条目 —— 与「工具层>能力层」同名遮蔽裁定一致（exec_tools.call_capability
-的 F4 同名直执行），堵住 list_capabilities 从 admission.json 直读、被遮蔽名仍残留的裂缝。
 
 【激活纪律下沉（§5）】tool 层进入结果集时复用与 search_tools 同一机制同一上限：
 agent.activate_tools(names[:_AUTO_ACTIVATE_MAX], source="auto")（env
@@ -35,13 +30,12 @@ QD_AUTO_ACTIVATE_MAX）。activate_tools 本身幂等（已激活进 already 桶
 （与 search_tools 行为一致）。_AUTO_ACTIVATE_MAX 模块级取值（调用时读取），
 env 调整即时生效。
 
-【AP.7·2026-10-22 旧发现动词并入】list_tools/search_tools/list_skills/
-list_capabilities/search_capabilities 从 LLM 工具面摘除后，唯一程序化消费方就是
-本模块，故直接并入为 `_` 前缀内部函数（_list_tools/_search_tools/_list_skills/
-_list_capabilities/_search_capabilities），连同其辅助 _provider/_agent_of/
+【AP.7·2026-10-22 旧发现动词并入】list_tools/search_tools/list_skills 从 LLM
+工具面摘除后，唯一程序化消费方就是本模块，故直接并入为 `_` 前缀内部函数
+（_list_tools/_search_tools/_list_skills），连同其辅助 _provider/_agent_of/
 _registry_supplement/_AUTO_ACTIVATE_MAX 一并收拢。原 tools/tool_discovery.py、
-tools/skill_tools.py、tools/capability_tools.py 三个文件已删除（备份见
-del/tools_merge_20261022/）。函数体逐字保真，仅改名加下划线。
+tools/skill_tools.py 两个文件已删除（备份见 del/tools_merge_20261022/）。
+函数体逐字保真，仅改名加下划线。
 
 【易错点】
   - 依赖方向单向：本模块 → exec_tools（执行层动词实现），**不得反向**
@@ -60,8 +54,8 @@ import inspect
 import os
 from typing import Any, List, Optional, Tuple
 
-#  AP.7 并入：旧 5 发现动词内部实现（原 tool_discovery / skill_tools /
-#  capability_tools，函数体逐字保真，仅改 _ 前缀）
+#  AP.7 并入：旧发现动词内部实现（原 tool_discovery / skill_tools，
+#  函数体逐字保真，仅改 _ 前缀）
 
 def _provider():
     """取全局 provider（与 QDAgent 扫描同源同口径 —— 否则元工具/子域工具会对不上）。"""
@@ -320,69 +314,13 @@ def _list_skills() -> Dict[str, Any]:
         return {"error": str(e)}
 
 
-def _load_loader():
-    from ..capabilities import loader as _l
-    return _l
-
-
-def _admitted_meta() -> List[dict]:
-    try:
-        return _load_loader().load_admitted_meta() or []
-    except Exception:
-        return []
-
-
-def _list_capabilities() -> Dict[str, Any]:
-    """列出全部准入能力（名称 + 模块 + 简介）。低优先级：仅按需调用。
-
-    Returns:
-        {"count": N, "capabilities": [{name, module, description}, ...]}
-    """
-    metas = _admitted_meta()
-    out = []
-    for m in metas:
-        out.append({
-            "name": m.get("name", ""),
-            "module": m.get("module", m.get("mod_path", "")),
-            "description": (m.get("description") or m.get("doc") or "")[:200],
-        })
-    return {"count": len(out), "capabilities": out}
-
-
-def _search_capabilities(query: str, count: int = 8) -> Dict[str, Any]:
-    """按关键词搜索能力层函数（名称/模块/简介模糊匹配）。
-
-    Args:
-        query: 搜索关键词
-        count: 最多返回条数
-
-    Returns:
-        {"count": N, "matches": [{name, module, description}, ...]}
-    """
-    metas = _admitted_meta()
-    keys = [k.lower() for k in (query or "").split() if k]
-    scored = []
-    for m in metas:
-        hay = f"{m.get('name', '')} {m.get('module', m.get('mod_path', ''))} {m.get('description', m.get('doc', ''))}".lower()
-        score = sum(1 for k in keys if k in hay)
-        if score or not keys:
-            scored.append((score, m))
-    scored.sort(key=lambda x: -x[0])
-    matches = [{
-        "name": m.get("name", ""),
-        "module": m.get("module", m.get("mod_path", "")),
-        "description": (m.get("description") or m.get("doc") or "")[:200],
-    } for _, m in scored[:count]]
-    return {"count": len(matches), "matches": matches}
-
-
 #  常量与统一口（原实现）
 
-#kind 合法取值白名单（；"" 与 "all" 等价 = 三层级联/合并）
-_KINDS = ("", "all", "skill", "tool", "capability")
+#kind 合法取值白名单（；"" 与 "all" 等价 = 两层级联/合并）
+_KINDS = ("", "all", "skill", "tool")
 
-#层级联固定顺序（方案 §4：skill→tool→capability，不得改写）
-_ORDER = ("skill", "tool", "capability")
+#层级联固定顺序（方案 §4：skill→tool，不得改写）
+_ORDER = ("skill", "tool")
 
 #list_resources 每层截断上限。env 可调，模式对齐 QD_AUTO_ACTIVATE_MAX
 #（模块常量 + env，不硬编码）。
@@ -395,15 +333,15 @@ _SEARCH_COUNT_MAX = 20
 _USAGE_HINT = (
     "用法提示（query 为空，未级联）：\n"
     "- search_resources(query, kind='', count=8)：按关键词检索，命中即返回首非空层"
-    "（kind 为 ''/'all' 时按 skill→tool→capability 级联；显式 kind 只查该层）。\n"
-    "- list_resources(kind='', query='', page=1, limit=40)：三层合并浏览"
+    "（kind 为 ''/'all' 时按 skill→tool 级联；显式 kind 只查该层）。\n"
+    "- list_resources(kind='', query='', page=1, limit=40)：两层合并浏览"
     "（每层截 top-N 后统一分页）。\n"
-    "- query 不能为空：空 query 时 skill 层恒非空 ⇒ tool/capability 永不可达，"
+    "- query 不能为空：空 query 时 skill 层恒非空 ⇒ tool 永不可达，"
     "故 fail-fast。kind 合法值：" + str(list(_KINDS))
 )
 
 
-#  三层数据源（委派，不重写：只消费各层既有已排序输出）
+#  两层数据源（委派，不重写：只消费各层既有已排序输出）
 
 def _skill_entries(query: str) -> Tuple[List[dict], int, Optional[str]]:
     """skill 层条目（P0-1：过滤在本模块做，priority 序原样保留）。
@@ -475,29 +413,6 @@ def _tool_browse(query: str, _context: Any) -> Tuple[List[str], int]:
     return names, len(names)
 
 
-def _capability_items(query: str, count: int,
-                      search_mode: bool) -> Tuple[List[dict], int, Optional[str]]:
-    """capability 层条目 + 同名去重（工具层>能力层）。
-
-    search_mode=True → _search_capabilities（自带打分序）；False → _list_capabilities
-    （admission 序）。输出原样消费不重排；name 已存在于 provider 工具注册表的条目
-    丢弃（admission.json 直读会残留被同名工具遮蔽的能力，见模块头「同名去重」）。
-    """
-    if search_mode:
-        data = _search_capabilities(query, count=count)
-        items = data.get("matches") or [] if isinstance(data, dict) else []
-    else:
-        data = _list_capabilities()
-        items = data.get("capabilities") or [] if isinstance(data, dict) else []
-    err = None
-    if isinstance(data, dict) and data.get("error"):
-        err = f"capability 层获取失败: {data['error']}"
-    p = _provider()
-    shadowed = set(p.get_tool_names()) if p is not None else set()
-    kept = [m for m in items if str(m.get("name", "")) not in shadowed]
-    return kept, len(kept), err
-
-
 #  统一渲染（每条带 kind 标识 + next_action，方案 §4 统一记录结构）
 
 def _tool_meta(name: str, agent: Any) -> Tuple[str, str, bool]:
@@ -548,11 +463,6 @@ def _skill_line(s: dict) -> str:
             f"next_action: run_skill(name='{s.get('name', '')}')")
 
 
-def _cap_line(m: dict) -> str:
-    return (f"[capability] {m.get('name', '')} — {str(m.get('description', ''))[:160]} ｜ "
-            f"next_action: call_capability(name='{m.get('name', '')}')")
-
-
 def _finish(header: str, rows: List[str], notes: List[str]) -> str:
     """头部 + 条目 + 层错误注记（错误不静默，但也不让单层故障遮蔽命中层结果）。"""
     lines = [header] + rows
@@ -569,19 +479,21 @@ def _kind_reject(kind: str, semantic: str) -> str:
 
 def list_resources(kind: str = "", query: str = "", page: int = 1, limit: int = 40,
                    _context: Any = None) -> str:
-    """统一发现口：列出技能/工具/能力（仅发现层，执行层动词不动）。
+    """统一发现口：列出技能/工具（仅发现层，执行层动词不动）。
 
-    kind: ""/"all" → 三层按 skill→tool→capability 顺序合并浏览；
-          "skill"/"tool"/"capability" → 只取该层。
-    query: 关键词过滤（各层内部检索/排序不变；skill 层过滤由本模块做）。
-    page/limit: 合并后的扁平序列分页（每层先截 top-N 再合并）。
+    Args:
+        kind: ""/"all" → 两层按 skill→tool 顺序合并浏览；
+            "skill"/"tool" → 只取该层。
+        query: 关键词过滤（各层内部检索/排序不变；skill 层过滤由本模块做）。
+        page: 合并后的扁平序列页码（每层先截 top-N 再合并）。
+        limit: 每页条数。
 
     Returns:
         统一格式文本：头部含各层 总数/截断标记，每条带 [kind] 标识 + next_action。
     """
     kind = "" if kind is None else str(kind).strip().lower()
     if kind not in _KINDS:
-        return _kind_reject(kind, "''/all=三层合并浏览；显式 kind=只取该层")
+        return _kind_reject(kind, "''/all=两层合并浏览；显式 kind=只取该层")
     agent = _agent_of(_context)
     want = set(_ORDER) if kind in ("", "all") else {kind}
     layers: List[Tuple[str, List[str], int, bool]] = []  # (kind, 行, 过滤后总数, 是否截断)
@@ -597,11 +509,6 @@ def list_resources(kind: str = "", query: str = "", page: int = 1, limit: int = 
         elif layer == "tool":
             names, total = _tool_browse(query, _context)
             rows = [_tool_line(n, agent) for n in names[:_LAYER_TOPN]]
-        else:
-            items, total, err = _capability_items(query, count=_LAYER_TOPN, search_mode=False)
-            if err:
-                notes.append(err)
-            rows = [_cap_line(m) for m in items[:_LAYER_TOPN]]
         layers.append((layer, rows, total, total > _LAYER_TOPN))
 
     flat = [row for _, rows, _, _ in layers for row in rows]
@@ -621,25 +528,29 @@ def list_resources(kind: str = "", query: str = "", page: int = 1, limit: int = 
     lines = [f"资源清单（第 {page_i}/{pages} 页，本页 {len(shown)}/{grand} 条 ｜ {summary}"]
     lines.extend(shown)
     lines.append("提示：检索用 search_resources(query, kind=)；执行层动词不变"
-                 "（run_skill / read_skill / call_capability / activate_tools）。")
+                 "（run_skill / read_skill / activate_tools）。")
     lines.extend("注：" + n for n in notes)
     return "\n".join(lines)
 
 
 def search_resources(query: str, kind: str = "", count: int = 8,
                      _context: Any = None) -> str:
-    """统一发现口：按关键词检索并自动级联 skill→tool→capability。
+    """统一发现口：按关键词检索并自动级联 skill→tool。
 
     命中即返回首非空层结果（不跨层混排）；tool 命中走自动激活纪律
     （与 search_tools 同一机制同一上限）。
-    query 为空/全空白 → 返回用法提示（fail-fast，不级联）。
+
+    Args:
+        query: 关键词；为空/全空白 → 返回用法提示（fail-fast，不级联）。
+        kind: ""/"all" → 按 skill→tool 级联；显式 kind=只查该层。
+        count: 每层最多返回条数（上限 _SEARCH_COUNT_MAX）。
 
     Returns:
         统一格式文本：头部注明命中层与已激活数，每条带 [kind] 标识 + next_action。
     """
     kind = "" if kind is None else str(kind).strip().lower()
     if kind not in _KINDS:
-        return _kind_reject(kind, "''/all=按 skill→tool→capability 级联；显式 kind=只查该层")
+        return _kind_reject(kind, "''/all=按 skill→tool 级联；显式 kind=只查该层")
     q = str(query or "").strip()
     if not q:
         return _USAGE_HINT  # fail-fast，不级联
@@ -667,19 +578,11 @@ def search_resources(query: str, kind: str = "", count: int = 8,
                 rows = [_tool_line(n, agent) for n in names]
                 if not activated:
                     rows.append("未自动激活：请用 activate_tools 点名激活后再调用。")
-                rows.append("提示：级联顺序 skill→tool→capability，仅展示首非空层"
+                rows.append("提示：级联顺序 skill→tool，仅展示首非空层"
                             "（要看下层用 kind= 显式指定）。")
                 head = (f"统一检索「{q}」→ 命中层：tool"
                         f"（{len(names)}/{total} 条，已激活 {len(activated)}）")
                 return _finish(head, rows, notes)
-        else:
-            items, total, err = _capability_items(q, count=count, search_mode=True)
-            if err:
-                notes.append(err)
-            if items:
-                head = (f"统一检索「{q}」→ 命中层：capability"
-                        f"（{min(len(items), count)}/{total} 条）")
-                return _finish(head, [_cap_line(m) for m in items[:count]], notes)
     msg = (f"未找到匹配 '{q}' 的资源（kind='{kind or 'all'}'，"
            f"已按 {'→'.join(order)} 级联）。可 list_resources() 全量浏览，"
            "或换关键词/指定 kind 重试。")

@@ -38,6 +38,23 @@ _WRAP_UP_HINT = (
     "Prioritize finishing a correct solution over further exploration. Complete the current approach, perform only the highest-value verification or fixes, and preserve enough budget to submit the final answer. Avoid optional investigation, refactoring, or polishing. Continue working only when it materially increases the probability of task success.",
 )
 
+# 运行期工具异常后的**恢复纪律**（P2-b，2026-12-19；对齐 smolagents
+# `memory.py:138-148` 的固定文案机制，措辞按本项目事故语料）。
+#
+# 为什么必须在**异常**分支补这一句：工具返回 `success=False` 的 dict 有
+# `breakers/tool_fail.on_failure` 兜（首败熔断/连败提示），但**抛异常的调用**
+# （ToolException→NonTerminatingException、「Unexpected error executing tool」）
+# 在 qd_agent 里是 `super().execute_action()` 直接 re-raise，**永远到不了**那个
+# breaker ⇒ 模型只看到一行原始错误，最常见反应就是原样重试同一调用，
+# 烧到 `no_progress`/`swap_spiral` 才发现。
+# ⚠ 去重责任在本文件（`_take_error_discipline`：每步至多一次）——否则并行多调用
+#   同一步全失败时，同一段纪律会重复 N 次。
+_TOOL_ERROR_DISCIPLINE = (
+    "（恢复纪律）本次调用抛出异常，不要原样重试同一调用。按「换参数 → 换工具 → 换数据路径」"
+    "三选一后再试一次；同一失败重复发起不会得到不同结果。三条路都不可行时，"
+    "如实在结论里标注该维度未获取并说明原因，不要编造数值。"
+)
+
 
 def _render_wrap_up_hint(pct: int) -> str:
     """Fill ``{pct}`` (remaining context %) and join the hint lines."""
@@ -77,6 +94,11 @@ class DefaultAgentConfig(AgentConfig):
     # Token-budget denominator for the hint. None falls back to the CC/Mimocode
     # compaction budget when that method exists; otherwise the hint never fires.
     wrap_up_hint_context_window: int | None = None
+    # 运行期工具异常后追加恢复纪律（见 `_TOOL_ERROR_DISCIPLINE`）。只作用于
+    # **异常 outcome**；工具返回 success=False 的 dict 由 breakers/tool_fail 负责，
+    # 不在此重复。FormatError 也排除——参数错误有 `breakers/format_error` 的正确
+    # schema 注入，两者叠加会把工具消息撑长且口径打架。
+    tool_error_discipline: bool = True
 
 
 # Pre-dispatch hook registered with ``DefaultAgent.add_action_interceptor``.
@@ -103,6 +125,8 @@ class DefaultAgent(BaseAgent):
         # registration order by ``execute_action``. Populated in ``__init__``;
         # the parallel tool-call workers read it without a lock.
         self._action_interceptors: list[ActionInterceptor] = []
+        # 本步是否已追加过恢复纪律（`_run_tool_calls` 每步重置；见 _TOOL_ERROR_DISCIPLINE）
+        self._error_disciplined = False
 
     def _build_tool_registry(self) -> ToolRegistry:
         """Catalogue variants override this instead of re-implementing ``__init__``."""
@@ -249,6 +273,8 @@ class DefaultAgent(BaseAgent):
         never raises — every call produces exactly one outcome so that each
         tool_call_id gets a matching tool response downstream.
         """
+        # 恢复纪律的"每步至多一次"闸门在此重置（唯一步一步点，两种 step 实现共用）。
+        self._error_disciplined = False
 
         def run_one(call: dict):
             try:
@@ -307,6 +333,8 @@ class DefaultAgent(BaseAgent):
             media = outcome.get("media") or []
         else:
             body = truncate_middle(str(outcome), self.config.max_observation_length)
+            if self._take_error_discipline(outcome):
+                body += "\n\n" + _TOOL_ERROR_DISCIPLINE
 
         content: Any = body
         if media:
@@ -319,6 +347,25 @@ class DefaultAgent(BaseAgent):
         if tool_call_id:
             message_kwargs["tool_call_id"] = tool_call_id
         self.add_message("tool", content, **message_kwargs)
+
+    def _take_error_discipline(self, outcome: Any) -> bool:
+        """异常 outcome 是否**本步首次**需要追加恢复纪律（P2-b）。
+
+        排除两类：
+          · `FormatError`（含 MimocodeAgent 的 schema 校验失败）——参数类错误已有
+            `breakers/format_error` 注入正确 schema 的纠正文案，再叠一段纪律会让
+            同一条 tool 消息出现两个口径；
+          · `TerminatingException` 家族（LimitsExceeded / InfraError）——循环本轮
+            就结束，追加纪律没有下一轮可影响。
+        工具返回 `success=False` 的**dict** 不走这里：那是 breakers/tool_fail 的
+        首败熔断/连败提示负责，两处都加就是重复骚扰（见 `_TOOL_ERROR_DISCIPLINE` 注释）。
+        """
+        if self._error_disciplined or not self.config.tool_error_discipline:
+            return False
+        if not isinstance(outcome, NonTerminatingException) or isinstance(outcome, FormatError):
+            return False
+        self._error_disciplined = True
+        return True
 
     def _format_observation(self, output: dict) -> str:
         # Truncate the tool output alone, then append metadata: the metadata

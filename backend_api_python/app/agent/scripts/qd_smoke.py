@@ -990,23 +990,18 @@ def test_23_preselect_lint():
 
 
 def test_24_tool_grading():
-    """工具分级（2026-10-01 用户裁定口径）——三级，且**域内优先于能力层**。
+    """工具分层（2026-10-01 用户裁定口径）——两级，按需层由预选/activation 激活。
 
       一级 必选：tools/ 顶层（common）+ mimo 原生 + 元工具 → 每轮全量下发
       二级 域内：tools/<子目录>（finance/knowledge…）→ 按任务筛选后激活
-      三级 能力层：capabilities/ 准入函数 → 域内无同功能工具时才用
 
-    本用例专治两个真问题：
+    本用例专治一个真问题：
       ① 管线函数被当工具——预选管线的公开函数是给代码 import 的，不是给模型
          调的；此前它们住在 tools/ 自发现目录下，全部进了必选层（27 个里占 13 个）。
          2026-10-13 P9 已**迁出扫描目录**到 `app/agent/plan/`：名单式排除
          （`_NOT_TOOLS`）要手工同步、忘了是静默的，移出目录才是根治。
-      ② 能力层"有实现没接线"——register_capabilities 无调用点，且 admission
-         缺失 ⇒ 能力层永不参与筛选。此处用**合成能力**验证让位与排序，
-         免得接线后才发现规则是死的。
     """
     from app.agent.tools._base import ToolProvider
-    from app.agent.plan import build_catalog_grouped, capability_domain, lint_selection, apply_lint, CAP_SECTION_NOTE
 
     provider = ToolProvider.get_or_build()
     common = set(provider.list_by_domain("common"))
@@ -1038,83 +1033,16 @@ def test_24_tool_grading():
           str(sorted(common)))
     # 注：文件读写能力已由 mimo 原生 read/write 承担（核心工具，不在 common 域），
     # 由 test_6_native_mimo_capabilities 覆盖；filesystem_tools 已于  退役。
-    check("能力层来源域名一致", capability_domain() == "capability", capability_domain())
-
-    # ② 能力层为空 ⇒ 目录不生成第二段（零 token、零幻觉空间）
-    dom_names = sorted(provider.list_by_domain("finance"))[:5]
-    defs = {n: {"function": {"name": n, "description": f"{n} 说明",
-                             "parameters": {"properties": {}}}} for n in dom_names}
-    txt, kept = build_catalog_grouped(defs, dom_names, [])
-    check("能力层为空时不分第二段",
-          CAP_SECTION_NOTE not in txt and kept == dom_names, txt[:80])
-
-    # ③ 合成能力层：与域内工具近重名 ⇒ R0 让位（域内优先）
-    cap = "get_fund_flow_daily"        # 与域内 get_fund_flow 同功能
-    defs[cap] = {"function": {"name": cap, "description": "资金流日报（能力层）",
-                              "parameters": {"properties": {}}}}
-    dom_all = dom_names + ["get_fund_flow"]
-    defs["get_fund_flow"] = {"function": {
-        "name": "get_fund_flow", "description": "获取个股资金流",
-        "parameters": {"properties": {}}}}
-    txt2, kept2 = build_catalog_grouped(defs, dom_all, [cap])
-    check("有能力层时目录分两段且域内在前",
-          CAP_SECTION_NOTE in txt2 and txt2.index("get_fund_flow") < txt2.index(cap),
-          txt2[:120])
-
-    sel = ["get_realtime_quote", cap]
-    rep = lint_selection("看看茅台的资金流", sel, available_names=list(defs),
-                         plan_text="获取贵州茅台主力资金净流入",
-                         capability_names=[cap], domain_names=dom_all)
-    out = apply_lint(sel, rep, capability_names=[cap])
-    check("R0 能力层让位：域内有同功能工具 → 裁掉能力层",
-          cap not in out and any(x["capability"] == cap for x in rep.capability_yield),
-          f"yield={rep.capability_yield} out={out}")
-
-    # ④ 排序：能力层**未被让位**时（域内确无同功能工具），仍排域内之后
-    cap2 = "northbound_flow_daily"       # 域内无同功能工具 ⇒ 保留，但排最后
-    defs[cap2] = {"function": {"name": cap2, "description": "北向资金日报（能力层）",
-                               "parameters": {"properties": {}}}}
-    sel2 = [cap2, "get_fund_flow"]
-    rep2 = lint_selection("看看茅台的资金流", sel2, available_names=list(defs),
-                          plan_text="获取贵州茅台主力资金净流入",
-                          capability_names=[cap, cap2], domain_names=dom_all)
-    out2 = apply_lint(sel2, rep2, capability_names=[cap, cap2])
-    check("工具面排序：域内工具在能力层之前（能力层保留但垫底）",
-          out2 == ["get_fund_flow", cap2], f"out={out2}")
-
-    # ⑤ 能力层**真的接上了线**（复制 admission.json 后补）
-    #    此前 register_capabilities 有实现无调用方 + admission.json 不在仓库
-    #    ⇒ 能力层双重死代码。这里锁死：有准入就必须能注册，且不得进必选层。
-    from app.agent.qd_agent import CORE_TOOL_DOMAINS
-    from app.agent.capabilities.loader import load_admitted_meta
-    from app.agent.capabilities import register_capabilities
-    check("能力层不在必选层（三级而非一级）",
-          "capability" not in CORE_TOOL_DOMAINS, str(CORE_TOOL_DOMAINS))
-    admitted = load_admitted_meta()
-    if admitted:
-        register_capabilities(provider)
-        caps_now = provider.list_by_domain("capability")
-        check("有准入 ⇒ 能力层已注册进 provider", len(caps_now) > 0,
-              f"admitted={len(admitted)} registered={len(caps_now)}")
-        check("域内优先：同名/近重名的能力已让位（未满额注册）",
-              len(caps_now) < len(admitted),
-              f"admitted={len(admitted)} registered={len(caps_now)}")
-    else:
-        check("无准入清单 ⇒ 能力层为空且不报错（fail-open）",
-              provider.list_by_domain("capability") == [],
-              str(provider.list_by_domain("capability")))
 
 
 def test_25_toolface_preload():
-    """工具面预加载三改（2026-10-01，对齐旧系统「启动时筛一次 + 绝不裸工具面」）。
+    """工具面预加载（2026-10-01，对齐旧系统「启动时筛一次 + 绝不裸工具面」）。
 
     旧系统两处设计在迁移中被丢掉，本用例逐条锁回：
       ① **启动期预热**：旧 `agent.py` 模块级 `NodeContext(llm).init_tools()`。
          迁移后变懒加载 ⇒ 实测 3.1s 冷路径压在首条消息上。现由 `warmup_tool_face()`
          在装配期跑掉，且幂等（重复调用不重复扫描）。
-      ② **能力层注册幂等**：`_maybe_register_capabilities` 挂在 agent 构造路径上，
-         每个会话都重跑一遍注册 + 刷一遍 29 项让位日志。现按 provider 只做一次。
-      ③ **域兜底（防裸工具面）**：旧 `task_agent.py` P0 断言——域选择失效绝不能降成
+      ② **域兜底（防裸工具面）**：旧 `task_agent.py` P0 断言——域选择失效绝不能降成
          "只有通用工具"的裸沙箱（09-19 故障机制）。预选空手时按 **plan 声明域**
          补核心子集，零 LLM；**没声明域就一个不补**（天气问题不许被硬塞股票工具）。
          域来源 = 预选 LLM 的 `plan["domains"]`（一级域化后 detect_domains 恒 []，
@@ -1123,8 +1051,6 @@ def test_25_toolface_preload():
     from app.agent.tools._base import ToolProvider
     from app.agent.plan import fallback_domain_tools
     from app.agent.qd_agent import warmup_tool_face
-    #  拆分后 _ensure_capabilities 住在 qd_tool_face
-    from app.agent.qd_tool_face import _ensure_capabilities
 
     # ① 预热：done + 工具数 > 0，且重复调用不重扫（elapsed 沿用首次）
     w1 = warmup_tool_face()
@@ -1136,16 +1062,7 @@ def test_25_toolface_preload():
 
     provider = ToolProvider.get_or_build()
 
-    # ② 能力层按 provider 幂等：第二次直接返回缓存数且不新增工具
-    n1 = _ensure_capabilities(provider)
-    before = len(provider.list_by_domain("capability"))
-    n2 = _ensure_capabilities(provider)
-    after = len(provider.list_by_domain("capability"))
-    check("能力层注册幂等（第二次不重复注册）",
-          n1 == n2 and before == after and getattr(provider, "_qd_caps_registered", False),
-          f"n1={n1} n2={n2} caps {before}→{after}")
-
-    # ③ 域兜底：plan 声明域 ⇒ 补核心子集；无域声明/预选失败 ⇒ 一个不补
+    # ② 域兜底：plan 声明域 ⇒ 补核心子集；无域声明/预选失败 ⇒ 一个不补
     dom_names = [n for n in provider.list_by_domain("finance")]
     check("域内候选非空（否则兜底无从补起）", len(dom_names) > 0, str(len(dom_names)))
     fb_fin, doms_fin = fallback_domain_tools(dom_names, plan={"domains": ["finance"]})
@@ -1597,7 +1514,7 @@ def test_29_module_single_instance():
     事故回放：`app/__init__.py` / `app/agent/__init__.py` 把 `app/agent` 插进
     sys.path，但代码里裸名与全名混用 ⇒ 同一份源码被加载成 `agent` 与
     `app.agent.agent` 两个 module 对象 —— 模块级单例（QDAgentService / 会话表 /
-    TraceCollector 收集器 / weight_hints 缓存 / capabilities 缓存）全部双份且
+    TraceCollector 收集器 / weight_hints 缓存）全部双份且
     状态互不可见。
 
     现行约定（2026-10-13·P5 改）：**包内相对导入 + 包外绝对导入，本目录不进
@@ -1620,7 +1537,7 @@ def test_29_module_single_instance():
     # 裸名副本：这些顶层名若出现在 sys.modules，说明注入回潮 ⇒ M-1 风险
     _bare = [n for n in ("chain", "tools", "utils", "log", "memory", "rag",
                          "qd_agent", "qd_service", "agent", "trace_collector",
-                         "capabilities", "cron", "skills", "resolvers")
+                         "cron", "skills", "resolvers")
              if n in sys.modules]
     check("sys.modules 无裸名副本（防相对/裸名双份）",
           not _bare, ",".join(sorted(_bare)[:5]))
@@ -1674,14 +1591,16 @@ def test_30_toolface_import_health():
     backend 根）insert 到 sys.path[0]，使 `app/` 反超 `app/agent/` ⇒ 裸名
     `import utils` 命中 `app/utils` ⇒ 9 个 finance 工具模块的
     `from utils.md_format import ...` 全部 ModuleNotFoundError ⇒ 工具面 101→91。
-    而 ToolProvider 对导入失败只 warning + continue，能力层随即补位把缺口盖住，
+    而 ToolProvider 对导入失败只 warning + continue，缺口就此完全隐身，
     所以 CLI 一切"正常"，缺陷完全隐身。
 
-    判据：① 工具模块导入失败登记表为空 ② 工具面总量不低于基线（防别的静默削减）。
+    判据：① 工具模块导入失败登记表为空 ② 工具面总量不低于基线（防别的静默削减）
+          ③ 工具声明体检登记表为空（P2-a：缺 Args 段/缺参数描述/同名覆盖）。
     """
     print("\n[test_30] 工具面导入健康（防静默降级）")
     try:
-        from app.agent.tools._base import ToolProvider, _TOOL_MODULE_IMPORT_FAILURES
+        from app.agent.tools._base import (ToolProvider, _TOOL_MODULE_IMPORT_FAILURES,
+                                           _TOOL_DECL_ISSUES)
     except Exception as e:
         check("可导入 ToolProvider", False, f"{type(e).__name__}: {e}")
         return
@@ -1715,6 +1634,12 @@ def test_30_toolface_import_health():
         check(f"工具面数量充足（{_n} ≥ 45）", _n >= 45, str(_n), env="tool_deps")
     except Exception as e:
         check("工具面数量充足", False, f"{type(e).__name__}: {e}")
+
+    # P2-a（2026-12-19）：声明期体检登记表——docstring 缺 Args 段/缺参数描述、
+    # 或同名工具被后加载者覆盖，都不再是"warning 一下、没人盯就静默"。上面的
+    # `get_or_build()` 是登记发生点，故本检查必须排在它之后。
+    check("工具声明无缺口（缺 Args/缺参数描述/同名覆盖）",
+          not _TOOL_DECL_ISSUES, "; ".join(_TOOL_DECL_ISSUES[:4]))
 
     # 顺序判据（·反转）：legacy 目录**不得**出现在 sys.path。
     # 旧判据是"必须压在 app/ 之前"—— 那是在为裸名导入服务，而裸名正是
@@ -2707,7 +2632,7 @@ def test_42_env_keys_conservative_audit():
     **全局对账**需 AST+wrapper 两层收集,且 AGENT_ENV_KEYS 需扩为全仓 true list,
     属于重构改造,不在 P0 边界。本用例只锁**已知病灶**,保守可静态验证:
       ① OPENAI_*/EMBEDDING_* 在 agent.py 与 qd_service.py 双源重读(5 key × 2 处)
-      ② QD_CAPABILITIES 在 qd_config.py + qd_tool_face.py(×2)三处读
+      ② QD_CAPABILITIES 的运行时读已随能力层退役清零(2026-12-19 TraeCode)
       ③ AGENT_ENV_KEYS 至少含 28 条声明(防有人误删成 5 条) + 至少含 OPENAI_MODEL
          等历史锚点 key(防有人误读清单当断言集)
       ④ 4 条确认代码里彻底消失的残留 key 不被重新引入(防"已删的说法还有人引用")
@@ -2740,14 +2665,14 @@ def test_42_env_keys_conservative_audit():
     except Exception as e:
         check("① 双源读法可读", False, f"{type(e).__name__}: {e}")
 
-    # ② QD_CAPABILITIES 三处读
+    # ② QD_CAPABILITIES 已随能力层退役（2026-12-19 TraeCode）：不得再有运行时读
     try:
         _cfg = (_agent / "qd_config.py").read_text(encoding="utf-8")
         _tf = (_agent / "qd_tool_face.py").read_text(encoding="utf-8")
-        _n_cfg = _cfg.count("QD_CAPABILITIES")
-        _n_tf = _tf.count("QD_CAPABILITIES")
-        check("② QD_CAPABILITIES 在 qd_config + qd_tool_face 至少 3 处读",
-              _n_cfg >= 1 and _n_tf >= 2, f"config={_n_cfg} tool_face={_n_tf}")
+        _reads = (_cfg.count('os.getenv("QD_CAPABILITIES"')
+                  + _tf.count('os.getenv("QD_CAPABILITIES"'))
+        check("② QD_CAPABILITIES 运行时读已清零（能力层退役）", _reads == 0,
+              f"reads={_reads}")
     except Exception as e:
         check("② QD_CAPABILITIES 读法可读", False, f"{type(e).__name__}: {e}")
 

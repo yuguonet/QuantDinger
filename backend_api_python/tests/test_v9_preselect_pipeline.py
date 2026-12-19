@@ -49,12 +49,8 @@ EXPECTED_CHANGES = {
     #    基线未同步。核对方式：同一采集面在本轮改动前后对拍，落差条数恒为 8，
     #   仅此键未登记 ⇒ 与工具面改造（T1/T2/T4）无关，属前序工具合并的滞后项。
     "check_domain_dict",
-    # ⑤ 【2026-10-17 P1-b】能力层目录**组面折叠**（`build_catalog_grouped`
-    #    能力层段：40 行全列 ⇒ "capability（N 个）…例：代表6个+检索指针"）。
-    #    动机：O2 残留（能力层 O(N)，300 工具爆掉）；P14 不变量保住：代表名
-    #    仍可见 + list_tools(domain='capability') 指针可行动；env
-    #    `QD_PRESELECT_CAP_FOLD=0` 回退全列（守卫 tests/test_v17i_*）。
-    #    `catalog_grouped_kept`（合法点名集）**不变**——只缩呈现不缩合法集。
+    # ⑤ 【2026-10-17 P1-b】目录**组面折叠**（历史上是能力层段：40 行全列 ⇒
+    #    "capability（N 个）…例：代表6个+检索指针"）。
     "catalog_grouped",
     # ⑥ 【2026-10-20 提示词精简】preselect system 去掉诱导长推理的措辞：
     #    原「先想清楚这个任务要交付什么信息，再据此声明最小工具面」→
@@ -319,21 +315,6 @@ def test_index_cache_validates_identity_not_just_id():
     names = {n for s in idx.values() for n in s}
     assert "beta_tool" in names, "新工具面的索引没建出来"
     assert "alpha_tool" not in names, "命中了 id 撞车的旧索引（只认 id 的经典症状）"
-
-
-def test_capability_import_has_single_entry():
-    """能力层符号导入必须只有**一处**，不得再退化成逐字重复的 try/except。
-
-    2026-10-13 P9 前：`capability_domain` 与 `_near_dup` 各写了一份**完全相同的
-    双层 try/except**（第二层永远不会给出不同结果，纯复制残留）。
-    """
-    # 2026-11-29 P7 拆分：_capability_symbol/_near_dup 判据随迁 catalog.py
-    src = (PRESELECT_DIR / "catalog.py").read_text(encoding="utf-8-sig")
-    hits = [n for n in ast.walk(ast.parse(src))
-            if isinstance(n, ast.ImportFrom)
-            and (n.module or "").split(".")[0] == "capabilities"]
-    assert len(hits) == 1, f"capabilities 导入点应为 1 处，实际 {len(hits)} 处"
-    assert "_capability_symbol" in src
 
 
 def test_preselect_package_reexports_call_sites():

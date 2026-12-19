@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
-"""T7 group 单位 + 第四态 capability + 能力层目录折叠守卫(2026-10-17)。
+"""T7 group 单位守卫(2026-10-17)。
 
 对应 `tmp/t7_improvement_gaps_20261017.md` G3/G7/G8/G9 与
 `tmp/t7_wiring_plan_20261017.md` P1:
-  1 组注册表两类成员(data 域（含 code）/ capability 动态；coding 特判 2026-12-18 已删);
-  2 组级覆盖展开:单项优先、组间冲突 disabled 最严格胜出;
-  3 第四态 capability 合法(方案 §8.3 示例第 4 行)且走按需路径;
-  4 能力层目录折叠保 P14 不变量(代表名可见 + 检索指针可行动),
-     env 可整体回退到全列格式。
+  1 组成员单一来源(data 域（含 code）派生；coding 特判 2026-12-18 已删);
+  2 组级覆盖展开:单项优先、组间冲突 disabled 最严格胜出。
 """
 from __future__ import annotations
 
@@ -69,8 +66,7 @@ def _face_stand(tools: dict, *, on_demand=(), extra_core=()) -> object:
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS", "QD_CAPABILITIES",
-                "QD_PRESELECT_CAP_FOLD"):
+    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS"):
         monkeypatch.delenv(var, raising=False)
     from app.agent import qd_config
     monkeypatch.setattr(qd_config, "_TOOL_CONNECT_INVALID", set(), raising=False)
@@ -79,25 +75,23 @@ def _clean_env(monkeypatch):
 
 # ── 1 组注册表 ────────────────────────────────────────────────────────
 
-def test_group_members_covers_domains_and_capability():
-    """两类成员齐了：data 域（DATA_DOMAIN_TOOLS 派生，含 code 域）/ capability 动态。
+def test_group_members_covers_domains():
+    """data 域（DATA_DOMAIN_TOOLS 派生，含 code 域）成员齐了。
 
     2026-12-18：原「coding 原生」私有组删除——编码工具归 code 域
     （`DATA_DOMAIN_TOOLS["code"]` 由装配层按 BaseTool 类 `.domain` 补入）。
     """
     from app.agent.plan.tool_groups import group_members
-    from app.agent.plan import capability_domain
 
     reg = _Reg(_fn_tools(("get_realtime_quote", "finance"),
-                         ("bash", "code"), ("edit", "code"),
-                         ("cap_fn", capability_domain())))
+                         ("bash", "code"), ("edit", "code")))
     members = group_members(reg)
     # 2026-12-04 一级域化：组名 = 目录派生域名（finance），不再有 quote 等子域组
     assert members.get("finance") == ["get_realtime_quote"], members.get("finance")
     assert set(members.get("code", [])) == {"bash", "edit"}, members.get("code")
-    assert members.get("capability") == ["cap_fn"], members.get("capability")
     # 未注册的域不出现在组表里(不能禁用不存在的东西)
     assert "dragon" not in members, members
+    assert "capability" not in members, members
 
 
 def test_group_members_source_is_data_domain_tools():
@@ -155,83 +149,6 @@ def test_group_conflict_strictest_wins():
                            {"trend": ["_technical_analysis"], "volume": ["_technical_analysis"]})
     assert out.get("_technical_analysis") == "disabled", out
 
-
-# ── 3 第四态 capability ───────────────────────────────────────────────
-
-def test_capability_state_is_valid():
-    """第四态合法:`QD_TOOL_CONNECT="x=capability"` 不判非法、原样返回。"""
-    from app.agent import qd_config
-
-    os.environ["QD_TOOL_CONNECT"] = "x=capability"
-    try:
-        assert qd_config.tool_connect("x") == "capability"
-        assert qd_config.tool_connect_invalid() == (), \
-            "capability 是合法第四态(方案 §8.3 示例),不得记非法"
-    finally:
-        os.environ.pop("QD_TOOL_CONNECT", None)
-
-
-def test_partition_capability_state_goes_on_demand():
-    """capability 态与 deferred 同路径:注册、按需层、不占每轮 schema。"""
-    s = _face_stand(_fn_tools(("meta_tool", "meta"), ("cap_tool", "finance")))
-    os.environ["QD_TOOL_CONNECT"] = "cap_tool=capability"
-    try:
-        s._tool_face._sync_tool_tiers()
-    finally:
-        os.environ.pop("QD_TOOL_CONNECT", None)
-    assert "cap_tool" in s._on_demand_names, s._on_demand_names
-    assert "cap_tool" not in s._core_names
-    assert s._connect_states["cap_tool"] == "capability"
-
-
-# ── 4 能力层目录折叠(P14 不变量)─────────────────────────────────────
-
-def _cap_defs(*names):
-    return {n: {"function": {"name": n, "description": f"[test] 能力 {n}",
-                             "parameters": {"properties": {}, "type": "object"}}}
-            for n in names}
-
-
-def test_capability_catalog_folded_keeps_p14_invariant(monkeypatch):
-    """折叠 ≠ 2026-10-11 的裸指针行:组名+描述+**代表名**+可行动检索指针都在。"""
-    from app.agent.plan.tool_plan import build_catalog_grouped
-
-    defs = _cap_defs("cap_a", "cap_b", "cap_c", "cap_d", "cap_e", "cap_f", "cap_g", "cap_h")
-    caps = sorted(defs)
-    monkeypatch.setenv("QD_PRESELECT_CAP_FOLD", "1")
-    text, kept = build_catalog_grouped(defs, ["get_realtime_quote"], caps, max_desc=60)
-    assert "capability" in text, text
-    assert "（8 个）" in text, "组计数必须在（P14:只报计数=回退,但计数仍要有）"
-    for rep in caps[:6]:
-        assert rep in text, f"代表名 {rep} 必须可见(P14 不可见即不可用)"
-    assert "search_resources(query, kind='capability')" in text, "检索指针必须可行动"
-    # 合法点名集不受折叠影响(lint/parse 仍认全量)
-    assert set(kept) >= set(caps), "折叠只缩呈现,不缩合法集"
-
-
-def test_capability_catalog_fold_env_off_restores_full_listing(monkeypatch):
-    """QD_PRESELECT_CAP_FOLD=0 ⇒ 与原全列格式逐位一致(回退路径真实存在)。"""
-    from app.agent.plan.tool_plan import build_catalog, build_catalog_grouped
-
-    defs = _cap_defs("cap_a", "cap_b", "cap_c")
-    caps = sorted(defs)
-    monkeypatch.setenv("QD_PRESELECT_CAP_FOLD", "0")
-    folded_text, _ = build_catalog_grouped(defs, [], caps, max_desc=60)
-    full_text, _ = build_catalog(defs, only_names=caps, max_desc=60)
-    assert folded_text.strip().endswith(full_text.strip()), (
-        "关折叠后必须回到全列格式(与 build_catalog 单段输出一致)")
-
-
-def test_capability_catalog_no_caps_unchanged(monkeypatch):
-    """无能力层时不生成第二段(既有口径不动)。"""
-    from app.agent.plan.tool_plan import build_catalog_grouped
-
-    monkeypatch.setenv("QD_PRESELECT_CAP_FOLD", "1")
-    defs = {"get_realtime_quote": {"function": {"name": "get_realtime_quote",
-                                                "description": "行情",
-                                                "parameters": {}}}}
-    text, kept = build_catalog_grouped(defs, ["get_realtime_quote"], [], max_desc=60)
-    assert "capability" not in text and kept == ["get_realtime_quote"], (text, kept)
 
 def test_group_desc_derives_from_domain_labels():
     """★ 约束守卫（app/agent/约束.md 第 5 条）：组描述必须**派生**，不得硬编码。

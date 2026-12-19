@@ -103,8 +103,9 @@ def test_brew_prompt_and_revise_template_encode_anthropic_frontmatter_contract()
 
 # ── 提示词外置：模块内不再硬编码长 prompt ─────────────────────────
 def test_hardcoded_prompts_are_externalized_to_prompts_dir():
-    """task_plan / wrapup / evidence / judge / skill_engineer / func_overlap
-    的提示词必须来自 prompts/，禁止写回 .py 常量字面量。"""
+    """task_plan / wrapup / evidence / judge / skill_engineer
+    的提示词必须来自 prompts/，禁止写回 .py 常量字面量。
+    """
     from app.agent.prompts import load_prompt, load_prompt_doc
     # 可加载（2026-12 prompt 收编：wrapup_summary/wrapup_budget_hint 合并为
     # wrapup.yaml 的 summary/budget_hint 两键；tool_plan 改名 task_plan）。
@@ -117,9 +118,6 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     assert "外部规划器" in pre["system"] and "{query}" in pre["user"]
     eng = load_prompt_doc("skill_engineer")
     assert "技能工程师" in eng["brew_system"]
-    fo = load_prompt_doc("func_overlap")
-    assert "{pairs}" in fo["judge_pairs"]
-    eng = load_prompt_doc("skill_engineer")
     assert "generic_retry_suffix" in eng and "目标股票" in eng["generic_retry_suffix"]
     assert "{reason}" in wrapup["budget_hint"]
     # 源码侧：这些模块不得再出现原先的长字面量锚点
@@ -130,7 +128,6 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
         root / "qd_agent.py": "请**只依据上面已经拿到的工具输出**",
         root / "chain" / "c3p.py": "禁止输出任何概率、胜率、置信度字段",
         root / "chain" / "resolver.py": "宁可判宽不判严",
-        root / "capabilities" / "func_overlap.py": "把握不大一律 false",
         root / "chain" / "skill_brewer.py": "【重申】正文与参数示例禁止",
         root / "utils" / "budget.py": "下面是目前已经取到",
     }

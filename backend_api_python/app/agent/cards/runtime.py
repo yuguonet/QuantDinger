@@ -198,9 +198,9 @@ class CardRuntime:
                 if str(card.fail_mode) == "fail-closed" and hook in ("pre_action", "pre_deliver"):
                     effects = [Effect("block", {"error": f"card {card.id} failed"},
                                       terminal=True)]
-            # 注入额度只做运行观测：口径统一走 rough_token_count_estimation（UTF-8 字节/4，
-# 与上下文压缩同源）；**不因超阈值丢弃注入**（2026-12-20 用户裁定：估算不精确，
-# 不得因 token 大小导致功能缺失）。
+            # 注入额度只做运行观测：口径统一走 rough_token_count_estimation（CJK
+            # 1 token/字符、其余 4 字符/token，与上下文压缩同源）；**不因超阈值丢弃注入**
+            # （2026-12-20 用户裁定：估算不精确，不得因 token 大小导致功能缺失）。
             if status == "active" and run_id:
                 usage = self._turn_usage.setdefault(
                     run_id, {"tokens": 0.0, "over": 0.0})

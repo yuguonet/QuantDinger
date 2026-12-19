@@ -68,15 +68,17 @@ from ._schema_gen import (  # noqa: F401
     _python_type_to_json,
     _TYPE_MAP,
     func_to_openai_schema,
+    tool_decl_issues,
 )
 
 # 注册表（tools/_provider.py）
-# ⚠ 下面这批**必须原样引用**：`_TOOL_MODULE_IMPORT_FAILURES` 是可变 list，
-#   重建即静默失效（详见文件头）。
+# ⚠ 下面这批**必须原样引用**：`_TOOL_MODULE_IMPORT_FAILURES` / `_TOOL_DECL_ISSUES`
+#   是可变 list，重建即静默失效（详见文件头）。
 #   （`_SUPERSEDED_BY_MERGE` 名单已于  AP.8 整体删除，不再 re-export。）
 from ._provider import (  # noqa: F401
     _MUST_HAVE,
     _TOOL_MODULE_IMPORT_FAILURES,
+    _TOOL_DECL_ISSUES,
     ToolProvider,
 )
 

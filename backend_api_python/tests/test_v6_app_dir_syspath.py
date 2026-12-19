@@ -16,8 +16,7 @@
     `_HAS_DEPS` 早就是 False）、`scripts/calibrate_scores.py`（`utils.calibration`
     不存在，脚本本就断链）、原 `app/agent/tmp/*.bak.py`（备份文件，
     该目录已于 2026-10-14 移入 `del/agent_tmp_20261014/`）；
-  · 动态加载不依赖它：cron 走 `resolve_function_path()` 补包前缀，
-    `capabilities/scanner.py` 挂的是 backend 根。
+  · 动态加载不依赖它：cron 走 `resolve_function_path()` 补包前缀。
 
 ★ 为什么用**子进程**而不是在 pytest 进程里断言 sys.path：
   pytest 的 rootdir/conftest 注入、以及其它测试的 import 副作用都会改 sys.path，

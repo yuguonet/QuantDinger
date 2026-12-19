@@ -48,7 +48,6 @@ RESIDENT_DEFAULT: Tuple[str, ...] = (
     "read_artifact",   # runtime：读中间产物（K3 引入）
     "task",            # 内核：子代理
     "python_calc",     # code：确定性计算
-    "call_capability", # common：能力层兜底
     "activate_tools",  # common：工具面扩展
 )
 

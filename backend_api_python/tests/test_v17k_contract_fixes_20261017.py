@@ -28,16 +28,13 @@ KLINE_TOOLS = BACKEND / "app" / "agent" / "tools" / "finance" / "kline_tools.py"
 
 @pytest.fixture(scope="module")
 def _registry_names() -> set:
-    """"能被调到的工具名"全集 = agent 注册表 ∪ provider ∪ **能力层准入清单**。
+    """"能被调到的工具名"全集 = agent 注册表 ∪ provider。
 
-    ★ 为什么要三个来源（试过两种都不可靠）：
+    ★ 为什么要两个来源（试过单一来源都不可靠）：
       ① agent 注册表 —— mimo 原生工具（bash/compact/format_result…）只在这里；
-         但它**依赖进程状态**：全量套件里前序用例动过能力层时，能力层工具
-         （`all_codes` 等）就不在里面 ⇒ 单跑绿、全量红（本次真实踩到两次）。
+         但它**依赖进程状态**（前序用例动过注册表时可能少项）。
       ② provider.list_tools() —— 域工具齐全（880 项），但不含原生工具。
-      ③ `capabilities.load_admitted()` —— 能力层**准入清单**（JSON 真源），
-         与注册时序无关，是"能力层有哪些名字"的权威。
-      只有"三个来源都没有"的名字才算死名 ⇒ 守卫不会因执行顺序误报。
+      只有"两个来源都没有"的名字才算死名 ⇒ 守卫不会因执行顺序误报。
     """
     from app.agent.runtime.env import get_environment
     from app.agent.qd_agent import QDAgent
@@ -46,8 +43,6 @@ def _registry_names() -> set:
     a = QDAgent(object(), get_environment({"environment_class": "local"}),
                 trace_enabled=False)
     names = set(a._defs_by_name) | set(ToolProvider.get_or_build().list_tools())
-    from app.agent.capabilities import load_admitted
-    names |= {str(name) for (_mod, name, *_rest) in (load_admitted() or [])}
     return names
 
 

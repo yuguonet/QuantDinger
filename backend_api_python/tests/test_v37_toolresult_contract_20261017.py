@@ -16,9 +16,10 @@
 `to_str()` **绝不序列化 metadata**；② 新增工厂 `ToolResult.from_raw(result,
 metadata=None)`；③ `_fn_adapter._to_output` 改用它，**输出文本逐字不变**。
 
-【tracing 分工】两套事件流各管各的，不得互相越界：
-  · `utils/tracing.AgentTraceRecorder.record()` —— 审计树事件流（含 qd_agent_traces 落库）；
+【tracing 分工】两条链路各管各的，不得互相越界：
+  · `trace_collector.TraceCollector` —— 审计树（含 qd_agent_traces 落库）；
   · `audit/trace_adapter.TraceAdapter.emit()` —— qd_traces 事件摘取，**只写 JSONL、不碰库**。
+  （旧 `utils/tracing.AgentTraceRecorder` 已于 2026-12-19 退役归档到 `del/`。）
 """
 from __future__ import annotations
 
@@ -157,23 +158,19 @@ def test_trace_adapter_does_not_touch_db():
     assert not execs, f"TraceAdapter 出现了 DB 执行调用：{execs}"
 
 
-def test_tracing_two_streams_naming_contract():
-    """两条事件流各用各的入口名，不许互相冒充（record vs emit）。"""
+def test_tracing_stream_naming_contract():
+    """事件流入口名是 `emit`，不许冒充审计树的 `record`（旧记录器 2026-12-19 退役）。"""
     from app.agent.audit.trace_adapter import TraceAdapter
-    from app.agent.utils.tracing import AgentTraceRecorder
 
     assert hasattr(TraceAdapter, "emit")
     assert not hasattr(TraceAdapter, "record"), "TraceAdapter 不是审计树记录器，不该有 record"
-    assert hasattr(AgentTraceRecorder, "record")
-    assert not hasattr(AgentTraceRecorder, "emit"), "AgentTraceRecorder 不该冒充 TraceAdapter"
 
 
-def test_trace_collector_names_real_recorder_class():
-    """`trace_collector.py` 里对上游记录器的称呼必须是真实类名 `AgentTraceRecorder`。
+def test_trace_collector_no_ghost_recorder_names():
+    """`trace_collector.py` 里不许出现不存在的记录器名（历史误称 `AgentTracer`）。
 
-    ★ 历史误称：注释把它写成不存在的 `utils/tracing.AgentTracer`，追代码的人会被
-      带沟里（同名类在全仓根本不存在）。
+    2026-12-19 旧 `AgentTraceRecorder` 链退役归档：本文件只在退役说明里提到它，
+    不得再把不存在的 `AgentTracer` 当作现役类名。
     """
     src = (AGENT / "trace_collector.py").read_text(encoding="utf-8")
     assert "AgentTracer" not in src, "trace_collector 仍把记录器误称为不存在的 AgentTracer"
-    assert "AgentTraceRecorder" in src

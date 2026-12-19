@@ -82,7 +82,7 @@ def _face_stand(tools: dict, *, on_demand) -> object:
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS", "QD_CAPABILITIES",
+    for var in ("QD_TOOL_CONNECT", "QD_ON_DEMAND_TOOLS",
                 "QD_PRESELECT_TIER_CHARS"):
         monkeypatch.delenv(var, raising=False)
     from app.agent import qd_config

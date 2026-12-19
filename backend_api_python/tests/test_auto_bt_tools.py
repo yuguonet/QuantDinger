@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""auto_bt_tools 单测：命名红线（WRITE_PREFIXES）+ 载体分发 + 预算前置校验。
+"""auto_bt_tools 单测：载体分发 + 预算前置校验。
 
 Task 5/8（backtest_bridge_plan.md）+ 批次C质量审查修正（2026-10-15）：
   - 失败形态按 finance 域约定断言**裸 {"error": ...}**（_fn_adapter._to_output 只对
@@ -17,7 +17,6 @@ import json
 
 import pytest
 
-from app.agent.capabilities.scanner import is_write_name
 from app.agent.tools.finance import auto_bt_tools as T
 from app.agent.tools._base import ToolResult
 
@@ -45,11 +44,6 @@ def _tmp_bt_root(tmp_path, monkeypatch):
 # ================================================================
 # Task 5：工具面
 # ================================================================
-
-def test_tool_name_avoids_write_prefixes():
-    assert not is_write_name("agent_backtest_strategy")   # §5.6 坑表：run_ 前缀硬拒
-    assert not is_write_name("agent_backtest_svc")
-
 
 def test_empty_codes_rejected(monkeypatch):
     captured = {}
@@ -169,10 +163,6 @@ def test_bridge_busy_normalized_before_bridge_error(monkeypatch):
 # Task 8：svc 泳道（工具 agent_backtest_svc，指标/脚本策略链桥）
 # 失败形态同 finance 域约定：裸 {"error": ...}（单键判据，见文件头）
 # ================================================================
-
-def test_svc_tool_name_avoids_write_prefixes():
-    assert not is_write_name("agent_backtest_svc")
-
 
 def test_svc_tool_code_carrier(monkeypatch):
     captured = {}

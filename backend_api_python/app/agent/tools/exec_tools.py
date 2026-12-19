@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""执行层工具 —— activate_tools / read_skill / run_skill / call_capability。
+"""执行层工具 —— activate_tools / read_skill / run_skill。
 
-由三模块合并而来（2026-10-22，AP.7）：
+由两模块合并而来（2026-10-22，AP.7）：
   - tool_discovery.py 的 activate_tools（list_tools/search_tools 随统一发现层
     并进 resource_catalog 作为内部接口，不再注册为工具面动词）；
-  - skill_tools.py 的 read_skill / run_skill（技能读取 + 执行型技能子进程分发）；
-  - capability_tools.py 的 call_capability（能力层低优先级派发，三闸门）。
+  - skill_tools.py 的 read_skill / run_skill（技能读取 + 执行型技能子进程分发）。
 
-合并只做文件归并，函数体逐字保真：本模块公开函数恰好 4 个执行动词，
+合并只做文件归并，函数体逐字保真：本模块公开函数恰好 3 个执行动词，
 随 tools/scan_directory 自动注册进工具面；辅助函数一律 `_` 前缀退出注册。
 
 依赖方向：resource_catalog（统一发现口）→ 本模块（无反向 import，防环）。
@@ -23,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from ..exec.job_runner import JobStalled, run_job
 from ..log import logger
@@ -114,7 +113,16 @@ def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, An
             text = sk.load_body(name)
         if text is None:
             return {"error": f"技能不存在: {name}"}
-        return {"name": name, "content": text[:20000]}
+        content = text[:20000]
+        # A1：按需读正文时合并该片段的补丁块（仅 active 模式有内容）。
+        try:
+            from ..fragment_patch import render
+            _hint = render(name, sk)
+            if _hint:
+                content = f"{content}\n\n{_hint}"
+        except Exception:
+            pass
+        return {"name": name, "content": content}
     except Exception as e:
         return {"error": str(e)}
 
@@ -350,142 +358,17 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
     if rc != 0 and data.get("ok") is not False:
         # 与 F26-D2 之前逐字一致：rc≠0 但 stdout 没给明确 ok=False 时补 rc 归因
         data.setdefault("error", f"rc={rc}")
+    if data.get("ok") is False:
+        # A1：片段级失败归因——只记**结构化**失败（子进程正常返回 ok=False），
+        # 超时/停滞/非 JSON 等属于基础设施，记进补丁会污染「片段自身的问题」。
+        try:
+            from ..fragment_patch import record_failure
+            record_failure(name, str(data.get("error") or ""), catalog=_get_skills())
+        except Exception:
+            pass
     _write_manifest(job, name=name, timeout_s=timeout_s,
                     state="done" if data.get("ok") else "failed",
                     ok=bool(data.get("ok")),
                     elapsed_s=data.get("elapsed_s"))
     data.setdefault("job_dir", str(job))
     return _remember(data)
-
-
-#  call_capability（原 capability_tools.py）
-
-def _load_loader():
-    from ..capabilities import loader as _l
-    return _l
-
-
-def _admitted_meta() -> List[dict]:
-    try:
-        return _load_loader().load_admitted_meta() or []
-    except Exception:
-        return []
-
-
-def _active_tool_face():
-    """当前 run 的活跃 ToolFace（QDAgent）；无 → None（能力层可脱离 agent 直连调用）。
-
-    经线程局部钩子表取 `active_agent`（`qd_agent.run()` 在 run 开始写入、`finally` 清）。
-    取不到不是异常：脚本/测试直连能力层时本就不该有面上 agent。
-    """
-    try:
-        from ..qd_hooks import _hooks_now
-        return _hooks_now().get("active_agent")
-    except Exception:
-        return None
-
-
-def _call_tool_layer(provider, name: str, arguments: dict) -> Dict[str, Any]:
-    """F4（2026-10-17）：同名遮蔽 —— **直接激活并执行工具层实现**，不再让模型白跑一轮。
-
-    「工具层 > 能力层」的语义就是"用工具层那份"：既然同名工具存在，派发层就把它
-    执行掉、把结果原样交给模型（与工具面执行的是同一实现），而不是回一句错误让
-    模型再发一次 tool call（run10 实测：模型据此绕了 3 轮空转）。
-    顺带把该工具激活进本轮工具面（`activate_tools`），使后续该工具**直调**也可用；
-    无活跃 agent（脚本直连）时跳过激活，仅执行。
-    执行失败/取不到实现才退为可执行指引（fail-open，不阻断）。
-    """
-    agent = _active_tool_face()
-    if agent is not None:
-        try:
-            agent.activate_tools([name])      # 让同名工具进本轮工具面（后续直调）
-        except Exception:
-            pass
-    getter = getattr(provider, "get", None)
-    fn = getter(name) if getter is not None else None
-    if fn is None:
-        return {"error": f"工具层同名工具 {name} 不可通过派发层执行，"
-                         f"请用 search_resources 激活后直接调用"}
-    try:
-        result = fn(**(arguments or {}))
-    except Exception as e:
-        return {"error": f"工具层同名工具 {name} 执行失败: {e}（请直接调用该工具）"}
-    if isinstance(result, dict):
-        # ★ 与 G7② 同口径：标注键 name 在后，不被工具返回里的 name 覆盖（留痕不失真）
-        return {**result, "name": name}
-    return {"name": name, "result": result}
-
-
-def call_capability(name: str, arguments: dict = None) -> Dict[str, Any]:
-    """调用一个准入能力函数（经护栏：写前缀复核/超时/结果体积）。低优先级派发。
-
-    Args:
-        name: 能力函数名（list_resources/search_resources 返回的 name）
-        arguments: 传给函数的关键字参数
-
-    Returns:
-        {"name": ..., "result": ...} 或 {"error": ...}
-    """
-    import importlib
-    from ..modpath import import_module
-
-    loader = _load_loader()
-    # 工具层 > 能力层：同名工具存在时**直接执行工具层实现**（F4）。
-    # 原实现回一句错误让模型改用工具层 ⇒ 模型需多花一轮重发 tool call（run10 实证绕 3 轮）。
-    from ._base import ToolProvider
-    provider = ToolProvider.get_default()
-    if provider is not None and name in provider:
-        return _call_tool_layer(provider, name, arguments)
-
-    # ★  G1：上面**只判同名**，与另两个执行点不同口径 ——
-    #   注册期 `capabilities/loader.py::register_capabilities` 用「同名 + 近重名」
-    #   （`_shadows_domain_tool`）、预选期 `lint_selection` R0 用 `near_dup_tool_names`。
-    #   后果：名字不同但功能近重的能力（如 `get_fund_flow_daily` 对上域内
-    #   `get_fund_flow`）在注册期被判让位（根本不注册），派发期却能照常执行 ——
-    #   让位裁定被旁路，工具层 > 能力层形同虚设。此处补上近重名判据，三处同口径。
-    if provider is not None:
-        shadow = loader._shadows_domain_tool(name, provider)
-        if shadow:
-            # ⚠ `(generic)` 是 `_shadows_domain_tool` 对通用名（daily/quote…）的返回值，
-            #   不是工具名 —— 判 truthiness 即可，别去工具表里比对它。
-            where = "" if shadow == "(generic)" else f" {shadow}"
-            return {"error": f"能力 {name} 已让位给工具层{where}（同名/近重名，"
-                             f"工具层优先），请改用工具层工具"}
-
-    entry = None
-    for mod_path, fn_name, timeout_s, max_chars in (loader.load_admitted() or []):
-        if fn_name == name:
-            entry = (mod_path, fn_name, timeout_s, max_chars)
-            break
-    if entry is None:
-        _available = [m.get("name") for m in _admitted_meta()][:20]
-        return {"error": f"能力不存在或未准入: {name}；可用能力: {_available}"}
-
-    mod_path, fn_name, timeout_s, max_chars = entry
-    try:
-        fn = getattr(import_module(mod_path), fn_name)
-    except Exception as e:
-        return {"error": f"能力导入失败: {e}"}
-    # P2-fix（2026-12-16 能力空参 fail-fast）：get_strategy 等的必填参（id/user_id）——
-    # 空值/缺参直接拦截——否则穿透到 services 层（agent 目录外）炸 SQL（? 占位符+空塞 integer
-    # 列，用户 CLI 日志实测 InvalidTextRepresentation）。
-    if name == "get_strategy":
-        _a = arguments or {}
-        _sid = str(_a.get("id") or _a.get("strategy_id") or "")
-        _uid = str(_a.get("user_id") or "")
-        if not _sid or not _uid or _sid == "0":
-            return {"error": "能力 get_strategy 缺必填参（id 非空正整数 / user_id 非空）——"
-                          "请传 id 与 user_id（查策略详情需要实例归属）"}
-
-    wrapped = loader._wrap_guards(fn, timeout_s, max_chars, fn_name)
-    try:
-        result = wrapped(**(arguments or {}))
-    except Exception as e:
-        return {"error": f"能力执行失败: {e}"}
-    if isinstance(result, dict):
-        # ★  G7②：展开顺序必须是 **result 在前、标注键在后**。
-        #   原写法 `{"name": fn_name, **result}` 让能力返回值里的 `name` **赢**，
-        #   trace/追责里记到的就成了能力内部自报的名字（留痕失真）。
-        #   其余字段仍原样透传，契约形状不变。
-        return {**result, "name": fn_name}
-    return {"name": fn_name, "result": result}

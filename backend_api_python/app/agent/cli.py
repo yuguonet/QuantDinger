@@ -260,8 +260,7 @@ def _list_tools():
 
     ★ 2026-10-14：原来只打印一句"工具通过 list_tools/search_tools 动态发现"
       —— 等于这个入口什么也没给用户。工具面是**运行期拼装**的：
-      域目录扫描 + 能力层让位（`capabilities.loader` 会按同名/近重名让位，
-      实测 29 项工具层让位），**只看代码目录无法得知最终有哪些工具**，
+      域目录扫描（+ 按需层/禁用层派生），**只看代码目录无法得知最终有哪些工具**，
       所以 CLI 必须能把它打出来（而不是让使用者去猜）。
     """
     # 工具面预热会 import mimoagent.tools.*（ripgrep / Git 工具链），那些模块
@@ -280,7 +279,7 @@ def _list_tools():
         by_domain.setdefault(provider.get_domain(name) or "?", []).append(name)
 
     print(f"\n[wrench] 工具面 {len(by_domain) and sum(len(v) for v in by_domain.values())} 个"
-          f"（域工具 + 能力层 {warm.get('capabilities', 0)}；预热 {warm.get('elapsed', 0)}s）\n")
+          f"（预热 {warm.get('elapsed', 0)}s）\n")
     for dom in sorted(by_domain, key=lambda d: (-len(by_domain[d]), d)):
         names = by_domain[dom]
         print(f"  ── {dom}  ({len(names)})")
@@ -289,7 +288,7 @@ def _list_tools():
     print("\n  运行期还会按任务**预选**子集（`plan/tool_plan.py`），"
           "不是每轮全量下发。")
     if warm.get("error"):
-        print(f"\n  [!] 能力层预热失败: {warm['error']}")
+        print(f"\n  [!] 工具面预热失败: {warm['error']}")
 
 
 def _list_skills():
