@@ -141,12 +141,15 @@ def _slope(timestamp: Any, net_yi: Optional[float],
             "from_net_yi": round(first[1], 2), "to_net_yi": round(net_yi, 2)}
 
 
-def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日", days: int = 30) -> dict:
+def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日", days: int = 30,
+                       market_block: Optional[Dict[str, Any]] = None) -> dict:
     """大盘资金结构化判定：indicator=今日|5日|10日(板块时间维度)，days=本地全天历史窗口(交易日上限)
 
     Args:
         indicator: 板块时间维度，"今日" | "5日" | "10日"。
         days: 本地全天历史参照窗口（交易日行上限），默认 30。
+        market_block: 调用方已取到的 `_market_fund_flow(days=0)` 结果；None 时本函数自取。
+            同一轮里外部已取过就必须传进来，否则全市场板块聚合前还要多跑一次指数资金流。
 
     易误解点：远端盘中累计值与本地全天量价方向净额是两套口径，方向相反也不
     构成矛盾，不得直接比分位或互相印证；概念源不可用时 available=False。
@@ -167,7 +170,7 @@ def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日",
 
     mkt: Dict[str, Any] = {}
     try:
-        raw = _market_fund_flow()
+        raw = market_block if isinstance(market_block, dict) else _market_fund_flow()
         mkt = raw if isinstance(raw, dict) else {}
         if mkt.get("error"):
             warnings.append(f"大盘资金源失败: {mkt['error']}")
@@ -218,7 +221,9 @@ def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日",
     from .fund_flow_tools import sector_flow_realtime
     for label, bt in (("industry", "industry"), ("concept", "concept")):
         try:
-            r = sector_flow_realtime(board_type=bt)  # 并入实时后固定今日口径
+            # 只读 today.primary.boards（板块宽度/守恒比/榜），不读 curve_5m；
+            # 曲线要跑全市场 5m 板块窗口（实测 5s+），这里必须关掉。
+            r = sector_flow_realtime(board_type=bt, with_curve=False)
             if isinstance(r, dict):
                 today = r.get("today") or {}
                 srcs = today.get("sources") or []
@@ -338,17 +343,25 @@ def _market_flow_state(indicator: Literal["今日", "5日", "10日"] = "今日",
     return out
 
 
-def _main_net_options() -> List[Dict[str, Any]]:
+def _main_net_options(mkt: Optional[Dict[str, Any]] = None,
+                      overview: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """主力净额两套口径并列（供模型自行判断/选择；两数不可相加、不可互换）。
 
     ① 行业板块主力净额之和（新浪口径，48 板块求和）
     ② 沪深两市主力（超大+大单，EM fflow）
     两者覆盖范围与“主力”定义不同，方向可相反（2026-12-12 实测 +86 亿 vs -230 亿）。
+
+    Args:
+        mkt: 已取到的大盘资金块（`_market_fund_flow(days=0)` 结果），复用以免二次取数。
+        overview: 已取到的市场概览块，复用以免二次取数。
     """
     out: List[Dict[str, Any]] = []
     try:
-        from .data_tools import _market_overview
-        ov = _market_overview()
+        if overview is not None:
+            ov = overview
+        else:
+            from .data_tools import _market_overview
+            ov = _market_overview()
         if ov.get("main_net_yi") is not None:
             out.append({
                 "caliber": "行业板块主力净额之和",
@@ -360,7 +373,7 @@ def _main_net_options() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.debug("main_net_options 板块口径跳过: %s", e)
     try:
-        d = _market_fund_flow(days=0)
+        d = mkt if isinstance(mkt, dict) else _market_fund_flow(days=0)
         if isinstance(d, dict) and d.get("main_net") is not None:
             out.append({
                 "caliber": "沪深两市主力（超大+大单）",
@@ -375,35 +388,50 @@ def _main_net_options() -> List[Dict[str, Any]]:
     return out
 
 
-def market_flow_realtime() -> dict:
+def market_flow_realtime(with_overview: bool = True, with_state: bool = True) -> dict:
     """市场·实时资金流：当日分时【累计】净额曲线 intraday.series（EM fflow 1分钟、每分钟一点，
     判「加速/减速/转正」须对该累计序列做差分看每分钟增量）+ 各指数最新汇总 + 市场概览 overview
     （恐惧贪婪/涨跌抽样/main_net_options）+ 结构化判定 state（板块轮动/守恒比/本地分位）。
     只读，不预测点位；overview 的 up_count/down_count 仅上证/深成抽样，非全市场宽度。
+
+    Args:
+        with_overview: 是否附 overview 与 main_net_options（市场概览 + 主力净额双口径）。
+        with_state: 是否附 state（板块宽度/守恒比/斜率/轮动）。只取方向与净额时置 False：
+            该块要跑两次全市场板块聚合与 5m 板块窗口（实测 30s+），跳过时
+            summary.slope/breadth/rotation 为 None，direction 仍由沪深合计净额符号给出。
     """
     res = _market_fund_flow(days=0)
+    mkt = res if isinstance(res, dict) else None
     out = dict(res) if isinstance(res, dict) else {
         "error": str(getattr(res, "error", "资金源不可用"))}
-    try:
-        from .data_tools import _market_overview
-        out["overview"] = _market_overview()
-    except Exception as e:
-        out["overview"] = {"error": f"{type(e).__name__}: {e}"}
-    try:
-        out["main_net_options"] = _main_net_options()
-    except Exception as e:
-        out["main_net_options"] = {"error": f"{type(e).__name__}: {e}"}
-    try:
-        out["state"] = _market_flow_state()
-    except Exception as e:
-        out["state"] = {"error": f"{type(e).__name__}: {e}"}
+    if with_overview:
+        try:
+            from .data_tools import _market_overview
+            out["overview"] = _market_overview()
+        except Exception as e:
+            out["overview"] = {"error": f"{type(e).__name__}: {e}"}
+        try:
+            out["main_net_options"] = _main_net_options(
+                mkt=mkt, overview=out.get("overview"))
+        except Exception as e:
+            out["main_net_options"] = {"error": f"{type(e).__name__}: {e}"}
+    if with_state:
+        try:
+            out["state"] = _market_flow_state(market_block=mkt)
+        except Exception as e:
+            out["state"] = {"error": f"{type(e).__name__}: {e}"}
     # 首屏统计平铺（2026-12-15 B）：把 agent 最需要的派生量前置到返回体最前，
     # 免它翻到 state 深层再 bash 自算；state/intraday 等原始块仍全量保留在后（不截数据）。
     st = out.get("state") or {}
     mk = st.get("market") or {}
+    net_yi = out.get("sh_sz_main_net_yi")
+    direction = mk.get("direction")
+    if direction is None and net_yi is not None:
+        # 未取 state 时方向不能跟着丢：直接由沪深合计净额符号给（与 state.market 同口径）。
+        direction = "inflow" if net_yi > 0 else ("outflow" if net_yi < 0 else "flat")
     summary = {
-        "main_net_yi": out.get("sh_sz_main_net_yi"),
-        "direction": mk.get("direction"),
+        "main_net_yi": net_yi,
+        "direction": direction or "unknown",
         "slope": st.get("slope"),        # 流出斜率：window_minutes/delta_yi/per_min_yi
         "breadth": st.get("breadth"),    # 行业/概念净流入宽度 pct
         "rotation": st.get("rotation"),  # 守恒比/阈值/可否判切换

@@ -41,6 +41,8 @@ fund_flow_api.py — 资金流**唯一出入口** (2026-09-29 收口)
 from __future__ import annotations
 
 import os
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -205,9 +207,28 @@ def _sector_maps(board_type: str = "industry", force: bool = False) -> Dict[str,
     return industry_map if board_type == "industry" else concept_map
 
 
+# 单日全市场 snapshot 个股净额：行业/概念两次聚合用的是**同一份**全市场结果，
+# 旧实现各算一次（实测单次 ~6.5s，白花一半）。它是「日 + 库内快照」的纯只读派生，
+# 按日做短 TTL 记忆：60s 内的复用不改变结论（盘中快照本身约每分钟才更新一拍），
+# 且同一轮里行业/概念的口径因此严格同源。空结果不缓存，避免把源故障固化一整个 TTL。
+_SNAP_NETS_TTL_S = float(os.getenv("QD_FLOW_SNAP_NETS_TTL", "60") or 0)
+_SNAP_NETS_MAX = 2
+_SNAP_NETS_CACHE: Dict[str, Any] = {}
+_SNAP_NETS_LOCK = threading.Lock()
+
+
 def _stock_nets_from_snapshot(date: Optional[str] = None) -> Dict[str, Dict[str, float]]:
-    """单日全市场 snapshot 量价方向净额 -> {code: {net, turnover}}。"""
-    day = (date or datetime.now().strftime("%Y-%m-%d"))
+    """单日全市场 snapshot 量价方向净额 -> {code: {net, turnover}}（按日短 TTL 记忆）。
+
+    缓存只影响「同一份快照被重复聚合」的场景；跨日/跨 TTL 一律重算，
+    不把旧快照当日快照用（那是口径错，不是性能优化）。
+    """
+    day = str(date or datetime.now().strftime("%Y-%m-%d"))[:10]
+    if _SNAP_NETS_TTL_S > 0:
+        with _SNAP_NETS_LOCK:
+            hit = _SNAP_NETS_CACHE.get(day)
+        if hit and time.time() - hit[0] <= _SNAP_NETS_TTL_S:
+            return hit[1]
     sql = (
         "WITH t AS ("
         "  SELECT symbol, \"last\", volume,"
@@ -239,6 +260,11 @@ def _stock_nets_from_snapshot(date: Optional[str] = None) -> Dict[str, Dict[str,
                     out[str(sym)] = {"net": float(net or 0), "turnover": float(to or 0)}
     except Exception as e:
         logger.warning("[fund_flow_api] snapshot 个股净额失败(%s): %s", day, e)
+    if _SNAP_NETS_TTL_S > 0 and out:
+        with _SNAP_NETS_LOCK:
+            _SNAP_NETS_CACHE[day] = (time.time(), out)
+            while len(_SNAP_NETS_CACHE) > _SNAP_NETS_MAX:
+                _SNAP_NETS_CACHE.pop(next(iter(_SNAP_NETS_CACHE)))
     return out
 
 

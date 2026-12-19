@@ -975,7 +975,8 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
       提供，否则首拍 dv 会退化成「全天累计量」而严重高估。故 SQL 的 WHERE 只切到 t2，
       t1 之前的数据仍参与 lag，仅在累加时用 `"time"::time >= t1` 过滤。
 
-    成本：扫描量 ∝ 到 t2 的拍数 × 天数。早盘 t2=10:00 约 3s，全天 t2=15:00 约 24s。
+    成本：扫描量 ∝ 到 t2 的拍数 × 天数。lb=0 只扫目标日（全天 t2=15:00 全市场约 3~5s）；
+    lb>0 回看 N 个交易日的同窗，全天窗口实测约 24s。
 
     Args:
         as_of: 时刻；None=此刻。t2 缺省时取 as_of
@@ -1011,7 +1012,10 @@ def window_panel(as_of: Optional[str] = None, t1: Optional[str] = None,
 
     end = (datetime.strptime(str(end_day)[:10], "%Y-%m-%d") if end_day
            else datetime.now())
-    start = end - timedelta(days=int(lb * 2) + 12)
+    # lb=0 只输出今日（prev/ratio 恒空），扫描起点必须收敛到当天：
+    # 旧写法固定回扫 2N+12 天，lb=0 时白扫 12 天（全市场 t2=15:00 实测 36s → 3s）；
+    # lb>0 仍要回看前 N 个交易日的同窗，保留 2N+12 的冗余。
+    start = end - timedelta(days=int(lb * 2) + 12) if lb > 0 else end
     multi = bool(codes)
     codes_list = [str(c).split(".")[0] for c in codes] if multi else None
     flt = " AND symbol = ANY(%s)" if multi else ""
@@ -1934,8 +1938,10 @@ def board_window(day: Optional[str] = None, t1: str = "09:30",
     else:
         hh, mm = (int(x) for x in beg.split(":"))
         end_t = "%02d:%02d" % ((hh * 60 + mm + 5) // 60, (hh * 60 + mm + 5) % 60)
+    # with_fund_ratio=False：本函数只用票窗 amt/net，fund_circ_ratio/turnover_pct
+    # 会额外拉一次全市场流通股本，属纯浪费。
     panel = window_panel(as_of=end_t, t1=beg, t2=end_t, codes=codes,
-                         lookback=0, with_fund_ratio=True, end_day=d)
+                         lookback=0, with_fund_ratio=False, end_day=d)
     today = panel.get("today") or {}
     out = {"day": d, "t1": beg, "t2": end_t, "boards": [],
            "meta": {"caliber": panel.get("caliber"), "as_of": end_t,

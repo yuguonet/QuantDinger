@@ -32,10 +32,10 @@ run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 6}}')
 |---|---|
 | `day` | 数据日 |
 | `next_trade_day` | **执行窗口**：数据日的下一交易日（竞价候选就在这一天的开盘参与） |
-| `summary` | **首行结论（确定性生成）**：`headline` / `today_buyable` / `auction_relay` / `avoid` / `auction_window` |
+| `summary` | **首行结论（确定性生成）**：`title` / `headline` / `today_buyable` / `auction_relay` / `avoid` / `auction_window`。`title` 与 `headline` 都已带日期锚定，原样复制 |
 | `market` | 涨停/跌停/炸板家数、`broken_rate`、大盘主力净额、5 日方向序列、`cautious` |
 | `candidates[]` | **可买候选**（已过均线多头+换手；封板票不在内）：`close/ma5/ma10/ma20/ret5_pct/pos20/dist_ma20_pct/vol_ratio/structure` + `verdict/reasons/horizons` |
-| `auction_candidates[]` | **封板票 → `next_trade_day` 开盘竞价候选**：`stage/seal_yi/open_count/turnover/board` + **龙头分档** `lead_type/theme/theme_zt_count/lead_rank/theme_kind` + `verdict/reasons` |
+| `auction_candidates[]` | **封板票 → `next_trade_day` 开盘竞价候选**：`stage/seal_yi/open_count/turnover/board` + **龙头分档** `lead_type/theme/theme_zt_count/lead_rank/theme_kind` + `verdict/reasons`。竞价承接字段取自 `next_trade_day` 那场集合竞价；未落库时 verdict 只按封板质量给 |
 | `counts` | 七池计数（universe/kept/pools） |
 | `unknowns[]` | 未获取维度（必须如实写进结论） |
 | `source_errors` | 数据源失败明细（可用于说明原因，不用于编数） |
@@ -46,11 +46,12 @@ run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 6}}')
 ## 三、输出格式（结论先行）
 
 ```
-<首行：原样复制 summary.headline>   ← 只能复制，不得改写桶别与只数
+<标题：原样复制 summary.title>       ← 禁止自己造标题或写「明日/今天」
+<次行：原样复制 summary.headline>    ← 只能复制，不得改写桶别与只数
 
 ① 市场一句：涨停/跌停/炸板/炸板率/大盘资金方向（数字取自 market）
-② 可买候选表：代码/名称/阶段/结构/判定/依据（≤6 行，取自 candidates）
-③ 竞价候选表：代码/名称/from=N板/封单(亿)/**龙头档(lead_type+theme+组内名次)**/判定（取自 auction_candidates）
+② 可买候选表：代码/名称/池(pools)/结构(structure)/换手/判定(verdict)/依据(reasons)（≤6 行，取自 candidates）
+③ 竞价候选表：代码/名称/板高(stage)/封单(亿)/**龙头档(lead_type+lead_role+theme+组内名次)**/判定（取自 auction_candidates）
 ④ 重点票：只对 candidates 逐票写「T+1 看多(把握X%)｜T+3 中性｜T+5 …｜条件:…｜证伪:…」
 ⑤ 风险一句：炸板率、连板高度、仓位建议
 ```
@@ -65,6 +66,7 @@ run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 6}}')
    生成且带日期锚定，**原样复制**。
    ⚠ 不写「明日」：凌晨/盘前跑时数据日是上一交易日，"明日"与用户墙钟的"今天"冲突
    （实测 002045：数据日 12-17 的竞价候选，就是 12-18 今天开盘可参与的票）。
+   标题与首行都从 `summary.title` / `summary.headline` 原样复制，全文只用具体日期。
 2. **早盘只做龙头**（2026-12-18 用户裁定）：`auction_candidates` 的 `lead_type`
    必须如实写出（`龙头`/`跟风`/`孤票`）+ `lead_role`（日内领涨/空间高度/双料）
    + `theme` + `theme_zt_count` + `lead_rank`。**龙头 = 同板块内当日涨停最早者**
@@ -97,6 +99,8 @@ run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 6}}')
 - `ok=true` 但候选为空：**空也是结论**——直接交付并说明口径（七池未产出/过滤后无票）。
 - `source_errors` 非空：按 `unknowns` 标注缺失维度，不重试同一参数；
   确需重试最多一次，且应改变 `day` 或条件，不要同参重跑。
+- `scan_eltdx_auction` 报「竞价快照未落库」在收盘后/09:25 前属**正常**（执行日竞价还没发生）：
+  不重试、不拿数据日早盘竞价顶替，竞价候选只按封板质量写。
 - 技能超时/异常：如实告知失败原因，不回退到逐工具取数（那会重新引入旧版问题）。
 
 > 本技能 = `scripts/run.py`（确定性取数与判读）+ 本文（调用契约与写作规范）。

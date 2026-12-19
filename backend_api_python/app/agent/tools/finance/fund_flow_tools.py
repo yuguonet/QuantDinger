@@ -536,7 +536,7 @@ def _top_boards(rows: List[Dict[str, Any]], n: int = 15) -> List[Dict[str, Any]]
 
 # 板块·实时资金流（当日累计多源 + 5m 窗口净额曲线；统计标量前置、明细 top15 压体积）
 def sector_flow_realtime(board_type: Literal["industry", "concept"] = "concept",
-                         windows: int = 1) -> Union[dict, ToolResult]:
+                         windows: int = 1, with_curve: bool = True) -> Union[dict, ToolResult]:
     """板块/概念实时资金流：当日累计（新浪真实成交 + 快照近似，双源并列）
     + 5m 窗口净额曲线（board_window 逐窗聚合，净额降序 top15）。首屏 stats 给全量口径的
     净流入宽度/守恒比/净额/流入流出 top（标量，基于全量板块算）；today/curve 明细仅列 top15，
@@ -545,6 +545,8 @@ def sector_flow_realtime(board_type: Literal["industry", "concept"] = "concept",
     Args:
         board_type: industry=行业 | concept=概念
         windows: 5m 曲线回溯窗口数（默认 1=最新窗；要当日分时多传几窗）
+        with_curve: 是否附 curve_5m（全市场 5m 板块窗口聚合，实测 5s+）。只要
+            today/stats 的调用方（如大盘判定只读 primary 板块榜）置 False。
     """
     bt = (board_type or "concept").lower()
     if bt not in ("industry", "concept"):
@@ -588,18 +590,19 @@ def sector_flow_realtime(board_type: Literal["industry", "concept"] = "concept",
     # 5m 窗口净额曲线（board_window 逐窗聚合；每窗 top15；午休窗落空 fail-soft）
     field = "concepts" if bt == "concept" else "industry"
     curve: List[Dict[str, Any]] = []
-    try:
-        from app.data_sources.screen_query import board_window
-        for t1, t2 in _recent_5m_windows(day, windows):
-            try:
-                w = board_window(day=day, t1=t1, t2=t2, field=field)
-                curve.append({"t1": t1, "t2": t2,
-                              "boards": (w.get("boards") or [])[:15],
-                              "net_min_amt": (w.get("meta") or {}).get("min_amt")})
-            except Exception as e:
-                curve.append({"t1": t1, "t2": t2, "boards": [], "error": str(e)})
-    except Exception as e:
-        logger.warning("sector_flow_realtime board_window 失败: %s", e)
+    if with_curve:
+        try:
+            from app.data_sources.screen_query import board_window
+            for t1, t2 in _recent_5m_windows(day, windows):
+                try:
+                    w = board_window(day=day, t1=t1, t2=t2, field=field)
+                    curve.append({"t1": t1, "t2": t2,
+                                  "boards": (w.get("boards") or [])[:15],
+                                  "net_min_amt": (w.get("meta") or {}).get("min_amt")})
+                except Exception as e:
+                    curve.append({"t1": t1, "t2": t2, "boards": [], "error": str(e)})
+        except Exception as e:
+            logger.warning("sector_flow_realtime board_window 失败: %s", e)
 
     if not sources and not curve:
         return ToolResult(success=False,

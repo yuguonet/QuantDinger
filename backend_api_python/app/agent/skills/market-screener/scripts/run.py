@@ -11,7 +11,9 @@
                          全量必须读 `path` 里的 `filtered.kept` / `pools`，top5 ≠ 全量）
   · stock_rank(limit)    涨停/跌停/炸板三池计数 + 炸板率（工具已算好，不重算）
   · market_flow_realtime / market_flow_daily  大盘资金方向与多日序列
-  · scan_eltdx_auction   竞价承接（未落库时如实标"未获取"，不编抢筹）
+                        （state 块只在 intraday 模式取：其余模式取它是 30s+ 的纯浪费）
+  · scan_eltdx_auction   **执行日**（next_trade_day）开盘竞价承接；执行日未落库
+                        （收盘后/09:25 前）就如实标"未获取"，不用数据日早盘竞价顶替
   · get_kline            候选批量日线（≤20 只一次取）；`summary` 已给 ma5/10/20、
                          vol_ratio、high/low_20d——禁止再从明细逐根算
 
@@ -147,9 +149,16 @@ def _fetch_limit(day: str) -> Tuple[Optional[dict], Optional[str]]:
     return _safe("stock_rank", stock_rank, view="limit", date=day)
 
 
-def _fetch_flow_rt() -> Tuple[Optional[dict], Optional[str]]:
+def _fetch_flow_rt(detail: bool) -> Tuple[Optional[dict], Optional[str]]:
+    """大盘实时资金：detail 决定是否附 state/overview。
+
+    state（板块宽度/守恒比/斜率）只在 intraday 块用得到，但它要跑两次全市场板块
+    聚合 + 5m 板块窗口（实测 30s+）。收盘后/盘前只取方向与净额，置 detail=False。
+    overview/main_net_options 本技能从不消费，两种模式都不取（省一次市场概览）。
+    """
     from ....tools.finance.market_flow import market_flow_realtime
-    return _safe("market_flow_realtime", market_flow_realtime)
+    return _safe("market_flow_realtime", market_flow_realtime,
+                 with_overview=False, with_state=detail)
 
 
 def _fetch_flow_daily(days: int) -> Tuple[Optional[dict], Optional[str]]:
@@ -157,10 +166,19 @@ def _fetch_flow_daily(days: int) -> Tuple[Optional[dict], Optional[str]]:
     return _safe("market_flow_daily", market_flow_daily, days=days)
 
 
-def _fetch_auction(day: str) -> Tuple[Optional[dict], Optional[str]]:
+def _fetch_auction(next_day: str) -> Tuple[Optional[dict], Optional[str]]:
+    """竞价承接：必须取**执行日**（next_day）的开盘竞价，不是数据日那场。
+
+    【为什么】`overnight_ratio/gap_pct` 描述的是"某日开盘竞价 vs 前一交易日收盘竞价"，
+    是那一场集合竞价的强度。数据日 09:25 那场只能解释数据日自己怎么开的，
+    拿它标注明日"竞价强承接"属跨日错配（2026-12-19 实测：002583 用 12-18 早盘竞价
+    被写成 12-21 竞价强承接）。执行日竞价未落库（收盘后/09:25 前）就如实标未获取。
+    """
+    if not next_day:
+        return None, "scan_eltdx_auction: 下一交易日不可解析"
     from ....tools.finance.eltdx_auction_tools import scan_eltdx_auction
     return _safe("scan_eltdx_auction", scan_eltdx_auction,
-                 date=day, top_n=_envi("QD_SCR_AUCTION_TOPN", 60),
+                 date=next_day, top_n=_envi("QD_SCR_AUCTION_TOPN", 60),
                  min_amount_yi=_envf("QD_SCR_AUCTION_MIN_YI", 0.5))
 
 
@@ -474,8 +492,12 @@ def _market_view(limit_res: Optional[dict], flow_rt: Optional[dict],
         (broken_rate is not None and broken_rate > broken_caution)
         or (len(last3) >= outflow_days and all(x == "outflow" for x in last3[-outflow_days:]))
     )
-    st = (flow_rt or {}).get("state") or {}
+    frt = flow_rt or {}
+    st = frt.get("state") or {}
     mk = st.get("market") or {}
+    # 非盘中不取 state，时点改从返回体顶层 as_of/timestamp 读（与 state.market 同源同值）
+    net_as_of = (mk.get("as_of") or mk.get("timestamp")
+                 or frt.get("as_of") or frt.get("timestamp"))
     return {
         "zt": counts.get("zt"), "dt": counts.get("dt"),
         "broken": counts.get("broken"), "broken_rate": broken_rate,
@@ -484,7 +506,7 @@ def _market_view(limit_res: Optional[dict], flow_rt: Optional[dict],
         # 主力净额来自**当日盘中快照**（与数据日不是同一天）：必须写明时点，
         # 不得标成"数据日收盘值"——实测 09:30 与 09:43 两轮为 -72.33 / +13.56 亿，
         # 差异全部来自盘中累计在变。
-        "main_net_as_of": mk.get("as_of") or mk.get("timestamp"),
+        "main_net_as_of": net_as_of,
         "main_net_caliber": "当日盘中累计快照（非数据日收盘）",
         "direction_seq_5d": seq,
         "net5_sum_yi": net5,
@@ -530,7 +552,7 @@ def _judge_buyable(f: Dict[str, Any], market: Dict[str, Any]) -> Dict[str, Any]:
     tn = f.get("turnover")
     if tn is not None and tn < 2:
         score -= 1
-        reasons.append(f"换手{tn}%<2")
+        reasons.append(f"换手{round(tn, 2)}%<2")
     if score >= 2:
         verdict = "机会区"
     elif score <= -2:
@@ -661,9 +683,9 @@ def _judge_auction(c: Dict[str, Any], au: Optional[dict],
         return {"verdict": "仅T+1博弈", "reasons": [f"{stage}板，默认只配T+1"]}
     if not in_window:
         return {"verdict": "观察（非竞价窗口，早盘不做）",
-                "reasons": [f"涨停 {c.get('zt_time')} 晚于竞价窗口 09:35"]}
+                "reasons": [f"涨停 {c.get('zt_time')} 晚于竞价窗口 {_auc_window()[1]}"]}
     if turn is not None and turn < 1:
-        return {"verdict": "观望", "reasons": [f"换手{turn}%：一字缩量未换手"]}
+        return {"verdict": "观望", "reasons": [f"换手{round(turn, 2)}%：一字缩量未换手"]}
     if oc >= 2:
         return {"verdict": "观望", "reasons": [f"开板{oc}次，承接弱"]}
     if seal is not None and seal >= _envf("QD_SCR_SEAL_MIN_YI", 0.5) and oc == 0:
@@ -690,7 +712,8 @@ def _judge_auction(c: Dict[str, Any], au: Optional[dict],
 
 def _summarize(cands: List[dict], auc: List[dict], next_day: str = "",
                session: Optional[Dict[str, Any]] = None,
-               market: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               market: Optional[Dict[str, Any]] = None,
+               day: str = "") -> Dict[str, Any]:
     """生成首行结论（确定性）：可买只统计 candidates 的机会区；竞价候选单列。
 
     为什么必须由技能生成：2026-12-18 首跑实测，模型把 auction_candidates 里
@@ -710,7 +733,12 @@ def _summarize(cands: List[dict], auc: List[dict], next_day: str = "",
     def _fmt(rows: List[dict]) -> str:
         return "、".join(f"{r.get('code')} {r.get('name')}".strip() for r in rows[:8])
 
-    head = f"**可买 {len(buy)} 只" + (f"：{_fmt(buy)}" if buy else "") + "**"
+    # 可买必须带执行日锚定：凌晨/盘前跑时数据日是上一交易日，"可买"实际是
+    # 下一交易日开盘可参与的票；只写「可买 N 只」会与用户墙钟的今天错位
+    # （2026-12-19 实测报告标题写成「明日（12-21）」，属相对日期歧义）。
+    _exec = next_day or "下一交易日"
+    head = (f"**{_exec} 可买 {len(buy)} 只"
+            + (f"：{_fmt(buy)}" if buy else "") + "**")
     sess = session or {}
     if sess.get("mode") == "intraday":
         # 竞价窗口已截止（用户口径）：不再把竞价清单当行动项，直接转盘中资金
@@ -727,6 +755,9 @@ def _summarize(cands: List[dict], auc: List[dict], next_day: str = "",
     if avoid:
         head += f"；回避 {len(avoid)} 只：{_fmt(avoid)}"
     return {
+        # 标题也由技能给：相对日期（明日/今天）是模型自由发挥的重灾区，日期锚定后
+        # 写作层只负责原样复制，不再自己造标题。
+        "title": f"{_exec} 可买与竞价候选（数据截至 {day} 收盘）",
         "headline": head,
         "session_mode": sess.get("mode"),
         "auction_expired": bool(sess.get("auction_expired")),
@@ -757,15 +788,18 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
     max_n = max(1, min(int(max_candidates or 6), 10))
     unknowns: List[str] = []
     source_errors: Dict[str, str] = {}
+    # 执行时点先定（纯本地时间计算，无取数），再按它决定要取多重的资金块：
+    # state（板块宽度/守恒比/斜率）只有 intraday 块消费，其余模式取它是白跑 30s+。
+    session = _session(next_day)
 
     # 串行取市场源（2026-12-18 用户裁定：撤回并行）。
     # screen_pool 的 snapshot 量能扫描是整轮的 IO 大头，与其它源并发只会互相抢页缓存/
     # 连接池、把单段耗时搅成不可复现的 31s 级噪声；串行后每段可独立计时定位。
     screen, e_sp = _fetch_screen(day)
     limit_res, e_lim = _fetch_limit(day)
-    flow_rt, e_rt = _fetch_flow_rt()
+    flow_rt, e_rt = _fetch_flow_rt(session["mode"] == "intraday")
     flow_daily, e_dl = _fetch_flow_daily(_envi("QD_SCR_FLOW_DAYS", 5))
-    auction, e_au = _fetch_auction(day) if with_auction else (None, None)
+    auction, e_au = _fetch_auction(next_day) if with_auction else (None, None)
     for key, err in (("screen_pool", e_sp), ("stock_rank", e_lim),
                      ("market_flow_realtime", e_rt), ("market_flow_daily", e_dl),
                      ("scan_eltdx_auction", e_au)):
@@ -778,7 +812,9 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
     if e_rt or e_dl:
         unknowns.append("大盘资金方向未获取")
     if with_auction and e_au:
-        unknowns.append("竞价快照未落库：1进2/2进3 抢筹无法验证")
+        unknowns.append(f"{next_day or '下一交易日'} 竞价快照未落库"
+                        "（执行日 09:25 后才有）：1进2/2进3 竞价承接无法验证，"
+                        "竞价候选只能按封板质量判")
     if not with_auction:
         unknowns.append("未请求竞价维度")
 
@@ -853,7 +889,6 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
     if not cands and not auc_out:
         unknowns.append("候选为空：七池未产出或过滤后无票（空也是结论）")
 
-    session = _session(next_day)
     intraday = None
     if session["mode"] == "intraday":
         watch_codes = [r["code"] for r in (sel_auc + sel_buy)][:12]
@@ -882,7 +917,7 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
         "market": market,
         "session": session,
         "intraday": intraday,
-        "summary": _summarize(cands, auc_out, next_day, session, market),
+        "summary": _summarize(cands, auc_out, next_day, session, market, day),
         "candidates": cands,
         "auction_candidates": auc_out,
         # counts 只回计数（不含 counts.boards 的板块明细——那是页级大对象，会挤爆预览）
@@ -894,6 +929,10 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
         "unknowns": unknowns,
         "source_errors": source_errors,
         "report_guide": {
+            "TITLE": (
+                "标题**原样复制** summary.title（已带日期锚定）；"
+                "全文禁止「明日/今天/次日」这类相对日期词，一律写具体日期。"
+            ),
             "HEADLINE": (
                 "首行**原样复制** summary.headline。可买只统计 candidates 里 "
                 "verdict=机会区；auction_candidates（含首板/2板「可接力」）不得并入"
@@ -902,6 +941,9 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
             "AUCTION": (
                 "auction_candidates **没有 horizons**：只写封单/开板/换手/竞价承接与 "
                 "verdict；严禁为其编造 T+1 方向、触发位或证伪位。"
+                "竞价承接（隔夜承接比/gap）取自 next_trade_day 那场集合竞价；"
+                "unknowns 标注未落库时只能写「竞价数据未获取，仅按封板质量」，"
+                "不得拿数据日早盘的竞价数值冒充执行日竞价。"
             ),
             "LEADER": (
                 "早盘只做龙头：auction_candidates 的 lead_type/lead_role 必须如实写出"
@@ -923,8 +965,8 @@ def run(day: str = "", max_candidates: int = 6, with_auction: bool = True) -> Di
             ),
             "HORIZONS": "horizons 只存在于 candidates，直接照抄，不改判。",
             "OUTPUT_FORM": (
-                "② 可买候选表（代码/名称/结构/判定/依据，取自 candidates）；"
-                "③ 竞价候选表（代码/名称/from=N板/封单/判定，取自 auction_candidates）；"
+                "② 可买候选表（代码/名称/池(pools)/结构/换手/判定/依据，取自 candidates）；"
+                "③ 竞价候选表（代码/名称/板高(stage)/封单/龙头档/判定，取自 auction_candidates）；"
                 "④ 重点票只对 candidates 写 horizons；⑤ 风险一句（炸板率/连板高度/仓位）。"
             ),
             "NUMBERS": (
