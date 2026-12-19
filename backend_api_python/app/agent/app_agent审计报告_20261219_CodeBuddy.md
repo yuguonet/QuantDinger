@@ -135,7 +135,7 @@
 
 ### D10【坐实·修法修正】【逻辑】route 卡 forge_key 查/写口径错配
 
-- [ ] 未修
+- [x] 已修（TraeCode / 2026-12-19，证据见第十一节）
 - 位置：`cards/route/module.py:19` `forge_key(q, ())` vs `qd_agent.py:1328`（含排序 refs+gap）
 - 根因（v3 补充）：查侧挂在 pre_plan 时点，refs/gap 在 plan 解析后才产生——是**时点+口径**双重错配。
 - 修法（v3）：让查侧取得与锻造侧**相同的指纹输入**（route 卡改挂 post_plan 类 hook 用与 :1328 同源键），或 lookup 实现无 refs/gap 的前缀匹配并与锻造侧登记约定。**禁止为省事降级 q-only**：同 query 不同 refs/gap 的任务会路由碰撞。
@@ -149,7 +149,7 @@
 
 ### D12【坐实·修法修正】【追责】run 异常状态一处三问题
 
-- [ ] 未修
+- [x] 已修（TraeCode / 2026-12-19，证据见第十一节）
 - 位置：`qd_agent.py:1081-1083`（类名元组契约 + 裸字面量）+ `qd_aftercare.py:245-248`（`_ABNORMAL_RUN_STATUS` 六值，缺 INTERRUPTED/ERROR——读码确认）
 - 修法（v3 三分，不可一塞了之）：
   1. **终态/trace 完整性**：status 改用 `RunStatus` 枚举（INTERRUPTED/ERROR 已在 `chain/run_status.py:40-41`）；类名元组换 `TerminatingException` 基类判定；
@@ -159,7 +159,7 @@
 
 ### D13【坐实】【健壮性】MCP in_flight 并发绝对置 0
 
-- [ ] 未修
+- [x] 已修（TraeCode / 2026-12-19，证据见第十一节）
 - `tools/mcp_client.py:511/532`：并发 2 RPC 同服务器，先结束者清 0 → 在途 RPC 失去 sweep 保护（:438）。修法：递减计数或锁内更新。
 
 ### D14【坐实·拆分】【健壮性】技能缓存异常路径终身缓存
@@ -169,7 +169,7 @@
 
 ### D15【坐实·因果收紧】【健壮性】postgres_memory 双缺陷
 
-- [ ] 未修
+- [ ] 跨事件循环锁已修（threading.Lock + executor 内同步临界区）；`conn._conn` 公开契约需目录外授权，未绕道
 - `:94` `_init_lock` 跨 `asyncio.run` 循环：机制已读码坐实——`_ensure_init`（:115）在建表前 `async with self._init_lock`，**首次尝试（无论成败）即绑定当前 loop**；失败后 `_initialized` False → 下次调用（新 loop）acquire → RuntimeError。触发条件：首启 DB 恰好不可用 + 调用侧短循环（qd_service.py:1700-1702【实证】）。修法：init 失败重建锁 / per-loop 初始化。
 - `:64` `conn._conn`：私有穿透坐实；但直用底层 cursor 是为支持 `psycopg2.sql.Composed`（:56-63 注释）——**修法不是改回 `conn.cursor()`**，而是在 db 层提供公开的底层 cursor/Composed 支持能力，再让 memory 走公开口。
 
@@ -190,7 +190,7 @@
 
 ### D19【坐实·环境依赖】【Windows】GBK 控制台非 ASCII print（含中断路径）
 
-- [ ] 未修
+- [x] 已修（TraeCode / 2026-12-19，证据见第十一节）
 - `cli.py:406`（SIGINT handler 内 ⚠）、`:436`（KeyboardInterrupt except 内 ⚠）——中断处理本身在 GBK 控制台可 UnicodeEncodeError；另 cli.py:186,198,292,353,360、pack_lint.py:94,96,98、llm.py:414。修法：ASCII 标记，穷尽同类。
 
 ### D20【坐实·分通道】【健壮性】LLM 挂起面
@@ -201,7 +201,7 @@
 
 ### D21【坐实·修法修正】【降智】截断状态靠字符串指纹跨模块匹配
 
-- [ ] 未修
+- [x] 按用户拍板仅补当前实产文案（TraeCode / 2026-12-19）；结构化快照通道明确不做
 - `qd_grounding.py:295` 匹配 `"truncated to fit window"` vs `tools/_observe.py:224-226` 实产 `(window truncated to fit budget; full in file)` → footer 混进溯源语料。
 - 修法（v3）：**不再加/改文本指纹**——根因是"截断状态靠字符串跨模块匹配"。改为消费 observe 的结构化元数据（meta 已含 preview/externalized 信息），grounding 从结构化标记取截断事实，文案变化不再复发。
 
@@ -326,7 +326,7 @@
 
 ### D17【边界登记】message_queue 已接受语义
 
-- [ ] 登记
+- [x] 已登记；timeout<=0 副作用前校验已修（TraeCode / 2026-12-19）
 - daemon worker 进程退出硬杀在途任务（收尾链有 atexit 兜底）、排队→登记窗口 stop 丢失（毫秒级）——按"已修项不叠加防护"原则登记不改。唯一保留小项：`submit` 对 timeout<=0 的校验（并入 P2 小改）。
 
 ### D23【策略取舍】预选 R4 保护名单
@@ -367,3 +367,55 @@ d:/QuantDinger/.venv/Scripts/python.exe -m pytest tests/ app/agent/tests -q
 
 # 修 D1 后：评测少量有工具调用的题——验收=采集对象正确+corpus 非空+两组输入确实不同（分数允许相同）
 ```
+
+---
+
+## 八、首批低风险修复记录（TraeCode / 2026-12-19）
+
+> 本批仅处理局部、无数据库/锁/框架结构变更的项目；真实模型未调用。
+
+- **D6 已修**：`llm.complete_direct` 只捕获 `Exception`，`KeyboardInterrupt/SystemExit` 直接上抛；离线 mock 验证 3 次尝试配置下首次 Ctrl+C 即停止，HTTP 调用计数=1。
+- **D14 已修**：技能发现异常仅本轮返回空表，不写终身缓存；合法空表仍缓存。新增恢复与空表两条回归。
+- **D24 已修**：`qd_core_base.txt` 对齐轮界自动压缩与主动 compact；零消费 `qd_child_system.txt` 移至 `del/audit_small_fixes_20261219_TraeCode/`，未直接删除。
+- **D25 已修**：`cards/self_check/__init__.py` UTF-8 BOM 已去除，并做原始 bytes 断言。
+- **D36 子项已修**：`screen_pool.py` 的 `app.agent.utils.market_rules` 绝对自引改为包内相对导入；D36 其余私有穿透未动，不能将整项核销。
+- **验证**：`tests/test_v6_llm_unified.py`、`tests/test_v6_d11_whitelist_knobs.py`、screen_pool 注册、K0/K1 守卫共 **58 passed**；另有一条目录外既有 `test_domain_profile_plug.py` 转义 SyntaxWarning，非本批引入。静态断言（BOM/文案/文件归档/相对导入）通过；`python -m compileall -q app/agent` 通过。
+
+---
+
+## 九、第二批 D2 / D9 / D1 修复记录（TraeCode / 2026-12-19）
+
+- **D2 已修当前实产面**：bash 断路登记改为与产出一字一致的全角 `（bash 螺旋断路）`；补登记参数熔断、参数可修正、换参螺旋、技能偏离、可行动失败、路由、口径、续跑及内核异常等真实 user/assistant 控制前缀。反模式卡在 advise 出口统一加 `【反模式·本轮】`，不把七条 YAML 文案分别复制进登记表。
+- **D2 角色边界**：`[换参回炉]`、`[方法论轮门控]` 等 tool 角色输出是本轮证据，不从历史中清除；`kernel.loop` 的可恢复/终止异常在写入 user 历史时分别加 `【内核工具调用纠正】` / `【内核工具调用终止】`，返回状态与原始异常文本不变。
+- **D2 测试**：直接调用 bash/swap/format/skill/tool_fail/anti_pattern/route/caliber/actionable_error 实产函数验证登记；`_purge_transient_control` 行为测试确认只清 user/assistant 控制消息，保留正常用户正文和同文本 tool 证据；内核探针验证两类异常前缀。原测试“全量扫描”不实描述已改为实际覆盖口径。
+- **D9 已修**：`single_target_default_tools` 先计算 `_covered = {out 实际覆盖的维度}`，再按显式代表表补缺；删除第二循环对残留 `_t` 的依赖。测试覆盖“文档只覆盖 quote、表补 kline”、单工具覆盖 tech+chip 不重复、无自述时原表回退不变。
+- **D1 已修**：`QDAgent.observation_corpus()` 是公开只读 facade，唯一语料生产仍为 `GroundingService._observation_corpus()`；`qd_bench` 与 `qd_dispatch_ab` 均直接调用公开口，删除 `hasattr(...)->""` 静默置空。完整原文仅供 run 后评测，不重新注入模型上下文。
+- **D1 离线验收**：无模型宿主验证工具正文进入 corpus、用户正文/path 不混入；两个评测内部函数使用假 service/model 实跑，均保存同一非空 corpus，且与 empty-corpus 输入确实不同。未运行真实模型或 25 题，不以离线结果宣称质量提升。
+- **集成验证**：瞬态/卡片、QDAgent、预算收尾、预选、D9/D1 相关组合共 **138 passed / 2 skipped**；`python -m compileall -q app/agent` 通过；两个评测脚本旧 `_observation_corpus/hasattr` 调用 grep 为零。
+
+---
+
+## 十、第三批 D5 / D8 / D18 / D22 修复记录（TraeCode / 2026-12-19）
+
+- **D5 已修**：`_TAIL_PENDING` 增加完成回调清理与 `RLock`；回调弱引用 agent，并按 future 身份核对，旧 future 完成不会误删宿主的新收尾。完成 N 轮后 pending 表归零且 agent 可 GC；atexit 路径仍进入 `Future.result` 有界等待。没有删除 `_TAIL_INFLIGHT` 或改动 C3P/落库次序。
+- **D18 已修**：`_evict_sessions_locked` 在同一锁、同一 LRU 淘汰点同步清除 `_qd_plan_flags`；测试确认 `_sessions/_session_locks/_skill_seen/_qd_plan_flags` 四表保留/淘汰一致。D38 的全局锁竞争另项处理，本批未扩大锁范围。
+- **D8 已修代码真源**：`resolver.py` 所有 hit/partial/miss/delisted 直接取 `schema.VERDICT_SCORE`，点位未触及改为 miss=0.0；AST 禁止数值字面量，行为测试覆盖方向 hit/partial/miss 与 level miss。**历史已落库分数未被静默重写**，后续历史校准仍需按同一口径重算或版本化，目录外迁移未动。
+- **D22 已修**：内层研判失败只返回 `ok=False/error/reason`，不再伪造 neutral/p_up=0.5/confidence=0；技能入口识别失败后复用现有标准 SkillResult 异常返回，不调用健康评估或 `build_skill_report`。测试确认无 direction/score/confidence。
+- **验证**：生命周期/LRU/QDAgent/预算/verdict/双窗口/resolution/calib/技能失败契约组合共 **118 passed / 1 skipped**；`python -m compileall -q app/agent` 通过。真实模型未调用。
+
+---
+
+## 十一、明确缺陷收口记录（TraeCode / 2026-12-19）
+
+> 用户最新口径：防止过度修复；明确缺陷优先，结构项共同分析后全部暂缓；D21 明确选择只补当前实产文案。本记录不把暂缓项写成已修。
+
+- **D10 已修**：route 卡改挂 `plan_lint`；qd_agent 在 refs/goal/缺口解析后派发，并将与 F 锻造侧相同的 `_dedup_q/_refs/_qd_forge_gap` 传入。`lookup_forge` 使用完整 `forge_key(query, refs, gap)`，不再 query-only。行为测试证明查询键与锻造侧一致且区别于空 refs/gap 键。
+- **D12 已修**：穿透异常以 `isinstance` 与 `RunStatus` 分类；用户停止/探针为 `interrupted` 并跳过 `_record_case`，其他穿透（含 LimitsExceeded/ModelQueryError/InfraError）为 `error`。`ERROR` 进入 `_ABNORMAL_RUN_STATUS`，trace/aftercare 仍必达；没有把 INTERRUPTED 错算模型异常。
+- **D13 已修**：新增内部 `_rpc_once` 统一首次/重建重试的 RPC 生命周期；池化会话在 `_SESSION_LOCK` 内独立 +1/-1，结束按 session identity 递减。真实线程测试覆盖并发 `2→1→0` 和旧会话迟到结束不误减新会话；规格与代码质量审查均 PASS。
+- **D15 子项已修**：建表锁改为 `threading.Lock`，连同等待和二次检查一起放入 executor 同步临界区；不再绑定事件循环，也不采用失败后重建异步锁的竞态方案。测试证明首次 DB 故障后可在另一个 `asyncio.run` 循环重试成功。`conn._conn` 仍需 `app/utils/db_postgres.py` 公开 raw/Composed cursor，未获目录外授权，保留未修。
+- **D17 小项已修**：`message_queue.submit(timeout<=0)` 在启动 worker、派生 session、入队之前抛 ValueError；daemon/stop 窗口仍按既有边界登记。
+- **D19 已修**：cli 的 ⚠、pack_lint 的 ✓/✗、llm 重试日志 ⚠ 改为 ASCII 标记；相关运行期字符串做实际 GBK 编码回归，中文正文保留。
+- **D21 限定修复**：grounding 增加当前实产 `window truncated to fit budget` 行过滤，回归证明 footer 的 999999 不进入 corpus；按用户拍板不新增结构化快照通道，不宣称消除未来文案漂移。
+- **D11 未扩展**：中断前子代理留下的每卡预算实验代码已全部撤回，仅保留 ledger 的 `depends: []` 死依赖清理。depends/budget/layer 的完整语义不在本轮擅自改变。
+- **结构项暂缓**：D3 权重快照、D38 会话活跃预留、D4/D39 owner token + fail-closed、D20 重试/超时配置、D41 上下文预算均只完成根因和最小方案评估；用户选择全部暂缓。D4/D15-cursor 等目录外需求未施工、未绕道。
+- **验证**：本批聚焦组合 **24 passed**；扩展组合（含 route/cards/QDAgent/budget/grounding）**73 passed**；`python -m compileall -q app/agent` 与 CI 同款 `python -m compileall -q app/ scripts/` 均通过。首次全量为 **2549 passed / 19 skipped / 5 xfailed / 5 failed**：其中目录外 scheduler `events` 缺失为已知问题；3 个 D5 测试因 SimpleNamespace 不支持 weakref 修正为可 weakref 宿主替身，1 个 smoke 因 `_label_hold(` 换行误报修正静态断言。修正后相关套件 **53 passed**。全量复跑最终为 **2553 passed / 19 skipped / 5 xfailed / 1 failed**；唯一失败仍是目录外既有 `tests/present/test_scheduler_imports.py`：scheduler 延迟导入 `app.market_cn.auto.events`，但目标无该契约名。按用户“快速结束、以免问题扩大化”要求停止施工，未修改目录外 scheduler/market_cn，未执行任何 git 命令。
