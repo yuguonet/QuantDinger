@@ -83,6 +83,10 @@ services:
       dockerfile: Dockerfile
       args:
         BASE_IMAGE: ${IMAGE_PREFIX:-}python:3.12-slim-bookworm
+        # 代码版本标识（可复现留痕的唯一来源）：默认 unknown。
+        # 建议：export QD_CODE_VERSION=$(git rev-parse --short HEAD) 后再 up --build；
+        # 或 docker compose build --build-arg QD_CODE_VERSION=<sha>。
+        QD_CODE_VERSION: ${QD_CODE_VERSION:-unknown}
     container_name: quantdinger-backend
     restart: unless-stopped
     depends_on:

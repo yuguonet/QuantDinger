@@ -48,6 +48,13 @@ ENV PYTHONUNBUFFERED=1
 ENV PYTHON_API_HOST=0.0.0.0
 ENV PYTHON_API_PORT=5000
 
+# 代码版本标识（run 级可复现留痕的唯一来源）。
+# 构建期注入：docker compose build --build-arg QD_CODE_VERSION=$(git rev-parse --short HEAD)
+# 或 export QD_CODE_VERSION=... 后 up --build（compose 透传同名变量）。
+# 运行期**不**读 .git：.dockerignore 已排除 .git，镜像里没有仓库；本文件也不执行 git 命令。
+ARG QD_CODE_VERSION=unknown
+ENV QD_CODE_VERSION=${QD_CODE_VERSION}
+
 # Use entrypoint script to check SECRET_KEY before starting
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
