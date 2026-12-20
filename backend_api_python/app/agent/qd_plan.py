@@ -255,14 +255,16 @@ class PlanService:
         # P1（2026-12-20）：证据继承默认关；只有显式续问（继续/接着…）打开。
         # run() 入口一次性转移到 `_qd_inherit_evidence`，避免跨请求残留。
         self._host._qd_inherit_evidence_pending = False
-        # 空域/闲聊（2026-12-19 收敛）：路由**只判域**；无域 ⇒ 交主链 `chat_reply`
-        # 用完整 messages + 无工具做一次正常对话（与超预算收尾同通道）。
-        # 不再让路由生成答复：路由是无状态窄任务、答复是有状态对话，职责不能混。
+        # 空域/通用任务（2026-12-20 用户反馈修正）：路由判「无域」不再走无工具直答
+        # —— 那会让"今天北京天气"这类**无域但需要工具**的请求完全没有 web_search
+        # 等基础工具（实测答"无法查询天气"）。改为交主链 run：core 层
+        # （tools/ 根目录 common/meta + mimo 原生，见 qd_config.CORE_TOOL_DOMAINS）
+        # 默认下发，不预选任何域工具（selected=[]），成本≈一次普通对话轮。
         # 开关 QD_DOMAIN_ROUTE_CHAT=0 可关（关 ⇒ 空域仍走原 plan 路径）。
         _route = None
         _q = self._preselect_query(task)
         _run_message = _q
-        # 延迟口径（2026-12-20）：路由与 plan 是**串行**（空域要先决定跳过 plan），
+        # 延迟口径（2026-12-20）：路由与 plan 是**串行**（空域要先决定是否跳过 plan），
         # 两段分别计量进 report，供与 trace/plan_stats 对账。
         import time as _time
         _t_route0 = _time.perf_counter()
@@ -275,22 +277,20 @@ class PlanService:
                 # source=off（总开关关/无卡片）不算“判空域”，交回原 plan；
                 # 否则关掉路由会让所有消息都被当成闲聊直答。
                 if _route.get("source") != "off" and not _route.get("domains"):
-                    _txt = str(self._host.chat_reply(_q) or "").strip()
-                    if _txt:
-                        report = {"enabled": True, "selected": [],
-                                  "reason": "chat_direct",
-                                  "catalog_size": 0, "unknown": [], "raw": "",
-                                  "query": _q[:200], "domains": [],
-                                  "route_signal": _route, "direct_answer": _txt,
-                                  "route_ms": round(
-                                      (_time.perf_counter() - _t_route0) * 1000, 1)}
-                        self._host.last_plan_report = report
-                        # K4（2026-12-20）：本轮路由域按 run 落到宿主，供 pre_plan
-                        # 卡片装配使用（pre_plan 早于 plan 产出 task_spec）。
-                        self._host._qd_run_domains = []
-                        self._plan_prerun = True
-                        logger.info("[route] 空域对话（跳过 plan/run）: %s", _txt[:40])
-                        return report
+                    report = {"enabled": True, "selected": [],
+                              "reason": "general_tools",
+                              "catalog_size": 0, "unknown": [], "raw": "",
+                              "query": _q[:200], "domains": [],
+                              "route_signal": _route,
+                              "route_ms": round(
+                                  (_time.perf_counter() - _t_route0) * 1000, 1)}
+                    self._host.last_plan_report = report
+                    # K4（2026-12-20）：本轮路由域按 run 落到宿主，供 pre_plan
+                    # 卡片装配使用（pre_plan 早于 plan 产出 task_spec）。
+                    self._host._qd_run_domains = []
+                    self._plan_prerun = True
+                    logger.info("[route] 空域通用任务（core 工具链）: %s", _q[:40])
+                    return report
                 # 非空域的短追问（继续/接着…）：把上一轮用户目标内联进本轮任务，
                 # 并禁用 recall——否则模型会去翻长期记忆旧案例（实测「继续」答成
                 # 几天前的选股池，而不是承接上一轮读文件任务）。

@@ -1631,12 +1631,10 @@ class QDAgentService:
             #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ _run_inner 走原路径
             #    （reset+预选照常，只是没有技能提示）⇒ 与改造前一致。
             skill_hint = ""
-            _direct = ""
             _run_message = message
             try:
                 _pre = agent.plan_prerun(message) or {}
                 skill_hint = str(_pre.get("skill") or "")
-                _direct = str(_pre.get("direct_answer") or "")
                 # 短追问（继续/接着…）已被 plan_prerun 内联上一轮目标：
                 # 进 agent 的任务用内联文本，模型才知道"继续什么"。
                 _run_message = str(_pre.get("run_message") or message)
@@ -1644,10 +1642,6 @@ class QDAgentService:
                 _warn_once("preselect",
                            "[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
                            ": %s: %s", type(e).__name__, e)
-            if _direct:
-                # 空域/闲聊：主模型已用完整 messages 无工具回答，跳过 plan/工具循环。
-                logger.info("[route] 空域对话（跳过 run）: %s", _direct[:40])
-                return _direct
             # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
             #   候选快照 = 预选 report 的 skill_catalog.candidates（eligible 全集 +
             #   分数 + 曝光标记，漏斗 eligible_but_not_exposed 的判据源）；选中技能

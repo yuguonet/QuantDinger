@@ -1017,41 +1017,6 @@ class QDAgent(MimocodeAgent):
             return success_status, text
         return "truncated", hint
 
-    def chat_reply(self, message: str) -> str:
-        """空域/闲聊：主模型做一次**无工具对话**（完整 messages 上下文）。
-
-        【为什么在这里】路由只判域、不生成答复（见 domain_router 头注释）。空域时
-        由主模型带着完整会话历史回答——与 `_no_tool_summary_turn` 同通道
-        （`no_tools=True`），但语义是「正常对话」而非「超预算收尾」。这样「好的/
-        谢谢」能看到上一轮内容，不会丢上下文，也不会像分类器那样编造实时数据。
-
-        fail-open：查询失败返回 ""，调用方（PlanService.plan_prerun）回落原 plan 路径。
-        """
-        try:
-            if not self.messages:
-                # 首轮 seed system（与 _run_inner 同一逻辑）：否则 no-tools 查询没有
-                # 系统提示，人格/纪律缺失。
-                try:
-                    self.extra_template_vars["tool_availability"] = \
-                        self._tool_face._tool_availability_text()
-                except Exception:
-                    pass
-                self.add_message("system",
-                                 self.render_template(self.config.system_template))
-            status, text = self._no_tool_summary_turn(
-                message, message, _RunStatus.IDLE.value, "chat")
-            if status == _RunStatus.IDLE.value:
-                return text
-            # 查询失败：撤回刚追加的 user（避免下一轮正常 run 重复入参）。
-            if (self.messages and self.messages[-1].get("role") == "user"
-                    and str(self.messages[-1].get("content") or "") == str(message)):
-                self.messages.pop()
-            return ""
-        except Exception as e:  # noqa: BLE001 —— 闲聊失败不阻断主链
-            logger.debug("[chat] 无工具对话失败(fail-open): %s: %s",
-                         type(e).__name__, e)
-            return ""
-
     def _enforce_output_length(self, status: str, message: str) -> tuple[str, str]:
         """显式总字数约束：带实际字数反馈的有界压缩，不机械截断语义。"""
         max_chars = int(getattr(self, "_qd_output_char_limit", 0) or 0)
