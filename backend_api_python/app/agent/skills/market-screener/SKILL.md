@@ -2,106 +2,154 @@
 name: market-screener
 description: 从A股全市场筛选短中线标的。用户问"今天买什么股""有什么好股票""短线/短中线选什么"时使用。不含个股分析。
 metadata:
-  version: 3.0.0
+  version: 3.1.0
   tags: market, screener, short_term, mid_term, a_share
   tools: run_skill
   entry_funcs: [run]
 ---
 
-# 全市场短中线选股 (market-screener v3)
+# 全市场短中线选股 (market-screener v3.1)
 
 > **执行型技能**：取数与判读在技能内部一次完成。你只需调一次 `run_skill`，然后按返回体的
 > `report_guide` 写结论。**禁止** `read`/`grep`/`bash`，**禁止**再逐个调用数据工具
-> （筛选/榜单/资金/竞价/K线）——旧版逐工具取数 + 读源码是 22 次 LLM、
-> 4 分钟的主因，v3 已把这段下沉为一次批量运行。
+> （筛选/榜单/资金/竞价/K线）。
 
 ## 一、调用（唯一入口）
 
 ```json
-run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 6}}')
+run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 10}}')
 ```
 
-- 可选参数：`day`（YYYY-MM-DD，空=当前数据日/盘前取上一交易日）、
-  `max_candidates`（1-10，默认 6）、`with_auction`（默认 true）。
+- 可选参数：`day`（YYYY-MM-DD，空=当前数据日/盘前与盘中取上一交易日）、
+  `max_candidates`（1-10，默认 10）。
 - 同轮同名同参重复调用会被执行层去重短路（直接回上次结果）——**不要把它当验证**。
 - 参数写在 `kwargs` 里；顶层直接写同名参数也会被折叠，但推荐 `kwargs` 写法。
+- **没有** `with_auction`：开盘竞价分支已取消（v3.1）。
 
 ## 二、返回体（证据终点，直接引用）
 
 | 字段 | 内容 |
 |---|---|
-| `day` | 数据日 |
-| `next_trade_day` | **执行窗口**：数据日的下一交易日（竞价候选就在这一天的开盘参与） |
-| `summary` | **首行结论（确定性生成）**：`title` / `headline` / `today_buyable` / `auction_relay` / `avoid` / `auction_window`。`title` 与 `headline` 都已带日期锚定，原样复制 |
-| `market` | 涨停/跌停/炸板家数、`broken_rate`、大盘主力净额、5 日方向序列、`cautious` |
-| `candidates[]` | **可买候选**（已过均线多头+换手；封板票不在内）：`close/ma5/ma10/ma20/ret5_pct/pos20/dist_ma20_pct/vol_ratio/structure` + `verdict/reasons/horizons` |
-| `auction_candidates[]` | **封板票 → `next_trade_day` 开盘竞价候选**：`stage/seal_yi/open_count/turnover/board` + **龙头分档** `lead_type/theme/theme_zt_count/lead_rank/theme_kind` + `verdict/reasons`。竞价承接字段取自 `next_trade_day` 那场集合竞价；未落库时 verdict 只按封板质量给 |
-| `counts` | 七池计数（universe/kept/pools） |
+| `day` | 数据日（已完结交易日） |
+| `session` | `mode`（premarket/auction/intraday/postmarket）、`is_intraday`、`hhmm`、`note` |
+| `summary` | **首行结论（确定性生成）**：`title`/`headline`/`buyable`/`watch`/`avoid`/`blocked`/`close_auction_anomalies`。`title`、`headline` 已带日期锚定，**原样复制** |
+| `market` | 涨停/跌停/炸板家数、`broken_rate`、大盘资金 `main_net_yi`+`main_net_as_of`、`direction_seq_5d`、`net5_sum_yi`、`cautious` |
+| `sector_focus` | 板块资金聚焦：盘中=当日板块榜（`top`/`breadth_in_pct`/`conservation_ratio`/`skewed`）；盘后=3/5/20 日累计（`top`/`outflow`/`inflow_boards`/`concentration`）+`signals` |
+| `candidates[]` | **可买候选（已过两道资金闸）**：`close/ma5/ma10/ma20/ret5_pct/pos20/dist_ma20_pct/vol_ratio/structure` + `lead_type/lead_role/lead_kind/leader_basis/theme/zt_streak/seal_yi` + `live_change_pct/live_fund_ratio`（仅盘中，量价两条证据） + `chip`（筹码：`avg_cost/profit_pct/dist_avg_cost_pct/concentration_90/range_90/support/resistance/peaks`）+ `states`（离散状态：结构/位置/乖离/量价/资金/筹码成本/获利盘/集中度/**筹码趋势**/**均线形态 ma_align·ma20_slope·ma_cross·ma_spread_pct·above_ma_n**/**MACD macd_pos·macd_cross·macd_hist**/**theme_rank 板块内涨停名次**/**sector_rank 板块资金榜名次**）+ `score`（**仅复测分与 T+1 把握度，不参与定档、不写进报告**）/`segments_used` + `seg1_yi/seg2_yi/rt_as_of` + `verdict/reasons` + **`buy_plan{zone,stop,valid_to,hold_until}`（买点区间/止损/各视界截止交易日）** + `horizons`（三视界条件推导：T+1 分档、T+3 趋势资金延续、T+5 环境主线；只 T+1 带把握度） |
+| `gate_blocked[]` | **被资金闸挡下**的票：`code/name/gate`（日线资金｜盘中资金）+`reasons` |
+| `close_auction` | 收盘竞价异动（仅盘后）：`rows[]`（`cl5_ret/tail3_ret/cl5_vr/flag`）+`anomalies`+`counts`；盘中为 `null` |
+| `counts` | 池计数 + `gate1_checked/gate1_passed/final` |
+| `trace` | **判断落库结果**：`{"written": n, "dedup": n}`，或 `{"skipped": "盘中不落库（判定未定稿）"}`。盘后已写进 `qd_agent_traces` 进入 T+N 复盘 |
+| `caliber` | 本期实际口径（波次/龙头/排序/权重/闸门阈值） |
 | `unknowns[]` | 未获取维度（必须如实写进结论） |
 | `source_errors` | 数据源失败明细（可用于说明原因，不用于编数） |
+| `cache_hits[]` | 本轮命中缓存的源（说明数据新鲜度，不改结论） |
 | `report_guide` | 输出模板与口径 |
 
-`horizons` 只有 `T+1` 带 `confidence`（把握度）；`T+3/T+5` 只给方向与触发/证伪，不给概率。
+`horizons` 只有 `T+1` 带 `confidence`；`T+3/T+5` 只给方向与触发/证伪，不给概率。
 
-## 三、输出格式（结论先行）
+## 三、输出格式（四段，结论先行）
 
 ```
 <标题：原样复制 summary.title>       ← 禁止自己造标题或写「明日/今天」
 <次行：原样复制 summary.headline>    ← 只能复制，不得改写桶别与只数
 
-① 市场一句：涨停/跌停/炸板/炸板率/大盘资金方向（数字取自 market）
-② 可买候选表：代码/名称/池(pools)/结构(structure)/换手/判定(verdict)/依据(reasons)（≤6 行，取自 candidates）
-③ 竞价候选表：代码/名称/板高(stage)/封单(亿)/**龙头档(lead_type+lead_role+theme+组内名次)**/判定（取自 auction_candidates）
-④ 重点票：只对 candidates 逐票写「T+1 看多(把握X%)｜T+3 中性｜T+5 …｜条件:…｜证伪:…」
-⑤ 风险一句：炸板率、连板高度、仓位建议
+① 可买清单（放最前，只列 verdict=机会区，按 rank 升序）：
+   代码｜名称｜龙头档(lead_type + lead_kind，如「龙头·龙一(炸板)」/「跟风」)｜
+   买点区间(buy_plan.zone 低~高)｜止损(buy_plan.stop)｜
+   方向 `T+1 看多(78)｜T+3 看多｜T+5 中性`
+   —— 用户只关心「买哪个、什么价位、到哪天有效」，一行一票，表下 ≤2 条理由。
+   **不单列「有效期到」**：方向列已隐含（最后一个看多视界就是有效期）。
+② 依据与背景（简短）：市场一句（涨停/跌停/炸板/炸板率 + 大盘净额与 5 日方向）、
+   板块一句（前 3 行业 + 集中度，数字取自 sector_focus）、观察区与被资金闸挡下的
+   票各一句话列名字（不展开）。
+③ 收盘竞价异动（仅盘后）：只写 flag=抢筹/抛压 的票与计数，标注「观察级」。
 ```
 
-结尾一句口径：`数据截至 <day>；非投资建议。`
+`states`（结构/位置/乖离/量价/资金/筹码/均线/MACD）是**回溯用证据**，不要铺成主表列；
+你的工作是把它们组合成 ≤2 条「为什么」，**不要折算成分数、不要加权、不要写总分**。
+`leader_basis` 在表下一句注明（盘后=分时涨停时间｜盘中=盘中量价齐升｜空间高度=板高）。
+`buy_plan` 的价位与日期**照抄**，不要自己算价、不要改日期（`valid_to` 是交易日历）。
 
 ## 四、硬规则
 
-1. **涨停≠可买（数据日当天）**：`auction_candidates` 里的票（含首板、2 板「可接力」、连板）
-   在**数据日当天**不得写进"可买"——它们是 `next_trade_day` 开盘的执行清单。
-   可买只统计 `candidates` 里 `verdict=机会区` 的票；`summary.headline` 已按此口径
-   生成且带日期锚定，**原样复制**。
-   ⚠ 不写「明日」：凌晨/盘前跑时数据日是上一交易日，"明日"与用户墙钟的"今天"冲突
-   （实测 002045：数据日 12-17 的竞价候选，就是 12-18 今天开盘可参与的票）。
-   标题与首行都从 `summary.title` / `summary.headline` 原样复制，全文只用具体日期。
-2. **早盘只做龙头**（2026-12-18 用户裁定）：`auction_candidates` 的 `lead_type`
-   必须如实写出（`龙头`/`跟风`/`孤票`）+ `lead_role`（日内领涨/空间高度/双料）
-   + `theme` + `theme_zt_count` + `lead_rank`。**龙头 = 同板块内当日涨停最早者**
-   （板块=细分行业优先，行业单只时用概念题材；**行业与题材冲突时以行业为准**；
-   **竞价窗口仅 09:25~09:35**，窗口外封板不算领涨、不进竞价清单），
-   组内最高板（≥2 且高于最早那只）也算龙头。
-   `verdict` 含「早盘不做」的票（跟风/孤票）只能写进「不做/回避」一栏，**严禁**
-   改写成可接力或建议竞价买入。
-3. **auction 没有 horizons**：竞价候选只写封单/开板/换手/竞价承接与 `verdict`，
-   严禁为其编造 T+1 方向、触发位或证伪位（该字段只存在于 `candidates`）。
-4. **数字只来自返回体**：不引用未返回的数字，不自行排序/评分；`unknowns` 列出的维度
-   写「未获取」，不猜、不编抢筹。禁止自算分数（炸板率直接写 `broken_rate`）。
-5. **方向词五选一**：看多 / 看空 / 中性 / 证据不足 / 未知；`证据不足 ≠ 看空`。
-6. **不改判**：`verdict`/`horizons` 已由技能确定性给出；你的职责是组织语言与取舍，
-   不是二次投票。
-7. 只对返回体里出现过的票下判定，不把单票结论推广到全池计数。
+1. **涨停≠可买**：v3.1 起**封板票不进候选表**（`candidates` 只含已过两道资金闸、
+   且当日未封板的票，含炸板未回封）。全文禁止出现"竞价可接力/明日打板"这类清单。
+2. **两道资金闸是前置的**：`gate_blocked` 里的票只是"被挡"，**不得**改写成可买；
+   `unknowns` 含"资金未获取"时写「资金闸未获取」，不得当作通过或否决。
+3. **不改判**：`verdict`/`horizons` 由技能按**分层判据**确定性给出；你只组织语言与取舍，
+   不重算分数、不二次投票、不写加权/总分。`观察区 ≠ 可买`，`证据不足 ≠ 看空`。
+   `score` 只是复测分（还用作 T+1 把握度），不参与定档，也不要写进表格。
+4. **分段不是权重游戏**：盘中段1/段2/段3 = 0.2/0.3/0.5 只用于合成复测分；盘后只有段3。
+   档位来自分层判据（结构→位置→资金），禁止给盘后编"盘中资金"。
+5. **收盘竞价只做观察**：`close_auction` 仅盘后有；只写 `flag` 与计数，不写方向、买点、
+   仓位建议。15:00 前该块为 `null` 属正常。
+6. **数字只来自返回体**：不引用未返回的数字，不自行排序/评分（candidates 已带 `rank`，
+   按 rank 输出）；炸板率直接写 `market.broken_rate`（分母是 涨停+炸板），不要自拼比例。
+7. **日期锚定**：全文只用具体日期（`summary.title`/`headline` 已锚定），
+   禁止「明日/今天/次日」这类相对日期词。
+8. 只对返回体里出现过的票下判定，不把单票结论推广到全池计数。
 
-## 五、判据与阈值（运行期不要读 references）
+## 五、口径（运行期不要读 references）
 
-- 判据（维度 0-6：支撑 > 位置 > 量价 > 资金 > 市场状态 > 可执行性）已编码在
-  `scripts/run.py`；`references/` 是历史完整存档，**运行期禁止读取**（旧版正是读它耗时）。
-- 可调阈值（env，重启进程生效）：`QD_SCR_BROKEN_RATE_CAUTION`(25) /
-  `QD_SCR_OUTFLOW_DAYS`(3) / `QD_SCR_SEAL_MIN_YI`(0.5) / `QD_SCR_KLINE_DAYS`(30) /
-  `QD_SCR_AUCTION_MIN_YI`(0.5) / `QD_SCR_FLOW_DAYS`(5) / `QD_SCR_AUCTION_TOPN`(60) /
-  `QD_SCR_TAG_NOISE`（非题材标签黑名单，逗号分隔；默认 融资融券/沪深股通/专精特新/地域板块等）/
-  `QD_SCR_AUC_WIN_START`(09:25) / `QD_SCR_AUC_WIN_END`(09:35)（竞价有效窗口）。
+- **波次**：连续 `QD_SCR_WAVE_BREAK_DAYS`(3) 个无涨停日断波；窗口涨停占比**严格 >**
+  `QD_SCR_WAVE_MIN_DENSITY`(0.5)；波首=断波后首个涨停。例：`00011001`=3 板、`00110001`=1 板、
+  `00011`=2 板。
+- **龙头（盘后/盘中两套口径）**：同板块（细分行业优先，成员≥2；行业单只才用去噪概念）内
+  **盘后**取当日**最先涨停**者=龙一（在整个板块/概念成员里选，封板池 ∪ 炸板池，时间取
+  分时首次涨停）；**盘中**只在该板块**已识别的龙头/跟风梯队内**按「谁先领涨」重排——
+  领涨 = **量价齐升**：当日涨幅与资金流入强度（`fund_circ_ratio`，按流通市值归一）两条轴
+  同时靠前，单边大不算；涨幅前三记龙一/龙二/龙三。
+  同 2 分钟内涨停记龙二/龙三（盘后口径）；
+  组内最高板（≥2 且高于最早、且是封板票）=空间高度；同一只=双料；行业与题材冲突以行业为准。
+  炸板票可认龙一/龙二/龙三，但带 `lead_kind=炸板` 且不参与「空间高度」；
+  `leader_basis` 标明该档是按分时涨停时间、实时涨幅还是板高认定的，报告须如实写出。
+- **排序**：龙头档 → |2−连板| → 封单↓ → 代码，取前 10；「<3板 且 强封单+开板0」追加在后。
+- **评分**：盘中把 段1(最近5分钟) / 段2(09:30→T−5min) / 段3(日线) 按 0.2/0.3/0.5 合成
+  **复测分**；盘后只有段3。**档位不看分数**，看分层判据：结构主档（均线空头→偏空区）→
+  位置（20日位置>85 或乖离>15% 不判机会）→ 资金（5/20日双流出不判机会）→ 量价/筹码
+  只做状态标注。`score` 仅用于 T+1 把握度与跨轮复测。
+- **筹码（参考项）**：`chip.avg_cost` = 筹码平均成本（**主力价位代理**），
+  `chip.concentration_90` = 筹码集中度（**主力仓位代理**：高=控盘强，低=筹码发散），
+  `chip.profit_pct` = 获利盘（>80% 兑现压力、<20% 套牢重）；`chip.evolution` 是近 5 日
+  演化（成本上移 + 宽度收敛=吸筹，宽度扩张=派发/换手）。它**不设门槛、不参与加减分、
+  不参与排序键、不得单独改变 verdict**——筹码好而结构/资金差，照样不买。
+  来源 = K 线三角分布+时间衰减（`compute_chip_core`），是**分布代理不是真实持仓**，
+  禁止写成「主力持仓 xx%」；数据缺失时 `chip=null`，states 里对应项为 null。
+- **盘中 VWAP（仅盘中）**：`states.vwap` = 当日成交量加权均价（`ΣΔvol×last / 累计量`，
+  来自 `realtime_snapshot` 分钟快照），`dist_vwap_pct` = 现价偏离%，`px_vs_vwap` =
+  均价上方/下方/附近（±0.15%）。它是**当天多空成本线**：长时间压在均价下方 = 今天进场
+  的人整体亏钱、反弹有抛压；站上均价且回踩不破 = 承接有效。盘后不出该项（日线没有
+  成交额字段，VWAP 对次日已无实时意义），缺失时 `states` 无此键。
+- **均线/MACD 形态（参考标签）**：`states.ma_align`（多头排列/空头排列/均线纠缠）、
+  `ma20_slope`（上翘/走平/下弯，阈值 ±0.3%）、`ma_cross`（近 5 日 MA5 上穿/下穿 MA20）、
+  `ma_spread_pct`（MA5 与 MA20 距离%）、`above_ma_n`（站上几条均线）、`macd_pos`（零轴
+  上/下）、`macd_cross`（近 3 日金叉/死叉/多头/空头排列）、`macd_hist`（红/绿柱放大·缩短）。
+  全部由同一份 K 线确定性算出（MACD 12/26/9），只作综合判断的印证，**不参与定档**。
+- **两道闸**：闸1=个股 20 日与 5 日资金净占比同时为正（`stock_flow_daily`）；
+  闸2=当日分钟净额为正（`stock_flow_realtime`，仅盘中）。闸1 只对预排序前
+  `QD_SCR_GATE1_N`(20) 只执行——这是速度取舍，报告里按 `counts.gate1_checked` 如实披露。
+- **判断落库 + T+N 复盘**：盘后跑会写 `qd_agent_traces`（`layer='chain'`、
+  `name='market-screener'`、`parent_id IS NULL`），每只候选按 T+1/T+3/T+5 **各一行**，
+  `action` 由方向映射（看多→buy／中性→hold／看空→sell／证据不足→skip），`factors` 存
+  verdict+states+chip+龙头档。`chain/evaluator.auto_evaluate()` 每日扫 pending，按交易日历
+  算成熟日（T+1/T+3/T+5）后回写 `pnl_pct/correct`；**中性样本 `correct=NULL`，不进胜率**。
+  幂等（同 day+code+timeframe 不重复写）；盘中不落库；`QD_SCR_TRACE=0` 可关闭。
+- **阈值 env**（重启进程生效）：`QD_SCR_GATE_D20`(0) / `QD_SCR_GATE_D5`(0) /
+  `QD_SCR_GATE_RT_YI`(0) / `QD_SCR_SEG_MIN`(5) / `QD_SCR_SEG_SCALE_YI`(0.3) /
+  `QD_SCR_SEAL_MIN_YI`(0.5) / `QD_SCR_BROKEN_RATE_CAUTION`(25) /
+  `QD_SCR_CAU_RET`(1.0) / `QD_SCR_CAU_VR`(2.0) / `QD_SCR_WAVE_BREAK_DAYS`(3) / `QD_SCR_CHIP_DAYS`(60) /
+  `QD_SCR_WAVE_MIN_DENSITY`(0.5) / `QD_SCR_KLINE_DAYS`(30) / `QD_SCR_FLOW_DAYS`(5) /
+  `QD_SCR_TAG_NOISE`（非题材标签黑名单，逗号分隔）。
 
 ## 六、空结果 / 失败处理
 
-- `ok=true` 但候选为空：**空也是结论**——直接交付并说明口径（七池未产出/过滤后无票）。
+- `ok=true` 但候选为空：**空也是结论**——直接交付并说明口径（七池未产出/过滤后无票/被闸挡下）。
 - `source_errors` 非空：按 `unknowns` 标注缺失维度，不重试同一参数；
-  确需重试最多一次，且应改变 `day` 或条件，不要同参重跑。
-- `scan_eltdx_auction` 报「竞价快照未落库」在收盘后/09:25 前属**正常**（执行日竞价还没发生）：
-  不重试、不拿数据日早盘竞价顶替，竞价候选只按封板质量写。
-- 技能超时/异常：如实告知失败原因，不回退到逐工具取数（那会重新引入旧版问题）。
+  确需重试最多一次，且应改变 `day`。
+- 盘中「分钟级资金未获取」：段1/段2 缺失，权重已按段3 归一——如实写"盘中资金未获取"，
+  不要编盘中净额，也不要因此否决候选。
+- 收盘竞价 `counts.samples=0`：写"尾盘 bar 不足/未定稿"，不重试、不编数据。
 
 > 本技能 = `scripts/run.py`（确定性取数与判读）+ 本文（调用契约与写作规范）。
-> 数据取自既有工具（筛选池/榜单/资金流/竞价/K线），单次批量调用，不另建取数链。
+> 数据取自既有工具（筛选池/榜单/资金流/K线/板块资金），单次批量调用，不另建取数链。

@@ -249,21 +249,30 @@ def _load_prev_broken(day: str) -> Dict[str, Dict[str, Any]]:
 
 
 def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
-    """从K线低位首板起统计「N天M板」波次（不按固定窗口）。
+    """统计「N天M板」波次（断波口径，2026-12-20 用户锁定）。
 
-    口径（2026-12-04 用户裁定，替代废弃的固定 M5/M7/M10）：
-      · 波首 = 低位启动的首板：从最近一个涨停日向回扩展窗口，只要窗口内
-        涨停密度（涨停数/交易日数）仍 >= QD_SCR_WAVE_MIN_DENSITY（默认 0.5）
-        就继续向前扩；跌破即停，窗口内首个涨停日即波首。
-      · 断板占比过高的散板（如 5天2板 = 40% < 50%）不并入本波 ⇒ 不算高度。
-      · wave_low_price = 波首前一交易日收盘（低位启动价）。
-    为什么必须重算：continuous_zt_days 是**严格连续**口径，断一天即归零，
-    高位分批/反包形态会被显著低估（2026-12-03 002642：连续=2，实际
-    10天7板）。涨停判定复用 _load_lianban 既有口径，不引入第二套阈值。
+    口径（替代 2026-12-04 的「密度回溯」版）：
+      · **断波**：从最近一个涨停日向前数，连续 QD_SCR_WAVE_BREAK_DAYS（默认 3）个
+        无涨停日即断——断点之后的第一个涨停日就是波首。
+      · **密度闸**：窗口涨停占比必须**严格大于** QD_SCR_WAVE_MIN_DENSITY（默认 0.5）；
+        不足则丢掉窗口内更早的涨停（那属于上一波，断层已经把它切开）。
+      · 波首 = 断波后首个涨停日；wave_low_price = 波首前一交易日收盘（低位启动价）。
+
+    实例（1=涨停，从左到右由旧到新）：
+      `00011001` → 断点在最后 3 个 0 之前 ⇒ 窗口 days4~8 = 5 日 3 板（0.6 > 0.5）= 3 板；
+      `00110001` → 最后一个涨停前已连续 3 个 0 ⇒ 窗口只有它自己 = 1 板；
+      `00011`    → 2 日 2 板 = 2 板。
+      （旧实现把 `00011001` 算成 1 板：它按「密度仍 ≥0.5 才继续扩」，跨过 2 个 0
+       后密度跌到 0.4 就停，正好把 3 板压成 1 板。）
+
+    为什么必须重算：continuous_zt_days 是**严格连续**口径，断一天即归零，高位
+    分批/反包形态会被显著低估（2026-12-03 002642：连续=2，实际 10天7板）。
+    涨停判定复用 _load_lianban 既有口径，不引入第二套阈值。
     """
     from app.data_sources.screen_query import kline_batch
     tol = _env_float("QD_SCR_LB_TOL", 0.2)
     min_density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
+    break_days = max(1, _env_int("QD_SCR_WAVE_BREAK_DAYS", 3))
     lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
     try:
         bars = kline_batch(sorted(set(codes)), days=lookback, as_of=day)["codes"]
@@ -290,32 +299,55 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
         if not zt_idx:
             continue
         last = zt_idx[-1]
-        # 从最近涨停日向回扩展：密度仍 >= 阈值才并入（低位散板被切在波外）
-        lo = last
-        cnt = 1
+        # ① 断波：连续 break_days 个无涨停日即断，窗口下界停在断点后的第一个涨停
+        lo, run = last, 0
         for j in range(last - 1, -1, -1):
-            new_cnt = cnt + flags[j]
-            new_days = last - j + 1
-            if new_cnt >= min_density * new_days:
-                lo = j
-                cnt = new_cnt
-            else:
-                break
-        # 波首 = 窗口内首个涨停日（flags[k] 的涨幅实现日是 arr[k+1]，
-        # 故日期取 arr[first+1]、低位启动价取波首前一日收盘 arr[first]）
+            if flags[j] == 0:
+                run += 1
+                if run >= break_days:
+                    break
+                continue
+            run = 0
+            lo = j
         first = next(i for i in range(lo, last + 1) if flags[i] == 1)
+        # ② 密度闸（严格 >）：不足则丢掉窗口内最早的涨停（属上一波），直到满足
+        while True:
+            wave_days = last - first + 1
+            wave_zt = sum(flags[first:last + 1])
+            if wave_zt <= 1 or wave_zt / float(wave_days) > min_density:
+                break
+            nxt = next((i for i in range(first + 1, last + 1) if flags[i] == 1), None)
+            if nxt is None:
+                break
+            first = nxt
         wave_days = last - first + 1
         wave_zt = sum(flags[first:last + 1])
         density = wave_zt / float(wave_days) if wave_days else 0.0
         out[code] = {
+            # flags[k] 的涨幅实现日是 arr[k+1]：日期取 arr[first+1]，
+            # 低位启动价取波首前一日收盘 arr[first]
             "wave_start": str(arr[first + 1].get("time") or "")[:10],
             "wave_days": int(wave_days),
             "wave_zt": int(wave_zt),
             "wave_density": round(density, 2),
-            "wave_valid": bool(density >= min_density),
+            "wave_valid": bool(density > min_density),
             "wave_low_price": float(arr[first].get("close") or 0),
         }
     return out
+
+
+def _close_auction_rows(day: str, codes: List[str]) -> Tuple[Dict[str, Dict[str, Any]], List[dict]]:
+    """收盘集合竞价代理量（14:55~15:00 窗口）：tail3_ret / cl5_ret / cl5_vr。
+
+    数据源 `screen_query.auction_proxy_1m`（kline_1m 复算，可回测）。尾盘常态只有
+    14:55/14:56/14:57/15:00 四根 bar（14:58、14:59 进入集合竞价后无连续成交），
+    窗口 bar 不足或前收缺失的票进 missing，**不补 0**。
+    """
+    from app.data_sources.screen_query import auction_proxy_1m
+    res = auction_proxy_1m(day=day, codes=codes) or {}
+    rows = {str(k): v for k, v in (res.get("rows") or {}).items() if isinstance(v, dict)}
+    miss = list((res.get("meta") or {}).get("missing") or [])
+    return rows, miss
 
 
 def _load_lianban(day: str, window: Optional[int] = None,
@@ -551,7 +583,8 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
     }
 
 
-def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
+def screen_pool(day: str, *, with_lhb: bool = True,
+                with_close_auction: bool = False) -> Dict[str, Any]:
     """全市场选股管道（七池加载 → 均线/换手过滤），Agent/技能直调。
 
     落盘渐进披露（2026-12-11 用户裁定）：数据本体全量写 tmp 文件、上下文
@@ -562,6 +595,9 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     Args:
         day: 目标交易日 YYYY-MM-DD
         with_lhb: False 跳过龙虎榜（盘中当日榜未发布时用）
+        with_close_auction: True 时给过滤后候选补「收盘集合竞价」代理量
+            （tail3_ret/cl5_ret/cl5_vr，来自 kline_1m 尾盘窗口）。**只有当日
+            15:00 后（kline_1m 定稿）调用方才该传 True**；盘中传 True 只会拿到空表。
     """
     import json as _json
     import time as _t
@@ -570,6 +606,22 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
         return ToolResult(success=False, error="无法解析数据日（交易日历不可用）")
     collected = _collect(day, with_lhb=with_lhb)
     filtered = _apply_filter(collected["universe"], day)
+    # 收盘竞价（规则5：盘后观察级，15:00 前不缓存）。挂在 kept 记录上随落盘走，
+    # 不新增取数链；缺失如实写 missing，不补 0。
+    cau: Dict[str, Any] = {"n": 0, "as_of": day, "missing": []}
+    if with_close_auction:
+        try:
+            _rows, _miss = _close_auction_rows(day, sorted(filtered["kept"]))
+            for _c, _r in _rows.items():
+                if _c in filtered["kept"]:
+                    filtered["kept"][_c]["close_auction"] = _r
+            cau = {"n": len(_rows), "as_of": day, "missing": _miss[:20],
+                   "caliber": ("kline_1m 尾盘窗口 14:55~15:00（14:58/14:59 集合竞价"
+                               "无连续成交，常态 4 根 bar）")}
+        except Exception as e:
+            logger.warning("[SCR] 收盘竞价取数失败: %s", e)
+            cau = {"n": 0, "as_of": day,
+                   "missing": [{"code": "*", "reason": f"{type(e).__name__}: {e}"}]}
     _p = ""
     try:
         # 根定位（cwd 无关）：__file__ 在工具执行面可能是相对路径（abspath 随
@@ -588,6 +640,7 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
             _fh.write(_json.dumps({
                 "day": day, "universe": collected["universe"],
                 "pools": collected["pools"], "filtered": filtered,
+                "close_auction": cau,
             }, ensure_ascii=False))
         _p = _d
     except Exception:
@@ -640,6 +693,7 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
                                  "seal_sum_yi": {k: round(v / 1e8, 2)
                                                 for k, v in _seal.items()}}},
             "top5": [kept[c] for c in top5],
+            "close_auction": cau,
             "path": _p,
             "按需读取": ('执行到对应步骤时用 read(file_path="%s") 取全量——'
                         '完整行/池明细/拒绝清单都在文件里，按需取不整篇灌入' % _p),
@@ -653,5 +707,6 @@ def screen_pool(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
         "universe": collected["universe"],
         "pools": collected["pools"],
         "filtered": filtered,
+        "close_auction": cau,
         "missing": collected.get("missing") or [],
     }

@@ -299,7 +299,8 @@ def _bump_eval_failure(root_id: int):
         logger.debug("[Evaluator] 失败计数写入失败 root_id=%s: %s", root_id, e)
 
 
-def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
+def evaluate_pending(days_old: int = 1, market: str = "CNStock",
+                     limit: int = 100) -> Dict[str, Any]:
     """评估所有待验证的决策记录。
 
     查找 qd_agent_traces 中 exit_date IS NULL 的根节点，
@@ -319,7 +320,7 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock") -> Dict[str, An
              "not_mature": 0, "truncated": 0, "calendar_unavailable": 0}
     today = date.today()
 
-    pending = store.query_pending_verify(days_old=days_old, limit=100)
+    pending = store.query_pending_verify(days_old=days_old, limit=limit)
 
     for item in pending:
         root_id = item["id"]
