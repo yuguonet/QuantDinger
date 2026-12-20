@@ -251,7 +251,9 @@ def test_no_comment_references_a_nonexistent_test_file() -> None:
     _RETIRED_REF_PAIRS = {
         "tests/_p9_planner_baseline.py": {"tests/_p9_preselect_baseline.py"},
     }
-    pat = _re.compile(r"tests/[A-Za-z0-9_./\-]+\.py")
+    # 2026-12-20：必须整体捕获可选 `app/agent/` 前缀，否则
+    # `app/agent/tests/test_x.py` 会被当成 `tests/test_x.py` 误报（真文件在前缀下）。
+    pat = _re.compile(r"(?<![\w./-])((?:app/agent/)?tests/[A-Za-z0-9_./\-]+\.py)")
     bad: list = []
     for py in _iter_py(_BACKEND):
         if py.name == Path(__file__).name:      # 本文件自己的说明文字里含这些名字
@@ -260,12 +262,12 @@ def test_no_comment_references_a_nonexistent_test_file() -> None:
         if src is None:
             continue
         for m in pat.finditer(src):
-            target = _BACKEND / m.group(0)
+            target = _BACKEND / m.group(1)
             if not target.exists():
-                if m.group(0) in _RETIRED_REF_PAIRS.get(
+                if m.group(1) in _RETIRED_REF_PAIRS.get(
                         py.relative_to(_BACKEND).as_posix(), set()):
                     continue
-                bad.append(f"{py.relative_to(_BACKEND).as_posix()} → {m.group(0)}")
+                bad.append(f"{py.relative_to(_BACKEND).as_posix()} → {m.group(1)}")
     assert not bad, (
         "以下注释引用了不存在的测试文件（幻觉引用，会让人以为有守卫其实没有）：\n  "
         + "\n  ".join(sorted(set(bad))))

@@ -284,7 +284,7 @@ TRANSIENT_CONTROL_MARKERS = (
 
 # 运行时自动登记的前缀（`control_message` 发现未静态登记时追加）。
 # 语义：**自愈优先于报错**——先保证这条控制消息下一轮一定被清掉（不污染），
-# 再把"你忘了补表"留痕出来；`tests/test_control_message.py` 断言本表为空。
+# 再把"你忘了补表"留痕出来；`app/agent/tests/test_control_message.py` 断言本表为空。
 _EXTRA_CONTROL_MARKERS: list = []
 
 

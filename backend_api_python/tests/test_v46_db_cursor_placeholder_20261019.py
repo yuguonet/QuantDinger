@@ -40,7 +40,7 @@ from app.utils.db_postgres import PostgresCursor
 
 BACKEND = Path(__file__).resolve().parents[1]
 EVALUATOR = BACKEND / "app" / "agent" / "chain" / "evaluator.py"
-SKILL_EVENTS = BACKEND / "app" / "agent" / "chain" / "skill_events.py"
+SKILL_EVENTS = BACKEND / "app" / "agent" / "skill_state" / "skill_events.py"
 SKILL_BREWER = BACKEND / "app" / "agent" / "chain" / "skill_brewer.py"
 
 

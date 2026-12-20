@@ -90,6 +90,15 @@ from .qd_budgeting import BudgetService, register_budget_hooks
 from .qd_aftercare import AftercareService, register_aftercare_hooks
 from .qd_grounding import GroundingService, _label_hold
 
+
+# 注入类 effect（inject_context / rewrite）的「是否真正应用」取决于调用方是否
+# 消费 `_card_apply` 的返回串：pre_plan/pre_action/post_action/on_replan/
+# pre_deliver 都会把它并入上下文或交付文本；post_deliver/on_trace 的返回值被
+# 丢弃 ⇒ 不能记 injected（否则注入率虚高，P3 2026-12-20）。
+_INJECT_CONSUMED_HOOKS = frozenset({
+    "pre_plan", "pre_action", "post_action", "on_replan", "pre_deliver",
+})
+
 def _purge_transient_control(messages: list) -> int:
     """从会话消息里清除**上一轮遗留**的瞬态控制消息（防跨轮污染，2026-10-14）。
 
@@ -454,21 +463,44 @@ class QDAgent(MimocodeAgent):
     def _run_domains(self) -> list:
         """本轮域集合（K4 卡片按域装配；空 = 域未知 ⇒ 通用卡照跑）。
 
-        只在 plan 已产出本轮任务规格后取域（`_qd_task_spec` 每 run 重置）；
-        否则 `last_plan_report` 可能是上一轮残留，不能用来裁剪本轮卡片。
+        【2026-12-20 修正】原来只认 `_qd_task_spec`：spec 每 run 清空且 plan 之后
+        才有值 ⇒ `pre_plan`（plan 之前）恒拿不到域（首轮空列表；会话复用则把
+        **上一轮** spec.domain 混进来）。现在：
+          1. `_qd_run_domains` = 本 run 的路由域事实（run() 重置；plan_prerun 写入，
+             pre_plan 即可用）；
+          2. spec 存在时再补 plan 自声明域（spec 仍以本轮为准，已不再跨 run 残留）。
         """
+        out = [str(d).strip() for d in (getattr(self, "_qd_run_domains", None) or [])
+               if str(d).strip()]
         spec = getattr(self, "_qd_task_spec", None)
-        if not isinstance(spec, dict):
-            return []
-        out: list = []
-        rep = getattr(self, "last_plan_report", None) or {}
-        doms = rep.get("domains")
-        if isinstance(doms, (list, tuple)):
-            out = [str(d).strip() for d in doms if str(d).strip()]
-        d0 = str(spec.get("domain") or "").strip()
-        if d0 and d0 not in out:
-            out.insert(0, d0)
+        if isinstance(spec, dict):
+            rep = getattr(self, "last_plan_report", None) or {}
+            doms = rep.get("domains")
+            if isinstance(doms, (list, tuple)):
+                for d in doms:
+                    d = str(d).strip()
+                    if d and d not in out:
+                        out.append(d)
+            d0 = str(spec.get("domain") or "").strip()
+            if d0 and d0 not in out:
+                out.insert(0, d0)
         return out
+
+    def _run_scoped_messages(self) -> list:
+        """本轮消息窗口：run 起始锚点**之后**的消息（证据门唯一读取面的来源）。
+
+        锚点匹配用**对象身份**（`is`）而非内容相等：重复提问时同内容消息不会被
+        误当锚点。锚点被 `_purge_transient_control` 删掉（极罕见）⇒ 回落全历史；
+        fail-open 方向是"多给证据"，不因窗口计算失败而误拦交付。
+        """
+        msgs = getattr(self, "messages", None) or []
+        anchor = getattr(self, "_qd_run_msg_anchor", None)
+        if anchor is None:
+            return msgs
+        for i, m in enumerate(msgs):
+            if m is anchor:
+                return msgs[i + 1:]
+        return msgs
 
     def _delivery_check_enabled(self) -> bool:
         """交付词面核对是否适用（域卡片 `policy.delivery_check`，默认适用）。
@@ -540,10 +572,19 @@ class QDAgent(MimocodeAgent):
 
     def _card_apply(self, emissions, phase: str = ""):
         """应用 active 卡的 Effect；shadow 只落 card_shadow 观测。
-        §16 A：同时记录本轮 cards_active/cards_injected（run_finish 对照基线字段）。"""
+
+        §16 A 口径（2026-12-20 校正）：
+          · cards_active   = 本轮**以 active 身份执行过**的卡（并集，含 post_deliver）；
+          · cards_injected = 效果**真正应用**的卡——advise 进 messages，或
+            inject_context/rewrite 被调用方消费（`_INJECT_CONSUMED_HOOKS`）。
+        两者都按 run 并集累计，供 run_finish/aftercare 的对照基线读取。
+        """
         block = None
         injects = []
         _active, _injected = set(), set()
+        # 注入是否被消费：post_deliver/on_trace 的返回串无人接收（run() 忽略
+        # 返回值），这些 hook 的 inject 不算「已注入」。
+        _inject_consumed = phase in _INJECT_CONSUMED_HOOKS
         for em in emissions or []:
             card = getattr(em, "card", None)
             status = getattr(em, "status", "")
@@ -586,10 +627,13 @@ class QDAgent(MimocodeAgent):
                                             issue=str(e.payload)[:200])
                         except Exception:
                             pass
-                elif e.kind == "inject_context":
-                    injects.append(str(e.payload or ""))
-                elif e.kind == "rewrite":
-                    injects.append(str(e.payload or ""))
+                elif e.kind in ("inject_context", "rewrite"):
+                    # 2026-12-20：注入/改写在真正并入上下文时才记 cards_injected
+                    # （此前只有 advise 记 ⇒ ledger 台账注入在注入率里恒缺席）。
+                    _txt = str(e.payload or "")
+                    injects.append(_txt)
+                    if _txt.strip() and _inject_consumed:
+                        _injected.add(getattr(card, "id", "") or "")
         try:
             # §16 A（2026-12-17 复核）：按 run **累计**（并集），不是每次 hook 覆盖——
             # 一轮有 7 处 dispatch，覆盖式写入只剩最后一个 hook 的集合，落库不可信。
@@ -1201,6 +1245,25 @@ class QDAgent(MimocodeAgent):
             # §16 A：卡片生效/注入集合按 run 累计（_card_apply 并集写入），此处重置
             self._qd_cards_active = []
             self._qd_cards_injected = []
+            # K4（2026-12-20）：本 run 的路由域事实（plan_prerun 写入；pre_plan 前即可用）
+            self._qd_run_domains = []
+            # P1（2026-12-20）：证据门按 run 隔离。锚点 = 本请求开始前最后一条消息，
+            # 之后产生的 tool 消息才属于本轮语料（旧请求数字/工具域不得借道）。
+            # 续问继承由 plan_prerun 置 pending，此处**一次性转移**（plan_prerun 在
+            # service 侧先跑，故用 pending 而非直接读）。
+            # ⚠ 用 getattr：单元测试/精简宿主可能没有 messages 属性。
+            _msgs_now = getattr(self, "messages", None) or []
+            self._qd_run_msg_anchor = _msgs_now[-1] if _msgs_now else None
+            self._qd_inherit_evidence = bool(getattr(
+                self, "_qd_inherit_evidence_pending", False))
+            self._qd_inherit_evidence_pending = False
+            # 证据门的域词面信号：`last_user_query` 此前只有 qd_service 链路会设，
+            # 直调 run()（CLI/脚本/smoke）恒为空 ⇒ 域词面失效、只能靠工具域 ⇒
+            # demo/native 工具场景放行编造数字（test_4 回归根因）。
+            # 每 run 重设（防会话复用残留）；续写内联版由 plan_prerun 放 pending 优先。
+            _pq = str(getattr(self, "_qd_pending_last_query", "") or "")
+            self.last_user_query = _pq or str(task or "")
+            self._qd_pending_last_query = ""
             _round = 0
             status, message = "empty", ""
             while True:
@@ -1306,6 +1369,16 @@ class QDAgent(MimocodeAgent):
                         self.trace.emit("plan_replan", round=_round, status=status)
                     except Exception:
                         pass
+            # P1（2026-12-20）：保存本轮语料，供**下一次显式续问**继承（不扫全历史）。
+            # 先关继承标志，避免把已继承的上一轮语料滚雪球复制进 prev；
+            # 只保留尾部 200k（最新取数更相关，且防止会话内存无限膨胀）。
+            try:
+                self._qd_inherit_evidence = False
+                _corpus_now = self._grounding._observation_corpus()
+                self._qd_prev_corpus = _corpus_now[-200000:]
+                self._qd_prev_user_query = str(getattr(self, "last_user_query", "") or "")
+            except Exception:
+                pass
             # Phase A：交付前/后能力卡（num_linter annotate、ledger flush/metric）
             _dblock, dinj = self._card_dispatch("pre_deliver", message=message,
                                                 status=status)
@@ -1314,16 +1387,31 @@ class QDAgent(MimocodeAgent):
             if _dblock:
                 message = (str(_dblock) + "\n\n" + (message or ""))
             if dinj:
-                message = ((message or "") + "\n\n" + dinj)
+                # P2（2026-12-20）：卡片注入在 `_run_inner` 的三道硬约束**之后**发生，
+                # 追加前必须对追加段做确定性终审（字数/禁用承诺/数字溯源），否则
+                # `QD_CARD_LEDGER=active` 时台账摘要可绕过 grounding 进最终交付。
+                # block 段不在此列：它是 fail-closed 卡的安全文案，丢弃会改变阻断语义。
+                _why = self._grounding.guard_deliver_segment(
+                    dinj, base_len=len(str(message or "")),
+                    max_total=int(getattr(self, "_qd_output_char_limit", 0) or 0))
+                if _why:
+                    self._emit("card_inject_rejected", kind="inject_context",
+                               reason=_why, chars=len(str(dinj)))
+                else:
+                    message = ((message or "") + "\n\n" + dinj)
             # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
             try:
                 self.trace.emit("tool_face_final", **tool_face_snapshot(self))
             except Exception:
                 pass
-            self._aftercare._spawn_tail(message, status, self.trace)
+            # 2026-12-20（P3）：post_deliver/on_trace 也属于「本轮生效卡片」的一部分
+            # （anti_pattern 就在 post_deliver），必须先派发再让 `_spawn_tail` 快照
+            # cards_active/cards_injected——否则默认漏记 post_deliver 卡。
+            # ⚠ post_deliver 的返回串仍按既有契约丢弃（交付文本已定稿）。
             self._card_dispatch("post_deliver", message=message, status=status)
             # on_trace 当前无卡订阅（扩展点，非死链）：保留单一派发点，订阅方加卡即生效。
             self._card_dispatch("on_trace", message=message, status=status)
+            self._aftercare._spawn_tail(message, status, self.trace)
             return status, message
         finally:
             try:
@@ -1384,6 +1472,10 @@ class QDAgent(MimocodeAgent):
                 self.trace.emit("purge_transient_control", removed=purged)
             except Exception:
                 pass
+        # K4（2026-12-20）：任务规格必须**在 pre_plan 之前**清空——否则 pre_plan
+        # 的 `_run_domains()` 会读到上一轮残留 spec.domain，把金融卡串进本轮
+        # code/闲聊（域隔离 K4 被绕过）。本轮域事实走 `_qd_run_domains`。
+        self._qd_task_spec = None
         # Phase A：pre_plan（每轮规划前；能力卡可注入/观测）
         _pblock, pinj = self._card_dispatch("pre_plan", task=task)
         # CR-3 修复（2026-12-17 审计）：pre_plan 的 ledger 工作记忆 inject 在 purge 后
@@ -1412,7 +1504,6 @@ class QDAgent(MimocodeAgent):
         self._qd_budget._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetService）
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
-        self._qd_task_spec = None      # 技能搬运：plan 层产出的 goal/deliverables
         self._qd_task_mode = "数据"    # 任务类型（方法论|数据）：方法论轮走轻路径
         self._qd_future_date_notified = False  # 日期编造纠偏（每 run 至多一次）
         self._qd_step_wrapup_notified = False   # 步数将尽收尾守卫（每 run 至多一次）

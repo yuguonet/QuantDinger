@@ -278,6 +278,21 @@ class GroundingService:
             "违规" if out else "通过", len(corpus or ""), len(text or "")))
         return out
 
+    def _scoped_messages(self) -> list:
+        """本轮消息窗口（证据门唯一读取面；P1，2026-12-20）。
+
+        宿主有 `_run_scoped_messages`（run 起始锚点之后的窗口）就用它，否则回退
+        全量 `messages`（stub/旧宿主 fail-open）。**禁止**在这里直连 `messages`：
+        会话复用时整段历史会把旧请求的数字/工具域带进本轮判定。
+        """
+        fn = getattr(self._host, "_run_scoped_messages", None)
+        if callable(fn):
+            try:
+                return list(fn() or [])
+            except Exception:  # noqa: BLE001 —— 窗口计算失败才回落全量
+                pass
+        return list(getattr(self._host, "messages", None) or [])
+
     def _observation_parts(self) -> List[str]:
         """闭环②语料：本轮**每条工具消息**的清洗后正文（列表形式）。
 
@@ -288,7 +303,7 @@ class GroundingService:
         就无法区分"哪条工具"了 —— 这正是旧实现只看得到第一条的原因。
         """
         parts = []
-        for msg in self._host.messages:
+        for msg in self._scoped_messages():
             if msg.get("role") != "tool":
                 continue
             content = msg.get("content")
@@ -326,6 +341,12 @@ class GroundingService:
                     parts.append(_extra)
         except Exception:
             pass
+        # P1（2026-12-20）：显式续问（「继续/接着」）的证据继承——只继承**上一轮**
+        # run 的语料，不扫整个会话历史。非续问不继承（杜绝旧请求数字借道过门）。
+        if getattr(self._host, "_qd_inherit_evidence", False):
+            _prev = str(getattr(self._host, "_qd_prev_corpus", "") or "")
+            if _prev.strip():
+                parts.append(_prev)
         return parts
 
     def _observation_corpus(self) -> str:
@@ -344,7 +365,7 @@ class GroundingService:
         用，只能减少误杀，不会新增误杀。
         """
         out = []
-        for msg in self._host.messages:
+        for msg in self._scoped_messages():
             if msg.get("role") != "tool":
                 continue
             content = msg.get("content")
@@ -431,6 +452,36 @@ class GroundingService:
             return "grounding_failed", message
         return status, message
 
+    def guard_deliver_segment(self, text: str, *, base_len: int = 0,
+                              max_total: int = 0) -> Optional[str]:
+        """交付前**追加段**的确定性终审（能力卡 pre_deliver 用；零 LLM）。
+
+        【为什么需要】卡片 effect 发生在 `_run_inner` 的长度/grounding/证据审查
+        **之后**（`run()` 的 pre_deliver），直接追加等于绕过三道硬约束——
+        `QD_CARD_LEDGER=active` 时台账摘要可把未溯源数字带进最终交付
+        （P2，2026-12-20）。
+
+        只复检**追加段**（正文已过全量校验，无需重算）：① 用户字数上限；
+        ② 禁用承诺（全域）；③ 数字溯源（与证据审查同一域门）。
+        返回拒绝原因（None=通过）；调用方拒收该段——增强信息宁可少一行，
+        也不交付未过检文本。
+        """
+        seg = str(text or "")
+        if not seg.strip():
+            return None
+        if max_total > 0 and base_len + len(seg) > max_total:
+            return "append_exceeds_output_limit"
+        if self._banned_violation(seg):
+            return "append_banned_phrase"
+        _q = str(getattr(self._host, "last_user_query", "") or "")
+        if self._evidence_review_applies(_q):
+            _guide = self._grounding_violation(
+                seg, self._observation_corpus(),
+                out_files=self._observation_out_files())
+            if _guide:
+                return "append_unsourced_number"
+        return None
+
     def _evidence_review_applies(self, query: str) -> bool:
         """证据审查域门（实例侧）：域词面 ∪ **本轮实际调用的工具域**。
 
@@ -442,10 +493,16 @@ class GroundingService:
         """
         if review_applies(query):
             return True
+        # P1（2026-12-20）：显式续问继承上一轮的域信号——「继续」本身无域词，
+        # 本轮又可能零工具调用；不继承会让该审的金融交付被直接放行。
+        if getattr(self._host, "_qd_inherit_evidence", False):
+            _pq = str(getattr(self._host, "_qd_prev_user_query", "") or "")
+            if _pq and review_applies(_pq):
+                return True
         try:
             from .tools._base import ToolProvider
             p = ToolProvider.get_or_build()
-            messages = getattr(self._host, "messages", None) or []
+            messages = self._scoped_messages()
             direct = [str(((tc.get("function") or {}).get("name")) or "")
                       for m in messages for tc in (m.get("tool_calls") or [])]
             for name in direct + _code_call_nested_tool_names(messages):

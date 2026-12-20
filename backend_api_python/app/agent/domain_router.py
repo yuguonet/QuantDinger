@@ -25,19 +25,26 @@ SAAR 自带 session memory、Azure Model Router 续会话时考虑 earlier turns
   多标签：LLM 输出 0..n 个；`primary` 必须在 `domains` 内。全部为空 ⇒ 无域（chat）。
 
 【为什么不用 embedding 模型】用户裁定不引入 `BAAI/bge-small-zh-v1.5` 之类的外部
-组件：多一个模型缓存、镜像体积与下载依赖，收益只是省一次小 LLM 调用。路由调用
-与 plan 主调用**并发**执行（`shadow_start/finish`），墙钟几乎不增加。
+组件：多一个模型缓存、镜像体积与下载依赖，收益只是省一次小 LLM 调用。
+
+【延迟口径（2026-12-20 校正）】路由与 plan **不是**并发关系：空域要决定「跳过
+plan 直接 chat」，该判定必须先于 plan LLM（`qd_plan.plan_prerun`），原
+`shadow_start/finish` 并发旁路从未接线、已删除。现在的口径：
+  · 正则**单域**命中 ⇒ 直接定域，不再付路由 LLM（`QD_DOMAIN_ROUTE_PATTERN_FIRST`
+    默认开；多域命中仍交 LLM——正则没有 primary/多标签优先级信息）；
+  · 未命中 ⇒ 路由 LLM（窄任务、64 token）→ 串行进 plan；这是 chat 短路的结构性
+    成本，`report.route_ms` 单独计量，便于与 plan 段对账。
 
 【开关】
-  QD_DOMAIN_ROUTE=0            总开关（关 ⇒ 一律无域）
-  QD_DOMAIN_ROUTE_LLM=0        只用正则/词面（离线测试用）
+  QD_DOMAIN_ROUTE=0                 总开关（关 ⇒ 一律无域）
+  QD_DOMAIN_ROUTE_LLM=0             只用正则/词面（离线测试用）
+  QD_DOMAIN_ROUTE_PATTERN_FIRST=0   关掉「正则单域短路」，回退 LLM 优先
 """
 from __future__ import annotations
 
 import json
 import os
 import re
-import threading
 from typing import Dict, List, Optional, Tuple
 
 from .log import logger
@@ -103,18 +110,50 @@ def _system_prompt(routes: Dict[str, dict], has_history: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _parse_payload(text: str, valid: set) -> Tuple[List[str], str]:
-    """解析模型 JSON：返回 (domains, primary)。域值必须精确匹配注册域名。"""
+class _RouteParseError(ValueError):
+    """LLM 输出**存在但不可用**（空内容/非 JSON/域名全非法）。
+
+    与「合法空域」严格区分：模型明确回 `{"domains":[]}` 才是 chat；解析失败必须
+    回落正则/词面，否则一次坏输出会让金融/代码任务被当成闲聊直答（P1，2026-12-20）。
+    """
+
+
+def _payload_obj(text: str) -> Optional[dict]:
+    """从模型输出里取 JSON 对象（去 ```json 围栏）；取不到返回 None。"""
     s = (text or "").strip()
     s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.I | re.M).strip()
     m = re.search(r"\{.*\}", s, re.S)
     if not m:
-        return [], ""
+        return None
     try:
         obj = json.loads(m.group(0))
     except Exception:  # noqa: BLE001
-        return [], ""
-    if not isinstance(obj, dict):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _payload_is_ok(text: str, valid: set) -> bool:
+    """结构合法且「至少一个域名落在注册表」或「显式空域」。
+
+    域名全非法（如模型凭印象给 `software`）按**解析失败**处理——它同样是坏输出，
+    不得当成 chat 短路。
+    """
+    obj = _payload_obj(text)
+    if obj is None:
+        return False
+    raw = obj.get("domains", [])
+    if not isinstance(raw, list):
+        return False
+    raw_doms = [str(d).strip() for d in raw if str(d).strip()]
+    if not raw_doms:
+        return True
+    return any(d in valid for d in raw_doms)
+
+
+def _parse_payload(text: str, valid: set) -> Tuple[List[str], str]:
+    """解析模型 JSON：返回 (domains, primary)。域值必须精确匹配注册域名。"""
+    obj = _payload_obj(text)
+    if obj is None:
         return [], ""
     raw = obj.get("domains")
     if not isinstance(raw, list):
@@ -137,6 +176,10 @@ def _llm_route(query: str, routes: Dict[str, dict],
     history：最近几轮 user/assistant 文本（可为空）。有上文时模型才能判断
     「这条短句是上一轮任务的追问」还是「纯应答/闲聊」——否则「好的/继续」会被
     误判，接不上上一轮（用户 2026-12-19 反馈）。
+
+    Raises:
+        _RouteParseError: 输出存在但不可用（空内容/非 JSON/域名全非法）。
+            调用方 `route_domains` 据此回落正则/词面——**不要**把坏输出当 chat。
     """
     from .llm import complete as _complete
     user = (query or "")
@@ -153,6 +196,11 @@ def _llm_route(query: str, routes: Dict[str, dict],
         content = "".join(str(x.get("text", "")) if isinstance(x, dict) else str(x)
                           for x in content)
     doms, prim = _parse_payload(str(content), set(routes))
+    # P1（2026-12-20）：解析失败 ≠ 合法空域。坏输出必须抛出，让 route_domains
+    # 回落正则/词面；否则「LLM source + 空域」会被 plan_prerun 当成闲聊直答，
+    # 跳过预选与工具链（实测 probe：无效 JSON ⇒ 空域 ⇒ 无工具回答）。
+    if not _payload_is_ok(str(content), set(routes)):
+        raise _RouteParseError("LLM 输出无合法域（非 JSON 或域名全部未注册）")
     return doms, prim, str(content)
 
 
@@ -174,15 +222,24 @@ def route_domains(query: str, hint: str = "",
     if not text:
         return empty
 
+    hits = _pattern_hits(text, routes)
+    # 确定性优先（2026-12-20）：正则**单域**命中即定域，省掉一次路由 LLM。
+    # 多域命中仍交 LLM——正则没有 primary/多标签优先级信息；无命中同理（含
+    # 「闲聊 vs 隐式任务」的判定，必须问 LLM）。
+    if len(hits) == 1 and _env_on("QD_DOMAIN_ROUTE_PATTERN_FIRST", "1"):
+        return {"domains": hits, "primary": hits[0], "source": "pattern"}
+
     if _env_on("QD_DOMAIN_ROUTE_LLM"):
         try:
             doms, prim, _raw = _llm_route(text, routes, history=history)
             return {"domains": doms, "primary": prim, "source": "llm"}
+        except _RouteParseError as e:
+            # 坏输出 ≠ 空域：必须继续往下走正则/词面兜底。
+            logger.warning("[domain_router] LLM 输出不可用，回落正则/词面: %s", e)
         except Exception as e:  # noqa: BLE001 —— 路由失败不阻断主链
             logger.warning("[domain_router] LLM 选域失败(fail-open): %s: %s",
                            type(e).__name__, e)
 
-    hits = _pattern_hits(text, routes)
     if hits:
         return {"domains": hits, "primary": hits[0], "source": "pattern"}
     try:
@@ -193,29 +250,3 @@ def route_domains(query: str, hint: str = "",
     except Exception as e:  # noqa: BLE001
         logger.debug("[domain_router] 词面兜底失败: %s", e)
     return {"domains": [], "primary": "", "source": "keyword"}
-
-
-# ---------------------------------------------------------------- 并发旁路
-def shadow_start(query: str, hint: str = "", history: str = ""):
-    """后台跑一次路由（与 plan 主调用并发）；返回 (thread, box)。"""
-    box: Dict[str, object] = {}
-    def _run() -> None:
-        try:
-            box["r"] = route_domains(query, hint, history=history)
-        except Exception as e:  # noqa: BLE001
-            box["e"] = e
-    t = threading.Thread(target=_run, name="domain-route-shadow", daemon=True)
-    t.start()
-    return t, box
-
-
-def shadow_finish(job, timeout: float = 3.0) -> Optional[Dict[str, object]]:
-    """等旁路结果（超时即放弃，不影响主链）。"""
-    if not job:
-        return None
-    t, box = job
-    t.join(timeout)
-    if t.is_alive():
-        logger.debug("[domain_router] 路由旁路超时(%.1fs)，本轮跳过", timeout)
-        return None
-    return box.get("r")  # type: ignore[return-value]

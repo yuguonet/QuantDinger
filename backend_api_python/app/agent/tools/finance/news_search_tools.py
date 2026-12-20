@@ -9,15 +9,35 @@ from __future__ import annotations
 from typing import Union, Literal
 
 import json
+import threading
+import time
 
 from ...log import logger
 from typing import Any, Dict, List
 from ...utils.md_format import _batch_execute, _to_md
 from .._provider import ToolResult
 from ._analysis_utils import _truncated_codes
-# 工具层短时缓存: 同一 symbol 60s 内直接返回
-_search_cache: Dict[str, tuple] = {}  # key → (timestamp, result)
-_CACHE_TTL = 60
+# 新闻抓取短时缓存：同一 (market, symbol, name) 60s 内复用同一份结果。
+# 为什么必须做（2026-12-20 实测）：`stock_daily_analysis` 内部经 `bull_bear_research`
+# 也会调 `_get_news`，与显式 `search_intel` 同批调用时并发抓两遍同一标的
+# （日志两轮「需要搜索/个股源优先」，白烧 4~5s 与上游配额）。
+# 并发合流靠 in-flight 事件：同 key 后到者等首个抓完再复用，不重复请求。
+# 容量上限与 `plan/tool_index._INDEX_CACHE` 同思路，避免模块级状态无界增长。
+_NEWS_CACHE_TTL = 60
+_NEWS_CACHE_MAX = 256
+_news_cache: Dict[str, tuple] = {}        # key → (ts, items)
+_news_inflight: Dict[str, threading.Event] = {}
+_news_guard = threading.Lock()
+
+
+def _prune_news_cache() -> None:
+    """清理过期条目；仍超上限则按插入序淘汰最旧（调用方须持 `_news_guard`）。"""
+    now = time.time()
+    stale = [k for k, (ts, _) in _news_cache.items() if now - ts >= _NEWS_CACHE_TTL]
+    for k in stale:
+        _news_cache.pop(k, None)
+    while len(_news_cache) > _NEWS_CACHE_MAX:
+        _news_cache.pop(next(iter(_news_cache)))
 def _get_policy_from_cache() -> List[Dict[str, Any]]:
     """政策新闻: 只读 DB 缓存 (scheduler 每日写入)"""
     try:
@@ -37,8 +57,8 @@ def _get_policy_from_cache() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.warning("读取 POLICY 缓存失败: %s", e)
         return []
-def _get_news(symbol: str, market: str = "CNStock", name: str = "") -> List[Dict[str, Any]]:
-    """个股/板块新闻: 走 fetch_financial_news (缓存→搜索→写入)"""
+def _fetch_news(symbol: str, market: str = "CNStock", name: str = "") -> List[Dict[str, Any]]:
+    """真正走服务层（缓存→搜索→写入）抓一次；只被 `_get_news` 调用。"""
     try:
         from app.services.news_search import fetch_financial_news
         resp = fetch_financial_news(lang="all", market=market, symbol=symbol, name=name)
@@ -65,6 +85,41 @@ def _get_news(symbol: str, market: str = "CNStock", name: str = "") -> List[Dict
     except Exception as e:
         logger.warning("获取新闻失败 %s(%s): %s", symbol, market, e)
         return []
+def _get_news(symbol: str, market: str = "CNStock", name: str = "") -> List[Dict[str, Any]]:
+    """个股/板块新闻（60s 进程内去重 + 并发合流）。
+
+    同 key 结果在 TTL 内直接复用；key 首个抓取未完成时，后到调用者阻塞等待并复用
+    其结果——因此 `search_intel` 与 `stock_daily_analysis`（内含 bull_bear 情报）
+    同批调用只打一次上游。返回值是副本，调用方可自由增删。
+    key 只取 `market:symbol`：`name` 仅是搜索增强词，同一标的的新闻库是同一份，
+    把它放进 key 会让「带名/不带名」两路调用各抓一遍（实测重复源之一）。
+    """
+    key = "%s:%s" % (market, symbol)
+    with _news_guard:
+        hit = _news_cache.get(key)
+        if hit and time.time() - hit[0] < _NEWS_CACHE_TTL:
+            return list(hit[1])
+        ev = _news_inflight.get(key)
+        leader = ev is None
+        if leader:
+            ev = threading.Event()
+            _news_inflight[key] = ev
+    if not leader:
+        ev.wait(timeout=30)
+        with _news_guard:
+            hit = _news_cache.get(key)
+        # 首个抓取失败时不重抓：本次上游不可用，返回空（宁缺不脏）
+        return list(hit[1]) if hit else []
+    try:
+        items = _fetch_news(symbol, market, name)
+        with _news_guard:
+            _news_cache[key] = (time.time(), items)
+            _prune_news_cache()
+        return list(items)
+    finally:
+        with _news_guard:
+            _news_inflight.pop(key, None)
+        ev.set()
 def _build_result(items: List[Dict[str, Any]], label: str) -> Dict[str, Any]:
     """评分 + 排序: 一票否决置顶, 合计≤20条"""
     from app.services.news_analysis import composite_score
@@ -187,6 +242,9 @@ def search_intel(scope: Literal["stock", "sector", "policy", "all"] = "stock", c
                  market: str = "CNStock") -> Union[dict, ToolResult]:
     """情报检索统一入口：按 scope 返回个股/板块/政策的新闻情报。
     dimension: intel
+
+    ⚠ `stock_daily_analysis` 内部已含个股情报（bull_bear 五维之一），与它同批调用得到的
+      就是同一份结果；同批查询只取其一，不要为「补全情报」再单独调本工具。
 
     Args:
         scope: 检索范围，stock | sector | policy | all

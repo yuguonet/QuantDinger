@@ -221,7 +221,8 @@ def _finance_discipline_block(domain: str = "") -> str:
     """金融域纪律注入块(域纪律层,纯文本无依赖)。
 
     与 _market_rules_block 完全同构:domain 门控 + fail-open 空串返回。
-    承接 qd_system.txt 迁出的三段金融纪律(排序势/资金定性/输出相对强弱)。
+    承接 qd_system.txt 迁出的金融纪律(交易确认/排序势/资金定性/数据口径/数值验证/
+    数据幻象)，qd_system 只留跨域通用骨架(2026-12-20 拆分)。
     """
     _flag = (os.getenv("QD_FINANCE_DISCIPLINE_INJECT") or "").strip().lower()
     if _flag in ("0", "false", "off"):

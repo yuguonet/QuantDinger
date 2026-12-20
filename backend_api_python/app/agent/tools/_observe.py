@@ -14,7 +14,8 @@
 窗口对 jsonl/txt 为落盘切片子集、对 json(dict) 为 payload 等价视图（TOON/JSON，非字节子集）；
 I3 footer 与实际裁切一致；I4 框架层 max_observation_length=0（不与本模块叠加）。
 
-【纯函数】零 LLM、零领域词、零注册表依赖（除 run_id 解析），便于单测。
+【纯函数】零 LLM、零领域词（除可选的域摘要投影器——由 `domain_packs.wiring`
+按工具名外挂，缺席即空、行为与旧版逐字一致），便于单测。
 落盘/台账失败一律 fail-open：降级为纯窗口输出 + 逐字披露错误，绝不假称已存。
 """
 from __future__ import annotations
@@ -439,8 +440,31 @@ def _summary_key(value: Any) -> str:
     return prefix + "…"
 
 
-def _shape_summary(payload: Any, form: str, total_bytes: int, records: int) -> str:
-    """大结果的确定性有界结构摘要；不调用 LLM，不复制整份正文或长键。"""
+def _project_summary(tool_name: Optional[str], payload: Any) -> str:
+    """域投影器给出的「结论摘要」（缺席/异常一律返回空串，fail-open）。
+
+    投影器由域 pack 经 `domain_packs.wiring` 声明（工具名 → 函数），本模块
+    **不出现任何领域字段名**——纯外挂：缺席时行为与旧版逐字一致。
+    """
+    if not tool_name:
+        return ""
+    try:
+        from ..domain_packs.wiring import summary_projector
+        fn = summary_projector(tool_name)
+        if not callable(fn):
+            return ""
+        return str(fn(payload) or "").strip()
+    except Exception:      # noqa: BLE001 —— 投影是增强，坏了退回结构摘要
+        return ""
+
+
+def _shape_summary(payload: Any, form: str, total_bytes: int, records: int,
+                   tool_name: Optional[str] = None) -> str:
+    """大结果的确定性有界结构摘要；不调用 LLM，不复制整份正文或长键。
+
+    域投影（可选）排在结构摘要**之前**：预算不够时先保结论级数值、再砍结构行，
+    末尾的「用 read_artifact 续读」提示始终保留（它是明细回读的唯一引导）。
+    """
     lines = ["[Large result externalized: type=%s records=%d bytes=%d]"
              % (form, records, total_bytes)]
     if isinstance(payload, dict):
@@ -459,17 +483,22 @@ def _shape_summary(payload: Any, form: str, total_bytes: int, records: int) -> s
         first = list(payload)[0]
         if isinstance(first, dict):
             lines.append("record keys: " + ", ".join(_summary_key(k) for k in list(first)[:20]))
-    lines.append("Only a bounded raw preview is inline; use read_artifact to retrieve exact windows.")
-    summary = "\n".join(lines)
-    if len(summary.encode("utf-8")) <= SUMMARY_BYTES:
-        return summary
-    marker = "\n…(summary capped; full structure in artifact)"
-    prefix, _ = utf8_prefix(summary, SUMMARY_BYTES - len(marker.encode("utf-8")))
-    return prefix + marker
+    tail = "Only a bounded raw preview is inline; use read_artifact to retrieve exact windows."
+    body = "\n".join(lines)
+    proj = _project_summary(tool_name, payload)
+    if proj:
+        body = proj + "\n" + body
+    budget = SUMMARY_BYTES - len(tail.encode("utf-8")) - 1
+    if len(body.encode("utf-8")) > budget:
+        marker = "\n…(summary capped)"
+        keep = max(1, budget - len(marker.encode("utf-8")))
+        body, _ = utf8_prefix(body, keep)
+        body = body.rstrip() + marker
+    return body + "\n" + tail
 
 
 def _large_preview(payload: Any, form: str, full: str, total_bytes: int,
-                   records: int) -> Tuple[str, int, str, str, int, int]:
+                   records: int, tool_name: Optional[str] = None) -> Tuple[str, int, str, str, int, int]:
     """返回 summary+preview、shown、encoding、续读类型/位置、原始预览字节数。"""
     preview, preview_size = utf8_prefix(full, PREVIEW_BYTES)
     continuation, next_pos, encoding = "byte", preview_size, form + "-bytes"
@@ -483,7 +512,7 @@ def _large_preview(payload: Any, form: str, full: str, total_bytes: int,
         else:
             continuation, next_pos, encoding = "line", shown + 1, form
     preview_size = len(preview.encode("utf-8"))
-    summary = _shape_summary(payload, form, total_bytes, records)
+    summary = _shape_summary(payload, form, total_bytes, records, tool_name)
     return summary + "\n" + preview, shown, encoding, continuation, next_pos, preview_size
 
 
@@ -585,7 +614,7 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     preview_size = len(window.encode("utf-8"))
     if capped:
         window, shown, window_encoding, continuation, next_pos, preview_size = _large_preview(
-            payload, form, full, total_bytes, records)
+            payload, form, full, total_bytes, records, tool_name)
 
     # 是否落盘：默认每次都落（盘上无原件）；SPILL_ALWAYS=0 时仅在截断时落（对照实验），
     # 但窗口无论如何都按预算裁。json+TOON 窗口是等价视图(非 full 前缀) ⇒ 始终落盘保真源/续读。

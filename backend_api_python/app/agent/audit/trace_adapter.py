@@ -129,6 +129,34 @@ def repro_meta(tool_manifest=None) -> dict:
     return meta
 
 
+# read_artifact 的**定位参数**进 trace：其余工具仍只记 args_sha（防 trace 膨胀）。
+# 为什么单独开这个口（2026-12-20）：观测层加了结论摘要后，模型仍并行读 5 次 artifact，
+# 但 trace 只有 args_sha，看不出读了哪块 ⇒ 无法判断是补明细还是重复读。
+_READ_ARTIFACT_ARG_KEYS = ("json_path", "offset", "byte_offset", "max_bytes", "max_lines")
+
+
+def _read_artifact_trace_args(raw: Any) -> dict:
+    """read_artifact 参数投影：path 只留文件名（不落绝对路径），其余取显式值。
+
+    fail-open：参数不是合法 JSON 对象时返回空 dict，不影响主链 trace。
+    """
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(args, dict):
+        return {}
+    out: dict = {}
+    path = str(args.get("path") or "").strip()
+    if path:
+        out["path_name"] = path.replace("\\", "/").rsplit("/", 1)[-1]
+    for key in _READ_ARTIFACT_ARG_KEYS:
+        value = args.get(key)
+        if value not in (None, "", -1):
+            out[key] = value
+    return out
+
+
 class TraceAdapter:
     """轻量事件落盘器。每个 run 一个实例。"""
 
@@ -193,13 +221,16 @@ class TraceAdapter:
             if role == "assistant" and msg.get("tool_calls"):
                 for tc in msg["tool_calls"]:
                     fn = (tc or {}).get("function") or {}
-                    self.emit(
-                        "tool_call",
-                        step=step_idx,
-                        tool=fn.get("name"),
-                        tool_call_id=tc.get("id"),
-                        args_sha=_sha(fn.get("arguments")),
-                    )
+                    _fields = {
+                        "step": step_idx,
+                        "tool": fn.get("name"),
+                        "tool_call_id": tc.get("id"),
+                        "args_sha": _sha(fn.get("arguments")),
+                    }
+                    if fn.get("name") == "read_artifact":
+                        # 读的是哪一块（path 基名 + json_path）对账必需，见模块常量注释
+                        _fields.update(_read_artifact_trace_args(fn.get("arguments")))
+                    self.emit("tool_call", **_fields)
             elif role == "tool":
                 content = msg.get("content")
                 text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)

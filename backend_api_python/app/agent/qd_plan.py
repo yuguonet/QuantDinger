@@ -252,6 +252,9 @@ class PlanService:
         （reset+预选照常发生，只是没有技能提示）⇒ 与改造前一致。
         """
         self._host._tool_face.reset_run_activation()
+        # P1（2026-12-20）：证据继承默认关；只有显式续问（继续/接着…）打开。
+        # run() 入口一次性转移到 `_qd_inherit_evidence`，避免跨请求残留。
+        self._host._qd_inherit_evidence_pending = False
         # 空域/闲聊（2026-12-19 收敛）：路由**只判域**；无域 ⇒ 交主链 `chat_reply`
         # 用完整 messages + 无工具做一次正常对话（与超预算收尾同通道）。
         # 不再让路由生成答复：路由是无状态窄任务、答复是有状态对话，职责不能混。
@@ -259,6 +262,10 @@ class PlanService:
         _route = None
         _q = self._preselect_query(task)
         _run_message = _q
+        # 延迟口径（2026-12-20）：路由与 plan 是**串行**（空域要先决定跳过 plan），
+        # 两段分别计量进 report，供与 trace/plan_stats 对账。
+        import time as _time
+        _t_route0 = _time.perf_counter()
         try:
             import os as _os
             if _os.getenv("QD_DOMAIN_ROUTE_CHAT", "1").strip() != "0":
@@ -274,8 +281,13 @@ class PlanService:
                                   "reason": "chat_direct",
                                   "catalog_size": 0, "unknown": [], "raw": "",
                                   "query": _q[:200], "domains": [],
-                                  "route_signal": _route, "direct_answer": _txt}
+                                  "route_signal": _route, "direct_answer": _txt,
+                                  "route_ms": round(
+                                      (_time.perf_counter() - _t_route0) * 1000, 1)}
                         self._host.last_plan_report = report
+                        # K4（2026-12-20）：本轮路由域按 run 落到宿主，供 pre_plan
+                        # 卡片装配使用（pre_plan 早于 plan 产出 task_spec）。
+                        self._host._qd_run_domains = []
                         self._plan_prerun = True
                         logger.info("[route] 空域对话（跳过 plan/run）: %s", _txt[:40])
                         return report
@@ -283,12 +295,16 @@ class PlanService:
                 # 并禁用 recall——否则模型会去翻长期记忆旧案例（实测「继续」答成
                 # 几天前的选股池，而不是承接上一轮读文件任务）。
                 if _route.get("domains") and self._is_continuation(_q):
+                    # P1（2026-12-20）：续问继承上一轮证据语料（只此一处允许继承）。
+                    self._host._qd_inherit_evidence_pending = True
                     _prev = self._last_user_objective()
                     if _prev and _prev != _q:
                         _run_message = (f"{_prev}\n\n（本轮用户只说：{_q}；"
                                         f"请承接上一轮任务继续，不要检索历史案例）")
                         try:
                             self._host.last_user_query = _run_message
+                            # run() 入口会按 pending 转移（每 run 重设，防残留）。
+                            self._host._qd_pending_last_query = _run_message
                         except Exception:  # noqa: BLE001
                             pass
                         try:
@@ -303,10 +319,18 @@ class PlanService:
             logger.debug("[route] 路由判断跳过: %s", e)
         # 路由非空域 ⇒ 结论作为 plan 的**域事实**传入（覆盖 plan 自声明域：
         # 实测「继续」被长期记忆污染成 finance，激活了行情工具）。
+        _route_ms = round((_time.perf_counter() - _t_route0) * 1000, 1)
+        _t_plan0 = _time.perf_counter()
         report = self._run_external_plan(task, route=_route)
+        report["route_ms"] = _route_ms
+        report["plan_ms"] = round((_time.perf_counter() - _t_plan0) * 1000, 1)
         if _run_message != _q:
             report["run_message"] = _run_message
         self._host.last_plan_report = report
+        # K4（2026-12-20）：本轮域事实（route 非空时已在 plan 内覆盖 report.domains）
+        # 按 run 落到宿主，供 pre_plan 卡片装配与后续 hook 共用。
+        self._host._qd_run_domains = [
+            str(d).strip() for d in (report.get("domains") or []) if str(d).strip()]
         self._plan_prerun = True
         return report
 

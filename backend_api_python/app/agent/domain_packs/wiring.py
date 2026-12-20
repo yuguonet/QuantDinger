@@ -37,7 +37,7 @@ from ..utils.env_helpers import _warn_once
 
 __all__ = [
     "PACK_BINDINGS", "PackBindingError",
-    "blocks", "resolve", "require", "scan_targets",
+    "blocks", "resolve", "require", "scan_targets", "summary_projector",
 ]
 
 
@@ -69,6 +69,8 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         "core_order": "finance.core_order:order",
         # 单标的十维代表表（A5：原 tool_plan 的 A 股工具名表）
         "dim_tools": "finance.core_order:SINGLE_STOCK_DIM_TOOLS",
+        # 大结果结论摘要投影（工具名 → 投影器；缺 = 观测层只给结构摘要）
+        "summary_projectors": "finance.observe_projection:PROJECTORS",
         # 面向单标的（个股）分析的域标记（A4：原 _SINGLE_STOCK_DOMAINS 字面量）
         "single_target": True,
     },
@@ -148,6 +150,27 @@ def require(domain: Any, key: Any) -> Any:
         raise PackBindingError(
             f"域 {domain!r} 绑定 {key!r} 解析失败（引用={spec.get(key)!r}）")
     return val
+
+
+def summary_projector(tool_name: Any) -> Any:
+    """按工具名取「大结果结论摘要投影器」（缺席/解析失败返回 `None`，不抛）。
+
+    观测层只认工具名、不认域：遍历各域声明的 `summary_projectors` 表
+    （工具名在工具注册表里全局唯一，跨域同名先到先得）。投影器签名
+    `(payload) -> str | None`，只挑结论级数值；长度由观测层 `SUMMARY_BYTES` 兜底，
+    因此本函数不做缓存——`sys.modules` 已缓存模块，遍历 1~2 个域的开销远小于
+    observe 自身的落盘 + sha256。
+    """
+    name = str(tool_name or "")
+    if not name:
+        return None
+    for domain in PACK_BINDINGS:
+        table = resolve(domain, "summary_projectors")
+        if isinstance(table, dict):
+            fn = table.get(name)
+            if callable(fn):
+                return fn
+    return None
 
 
 def scan_targets(domain: Any, default: Optional[List[str]] = None) -> List[str]:

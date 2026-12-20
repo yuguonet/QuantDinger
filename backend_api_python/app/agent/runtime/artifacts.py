@@ -8,6 +8,7 @@ artifact 根，避免第二套 tmp 目录和路径规则。所有读取默认限
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
@@ -207,8 +208,68 @@ def read_artifact_text(path: str, *, offset: int = 1, byte_offset: int = -1,
     }
 
 
+_JSON_TOKENS = re.compile(r"\[(\d+)\]|([^.\[\]]+)")
+
+
+def _json_path_tokens(json_path: str) -> list:
+    """`a.b[0].c` → `["a", "b", 0, "c"]`；空路径 = 取整份。"""
+    out = []
+    for idx, key in _JSON_TOKENS.findall(str(json_path or "")):
+        out.append(int(idx) if idx else key)
+    return out
+
+
+def _select_json(node, tokens: list, json_path: str):
+    """按 token 序列取子树；不存在/越界抛 ValueError（附该层可用键，供模型一次纠正）。"""
+    cur = node
+    for tok in tokens:
+        if isinstance(tok, int):
+            if not isinstance(cur, list) or not (-len(cur) <= tok < len(cur)):
+                raise ValueError(
+                    "json_path %r 在 %r 处越界：当前类型=%s 长度=%s"
+                    % (json_path, str(tok), type(cur).__name__,
+                       len(cur) if isinstance(cur, (list, dict)) else "-"))
+            cur = cur[tok]
+        else:
+            if not isinstance(cur, dict) or tok not in cur:
+                keys = list(cur)[:12] if isinstance(cur, dict) else []
+                raise ValueError(
+                    "json_path %r 的键 %r 不存在；该层可用键=%s"
+                    % (json_path, tok, keys if keys else "（非对象，无键）"))
+            cur = cur[tok]
+    return cur
+
+
+def read_json_subtree(path: str, json_path: str, *, max_bytes: Optional[int] = None,
+                      root=None) -> dict:
+    """按 JSON 路径取子树并按 UTF-8 字节预算开窗（read_artifact 的 json_path 后端）。
+
+    与 `read_artifact_text` 的区别：不是原样滑窗，而是**先按路径投影再裁**——
+    23KB 的分析结果只取 `data.<code>.technical` 时不必把整份读进上下文。
+    默认预算 = 读取硬上限（定向取数给足以减少轮次）；显式 `max_bytes` 仍受硬上限约束。
+    """
+    target = resolve_artifact(path, root)
+    hard_cap = max(1, int(os.getenv("QD_OBS_READ_MAX_BYTES", "8192")))
+    requested = hard_cap if max_bytes is None else int(max_bytes)
+    budget = max(1, min(requested, hard_cap))
+    raw = target.read_bytes()
+    if b"\x00" in raw:
+        raise ValueError("artifact 含 NUL，按二进制拒绝文本读取")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("artifact 不是合法 JSON：%s" % exc) from exc
+    node = _select_json(payload, _json_path_tokens(json_path), json_path)
+    text = json.dumps(node, ensure_ascii=False, separators=(",", ":"))
+    encoded = text.encode("utf-8")
+    view = _byte_window(encoded, 0, budget, 1)
+    view["json_path"] = str(json_path)
+    view["subtree_bytes"] = len(encoded)
+    return view
+
+
 __all__ = [
     "artifact_root", "safe_segment", "artifact_run_dir", "create_artifact_dir",
     "atomic_write_text", "write_artifact_text", "write_artifact_bytes",
-    "resolve_artifact", "utf8_prefix", "read_artifact_text",
+    "resolve_artifact", "utf8_prefix", "read_artifact_text", "read_json_subtree",
 ]

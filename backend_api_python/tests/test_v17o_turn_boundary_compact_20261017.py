@@ -79,10 +79,10 @@ def _stand(messages, *, raise_on_compact: bool = False):
 # ── ① 阈值口径 ────────────────────────────────────────────────────────
 
 def test_threshold_default_ratio_and_override(monkeypatch):
-    """默认按窗口比例（0.30）；显式 env 优先；`QD_TURN_COMPACT=0` 关闭 ⇒ 0。"""
+    """默认按窗口比例（0.40，2026-12-20 与实现口径对齐）；env 优先；关闭 ⇒ 0。"""
     from app.agent.qd_config import _turn_compact_threshold, _context_window
 
-    assert _turn_compact_threshold() == int(_context_window() * 0.30), \
+    assert _turn_compact_threshold() == int(_context_window() * 0.40), \
         "默认阈值必须按上下文窗口比例算出（非硬编码绝对值）"
     monkeypatch.setenv("QD_TURN_COMPACT_THRESHOLD", "5000")
     assert _turn_compact_threshold() == 5000

@@ -25,6 +25,8 @@
 > - 2026-12-19 同步（署名：TeleAgent）：**K1 内核压平**——mimoagent 从 pip 依赖变为仓内 `app/agent/kernel/`（vendor @ `467f0a19`，MIT，`UPSTREAM_COMMIT` 随仓；上游 23.1k 行裁至约 3.2k 行；`requirements.txt` 去依赖、`pip uninstall` 后照常启动）。**QDAgent 只继承 `MimocodeAgent`**，六能力改 `Service(host)` 显式组合（`_tool_face`/`_plan`/`_guards`/`_qd_budget`/`_aftercare`/`_grounding`），`_CAPABILITY_MIXINS` metaclass 拼接删除；通知型事件与卡片共用 `kernel.hook.HookRegistry`（after_step 预算熔断先于卡片）。`upstream_compat.py` 删除、`mimo_boot.py` 改导入即引导；code 域归域（`domain_profiles/code.py`，coding 特判删除，工具按 `domain` 属性归组）。方案与实施状态见 `去mimoagent_内核自持方案_20261218_TraeCode.md`。同日 **K1 全量对账**（只修 test* 文件）：40 failed 逐条裁决——39 项测试过期/隔离已修（工具迁 kline_tools、模块退役守卫改写、ToolResult 形态归一、私有属性/卡系统隔离、口径迁移），5 项 P1-e 正样本标 xfail（grounding.py `_verify_formula` 被 12-18 覆盖回退，功能待恢复），**1 项真 bug 保留红**（`present/test_scheduler_imports.py`：scheduler 延迟 import 的 `app.market_cn.auto` 缺 `events` 契约名，修法在生产代码待用户裁定）。对账后全量 **2456 passed / 1 failed / 5 xfailed / 19 skipped**。冲突处以代码为准。
 > - 2026-12-19 晚同步（署名：TeleAgent）：**K2 内核瘦身 + K3 混合动作/上下文外置已落地**（总纲 `内核重构_总纲_20261218_TraeCode.md`，K0~K3 批次）——① **K2**：内核行数硬门（≤1.5k）取消（实测保留循环/上下文/子代理边界语义需 3723 行，强压会变重写），改以「内核不反向依赖上层 + 无领域默认规则 + B0 边界行为回归」验收；`AntiHackGuard` 通用规则留 `kernel/antihack.py`，SWE/git/eval 规则迁 `runtime/antihack.py` 由 QDAgentConfig 显式注入；`AftercareService._finish_collector` 退役、`_spawn_tail` 唯一收尾 owner（异步收尾跨轮快照 `_snap` 修复竞态）；② **K3**：`runtime/artifacts.py` artifact 根（原子写+受限读取唯一原语，`read_artifact` 行游标/UTF-8 边界、拒二进制）；`code_call` 混合动作（`tools/code/code_call.py`，domain=common 常驻，子进程 `job_runner`+`_code_call_runner.py` 注入 `call_tool`，只走 ToolProvider 函数面、不开放 write/edit/bash）；预算/步数耗尽共用一次性无工具合成，新增终态 `step_wrapped`（RunStatus 9 终态）；③ 全量 **2491 passed + 1 目录外既有 scheduler 失败**，smoke 359/361；25 题非严格参照 67.1（历史 75.5），code_call 63/65 成功、nested=0。**B4 严格质量门禁状态 needs-verification**（缺 pre-B4 可执行快照与同模型受控 A/B，不得以 +3.7 或局部测试通过替代）。packs/stores（K4/K5）未落地。冲突处以代码为准。
 
+> - 2026-12-20 同步（署名：TeleAgent）：**域路由层**（`domain_router.py`，路由/答复分离）+ **skill_state 中性层**（skill_registry/skill_events 自 chain/ 迁出，plan↔chain 隐藏反向依赖收口）+ **片段补丁**（`fragment_patch.py`，A1 用法微调经验挂片段，源文哈希失效）+ **skills 三技能删除**（strategy-debug/auto-backtest/stock-analyzer，仅余 market-screener/market-prediction/auto-agent）。v3（docs/）目录树同步。冲突处以代码为准。
+
 ---
 
 ## 第 0 章 本文主张（记住这五句，可以不要本文其他部分）
@@ -94,7 +96,7 @@ Agent 模块是 QuantDinger 的智能决策核心：接收自然语言输入（�
 │                            接入层                                         │
 │  flask_app.py(SSE) ←→ message_queue.py(线程池) ←→ agent.py(run_agent 同步入口) │
 │  agent.py 装配期 warmup_tool_face():把冷启动挪出消息路径                 │
-│  cron 由 cron/cron_worker.start_cron_worker 在 app/__init__ 启动        │
+│  cron 定时任务已迁出 agent：归 app/market_cn/scheduler.py（Task 注册表）   │
 │  eval worker start_eval_worker():双调用点,模块单例+is_alive 防重入      │
 └────────────────────────────┬─────────────────────────────────────────────┘
                              ▼
@@ -147,6 +149,21 @@ backend_api_python/app/agent/
 │                         #   数据域词典**单源**在 plan/domain_state.py::DATA_DOMAINS
 │                         #   ——2026-11-28 P7 后 tool_preselect 仅兼容 re-export）
 ├── log.py
+├── domain_router.py    # ★ 域路由层(2026-12-19)：只做路由不答复；空域/闲聊主链无工具对话答
+├── fragment_patch.py   # ★ 片段补丁(2026-12-19 A1)：片段用法微调经验，state/fragment_patch/*.jsonl
+├── skill_state/        # ★ 技能治理中性层(2026-12-19)：skill_registry + skill_events（自 chain/ 迁出）
+├── paths.py            # agent 子项目路径锚点（可迁移子项目：AGENT_ROOT / backend_root）
+│
+│   ── 能力服务文件（P3 拆分 + K2 显式服务组合，qd_agent.py 只留 run 主干）──
+├── qd_config.py / qd_hooks.py        # QDAgentConfig（窗口/压缩口径）/ 会话钩子表
+├── qd_guards.py / qd_budgeting.py    # 交易确认闸(action interceptor) / 成本记账+硬熔断
+├── qd_plan.py / qd_tool_face.py       # 工具预选（点名+lint+域兜底）/ 工具注册·分层·激活
+├── qd_aftercare.py / qd_grounding.py  # 收尾旁路（轨迹/追责/C3P/案例）/ 数字溯源门
+├── events.py           # ★ 进程内事件总线(2026-12-19)：chain→plan 调度通知解耦，零互引
+├── routing.py          # ★ 词面域路由中性层(2026-12-19)：自 chain/claims 下沉，plan/chain 共用
+├── run_context.py      # ★ RunContext run 级状态容器(P4-1)：轮内态随容器走，回炉重置=新实例
+├── skills_adapter.py   # QDSkillAdapter：技能装载/渐进式注入/热刷新（agent.skills 单例）
+├── models/             # K2 模型适配器（anthropic / openai_chat / openai_responses）
 │
 ├── kernel/        [实测 3723 行] ★ K1 压平 + K2 瘦身的内核（2026-12-18/19）：vendor 自 XiaomiMiMo/mimoagent
 │                         #   @ 467f0a19（MIT，UPSTREAM_COMMIT + LICENSE 随仓）；循环/step/工具基座/
@@ -160,7 +177,7 @@ backend_api_python/app/agent/
 │   ├── tools/                         # MimocodeToolRegistry + paths/prompts/read
 │   └── caps/                          # compact / task / actor / plan_tool(UpdatePlanTool) / subagent / state
 │
-├── tools/        [37 py]  工具层:顶层 13(含 __init__) + finance 21 + knowledge 3
+├── tools/        [62 py 递归]  工具层:顶层 15 + finance 30 + knowledge 3 + code 12 + sysctl 2
 │   ├── tool_discovery.py     # search_tools / list_tools / activate_tools(两级装载)
 │   ├── skill_tools.py        # list_skills / read_skill / run_skill
 │   ├── capability_tools.py   # search_capabilities / call_capability / list_capabilities
@@ -174,7 +191,9 @@ backend_api_python/app/agent/
 │   ├── _fn_adapter.py        # FnToolAdapter:裸函数工具零改动适配 mimo BaseTool(F16:from_raw+metadata 合并)
 │   ├── _observe.py           # 观测层:全系统唯一裁切点+唯一落盘点(落盘 tmp/tool_output、开窗、footer、台账 traces/tool_io)
 │   ├── _availability.py      # 启动期工具可用性探测(进系统提示工具地图)
-│   └── finance/(21) knowledge/(3)
+│   ├── finance/(30) knowledge/(3) code/(12) sysctl/(2)
+│     ※ **tools/code/（K3）**：code_call（混合动作，§3.17）+ bash/edit/glob/grep/write/code_tools
+│       （文件操作工具面，code 域）；sysctl/ = schedule_tools（定时任务工具面）
 │     ※ **扫描规则(2026-10-13 P10)**:文件名以 `_` 开头 = 非工具模块,
 │       扫描器天然跳过。取代已删除的 `_SKIP_FILES` 名单(曾有两份且实测漂移:
 │       mcp 侧漏登记 availability ⇒ 自检函数被暴露成 MCP 工具)。
@@ -184,7 +203,7 @@ backend_api_python/app/agent/
 │       重复列两次,是文档笔误,现已按实际目录订正为 14 个(含 __init__.py);
 │       2026-10-14 归档 _pagination.py 后为 **13 个**。
 │     ※ 预选管线(tool_preselect / preselect_stats / preselect_cooc)已于 P9 迁出
-│       本目录到 app/agent/preselect/ —— 它们不是工具,不该住在自发现目录里。
+│     ※ 预选管线已于 P9 迁出 tools/，2026-12-18 并入 app/agent/plan/ —— 它们不是工具,不该住在自发现目录里。
 │     ※ mcp_bridge.py 于 P10 删除(从未接线:requirements 未声明 mcp、零启动入口)
 │     ※ filesystem_tools.py 已退役;mimo 原生 lowercase 目录由基类注册
 │     ※ **_pagination.py(444 行)于 2026-10-14 归档 del/deadcode_20261014/**
@@ -194,19 +213,17 @@ backend_api_python/app/agent/
 │       （并入 `technical_analysis`，见 `_provider.py` 注释）、`backtest_tools`
 │       两工具（run_backtest / get_backtest_history）被 `agent_*` 系列替代；
 │       `auto_bt_tools` 同批新增（§5.3）⇒ 净 -4 工具、-2 文件。
-│     ※ **finance/ 19 → 21（2026-10-19 登记）**：上述两模块于 2026-10-18 17:02
+│     ※ **finance/ 21 → 30（2026-12-08~20 新增 9 个）**：market_flow / screen_pool /
+│       fund_flow_tools / chip_distribution / multiframe_tools / stock_rank_tools /
+│       sector_analysis_tools / daily_analysis / eltdx_auction_tools（选股与资金面
+│       工具面扩容；历史 21→19→21 的退役/恢复记录见上文，均为 10 月时点）
 │       被**无记录恢复**（旧版原样回填，+6 工具）——证据见**附录 AN**；用户已裁定
 │       **保留恢复、正式登记**（2026-10-19），目录树数字按现状同步，
 │       `_provider.py`/`tool_preselect.py` 相关注释已改为正式状态说明。
 │
-├── capabilities/ [4 py]  三级能力层(admission.json 准入 **68** → 注册 40)
-│     ※ **admission.json 就在工作副本里**(2026-10-13 订正:早期注「不在工作副本」
-│       与事实相反)。实测 **71 条目 / 68 准入 / 3 排除 / 29 项让位域内 ⇒ 注册 39**(10-13 时点)。
-│       (2026-10-13 晚 P14 又订正:此前写「69 准入 / 1 项导入失败」——那项
-│       `app.market_cn.auto.store:get_signal_by_code` 是**幽灵条目**(函数从未存在),
-│       已改 `admitted:false` + `recheck_note`,故排除数 2→3、准入 69→68。
-│       **零行为变更**:注册数当时为 39,它从来没注册上。)
-│       (2026-10-18 基线同步:注册 39→40,为 admission 增长后当前实测,探针 B3。)
+├── capabilities/  ✗ 已整体移除（2026-12）：admission.json / loader / scanner 全删，
+│                         #   工具注册改为纯目录扫描（_provider.scan_subdirectories：子目录名即 domain），
+│                         #   「工具集域」与「工具来源层」不再混淆（get_domains 只认目录）
 │
 ├── chain/        [42 py] ★ 追责 + 评估 + 权重闭环 + 条件化预测引擎(下编)
 │   ├── claims.py             # 域判定 / 入库闸门 / Claim 提取(纯函数,零 LLM)
@@ -235,7 +252,7 @@ backend_api_python/app/agent/
 │   ├── adapter.py            # DomainAdapter 协议（get_daily_bars / kline_1d_tables 最小接口）
 │   ├── domain_adapter.py     # 域 adapter 解析（pack 声明 + 默认回退）
 │   ├── run_status.py / store.py / judge_stats.py / skill_brewer.py
-│   └── skill_registry.py / skill_events.py  # ★ skill 治理改造(2026-10-19)：稳定身份+生命周期注册 / 反馈事件链(附录 AM 前置,见 §14 skill 改造系列)
+│   └── （skill_registry / skill_events 已迁 skill_state/，2026-12-19 P3 中性层：plan 与 chain 共用、互不反向 import）
 │   ├── stat_mining.py        # ★ ②统计层切片挖掘(2026-12-06,只读)：三元组切片 hit/lift/CI,数据不足自报
 │   ├── maintenance.py        # ★ 盘后维护 runner(2026-12-06)：JOBS 登记+门控,EvalWorker 每轮调一次
 │   ├── skill_forge.py        # ★ 模式F锻造发布器(2026-12-08)：门禁→原子写盘→登记→收工前 refresh
@@ -284,11 +301,9 @@ backend_api_python/app/agent/
 │                           #   eval_trio / prediction / route / termination /
 │                           #   actionable_error / caliber
 │
-├── skills/       [7 目录]  market-screener / strategy-debug / auto-backtest(**含 run.py,可执行**)
-│                           + market-prediction / stock-analyzer
-│                           / auto-finance-query-stock / auto-agent
-│                           （目录名 2026-11-30 按现状订正；P6 起 frontmatter `tools:`
-│                             加载期对注册表合同校验，幽灵名 ⇒ 技能 unavailable）
+├── skills/       [3 目录]  market-screener / market-prediction / auto-agent
+│                           （2026-12-19~20 删除 strategy-debug / auto-backtest / stock-analyzer
+│                             / auto-finance-query-stock；执行型技能仅余 market-screener）
 ├── exec/        [2 py]  ★ 子进程作业执行器（F26-D1，2026-10-18）：job_runner
 │                         #   kill_tree(杀进程树)/run_job(墙钟+停滞看门狗)/touch_progress；
 │                         #   bridge _kill_tree 已移交（留委托 seam），skill_run 经此出口
@@ -305,39 +320,37 @@ backend_api_python/app/agent/
 │       事实:`RedisMemory` 在 `__init__.py` 的 `__all__` 里 —— 是包的**公开导出**,
 │       不算死代码(工厂虽从不创建它,但导出契约存在)。要删须先改 `__init__` 并确认
 │       仓外无人 import,属"降能力"操作,不在死代码清理范围。
-├── utils/        [12 py, 2686 行] 共用件:budget / calibration / case_memory / grounding / json_parser /
-│                                 logger / mask / md_format / prescan / tracing / text_match
+├── utils/        [17 py] 共用件:budget / calibration / case_memory / grounding / grounding_anchor /
+│                                 json_parser / jsonl_io / logger / mask / md_format / market_rules /
+│                                 output_contract / delivery_coverage / env_helpers / prescan / text_match
 │     ※ text_match.py（28 行，2026-11-28 R3 清账）：names_in_text 统一单源
 │       （词边界判据，preselect 两侧 re-export 原名）
 │     消费方 28(**全包最大枢纽**):chain×4、qd_*×4、scripts×3、tools/finance×11、
 │                                 tools/knowledge、trace_collector、tests×3
-├── resolvers/    [6 py,  968 行] 实体/时间/复合解析 + 澄清优先(bridge 挂取数前,clarify 非空短路反问)
+├── resolvers/    [7 py] 实体/时间/复合解析 + 澄清优先(bridge 挂取数前,clarify 非空短路反问)
+│     + domain_resolvers/stock.py（域 resolver，三处同名对齐单位 = 域名）
 │     消费方 2:qd_service.py(296/451/454/467)、scripts/qd_smoke.py
-├── cron/         [5 py, 1526 行] 定时任务:cron_tools(工具面) + cron_worker(执行) + guards
-│     消费方 4 **全在包外**:app/__init__.py:423(启动 start_cron_worker)、routes/cron.py、
-│                            routes/health.py、tests/test_v6_legacy_boundary.py
-│     ⚠️ 即 D-2「被**旧系统**反向依赖」:摘旧路由会直接断掉定时任务启动
-│     ⚠️ 10-21 同步（用户 10-19 补丁,附录 AO）:4 py/969 行 → 5 py/1581 行
-│       （新增 cron/guards.py 守卫 + cron_worker 增补）
-├── audit/        [2 py,  106 行] TraceAdapter 执行留痕(root/skill/tool 三层)
-│     消费方 1:qd_agent.py:53 顶层导入,按 `trace_enabled` 实例化
-└── preselect/    预选管线(P9 从 tools/ 迁出;按变更轴拆分):
-      │   ├── tool_preselect.py   # 快路由/兜底/lint(**预选策略轴**) + 兼容 re-export 面
-      │   ├── domain_state.py     # 域三表/装配/锚点/闸门(**装配轴**)
-      │   ├── tool_index.py       # 倒排索引(纯叶子)
-      │   ├── plan_io.py          # 提示词/plan 解析/消息装配(**提示词调优轴**)
-      │   ├── catalog.py          # 目录呈现/缩目录/技能目录/分级(**token 治理轴**)
-      │   ├── preselect_cooc.py / preselect_stats.py(共现权重 K / 观测计数)
-      │   ├── tool_groups.py      # T7 组注册表(data 组成员从 DATA_DOMAIN_TOOLS 派生)
-      │   └── __init__.py         # ★ 装配单点 _assemble_domain_tables(域从注册表派生)
-      ※ **v4 一级域化**：域 = `tools/<目录>` 名(finance/knowledge/schedule)，零词典零声明；
-         新增领域 = 新建目录放工具文件，框架代码零改动。preselect 元数据
-         (PRESELECT_META/domain_builder/domain_lexicon)与 preexec 代跑机制整体退役，
-         多工具取数改走主循环 bash 脚本(见 §4.1)。
-         消费方:qd_preselect.py、qd_tool_face.py、qd_aftercare.py、scripts/qd_smoke.py、tests/*。
+├── audit/        [2 py] TraceAdapter 执行留痕(root/skill/tool 三层)
+│     消费方 1:qd_agent.py 顶层导入，按 `trace_enabled` 实例化
+├── plan/         [10 py] ★ 规划层（P9 自 tools/ 迁出 + 2026-12-18 preselect/ 并入）：
+│   ├── plan_io.py        # 规划 I/O · plan 解析 · 消息装配（提示词在 prompts/task_plan.yaml）
+│   ├── tool_plan.py      # 预选策略轴（快路由/兜底/lint）
+│   ├── domain_state.py   # 域三表/装配/锚点/闸门（装配轴）
+│   ├── tool_index.py     # 倒排索引（纯叶子）
+│   ├── catalog.py        # 目录呈现/缩目录/技能目录/分级（token 治理轴）
+│   ├── plan_cooc.py      # 共现权重 build_and_save_weights（周级 CLI）
+│   ├── tool_groups.py    # T7 组注册表（QD_TOOL_CONNECT 四态单位）
+│   ├── plan_stats.py     # 空域观测计数器
+│   ├── candidate_index.py # 候选索引
+│   └── __init__.py       # 装配单点 _assemble_domain_tables（域从注册表派生）
+├── scripts/      [16 py]  qd_smoke.py(回归) / qd_bench.py(五维跑分) / qd_prompt_eval.py /
+│                         exp_grind.py(T+N 驱动器) / skill_run.py(执行型技能子进程) / metrics_readout.py 等
+├── cron/         ✗ 已整体迁出（2026-12 前后）：定时任务归 `app/market_cn/scheduler.py`
+│                         #   （Task("realtime_snapshot"/"dragon_pools"/"fast"/"slow"…)），agent 侧零 cron 代码
+         消费方:qd_plan.py、qd_tool_face.py、qd_aftercare.py、scripts/qd_smoke.py、tests/*。
 ├── **qd_agent.py 的 P6 拆分产物**(执行核按职责拆开,不是散落的杂物):
 │   ├── qd_tool_face.py       # 工具面 get_model_query_kwargs(每轮现算)/ 启动期预加载
-│   ├── qd_preselect.py       # _maybe_preselect_tools(预选接线)
+│   ├── qd_plan.py          # _maybe_preselect_tools(预选接线) + 外部 plan 契约
 │   ├── qd_aftercare.py       # _spawn_tail(后台收尾)/ _intake_accountability / _record_case
 │   ├── qd_budgeting.py       # _account_budget 成本记账
 │   ├── qd_grounding.py       # grounding gate 数字溯源 + 证据审查 verdict
@@ -388,7 +401,7 @@ backend_api_python/app/agent/
 | `qd_tool_face.py` | 工具面 | ★ override `get_model_query_kwargs` **每轮现算**工具面 —— 整套分层的前提；工具面启动期预加载 |
 | `qd_aftercare.py` | 收尾三件 | `_spawn_tail`（后台收尾总入口，QD_TAIL_ASYNC 异步）→ `_intake_accountability`（追责入库）→ `_c3p_pipeline` → `_record_case`（经验留痕） |
 | `tools/_provider.py` | 工具注册与扫描 | 扫描判据：文件名以 `_` 开头即跳过、`pubfunc + docstring` = 工具；`_domains`（工具→域）由目录扫描派生，是预选域表的唯一输入 |
-| `plan/tool_preselect.py` | 预选策略轴 + 兼容面 | 加法先于减法；快路由（单标的+finance）+ lint（零相关裁剪/整体作废）（⚠️ preselect/ 已并入 plan/） |
+| `plan/tool_plan.py` | 预选策略轴 + 兼容面 | 加法先于减法；快路由（单标的+finance）+ lint（零相关裁剪/整体作废）（⚠️ preselect/ 已并入 plan/） |
 | `plan/domain_state.py` | 域装配 | `init_domain_tables`：按注册表目录分组派生域→候选表；`detect_domains` 恒返回 `[]`——词面路由退役，域判定唯一事实源 = 预选 LLM |
 | `plan/tool_groups.py` | T7 组注册表 | ★ 2026-10-17 新增：data 组成员**从 `DATA_DOMAIN_TOOLS` 派生**（单一事实源）；展开规则 = 单项优先、组间冲突 `disabled` 最严格胜出；**coding 特判已删**（工具 domain 属性统一归组，kernel 工具 domain="" ⇒ "kernel"） |
 | `tools/skill_tools.py` | 技能读写 + 执行分发 | `read_skill` 读方法论；`run_skill` 跑流水线（子进程） |
@@ -493,8 +506,8 @@ backend_api_python/app/agent/
 | 级 | 定义 | 实测（窄口径，2026-10-22） |
 |---|---|---|
 | **一级 必注入** | `tools/` 顶层中 `common`+`meta` 域（宽口径另计元工具/`update_plan`/mimo 原生） | **8** |
-| **二级 域内** | `tools/finance` + `tools/knowledge` | 域内优先于能力层 |
-| **三级 能力层** | `capabilities/` 准入函数 | 准入 **68** → 注册 **40** |
+| **二级 域内** | `tools/finance` + `tools/knowledge`（+ `tools/code` / `tools/sysctl`） | 域内优先 |
+| ~~三级 能力层~~ | ✗ `capabilities/` 已整体移除（2026-12）：准入制退役，注册纯目录扫描 | |
 
 - 注册表总量 **93**（必注入 **8** / 按需 **85**，窄口径）；宽口径（叠加 mimo 原生）10-17 快照为 **101**（必注入 15 / 按需 86）。与附录 Z 早期快照（92 / 21 / 71）的差异见该表。10-19 的 89 → 95 为附录 AN 无记录恢复事件（2026-10-19 用户裁定：保留恢复、正式登记）；**10-21 的 95 → 96 为附录 AO 的用户补丁（新增 `get_price_stats`，有记录）；10-22 的 96 → 98 为 v52 统一发现口新增两个 common 工具（附录 AP2）；10-22 的 98 → 93 为旧 5 发现动词从 LLM 工具面摘除（附录 AP.5，实现保留为内部 API）**。
 - **T2 起的默认降级**：`QD_ON_DEMAND_TOOLS` 默认 **8 个**（`actor,run_skill,task,edit,read,write,glob,grep`）——
@@ -503,7 +516,7 @@ backend_api_python/app/agent/
   ② lint **R0 能力层让位**；③ `apply_lint(capability_names=)` 排序垫底。
 
 > ✅ **① 已于 2026-10-13（P14）修回**。此前它是**代码缺陷**（非设计问题）：
-> `qd_preselect.py` 调 `build_catalog_grouped(defs, dom_names, [])` **第三参传空**，
+> `qd_plan.py` 调 `build_catalog_grouped(defs, dom_names, [])` **第三参传空**，
 > ⇒ 能力层不进预选目录，只在末尾拼一行"另有 N 个"的计数指针。
 > 这是 2026-10-11「目录瘦身」时改的，未同步本文。
 >
@@ -523,14 +536,14 @@ backend_api_python/app/agent/
 
 ```
 config 基座     on_demand_tools ∈ 名单 ⇒ deferred，否则 resident
-QD_TOOL_CONNECT 覆盖（组级条目先经 preselect/tool_groups.expand_overrides 展开）
+QD_TOOL_CONNECT 覆盖（组级条目先经 plan/tool_groups.expand_overrides 展开）
 能力层总闸       QD_CAPABILITIES=0 ⇒ 整个 capability 域 disabled
 resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ core
 ```
 
 - **四态**：`resident`（常驻）/ `deferred`（注册但延迟暴露）/ `disabled`（不注册、
   **直调回退仍放行**，见 `execute_action` fail-open）/ `capability`（第四态，专指能力层）。
-- **组注册表单一事实源**：`preselect/tool_groups.py` 的 data 组成员**从
+- **组注册表单一事实源**：`plan/tool_groups.py` 的 data 组成员**从
   `DATA_DOMAIN_TOOLS` 派生**（不另维护名单）；展开规则 = 单项优先、组间冲突
   `disabled` 最严格胜出。
 - **fail-loud**：非法 state 值 → ERROR 日志 + 登记 `tool_connect_invalid()` + 忽略该条
@@ -702,6 +715,8 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 > **锻造发布器 `chain/skill_forge.py`** 只做「给定成品文本 → 发布」，内容生成是 agent 锻造轮 LLM 的事；全程 fail-soft，不留半发布（写盘 staging + atomic replace）。
 > **热刷新断点已修**（审计断点 1）：`refresh_skill_adapter` 现刷 `agent.skills` 模块单例 + `QDAgentService` 实例属性 + 失效 `_EXECUTABLE_SKILLS_CACHE`——长驻进程盘后酿造/锻造的新技能**当轮可见**，不再等重启。
 
+> ★ **片段补丁（fragment_patch，2026-12-19 A1）**：挂在片段上的「用法微调经验」——**不是片段本体、不进 skills/**；针对某片段目录记「上次踩过的坑/纠偏提示」，该片段下次加载时附在末尾。存储 `state/fragment_patch/<fragment>.jsonl`（env `QD_FRAGMENT_PATCH_DIR` 可覆盖）；`source_hash` = 片段源文 sha256 前 12 位——源文一改旧补丁自动失效（防「源文已修好、旧坑还在提示」）。
+
 ### 3.5 追责闭环（`chain/`）
 
 **四张表**（`migrations/agent_v4_trace.sql`）：
@@ -820,9 +835,9 @@ hold 只加标注（`_label_hold`：`【证据强度提示】本轮部分结论�
 |---|---|
 | RAG (`rag/`) | BGE reranker + pgvector + PostgresFTS + 历史检索 |
 | Memory (`memory/`) | 跨会话记忆（`remember`/`recall` 工具化） |
-| LLM | **单文件 `app/agent/llm.py`（301 行，本包内）** —— **agent 链路的出口唯一**，对外给 `complete` / `acomplete` / `resolve_provider` / `LLMResponse` / `clear_model_cache`，底层是 `mimoagent.models.get_model`。<br>⚠️ **位置 2026-10-13 变过两次**：旧自建 `llm/` 子包（P2 删，7 个文件含 `LLMFactory` + `QDSkillAdapter`）→ `app.agentcore.llm`（P2~P15）→ **P15 迁回本包**。<br>⚠️ `QDSkillAdapter` **仍在**，但住在 `skills_adapter.py`（不在 `llm.py`）；`LLMFactory` 已随旧包消失，不要照旧文档找它。<br>★ **与 `app/services/llm.py` 的关系（2026-10-13 用户裁定：两套并存，各自用自己的，不合并）**：本文件管 agent 链路（`chain/`×3、`skills/base`、`capabilities/func_overlap`、`cli`、`market_cn/auto/chat_why`）；`app/services/llm.py`（723 行，`LLMService`，requests 直连）管旧分析/指标/策略链路（`routes/indicator`×2、`routes/settings`、`routes/strategy`、`services/experiment/runner`、`services/fast_analysis`×2、`services/polymarket_*`×2）。两者**不互调**：services 那套独有 JSON mode / 模型名归一化 / Gemini 原生协议 / fallback 链；本套独有 mimo tenacity 重试 / reasoning_signature 保链 / Model 缓存。**要复用对方能力须做能力平移，不要直接换出口**（换出口即回退自建轮子，属降智） |
-| Capabilities (`capabilities/`) | 三级能力层，`admission.json` 准入 |
-| Cron (`cron/`) | ⚠️ 被**旧系统**反向依赖（D-2） |
+| LLM | **单文件 `app/agent/llm.py`（301 行，本包内）** —— **agent 链路的出口唯一**，对外给 `complete` / `acomplete` / `resolve_provider` / `LLMResponse` / `clear_model_cache`，底层是 `mimoagent.models.get_model`。<br>⚠️ **位置 2026-10-13 变过两次**：旧自建 `llm/` 子包（P2 删，7 个文件含 `LLMFactory` + `QDSkillAdapter`）→ `app.agentcore.llm`（P2~P15）→ **P15 迁回本包**。<br>⚠️ `QDSkillAdapter` **仍在**，但住在 `skills_adapter.py`（不在 `llm.py`）；`LLMFactory` 已随旧包消失，不要照旧文档找它。<br>★ **与 `app/services/llm.py` 的关系（2026-10-13 用户裁定：两套并存，各自用自己的，不合并）**：本文件管 agent 链路（`chain/`×3、`skills/base`、`cli`、`market_cn/auto/chat_why`）；`app/services/llm.py`（723 行，`LLMService`，requests 直连）管旧分析/指标/策略链路（`routes/indicator`×2、`routes/settings`、`routes/strategy`、`services/experiment/runner`、`services/fast_analysis`×2、`services/polymarket_*`×2）。两者**不互调**：services 那套独有 JSON mode / 模型名归一化 / Gemini 原生协议 / fallback 链；本套独有 mimo tenacity 重试 / reasoning_signature 保链 / Model 缓存。**要复用对方能力须做能力平移，不要直接换出口**（换出口即回退自建轮子，属降智） |
+| ~~Capabilities (`capabilities/`)~~ | ✗ 已移除（2026-12）：准入制退役，工具注册纯目录扫描 | |
+| ~~Cron (`cron/`)~~ | ✗ 已迁出 agent（2026-12）：定时任务归 `market_cn/scheduler.py` | |
 
 ### 3.11 案例记忆（`utils/case_memory.py`）
 
@@ -842,11 +857,11 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 > **风险仍在两处**：① 多轮 session 复用 agent 时，第二轮的注入**不是** anchor ⇒ 压缩即丢；② anchor 永久占用上下文，注入块越大越挤。
 > 纵深防御：`_QD_COMPACT_NOTES` 已追加「must preserve the `[参考案例]`/`[参考资料]` injection blocks verbatim」；守卫见 `tests/test_v5_compaction_guard.py`。
 
-### 3.12 工具预选共现权重（`preselect/preselect_cooc.py`）
+### 3.12 工具预选共现权重（`plan/plan_cooc.py`）
 
 预选底座仍是启发式（token 倒排 + 域词典），此层给它加**可学习的排序权重**：
 
-1. `preselect_stats.record_task_calls` 落盘「任务 → 实际调用工具」对（env `QD_PRESELECT_PAIRS_FILE`）；
+1. `plan/plan_stats.record_task_calls` 落盘「任务 → 实际调用工具」对（env `QD_PRESELECT_PAIRS_FILE`）；
 2. `preselect_cooc.py`：token×工具共现 `build_weights`、mtime 缓存 `load/get_weights`、加权 `rank_candidates`、验收器 `heldout_recall`、周级 CLI（`--db` 读现表 `qd_agent_traces`，**未开新表**）；
 3. `qd_agent` 两钩子：过域闸门后加权目录序、收尾校对。
 
@@ -939,6 +954,8 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 **多域**：领域同级无主副，命中多域卡片都加载、段可选；多域穿插执行（sysctl→finance→sysctl 交替，非串行链）；claim 级域归属（每条 claim 用其命中域词表，不跨域合并词表）；按路由分排执行优先序（优先序≠归属，超预算域降级为不跑抽取但 trace 记录）。
 
 **与评估闭环层的分工**：本方案管抽取契约层（`claim_extract_llm`/`claims`/`intake` profile 化）；评估闭环层（`evaluator`/`store`/`sampler`）+ DDL 双源 + 执行核巨类属另一层，不重叠。耦合点 = `qd_agent_claims.domain` 列：claim 级域归属判出后要入库，但 `migrations/agent_v4_trace.sql:52` 建表 + `account_store.py:119` INSERT 均无该列——须 additive 补列（agent 内 additive DDL 惯例，复用 `cached_tokens` 先例，不碰 `migrations/`），闭环层按域统计/调权重依赖此列。
+
+**域路由层（`domain_router.py`，2026-12-19）**：路由与答复分离——只做路由（消息 + 最近几轮上文 → 涉及哪些域，通用 LLM 实现、零外部模型依赖），**不生成答复**：空域/闲聊由主链 `QDAgent.chat_reply` 用完整 messages 做一次无工具对话回答（把答复塞进无状态窄路由会丢上下文、编造、格式跑偏——实测天气被编成「2024-05-20 晴 28℃」）。
 
 ### 3.16 能力卡系统（`cards/`：提智卡的宿主钩子总线）
 
@@ -1200,11 +1217,9 @@ decisions/claims ──T+N到期──→ resolver.resolve_due_claims()
 ③ ReAct 循环    每轮 = 必注入 + 已激活 schema + 历史；未激活直调就地激活
 ④ grounding     无依据数字拦截（§3.7）→ 文字结论 → TraceCollector.flush(root/skill/tool 三层)
 
-能力层（三级）供给链：
-  capabilities/scanner 全仓扫公开函数（SCAN_TARGETS 显式列 auto 的 hub/store/registry）
-    → admission.json 人工准入（68 项；auto 只放行只读函数）
-    → loader 导入 + 写操作前缀二次硬拒 + 60s 超时 + >8000 字符落 tmp/capability_output/
-    → 注册为 CAPABILITY_DOMAIN（planner 不可选域，只走按需激活）
+工具供给链（2026-12 起纯目录扫描，capabilities/ 准入制已退役）：
+  `tools/` 顶层 common/meta 域必注入 + 子目录（finance/knowledge/code/sysctl）
+  扫描注册（子目录名即 domain，`_` 前缀跳过）→ 预选点名 + lint → 激活 schema
 
 技能 vs 工具的分界：
   工具 = 一次确定性调用（转调函数，结果回注上下文）

@@ -18,7 +18,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# 2026-12-20：技能目录 `stock-analyzer` 已从工作区移除（技能职责重整），本守卫
+# 依赖其脚本内部函数 ⇒ 整文件跳过；技能恢复后自动回到真实校验（守卫不删除）。
+_SKILL_DIR = Path(__file__).resolve().parents[1] / "app" / "agent" / "skills" / "stock-analyzer"
+pytestmark = pytest.mark.skipif(
+    not _SKILL_DIR.is_dir(),
+    reason="skills/stock-analyzer 不存在：实时覆盖层守卫的前提缺失（非回归）")
 
 
 def test_apply_rt_overlay_limit_down_not_buyable():

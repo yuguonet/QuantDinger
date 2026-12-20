@@ -167,7 +167,8 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
                     "reason": f"召回异常（fail-open）: {e}"}, None
 
 
-def _rag_block(retriever, message: str, session_id: str = "", memory=None) -> tuple[str, dict, dict]:
+def _rag_block(retriever, message: str, session_id: str = "", memory=None,
+               resolve_info: Optional[dict] = None) -> tuple[str, dict, dict]:
     """RAG 命中块（intent 信号沿用 RAG 层过滤决策，不替 RAG 做判断）。
 
     检索器宽松路由（如聊天历史 FTS）会捞回无关文档，逐条相关度<2 丢弃。
@@ -186,11 +187,15 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None) -> tu
     if retriever is None:
         return "", {"kind": "rag", "injected": False, "chars": 0,
                     "reason": "retriever 未构造"}, None
-    # T3①（2026-12-15 指代追问检索改写）：message 无 6 位标的码且像指代追问
-    # （"那只股票"/"再分析"）→ 补会话历史最近标的码进查询（否则指代问句检索
-    # 模糊、"那只股票"匹配不到该标的案例）。
+    # T3①（2026-12-15 指代追问检索改写）：**仅指代追问**才补会话历史最近标的码
+    # （"那只股票"/"再分析"），否则补码会跨标的污染检索。
+    # 判据 = 无 6 位标的码 **且** resolver 未解析出实体（具名标的交给 resolver 取数，
+    # RAG 保持原问句）。实测 2026-12-20："分析惠威科技"已被解析成 002888，旧实现
+    # 只判"无 6 位码"，仍从历史取到上一标的 600376 拼进查询 ⇒ 3 条召回全部跑偏。
     _rag_query = message
-    if memory is not None and not re.search(r"(?<!\d)\d{6}(?!\d)", message or ""):
+    _has_code = bool(re.search(r"(?<!\d)\d{6}(?!\d)", message or ""))
+    _resolved_code = str((resolve_info or {}).get("entity_code") or "").strip()
+    if memory is not None and not _has_code and not _resolved_code:
         try:
             _hist = _mem_read("hist", memory.get_history(session_id, limit=6)) or []
             _codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", " ".join(
@@ -406,7 +411,8 @@ def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id:
         parts.append("[PLANNER_ONLY]\n" + _mem_txt)
     kinds["memory"] = {"text": _mem_txt, "block": _mem_blk, "cap": _mem_cap}
 
-    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id, memory)
+    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id, memory,
+                                              resolve_info)
     if _rag_txt:
         parts.append("[PLANNER_ONLY]\n" + _rag_txt)
     kinds["rag"] = {"text": _rag_txt, "block": _rag_blk, "cap": _rag_cap}
