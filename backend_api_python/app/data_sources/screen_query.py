@@ -627,6 +627,73 @@ def index_same_t(day: Optional[str] = None, t: Optional[str] = None,
     return val
 
 
+_SQL_LATEST = """
+SELECT DISTINCT ON (symbol) symbol, "time", "last", "previousClose", high, low, volume
+  FROM realtime_snapshot
+ WHERE "time" >= %s::date AND "time" < %s::date + interval '1 day'
+   AND "time"::time <= %s::time{flt}
+ ORDER BY symbol, "time" DESC
+"""
+
+
+def snapshot_latest(as_of: Optional[str] = None, codes: Optional[Iterable[str]] = None,
+                    end_day: Optional[str] = None) -> Dict[str, Any]:
+    """**实时专用**：每票只取最新一拍（价/涨幅/当日高低/量），不扫历史窗口。
+
+    【为什么单独开一个函数，而不是给 snap_panel 加开关】
+      `snap_panel` 的口径是"跨 N 个交易日的面板"，窗口下限 `_SNAP_WINDOW_MIN_DAYS`(8)
+      是为了 `vol_ratio`（前 5 日同刻均值）这类**历史**需求留的。大盘实时强弱只要
+      "此刻每票的涨跌幅"，却因此被拖着扫全市场 8 天快照（日级 2000 万行量级），
+      实测 11~15s。本函数走 `DISTINCT ON (symbol) + (symbol,time) 索引`，只碰当日，
+      实测 1~3s。**历史口径继续用 `snap_panel` / `cross_section`，两套互不影响。**
+
+    Args:
+        as_of: 截断时刻 HH:MM；None = 此刻（非交易时段自动落 15:00，见 `resolve_as_of`）
+        codes: 标的集合；None = 全市场
+        end_day: 目标交易日 YYYY-MM-DD；None = 今天。给历史日即回看那一天的终值快照。
+
+    Returns:
+        {as_of, date, count, caliber,
+         rows: {code: {last, prev_close, change_pct, high, low, high_pct, volume, time}},
+         meta: {requested, got}}
+        `high_pct` = 当日最高相对前收的涨幅（判"曾否触及涨停"，炸板率的原料）。
+        当日无任何快照 → count=0、rows 为空（**不回落上一交易日**，由调用方显式传 end_day）。
+    """
+    t = resolve_as_of(as_of, end_day=end_day)
+    day = str(end_day)[:10] if end_day else datetime.now().strftime("%Y-%m-%d")
+    codes_list = [str(c).split(".")[0] for c in codes] if codes else None
+    flt = " AND symbol = ANY(%s)" if codes_list else ""
+    args: List[Any] = [day, day, t]
+    if codes_list:
+        args.append(codes_list)
+    rows: Dict[str, Dict[str, Any]] = {}
+    try:
+        with _pool().cursor() as c:
+            c.execute(_SQL_LATEST.format(flt=flt), args)
+            for sym, ts, last, pclose, high, low, vol in c.fetchall():
+                code = str(sym).split(".")[0]
+                px, pc = _num(last), _num(pclose)
+                hi = _num(high)
+                rows[code] = {
+                    "last": px, "prev_close": pc,
+                    "change_pct": (round((px / pc - 1) * 100, 3)
+                                   if px and pc else None),
+                    "high": hi, "low": _num(low),
+                    "high_pct": (round((hi / pc - 1) * 100, 3)
+                                 if hi and pc else None),
+                    "volume": _num(vol),
+                    "time": str(ts)[:19],
+                }
+    except Exception as e:
+        logger.warning("[screen_query] snapshot_latest 查询失败: %s", e)
+        return {"as_of": t, "date": day, "count": None, "rows": {}, "caliber": "error",
+                "meta": {"requested": len(codes_list or []), "error": str(e)}}
+    return {"as_of": t, "date": day, "count": len(rows), "rows": rows,
+            "caliber": f"snapshot_latest@{t}",
+            "meta": {"requested": len(codes_list) if codes_list else None,
+                     "got": len(rows)}}
+
+
 def cross_section(as_of: Optional[str] = None, features: Optional[List[str]] = None,
                   where: Optional[str] = None, order_by: Optional[str] = None,
                   limit: Optional[int] = None, codes: Optional[Iterable[str]] = None,

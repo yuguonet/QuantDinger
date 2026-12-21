@@ -709,7 +709,8 @@ def _rows_by_scan_day(active, bars_by_code, target, stock_info, sampler):
     §13.1 A-3 (2026-10-12): **降级为对拍工具**（服务 path_parity/门表对照），不进常态生产。
 
     行源 = `evaluate.scan_day`（门表单日 → Signal）。后处理链（U1~U4 → signal_row）照旧。
-    三个日线策略（break/g56/dragon）均已注册 `_scan_one`；v1/relay3 已于 2026-10-09 退役。
+    三个日线策略（break/g56/dragon）均已注册 `_scan_one`；relay3 已于 2026-10-09 退役，
+    v1 2026-10-10 回归（不注册 `_scan_one`，走折叠 writer —— 本 writer 已降级为对拍工具）。
     """
     from app.market_cn.auto import store
     from app.market_cn.auto.core.runtime.evaluate import load_strategy, scan_day

@@ -440,6 +440,29 @@ class QDSkillAdapter:
             if issues:
                 self._skill_issues[info.name] = issues
 
+    @staticmethod
+    def _auto_demoted_reasons(skills) -> Dict[str, str]:
+        """同名人工技能存在时，`auto-<name>` 降为「升级提案」（2026-12-21）。
+
+        【为什么】skill_brewer 会从人工执行型技能的高频链再酿出 auto- 复制品
+        （实测 `auto-market-screener` vs `market-screener`：前者要求按 7 步逐个
+        调 21 个数据工具，后者明令"只调 run_skill、禁止逐工具" ⇒ `QD_SKILL_MAX_
+        AUTOLOAD>1` 时两者可能同时注入，形成互斥指令）。
+
+        【口径（用户定调）】自动件应当是**人工技能的升级版**，不是并列竞品：
+        人工件是事实源，自动件只作待人工评审合并的提案 —— `available=False`
+        使其不进路由/注入面（qd_service 按 available 过滤），但仍可 `read_skill`
+        查看（read_skill 不检查 available）。酿造器本身不改。
+        """
+        manual = {str(n) for n in skills if not str(n).startswith("auto-")}
+        out: Dict[str, str] = {}
+        for name in skills:
+            key = str(name)
+            if key.startswith("auto-") and key[len("auto-"):] in manual:
+                out[key] = (f"同名人工技能 {key[len('auto-'):]} 存在：本件是同名"
+                            f"人工技能的升级提案，需人工评审后合并；不参与路由/注入")
+        return out
+
     def _enforce_tool_contract(self) -> None:
         """P6（2026-11-28）依赖合同校验：frontmatter `tools:` 逐名对注册表。
 
@@ -466,6 +489,7 @@ class QDSkillAdapter:
         # 但逐个 reset 再逐个 apply 的窗口仍可被读到中间态）。
         verdicts: Dict[str, tuple] = {}
         issues_map: Dict[str, List[str]] = {}
+        demoted = self._auto_demoted_reasons(self._skills)
         for name, info in sorted(self._skills.items()):
             issues: List[str] = []
             missing = sorted({t for t in (info.tools or []) if t not in registry})
@@ -475,7 +499,12 @@ class QDSkillAdapter:
                 available = False
                 reason = f"声明工具未在注册表: {missing}"
                 issues.append(reason)
-            if info.body:
+            elif name in demoted:
+                # 升级提案（同名人工技能存在）：不进注入面；提案不服务，
+                # body lint 的"未声明工具"对它是噪音，故跳过。
+                available = False
+                reason = demoted[name]
+            if info.body and name not in demoted:
                 issues.extend(lint_body_tool_refs(info.body, info.tools, registry))
             verdicts[name] = (available, reason)
             if issues:
@@ -494,6 +523,10 @@ class QDSkillAdapter:
             else:
                 logger.warning("[QDSkills] P6 依赖合同告警 %s: %s",
                                name, "; ".join(issues))
+        # 升级提案降级是**有意行为**，用 info 记录（不混进违规/告警噪音）。
+        for _name in demoted:
+            logger.info("[QDSkills] %s 降为升级提案（人工同名技能优先，可用 read_skill 查看）",
+                        _name)
 
     def get_contract_issues(self) -> Dict[str, List[str]]:
         """P6 依赖合同告警的只读口（副本）：{技能名: [告警…]}。"""

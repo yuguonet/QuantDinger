@@ -21,8 +21,9 @@
     autodiscover (并集): config 显式声明 (enabled=false 停扫描但不删查询, 历史行仍可见),
     autodiscover 兜底防新增策略漏登记 config 复发"落库后查询看不见";
   - 彻底移除某策略 (插件+config key 都删) 后其历史行退出查询/清理范围, 永久残留属预期
-    (2026-10-09 P6-6/7: relay3/v1/lead_chase 按此彻底退役 ⇒ 其历史 DB 行不再进查询/
-    清理范围; 若库中仍存其未平仓行需人工处置)。
+    (2026-10-09 P6-6/7: relay3/lead_chase 按此彻底退役 ⇒ 其历史 DB 行不再进查询/
+    清理范围; 若库中仍存其未平仓行需人工处置)。v1 曾一并退役, 2026-10-10 已回归
+    (yaml meta.enabled=true + config.json 已补登记) ⇒ 重新进查询/清理范围。
 """
 from __future__ import annotations
 

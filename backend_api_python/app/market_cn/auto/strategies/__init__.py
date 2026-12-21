@@ -13,7 +13,8 @@
   - 开关 (2026-10-09 终态②/A-D2): **事实源 = 策略宏 `<key>.yaml` 的 `meta.enabled`**
     (§3.5「改宏即开关」) —— 宏内一行即上下线, 不再去另一个配置域改。无 yaml 的
     策略回退 `config.json strategies.<key>.enabled` (2026-10-09 P6-6/7 退役
-    v1/relay3/lead_chase 后当前无此类策略, 该分支为通用兜底); 两边都无 ⇒ False。
+    relay3/lead_chase 后当前无此类策略, 该分支为通用兜底; v1 曾一并退役,
+    2026-10-10 回归且带 yaml, 不走此分支); 两边都无 ⇒ False。
   - 配置: auto/config.json (label/限额/胜率/params 覆盖等**元数据**),
     优先级 config > 代码 default_params; 文件缺失/损坏时按默认兜底。
 易错点: is_enabled/daily_limit/params_override 对未注册 key 返回安全默认值, 不抛 KeyError。
@@ -133,7 +134,7 @@ def _import_overlay_modules():
 # ----------------------------------------------------------------
 # 「改宏即开关」: 上线/下线只改策略宏里的一行, 与 label/params 的宏内自描述一致。
 # config.json 的 `strategies.<key>.enabled` 退为**无宏策略的兜底** (通用兜底分支,
-# 2026-10-09 P6-6/7 退役 v1/relay3/lead_chase 后当前无此类);
+# 2026-10-09 P6-6/7 退役 relay3/lead_chase 后当前无此类; v1 2026-10-10 回归且带 yaml);
 # 有 yaml 的策略一律以 meta.enabled 为准 (忽略 config 同名键)。
 # 缺省 False: 沿用 2026-09-15 安全语义 —— 未显式声明 = 不进实盘。
 # ================================================================

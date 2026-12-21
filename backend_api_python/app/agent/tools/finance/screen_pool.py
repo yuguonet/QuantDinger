@@ -248,6 +248,66 @@ def _load_prev_broken(day: str) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _wave_for_code(code: str, bars: List[dict], *, min_density: float,
+                   break_days: int, tol: float) -> Optional[Dict[str, Any]]:
+    """单票「N天M板」断波统计（纯计算、不取数）。口径见 `_zt_wave_stats`。
+
+    独立成纯函数是为了让 `_apply_filter` 能复用已取到的日线补算候选票高度，
+    不新增第二次 `kline_batch`（候选票不在当日涨停池里，拿不到 `_load_zt` 的波次）。
+    """
+    arr = sorted((b for b in (bars or []) if float(b.get("close") or 0) > 0),
+                 key=lambda b: str(b.get("time") or ""))
+    if len(arr) < 2:
+        return None
+    flags: List[int] = []
+    for i in range(1, len(arr)):
+        prev_close = float(arr[i - 1].get("close") or 0)
+        close = float(arr[i].get("close") or 0)
+        if prev_close <= 0 or close <= 0:
+            flags.append(0)
+            continue
+        pct = (close - prev_close) / prev_close * 100
+        flags.append(1 if pct >= _limit_frac(code) * 100.0 - tol else 0)
+    zt_idx = [i for i, f in enumerate(flags) if f == 1]
+    if not zt_idx:
+        return None
+    last = zt_idx[-1]
+    # ① 断波：连续 break_days 个无涨停日即断，窗口下界停在断点后的第一个涨停
+    lo, run = last, 0
+    for j in range(last - 1, -1, -1):
+        if flags[j] == 0:
+            run += 1
+            if run >= break_days:
+                break
+            continue
+        run = 0
+        lo = j
+    first = next(i for i in range(lo, last + 1) if flags[i] == 1)
+    # ② 密度闸（严格 >）：不足则丢掉窗口内最早的涨停（属上一波），直到满足
+    while True:
+        wave_days = last - first + 1
+        wave_zt = sum(flags[first:last + 1])
+        if wave_zt <= 1 or wave_zt / float(wave_days) > min_density:
+            break
+        nxt = next((i for i in range(first + 1, last + 1) if flags[i] == 1), None)
+        if nxt is None:
+            break
+        first = nxt
+    wave_days = last - first + 1
+    wave_zt = sum(flags[first:last + 1])
+    density = wave_zt / float(wave_days) if wave_days else 0.0
+    return {
+        # flags[k] 的涨幅实现日是 arr[k+1]：日期取 arr[first+1]，
+        # 低位启动价取波首前一日收盘 arr[first]
+        "wave_start": str(arr[first + 1].get("time") or "")[:10],
+        "wave_days": int(wave_days),
+        "wave_zt": int(wave_zt),
+        "wave_density": round(density, 2),
+        "wave_valid": bool(density > min_density),
+        "wave_low_price": float(arr[first].get("close") or 0),
+    }
+
+
 def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
     """统计「N天M板」波次（断波口径，2026-12-20 用户锁定）。
 
@@ -281,58 +341,10 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
         return ToolResult(success=False, error=str(e))
     out: Dict[str, Dict[str, Any]] = {}
     for code in codes:
-        arr = sorted((b for b in (bars.get(code) or [])
-                      if float(b.get("close") or 0) > 0),
-                     key=lambda b: str(b.get("time") or ""))
-        if len(arr) < 2:
-            continue
-        flags: List[int] = []
-        for i in range(1, len(arr)):
-            prev_close = float(arr[i - 1].get("close") or 0)
-            close = float(arr[i].get("close") or 0)
-            if prev_close <= 0 or close <= 0:
-                flags.append(0)
-                continue
-            pct = (close - prev_close) / prev_close * 100
-            flags.append(1 if pct >= _limit_frac(code) * 100.0 - tol else 0)
-        zt_idx = [i for i, f in enumerate(flags) if f == 1]
-        if not zt_idx:
-            continue
-        last = zt_idx[-1]
-        # ① 断波：连续 break_days 个无涨停日即断，窗口下界停在断点后的第一个涨停
-        lo, run = last, 0
-        for j in range(last - 1, -1, -1):
-            if flags[j] == 0:
-                run += 1
-                if run >= break_days:
-                    break
-                continue
-            run = 0
-            lo = j
-        first = next(i for i in range(lo, last + 1) if flags[i] == 1)
-        # ② 密度闸（严格 >）：不足则丢掉窗口内最早的涨停（属上一波），直到满足
-        while True:
-            wave_days = last - first + 1
-            wave_zt = sum(flags[first:last + 1])
-            if wave_zt <= 1 or wave_zt / float(wave_days) > min_density:
-                break
-            nxt = next((i for i in range(first + 1, last + 1) if flags[i] == 1), None)
-            if nxt is None:
-                break
-            first = nxt
-        wave_days = last - first + 1
-        wave_zt = sum(flags[first:last + 1])
-        density = wave_zt / float(wave_days) if wave_days else 0.0
-        out[code] = {
-            # flags[k] 的涨幅实现日是 arr[k+1]：日期取 arr[first+1]，
-            # 低位启动价取波首前一日收盘 arr[first]
-            "wave_start": str(arr[first + 1].get("time") or "")[:10],
-            "wave_days": int(wave_days),
-            "wave_zt": int(wave_zt),
-            "wave_density": round(density, 2),
-            "wave_valid": bool(density > min_density),
-            "wave_low_price": float(arr[first].get("close") or 0),
-        }
+        rec = _wave_for_code(code, bars.get(code) or [], min_density=min_density,
+                             break_days=break_days, tol=tol)
+        if rec:
+            out[code] = rec
     return out
 
 
@@ -383,6 +395,9 @@ def _load_lianban(day: str, window: Optional[int] = None,
     bars = kline_batch(universe, days=w + 12, as_of=day)["codes"]
     out: Dict[str, int] = {}
     for code, arr in bars.items():
+        # 只数最近 window 个交易日（2026-12-21 修）：原先对整个 w+12=22 根窗口累加，
+        # 判据被放宽成「22 日内 8 板」——实测 12-14 入选的 4 只按 10 日重算 0 只达标。
+        arr = arr[-int(w):]
         if len(arr) < 2:
             continue
         cnt = 0
@@ -507,7 +522,10 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
         return {"kept": {}, "rejected": {}, "meta": {"caliber": "empty", "count": 0}}
 
     from app.data_sources.screen_query import kline_batch
-    kd = kline_batch(codes, days=slow + 12, as_of=day)
+    # 波次统计要 wave_lookback 根（默认 60），比均线所需的 slow+12 长；一次取够，
+    # 后续 _apply_filter 用同一份 bars 补算候选高度，不再第二次 kline_batch。
+    wave_lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
+    kd = kline_batch(codes, days=max(slow + 12, wave_lookback), as_of=day)
     bars_map = kd["codes"]
 
     kept: Dict[str, Dict[str, Any]] = {}
@@ -570,6 +588,22 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
                 rejected[code] = f"换手率缺失且快照失败: {type(e).__name__}"
             caliber = "kline_1d_final+snapshot_failed"
 
+    # 波次高度补到候选（2026-12-21 修根因）：`wave_zt` 原本只挂在当日涨停池记录上，
+    # 而选人层按规则⑤把封板票整体剔除 ⇒ 候选池里 `wave_zt` 结构性缺席，排序键
+    # `|2−连板|` 的高度退化成「昨日首板/连板池」二值。这里用上面已取到的日线顺手
+    # 补齐（同一份 bars，不新增取数），让高度对所有候选都成立。
+    wave_filled = 0
+    if kept:
+        _tol = _env_float("QD_SCR_LB_TOL", 0.2)
+        _density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
+        _break = max(1, _env_int("QD_SCR_WAVE_BREAK_DAYS", 3))
+        for code, rec in kept.items():
+            w = _wave_for_code(code, bars_map.get(code) or [],
+                               min_density=_density, break_days=_break, tol=_tol)
+            if w:
+                rec.update(w)
+                wave_filled += 1
+
     return {
         "kept": kept,
         "rejected": rejected,
@@ -579,7 +613,9 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
                  # 换手口径披露（2026-12-15）：turnover_rate 为 0 的票走了盘中快照补，
                  # 早盘（<10:00）快照换手未累积、会系统性低估候选池；下游交付层据此披露。
                  "turnover_snapshot_used": caliber.endswith("+snapshot_turnover"),
-                 "turnover_snapshot_count": len(turnover_snapshot_needed)},
+                 "turnover_snapshot_count": len(turnover_snapshot_needed),
+                 # 候选波次高度补齐数（0 表示该日候选均无有效波次，高度退回旧口径）
+                 "wave_filled": wave_filled},
     }
 
 

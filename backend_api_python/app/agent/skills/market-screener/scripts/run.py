@@ -23,6 +23,10 @@
   ⑦ 缓存：定稿类按 day；龙虎榜按 (day, lhb_ready) 且 17:00 前不写正式缓存；
      盘中类 TTL 60s；收盘竞价 15:00 门控。
   ⑧ 报告结构：市场资金 → 板块资金聚焦 → 可买候选（过两道闸）→ 收盘竞价异动。
+  ⑨ 盘中加强：盘中**不重筛池**，而是在 `screen_pool` 已落盘的七池全量（实测 232 只）
+     上用实时 `fund_circ_ratio`（净额÷流通市值）排序，输出 `live_watch`「资金为王」
+     前列（`QD_SCR_LIVE_TOPN`，默认 30）——只作观察面，`tradeable=false`（昨日未过
+     MA10>MA20+换手≥4%）不给买点；买点判据单源仍在 `kept`。
 
 【数据源（全部复用既有工具/数据源，不另建取数链）】
   · screen_pool          七池 + MA/换手过滤（候选宇宙；全量在返回的 path 文件里）。
@@ -327,7 +331,11 @@ def _fetch_sector_daily(day: str, days: int) -> Tuple[Dict[str, dict], Dict[str,
 
 def _fetch_stock_flow_daily(codes: List[str], day: str
                             ) -> Tuple[Dict[str, dict], Optional[str], int]:
-    """个股 20日/5日资金（闸1）：按 code+day 单票缓存，只批量取未命中的。"""
+    """个股 20日/5日资金（闸1）：按 code+day 单票缓存，只批量取未命中的。
+
+    一次调用**按 20 只分块**：`stock_flow_daily` 的入参上限是 20，超出会被静默截断，
+    调用方传全量候选也不会漏票（旧版 `miss[:20]` 在全量闸1 下会漏掉大半）。
+    """
     got: Dict[str, dict] = {}
     miss: List[str] = []
     for c in codes:
@@ -336,17 +344,72 @@ def _fetch_stock_flow_daily(codes: List[str], day: str
             got[c] = hit
         else:
             miss.append(c)
-    err = None
-    if miss:
+    err: Optional[str] = None
+    for i in range(0, len(miss), 20):
         from ....tools.finance.fund_flow_tools import stock_flow_daily
-        res, err = _safe("stock_flow_daily", stock_flow_daily,
-                         codes=",".join(miss[:20]), days=30)
+        res, e = _safe("stock_flow_daily", stock_flow_daily,
+                       codes=",".join(miss[i:i + 20]), days=30)
+        if e and not err:
+            err = e
         for c, rec in ((res or {}).get("data") or {}).items():
             if isinstance(rec, dict):
                 got[str(c)] = rec
                 if not rec.get("error"):
                     _cput(f"flowd_{day}_{c}.json", rec)
     return got, err, len(codes) - len(miss)
+
+
+def _live_watch(pools: Dict[str, Any], kept: Dict[str, Any]
+                ) -> Tuple[List[dict], Optional[str]]:
+    """盘中"资金为王"前列：在**七池全量大池**上按实时资金排序，不死守昨天过关的十几只。
+
+    【为什么不另建大池缓存】七池（lhb/hot/broken/zt/lianban/prev_zt/prev_broken）
+    已由 `screen_pool` 落盘缓存（实测 232 只），盘中直接在这份缓存上排序即可；
+    再叠一层 `kline_batch` + 232 只日线资金的自建缓存纯属重复取数（且盘中日线
+    未定稿，算出来的均线也不该和盘后那份混用）。
+
+    【明确放弃只按当下就能判定的两条】无涨幅（停牌/无 tick）、无资金流通比
+    （无流通股本或当日无净额）——不在盘中补算日线指标，避免为了"全"而多等十几秒。
+
+    【不改判据】`tradeable=False` = 昨日未过 MA10>MA20 + 换手≥4% 过滤：只作盘中
+    异动提示，**不给买点**；买点仍只给通过日线过滤的票（判据单源在 `kept`）。
+    `limit_up=True` 用**实时涨幅**判当日封板（`nominal_up_pct` 按板块幅 −0.2% 容差）——
+    不能用 `pools["zt"]`：盘中数据日是上一交易日，那份池子是**昨天**的封板名单
+    （实测把昨天封过、今天开板走人的票标成"已封板"，会误导）。
+    """
+    name_of: Dict[str, str] = {}
+    src_of: Dict[str, List[str]] = {}
+    for pname, p in (pools or {}).items():
+        for c, rec in (p or {}).items():
+            c = str(c)
+            src_of.setdefault(c, []).append(pname)
+            if isinstance(rec, dict) and rec.get("stock_name"):
+                name_of.setdefault(c, str(rec["stock_name"]))
+    codes = sorted(src_of)
+    if not codes:
+        return [], "七池为空（当日池未定稿）"
+    from app.data_sources.screen_query import cross_section
+    from ....tools.finance.screen_pool import _limit_frac
+    try:
+        cs = cross_section(features=["change_pct", "fund_circ_ratio"], codes=codes) or {}
+    except Exception as e:
+        return [], f"cross_section: {type(e).__name__}: {e}"
+    rows: List[dict] = []
+    for r in cs.get("rows") or []:
+        c = str(r.get("code"))
+        fr, chg = _num(r.get("fund_circ_ratio")), _num(r.get("change_pct"))
+        if fr is None or chg is None:
+            continue  # 明确放弃：无资金比 / 无价格
+        try:
+            sealed = chg >= _limit_frac(c) * 100 - 0.2
+        except Exception:
+            sealed = False
+        rows.append({"code": c, "name": name_of.get(c) or "",
+                     "change_pct": chg, "fund_ratio": fr,
+                     "tradeable": c in kept, "limit_up": bool(sealed),
+                     "pools": src_of.get(c) or []})
+    rows.sort(key=lambda x: (-(x["fund_ratio"] or 0), -(x["change_pct"] or 0), x["code"]))
+    return rows, None
 
 
 def _fetch_stock_flow_rt(codes: List[str], day: str, intraday: bool
@@ -634,11 +697,15 @@ def _height(rec: Dict[str, Any]) -> int:
 
 
 def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
-               broken_map: Dict[str, Any]) -> List[dict]:
-    """可买候选池：kept（已过均线多头+换手）∪ 炸板未回封；**封板票剔除**（规则⑤）。"""
+               broken_map: Dict[str, Any], include_zt: bool = False) -> List[dict]:
+    """候选池：kept（均线多头+换手）∪ 炸板未回封；`include_zt` 时并入当日封板票。
+
+    【规则⑤】"涨停≠可买"只约束**盘中**（已封住买不到）；盘前/盘后是 T+1 买入，
+    封板票同样有买入机会，所以只在盘中剔除。
+    """
     rows: List[dict] = []
     seen = set()
-    for src in (kept, broken_map):
+    for src in (kept, broken_map) + ((zt_map,) if include_zt else ()):
         for code, rec in (src or {}).items():
             if not isinstance(rec, dict) or code in seen:
                 continue
@@ -648,7 +715,7 @@ def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
     broken_map = broken_map or {}
     for rec in rows:
         code = str(rec.get("stock_code") or rec.get("_code") or "")[:6]
-        if not code or code in zt_map:
+        if not code or (code in zt_map and not include_zt):
             continue
         # 炸板票当日**触及过涨停**，高度要 +1（未封住也算这一板）；它同时是昨日
         # 首板时 y1_zt_days=1、合计 2 板。昨日 2 板以上的真实高度取不到（炸板池
@@ -659,6 +726,8 @@ def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
         # 否则表格里显示"池 —"，看不出它其实是炸板未回封
         if code in broken_map and "broken" not in pools:
             pools = (["broken"] + pools)[:4]
+        if code in zt_map and "zt" not in pools:
+            pools = (["zt"] + pools)[:4]
         out.append({
             "code": code,
             "name": str(rec.get("stock_name") or ""),
@@ -669,7 +738,7 @@ def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
             "zt_streak": streak,
             "open_count": int(_num(rec.get("open_count")) or 0),
             "close_auction": rec.get("close_auction"),
-            "limit_up": False,
+            "limit_up": code in zt_map,
         })
     return out
 
@@ -984,20 +1053,53 @@ def _facts(code: str, kline: Optional[dict]) -> Dict[str, Any]:
 # ── 资金闸与三段评分（规则④⑥）──────────────────────────────────────────
 
 def _gate_daily(rec: Optional[dict]) -> Dict[str, Any]:
-    """闸1：个股日线资金 20 日 / 5 日净占比同时为正（严格 >，阈值可 env 调）。"""
+    """闸1：**只拦真差的** —— 20日/5日双负 **且** 数据日仍在净流出（资金正在撤）。
+
+    【定位】闸=否决，不是筛选：它只回答"这只票的资金方向能不能要"，通过的票还要过
+    规则③排序与分层判据。所以通过数天然应该很多（实测 12-18：113 只里挡 7 只）。
+
+    【为什么不用上限（旧「透支」条）】12-18 的 24 只被挡票里，被判"透支"的 15 只中有
+    14 只**数据日单日净占比是大正数**（+7%~+83%）—— 那是钱在猛进，不是缺点；把它们
+    挡掉等于惩罚资金最强的票。资金"累计流入偏大"只作为**标注**（`flow_heavy`）交给模型
+    结合位置/乖离判断兑现风险，不在此处否决。
+
+    【为什么双负还要看末日】`r20/r5` 是 5/20 日累计，滞后。12-18 实测：双负的 9 只里
+    有 2 只末日已转净流入（西安饮食 +49.0%、盛邦安全 +12.0%），次日分别 +0.8%/+15.9%
+    —— 只看累计会把"正在回流"的票一起否掉。逐日在 `rec["data"]`（30 日序列，已缓存），
+    零额外取数成本。
+
+    【口径】双负 = `r5 < QD_SCR_GATE_D5(0)` 且 `r20 < QD_SCR_GATE_D20(0)`；
+    `flow_heavy` 标注阈值 `QD_SCR_FLOW_HEAVY_R5(20)` / `QD_SCR_FLOW_HEAVY_R20(10)`。
+    单日样本得出的口径，需靠 `qd_agent_traces.factors.gate_daily` 积累 T+N 后复核。
+    """
     d20, d5 = _envf("QD_SCR_GATE_D20", 0.0), _envf("QD_SCR_GATE_D5", 0.0)
+    h20, h5 = _envf("QD_SCR_FLOW_HEAVY_R20", 10.0), _envf("QD_SCR_FLOW_HEAVY_R5", 20.0)
     if not rec or rec.get("error"):
-        return {"pass": None, "r20": None, "r5": None,
+        return {"pass": None, "r20": None, "r5": None, "r1": None, "block": None,
                 "reasons": ["个股日线资金未获取（kline_1m 未覆盖）"]}
     r20 = _num(rec.get("recent_20d_net_ratio"))
     r5 = _num(rec.get("recent_5d_net_ratio"))
     if r20 is None or r5 is None:
-        return {"pass": None, "r20": r20, "r5": r5,
+        return {"pass": None, "r20": r20, "r5": r5, "r1": None, "block": None,
                 "reasons": ["20日/5日净占比缺失（定稿日不足 20 日）"]}
-    ok = (r20 > d20) and (r5 > d5)
-    return {"pass": ok, "r20": r20, "r5": r5,
-            "reasons": [f"20日资金净占比 {r20}%（阈值>{d20:g}）",
-                        f"5日资金净占比 {r5}%（阈值>{d5:g}）"]}
+    days = [x for x in (rec.get("data") or []) if isinstance(x, dict)]
+    r1 = _num(days[-1].get("net_ratio")) if days else None
+    base = [f"20日资金净占比 {r20}%（下限>{d20:g}）",
+            f"5日资金净占比 {r5}%（下限>{d5:g}）"]
+    if r1 is not None:
+        base.append(f"数据日单日净占比 {r1}%")
+    heavy = (r5 > h5 or r20 > h20)
+    if r5 < d5 and r20 < d20:
+        if r1 is None or r1 < 0:
+            return {"pass": False, "r20": r20, "r5": r5, "r1": r1,
+                    "block": "双负·仍在流出", "flow_heavy": heavy,
+                    "reasons": base + ["20日与5日双负且数据日仍净流出：资金正在撤"]}
+        return {"pass": True, "r20": r20, "r5": r5, "r1": r1, "block": None,
+                "flow_heavy": heavy,
+                "reasons": base + ["双负但数据日已转净流入：正在回流，不否决"]}
+    return {"pass": True, "r20": r20, "r5": r5, "r1": r1, "block": None,
+            "flow_heavy": heavy,
+            "reasons": base + (["累计流入偏大（仅标注，不否决）"] if heavy else [])}
 
 
 def _segments(rt_rec: Optional[dict], seg_min: int) -> Dict[str, Any]:
@@ -1194,11 +1296,25 @@ def _market_view(limit_res: Optional[dict], flow_rt: Optional[dict],
 
 
 def _names(rows: Optional[List[dict]], n: int = 5) -> List[dict]:
+    """板块榜行归一：盘中源给 `main_net_yi`（亿），盘后给 `net_yi`（亿），两套都接。
+
+    【易错】盘中 boards 用的是 `main_net_yi`，旧版只读 `net_yi` → 全为 null，
+    写作层只能拿 `change_pct` 顶替，于是"资金前三"被写成"涨幅前三"（12-21 实测）。
+    """
     out = []
-    for r in (rows or [])[:n]:
-        if isinstance(r, dict) and r.get("name"):
-            out.append({"name": r.get("name"), "net_yi": _num(r.get("net_yi")),
-                        "change_pct": _num(r.get("change_pct"))})
+    for r in (rows or []):
+        if not (isinstance(r, dict) and r.get("name")):
+            continue
+        net = _num(r.get("net_yi"))
+        if net is None:
+            net = _num(r.get("main_net_yi"))
+        if net is None:
+            mn = _num(r.get("main_net"))
+            net = round(mn / 1e8, 2) if mn is not None else None
+        out.append({"name": r.get("name"), "net_yi": net,
+                    "change_pct": _num(r.get("change_pct", r.get("pct")))})
+        if len(out) >= n:
+            break
     return out
 
 
@@ -1216,11 +1332,14 @@ def _sector_focus(flow_rt: Optional[dict], sector: Dict[str, dict],
                            "signals": []}
     if intraday:
         boards = ((flow_rt or {}).get("state") or {}).get("boards") or {}
+        noise = _tag_noise()
         for kind in ("industry", "concept"):
             v = boards.get(kind) or {}
+            rows = [x for x in (_names(v.get("inflow_top") or v.get("top"), n=20) or [])
+                    if not _is_noise_tag(str(x.get("name") or ""), noise)]
             out[kind] = {
                 "available": bool(v.get("available")),
-                "top": _names(v.get("inflow_top") or v.get("top")),
+                "top": rows[:5],
                 "breadth_in_pct": _num(v.get("breadth_in_pct")),
                 "conservation_ratio": _num(v.get("conservation_ratio")),
                 "skewed": bool(v.get("skewed")),
@@ -1262,6 +1381,92 @@ def _sector_focus(flow_rt: Optional[dict], sector: Dict[str, dict],
     return out
 
 
+def _intraday_regime(snap: dict, focus: Dict[str, Any]) -> Dict[str, Any]:
+    """盘中三层事实：大盘（market_breadth）→ 板块强度 → 选股范围提示。
+
+    【为什么不硬砍候选】2026-12-21 用户口径：强弱是**参考**不是闸 ——
+    "大盘强放开范围和板块，大盘弱缩小范围只选强板块对应个股；大盘撕裂就按撕裂选
+    （大小盘对应龙头流通值、创业板涨对应创业板个股）…以上不是强制要求，给 AI 参考"。
+    所以这里只产出事实与建议文字，**不改 verdict、不删候选**；封板/大小盘匹配由
+    AI 结合 `states` 判断。
+
+    【板块强度三张证据】① 资金榜名次与净额（`focus`，盘中=当日板块资金榜）
+    ② 板块内涨跌家数（同一份全市场快照 + 本地板块标签，避免再取一次数）
+    ③ 成员等权涨幅 vs 上证涨幅（正=板块强于大盘）。
+    """
+    from .....data_sources.screen_query import board_members
+    from ....tools.finance.market_breadth import market_breadth
+
+    mb = market_breadth(snapshot=snap)
+    pct: Dict[str, float] = {}
+    for code, row in (snap.get("rows") or {}).items():
+        p = _num(row.get("change_pct"))
+        if p is not None:
+            pct[str(code)[:6]] = p
+
+    # 只算资金榜上出现的板块（行业+概念各 ≤5），成员来自本地标签，零额外取数
+    want: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for kind in ("industry", "concept"):
+        for i, t in enumerate(((focus.get(kind) or {}).get("top") or []), 1):
+            nm = str(t.get("name") or "")
+            if nm:
+                want[(kind, nm)] = {"rank": i, "net_yi": _num(t.get("net_yi"))}
+    strength: Dict[str, Dict[str, Any]] = {}
+    if want:
+        try:
+            tags = board_members(kind="both")
+            inv: Dict[Tuple[str, str], List[str]] = {}
+            for kind in ("industry", "concept"):
+                for code, boards in (tags.get(kind) or {}).items():
+                    for b in boards or []:
+                        if (kind, b) in want:
+                            inv.setdefault((kind, b), []).append(str(code))
+            sh = _num((mb.get("index") or {}).get("sh"))
+            for key, meta in want.items():
+                codes = [c for c in inv.get(key) or [] if c in pct]
+                if not codes:
+                    continue
+                vals = [pct[c] for c in codes]
+                up = sum(1 for v in vals if v > 0)
+                dn = sum(1 for v in vals if v < 0)
+                avg = round(sum(vals) / len(vals), 2)
+                rec = {"rank": meta["rank"], "net_yi": meta["net_yi"],
+                       "members": len(codes), "up": up, "down": dn,
+                       "up_ratio": round(up / float(len(codes)), 3),
+                       "avg_change_pct": avg,
+                       "vs_index_pp": (round(avg - sh, 2) if sh is not None else None)}
+                rec["grade"] = ("强" if (up / float(len(codes)) >= 0.6
+                                        and (rec["vs_index_pp"] or 0) > 0)
+                                else ("弱" if up / float(len(codes)) < 0.4 else "中"))
+                strength[f"{key[0]}|{key[1]}"] = rec
+        except Exception as e:
+            strength = {"error": f"板块强度计算失败: {type(e).__name__}: {e}"}
+
+    # 范围提示（事实型建议，非强制）
+    g = mb.get("grades") or {}
+    split = mb.get("split") or {}
+    hints: List[str] = []
+    strong = [g.get("width"), g.get("sentiment")] 
+    if split.get("level") == "撕裂":
+        hints.append("大盘撕裂（" + str(split.get("detail")) + "）：按撕裂选 —— "
+                     "指数弱而宽度强时优先强势板块内**资金靠前**的票，不追高位补跌权重")
+    elif all(x in ("强", "偏强") for x in strong):
+        hints.append("大盘偏强：可放开候选与板块范围，龙头+跟风都可考虑")
+    elif any(x in ("弱", "偏弱") for x in strong) or g.get("index") in ("弱", "偏弱"):
+        hints.append("大盘偏弱：缩小范围，只看资金榜前列板块的**龙头**，跟风慎选")
+    div = str(mb.get("size_divergence") or "")
+    if "小盘活跃" in div:
+        hints.append("小盘活跃、权重滞涨：优先创业板/科创等成长小盘的对应龙头")
+    elif "权重护盘" in div:
+        hints.append("权重护盘、小盘走弱：优先主板大流通市值龙头，慎选小盘跟风")
+    rate = _num((mb.get("sentiment") or {}).get("broken_rate"))
+    if rate is not None and rate >= _envf("QD_SCR_BRK_HINT", 30.0):
+        hints.append(f"炸板率 {rate}% 偏高：资金意志不坚定，跟风要打折")
+    return {"market": mb, "board_strength": strength, "scope_hints": hints,
+            "caliber": "盘中三层事实：大盘(market_breadth) + 板块(资金榜名次/成员涨跌/"
+                       "涨幅vs上证) + 范围提示；均只作参考，不改 verdict、不删候选"}
+
+
 def _attach_sector_rank(cands: List[dict], focus: Dict[str, Any]) -> None:
     """把「本板块资金榜名次」贴回每只票的 states（**板块级**强弱，不是个股级）。
 
@@ -1284,6 +1489,45 @@ def _attach_sector_rank(cands: List[dict], focus: Dict[str, Any]) -> None:
         st["sector_rank"] = hit["rank"] if hit else None
         st["sector_net_5d_yi"] = hit["net_5d_yi"] if hit else None
         st["sector_top5"] = bool(hit)
+
+
+def _flow_pattern(fd: dict) -> Tuple[Optional[str], Optional[int]]:
+    """资金**形态**（逐日序列派生，纯标注：不进闸门、不进定档、不进排序键）。
+
+    与 `_gate_daily` 的分工：闸门只回答"能不能要"（双负+仍在流出→挡），本函数回答
+    "资金在怎么走"，把形态交给模型复核 —— 代码不做加减、不给权重。
+
+    证据（2026-12-21 回测：955 只全市场随机、2026-04-28~12-18、事件级冷却 20 日）：
+      · 先撤后回（20日<-10 且 5日>5）：48 次，T+5 超额 **+1.01pp**、中位 +0.18%
+        （基准中位 −1.04%）、胜率 42%→**53%**；事件分布跨 7 个月，非单月行情。
+        但 t=0.80 不显著，且口径很脆：5 日放宽到 >0 效果消失（超额 −0.12pp）、
+        收紧到 >10 反而转负（中位 −1.90%）⇒ **只标注、不设阈值闸**。
+      · 持续流入（20日>5 且 5日>5）：1743 次，T+5 超额 −0.63pp、**t=−2.83**（显著跑输）
+        ⇒ 一直在进的票反而要防兑现。
+      · 持续流出（20日<-10 且 5日<-5）：309 次，全市场下跌市里超额 +0.93pp（超跌反弹），
+        但七池强票池里 T+3 −0.80%（趋势破位）⇒ 池/市场状态敏感，只标注不下结论。
+      · 最大流出日位置（`flow_worst_pos`，1=5日内最早 … 5=数据日）：落在近 2 日(4-5)
+        比落在前段(1-2) 的 T+3/T+5 差 **0.86pp**（20403 样本，两种口径一致）。
+
+    Returns: (pattern 标签 或 None, 最大流出日位置 或 None)
+    """
+    days = [x for x in (fd.get("data") or []) if isinstance(x, dict)]
+    r5 = _num(fd.get("recent_5d_net_ratio"))
+    r20 = _num(fd.get("recent_20d_net_ratio"))
+    worst_pos = None
+    tails = days[-5:]
+    nets = [_num(x.get("main_net")) for x in tails]
+    if len(nets) == 5 and all(n is not None for n in nets) and min(nets) < 0:
+        worst_pos = 5 - (4 - nets.index(min(nets)))
+    if r5 is None or r20 is None:
+        return None, worst_pos
+    if r20 < -10 and r5 > 5:
+        return "先撤后回", worst_pos
+    if r20 > 5 and r5 > 5:
+        return "持续流入", worst_pos
+    if r20 < -10 and r5 < -5:
+        return "持续流出", worst_pos
+    return None, worst_pos
 
 
 def _states(f: Dict[str, Any], flowd: Optional[dict],
@@ -1324,6 +1568,7 @@ def _states(f: Dict[str, Any], flowd: Optional[dict],
         "vol_ratio": vr,
         "flow": flow,
     }
+    out["flow_pattern"], out["flow_worst_pos"] = _flow_pattern(fd)
     rec = chip_rec if isinstance(chip_rec, dict) else {}
     avg, pr = _num(rec.get("avg_cost")), _num(rec.get("profit_ratio"))
     if avg and close:
@@ -1500,6 +1745,49 @@ def _buy_plan(f: Dict[str, Any], hz: Dict[str, Any],
             break
     return {"zone": [lo, hi], "stop": round(lo * 0.985, 2),
             "valid_to": valid_to, "hold_until": last_bull or valid_to.get("T+1")}
+
+
+def _live_state(c: Dict[str, Any], vw: Dict[str, Any]) -> Dict[str, Any]:
+    """盘中「实时位置」：现价相对**买点区间/止损**的关系（买不买得到，而不是好不好）。
+
+    盘后报告里买点只是一张价目表；盘中必须回答"现在能不能买"：
+      · 已进入区间 → 可以按计划接；
+      · 高于上沿   → 等回踩，别追；
+      · 跌破止损   → 今天这单作废（形态没坏、价位已废）。
+    只做**相对买点**的判定，不改 verdict（定档归日线判据，避免实时抖动改判）。
+    """
+    st = c.get("states") or {}
+    plan = c.get("buy_plan") or {}
+    zone = plan.get("zone") or []
+    px = _num(vw.get("last"))
+    out: Dict[str, Any] = {
+        "last": px,
+        "change_pct": c.get("live_change_pct"),
+        "fund_ratio": c.get("live_fund_ratio"),
+        "vwap": st.get("vwap"), "px_vs_vwap": st.get("px_vs_vwap"),
+        "zone": zone, "stop": plan.get("stop"),
+        "zone_state": None, "in_zone": None, "above_zone_pct": None,
+        "below_stop": None,
+    }
+    seg1, seg2 = _num(c.get("seg1_yi")), _num(c.get("seg2_yi"))
+    if seg1 is not None or seg2 is not None:
+        out["min_net_yi"] = round((seg1 or 0) + (seg2 or 0), 2)
+    if out["change_pct"] is None and px is not None:
+        # 盘中数据日 = 上一交易日，其收盘价就是今日前收 ⇒ 现价/数据日收盘−1 = 当日涨幅
+        prev_close = _num(c.get("close"))
+        if prev_close:
+            out["change_pct"] = round((px / prev_close - 1) * 100, 2)
+    if px is None or len(zone) != 2:
+        return out
+    lo, hi = float(zone[0]), float(zone[1])
+    stop = _num(plan.get("stop"))
+    out["above_zone_pct"] = round((px / hi - 1) * 100, 2)
+    out["in_zone"] = bool(lo <= px <= hi)
+    out["below_stop"] = bool(stop is not None and px < stop)
+    out["zone_state"] = ("已进入买点区间" if out["in_zone"] else
+                         "已跌破止损，今日不买" if out["below_stop"] else
+                         "高于区间上沿，等回踩" if px > hi else "低于区间，观察能否收回")
+    return out
 
 
 def _close_auction_view(cands: List[dict], kept: Dict[str, Any],
@@ -1690,7 +1978,7 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
 
     Returns:
         {"ok", "day", "session", "market", "sector_focus", "summary",
-         "candidates", "gate_blocked", "close_auction", "counts",
+         "candidates", "gate_blocked", "live_watch", "close_auction", "counts",
          "unknowns", "source_errors", "cache_hits", "report_guide"}
     """
     day = _resolve_day(day)
@@ -1743,6 +2031,19 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
     zt_map = pools.get("zt") or {}
     broken_map = pools.get("broken") or {}
     cau_meta = (screen or {}).get("close_auction") or {}
+    # 盘中"资金为王"：在七池全量大池（已随 screen_pool 落盘缓存）上按实时资金排序，
+    # 不再从零重筛，也不再死守昨天过关的那十几只。
+    live_watch: List[dict] = []
+    watch_scored = 0      # 七池里"可评估"（有价、有资金比）的只数 = 参与资金排序的只数
+    watch_ranked = 0      # 实际返回的只数，**恒等于 len(live_watch)**（口径与 live_watch 统一）
+    ranked: List[dict] = []
+    if intraday:
+        ranked, e_watch = _live_watch(pools, kept)
+        if e_watch:
+            unknowns.append(f"盘中资金前列未获取：{e_watch}")
+        live_watch = ranked[:_envi("QD_SCR_LIVE_TOPN", 30)]
+        watch_scored = len(ranked)
+        watch_ranked = len(live_watch)
 
     # ── 2. 候选池（非封板）+ 龙头档 + 规则③排序
     # 龙头输入 = 当日「触及涨停」全表（封板 ∪ 炸板，时间取分时首次涨停）：
@@ -1758,18 +2059,33 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
             unknowns.append("盘中实时量价未获取：龙头退回按分时涨停时间认定")
         elif not live:
             unknowns.append("盘中实时量价为空（快照断档）：龙头退回按分时涨停时间认定")
-    rows = _kept_rows(kept, zt_map, broken_map)
+    # 盘中也在**全部过闸候选**里选（含当日封板票）：封板票是「板块强度 + 龙头地位」的
+    # 唯一证据（2026-12-21 用户口径："在 106 只股里选"）。盘中买不进 ⇒ 标
+    # `tradable=False`、买点置空，规则⑤从"删票"改为"标记"。
+    rows = _kept_rows(kept, zt_map, broken_map, include_zt=True)
+    if intraday:
+        for _r in rows:
+            _r["tradable"] = not bool(_r.get("limit_up"))
     themes = _theme_map([r["code"] for r in rows] + list(touch), touch,
                         live=live, intraday=intraday)
     for r in rows:
         r.update(themes.get(r["code"]) or {})
-    ordered = sorted(rows, key=_rank_key)
+    # 盘中「看谁」交给实时资金：预排序按 `fund_ratio` 降序（同额再按规则③兜底），
+    # 规则③（龙头档→|2−连板|→封单↓→代码）退为**盘后专用**。
+    # 只换次序、不换判据：`verdict`/分层判据/买点仍由同一套函数算，闸1 名额机制不变。
+    if intraday and ranked:
+        fund_of = {x["code"]: x["fund_ratio"] for x in ranked}
+        ordered = sorted(rows, key=lambda r: (r["code"] not in fund_of,
+                                              -(fund_of.get(r["code"]) or 0.0),
+                                              _rank_key(r)))
+    else:
+        ordered = sorted(rows, key=_rank_key)
     if not ordered:
         unknowns.append("候选为空：七池未产出或过滤后无票（空也是结论）")
 
-    # ── 3. 闸1（个股日线资金）：只对预排序前 N 只做，N 默认 20（一次批量上限）
-    gate1_n = max(1, min(_envi("QD_SCR_GATE1_N", 20), 20))
-    short = ordered[:gate1_n]
+    # ── 3. 闸1（个股日线资金）：**全部候选**都过闸（原来只查预排序前 20 只，
+    # 等于用排序先替资金做了一次否决）；取数按 20 只分块，不漏票。
+    short = ordered
     flow1, e_f1, hit1 = _fetch_stock_flow_daily([r["code"] for r in short], day)
     if hit1:
         cache_hits.append(f"stock_flow_daily({hit1})")
@@ -1781,8 +2097,10 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
         g = _gate_daily(flow1.get(r["code"]))
         r["gate_daily"] = g
         if g["pass"] is False:
+            # 被挡原因取**决定性那一句**（前两条只是 20日/5日 数值本身）
             blocked.append({"code": r["code"], "name": r.get("name"),
-                            "gate": "日线资金", "reasons": g["reasons"][:2]})
+                            "gate": "日线资金", "block": g.get("block"),
+                            "reasons": g["reasons"][2:] or g["reasons"][:2]})
         else:
             passed1.append(r)
     if any(r["gate_daily"].get("pass") is None for r in short):
@@ -1881,6 +2199,15 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
     market = _market_view(limit_res, flow_rt, flow_daily)
     focus = _sector_focus(flow_rt, sector, market, intraday)
     _attach_sector_rank(cands, focus)
+    # 盘中三层事实（大盘 → 板块 → 范围提示）：只作参考，不改 verdict、不删候选
+    regime: Dict[str, Any] = {}
+    if intraday:
+        from .....data_sources.screen_query import snapshot_latest
+        _snap, e_snap = _safe("snapshot_latest", snapshot_latest)
+        if e_snap:
+            unknowns.append(f"盘中大盘/板块强度未获取：{e_snap}")
+        elif _snap:
+            regime = _intraday_regime(_snap, focus)
     # 三视界方向 + 买点要等板块名次落定后再算（T+5 依赖「板块是否进资金榜前5」）
     valid_to = _valid_to_map(day)
     for c in cands:
@@ -1888,6 +2215,15 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
         c["horizons"] = _horizons(c, {"score": c.get("score")}, c["verdict"], st_c,
                                  bool(market.get("cautious")), st_c.get("sector_top5"))
         c["buy_plan"] = _buy_plan(c, c["horizons"], valid_to)
+        if intraday and c.get("limit_up"):
+            _bp = c["buy_plan"] or {}
+            c["tradable"] = False
+            c["buy_plan"] = {"zone": None, "stop": None,
+                             "valid_to": _bp.get("valid_to"),
+                             "hold_until": _bp.get("hold_until"),
+                             "reason": "当日封板，盘中买不进；次日回踩区间才有效"}
+        if intraday:
+            c["live"] = _live_state(c, vwap_map.get(c["code"]) or {})
     if not intraday and not sector:
         unknowns.append("板块日线资金未获取（板块资金聚焦为空）")
     cau = _close_auction_view(cands, kept, session)
@@ -1906,8 +2242,8 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
         "session": session,
         "trace": trace,
         "caliber": {
-            "universe": ("七池聚合 → MA10/MA20 多头 + 换手≥4% 过滤；封板票不进候选表"
-                         "（规则⑤），炸板未回封并入候选"),
+            "universe": ("七池聚合 → MA10/MA20 多头 + 换手≥4% 过滤；"
+                         "封板票**只在盘中剔除**（已封住买不到），盘前/盘后并入候选"),
             "wave": (f"波次=连续 {_envi('QD_SCR_WAVE_BREAK_DAYS', 3)} 个无涨停日断波，"
                      f"窗口涨停占比严格>{_envf('QD_SCR_WAVE_MIN_DENSITY', 0.5)}；"
                      "波首=断波后首个涨停"),
@@ -1925,15 +2261,21 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                              "把未涨停的板块成员拉进来；炸板票可认龙一/龙二/龙三但标"
                              " `lead_kind=炸板`，且不参与「空间高度」（没封住不算高度）；"
                              "`leader_basis` 标明该档是按分时涨停时间、实时涨幅还是板高认定的"),
-            "rank": "龙头档 → |2−连板| → 封单↓ → 代码；前10 + 「<3板且强封单+开板0」追加",
+            "rank": ("**盘后**：龙头档 → |2−连板| → 封单↓ → 代码；**盘中**："
+                     "实时资金流通比(fund_ratio)降序优先，同额再按前述规则③兜底"
+                     "（判据不变，只换「先看谁」）；前10 + 「<3板且强封单+开板0」追加"),
             "weights": ("**分层判据（非补偿）**：盘中是段1(最近5分钟)0.2/段2(09:30→T−5min)0.3/"
                         "段3(日线)0.5 的三段合成；盘后只用段3。段3 内部不再是加权求和，"
                         "而是——结构主档（空头→偏空区，否决）→ 位置（20日位置>85 或乖离>15%"
                         "不判机会）→ 资金（5/20日双流出不判机会；闸1已挡）→ 量价/筹码只做"
                         "状态标注。`score` 只用于 T+1 把握度与跨轮复测，**不参与定档**；"
                         "weights/分项不外露，写作层不得复述或二次加权"),
-            "gates": (f"闸1=20日净占比>{_envf('QD_SCR_GATE_D20', 0.0):g}% 且 "
-                      f"5日>{_envf('QD_SCR_GATE_D5', 0.0):g}%；"
+            "gates": (f"闸1（日线资金）**只拦真差的**：20日<{_envf('QD_SCR_GATE_D20', 0.0):g}% "
+                      f"且 5日<{_envf('QD_SCR_GATE_D5', 0.0):g}% 双负 **且** 数据日单日仍在"
+                      "净流出 → 否决；双负但数据日已转净流入只标注（正在回流）；单腿负不否决。"
+                      f"累计流入偏大（5日>{_envf('QD_SCR_FLOW_HEAVY_R5', 20.0):g}% 或 "
+                      f"20日>{_envf('QD_SCR_FLOW_HEAVY_R20', 10.0):g}%）只标 `flow_heavy`"
+                      "交给模型判断兑现风险，**不否决**；"
                       f"闸2=当日分钟净额>{_envf('QD_SCR_GATE_RT_YI', 0.0):g} 亿（仅盘中）"),
             "close_auction": "14:55~15:00 尾盘窗口代理量，观察级不下结论（15:00 后才取）",
             "chip": ("筹码=**分布代理**（三角分布+时间衰减，取 "
@@ -1944,10 +2286,12 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                      "「主力持仓 xx%」这种真实持仓口径，一律写「筹码平均成本 / 筹码集中度」"),
         },
         "market": market,
+        "regime": regime,
         "sector_focus": focus,
         "summary": _summarize(cands, blocked, market, focus, cau, session, day),
         "candidates": cands,
         "gate_blocked": blocked,
+        "live_watch": live_watch,
         "close_auction": cau,
         "counts": {
             "universe": ((screen or {}).get("counts") or {}).get("universe"),
@@ -1956,6 +2300,8 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
             "gate1_checked": len(short),
             "gate1_passed": len(passed1),
             "final": len(final),
+            "watch_scored": watch_scored,
+            "watch_ranked": watch_ranked,
         },
         "unknowns": unknowns,
         "source_errors": source_errors,
@@ -1969,11 +2315,29 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                           "龙头档(lead_type + lead_kind，如「龙头·龙一(炸板)」/「跟风」)｜"
                           "买点区间(buy_plan.zone 低~高)｜止损(buy_plan.stop)｜"
                           "三视界方向(T+1/T+3/T+5)，**一行一票**；"
+                          "**盘中（mode=intraday）必须再加一列「实时」**："
+                          "`live.zone_state` + 现价/涨幅 + `px_vs_vwap`（如"
+                          "「已进入买点区间 10.60(+1.2%) 均价上方」/「高于上沿 6.8%，等回踩」/"
+                          "「已跌破止损，今日不买」），这是盘中与盘后报告的**唯一实质差别**，"
+                          "不得省略；盘后无 live 块，该列不出现。"
                           "**不单列「有效期到」**（方向列已隐含：最后一个看多视界就是有效期）；"
-                          "表下用 ≤2 条「为什么」概括依据即可。"
+                          "表下用 ≤2 条「为什么」概括依据即可；**若逐票展开就必须覆盖全表**"
+                          "（不许只写其中 2 只留 3 只无依据），**且共性句必须与个票 states 一致**"
+                          "（出现例外要写「除 X 外」，例：000710 MA20 下弯，不能写「5 只均 MA20 上翘」）。"
+                          "**资金形态 `states.flow_pattern` 必须点名**（命中就要写，不许略过）："
+                          "「先撤后回」=20日大幅流出后 5日大幅回流，回测 T+5 中位超额 +1.22pp、"
+                          "胜率 42%→53%，属**有利形态，须写进依据**但不得据此上调档位（口径脆、"
+                          "t 不显著）；「持续流入」=一直在吸，回测 T+5 显著跑输（t=−2.83），"
+                          "属**兑现风险提示**；「持续流出」只陈述不下结论（下跌市超跌反弹与强票池"
+                          "破位方向相反）。`states.flow_worst_pos` 为 4~5（5 日内最大流出日落在"
+                          "近两日）时须标「近两日大额流出」，其 T+3/T+5 比落在前段差 0.86pp；"
+                          "该两项只作表述依据，**不参与定档、不改 verdict**。"
                           "②【依据与背景】市场资金一句（净额+涨停/炸板+方向）、板块聚焦一句"
-                          "（前3行业+集中度）、观察区与被资金闸挡下的票各一句话列名字，不展开。"
+                          "（前3行业+集中度；盘中写「净额(亿)+涨幅%」，**net_yi 为 null 就写「净额未获取」，"
+                          "禁止拿 change_pct 当资金**）、观察区与被资金闸挡下的票各一句话列名字，不展开。"
                           "③ 收盘竞价异动（仅盘后、观察级）。"
+                          "④【盘中资金前列】（仅 intraday，见 WATCH）：七池大池按实时资金排序的前几只，"
+                          "**观察面**，与①可买清单是两件事，不得混排成一张表。"
                           "**全篇只允许一张买点表**：禁止再列一张「候选池」把同一批票写第二遍"
                           "（用户不需要两份清单，观察区/被挡各一句话列名字即可）。"
                           "标题必须用**具体日期**锚定（如「2026-12-21 参考」），**禁止写「明日/今天/明天」**。"
@@ -1983,8 +2347,10 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                           "⚠ 板块行里的 `streak_dir` 是**最近连续净流入/流出方向**，"
                           "不得写成「当日方向」；`inflow_boards` 是净流入板块**个数**，"
                           "不是宽度百分比；盘后没有「当日板块方向」这一字段，缺失就不写。"),
-            "CANDIDATES": ("candidates 已按规则③排好序（龙头档→|2−连板|→封单↓→代码）并带 `rank`"
-                           "（1 起）：**主表只出机会区、按 rank 升序**，禁止按 score 重排、禁止"
+            "CANDIDATES": ("candidates 已排好序并带 `rank`（1 起）：**盘后**按规则③"
+                           "（龙头档→|2−连板|→封单↓→代码），**盘中**按实时资金流通比"
+                           "（fund_ratio）降序优先、同额才用规则③兜底。"
+                           "**主表只出机会区、按 rank 升序**，禁止按 score 重排、禁止"
                            "把跟风排到龙头前面。主表列见 STRUCTURE（代码/名称/龙头档/买点/止损/方向）；"
                            "`states` 是**回溯用证据**，不要逐项铺成列，只在「为什么」里挑 ≤2 条。"
                            "各字段含义（写作时对照，不要照抄罗列）："
@@ -2016,9 +2382,45 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                            "筹码只是**参考项**（段3 内 0.10）：写进依据可以，但不得单独"
                            "改变 verdict（比如因为「获利盘高」把机会区改写成回避）。"
                            "verdict=机会区 才算可买；观察区单列；偏空区/深亏高发区写回避。"),
-            "GATES": ("gate_blocked 是**被资金闸挡下**的票（日线资金/盘中资金）：只写"
-                      "「被挡+原因」，不得写成可买。unknowns 含「资金未获取」时，"
+            "GATES": ("gate_blocked 是**被资金闸挡下**的票：闸1 只否决「20日/5日双负 **且** 数据日"
+                      "仍净流出」这一种（`block=双负·仍在流出`，即资金正在撤）。"
+                      "`flow_heavy=true` **不是被挡**，是「累计流入偏大」的标注（5日>20% 或 "
+                      "20日>10%）—— 可以写进依据提示兑现风险，**不得**写成资金流出、"
+                      "也不得据此否决。"
+                      "闸1 是**全量候选**都过，被挡通常只有个位数；若有十几只，"
+                      "只写**只数 + 前 3 只名字**，禁止逐只列。"
+                      "unknowns 含「资金未获取」时，"
                       "写成「资金闸未获取」，不得当作通过或否决。"),
+            "REGIME": ("`regime` **只有盘中才有**（盘后为 {}），是「大盘 → 板块 → 个股」三层事实，"
+                       "**只作参考、不是强制**："
+                       "① `regime.market` = market_breadth（宽度/情绪/指数**分维度**档位 + "
+                       "`split.level` 撕裂识别 + `size_divergence` 大小盘分化 + 炸板率）；"
+                       "② `regime.board_strength` = 资金榜板块的强度三证据（资金名次与净额、"
+                       "成员涨跌家数 `up_ratio`、成员等权涨幅 `vs_index_pp`）；"
+                       "③ `regime.scope_hints` = 范围提示（大盘强→放开范围、弱→只留强板块龙头、"
+                       "撕裂→按撕裂选、小盘活跃→优先创业板/科创对应龙头）。"
+                       "**写法要求**：开盘先写一句大盘（分维度，撕裂时必须显式说撕裂，"
+                       "禁止把撕裂说成中性）；再写板块强弱（用上面三证据，不得只写涨幅）；"
+                       "最后逐个票说明它属于强/中/弱板块、与大盘大小盘风格是否匹配。"
+                       "**禁止**把 scope_hints 写成硬规则，也禁止据此删票或改 verdict。"),
+            "WATCH": ("live_watch **只有盘中才有**（盘后为 []），它是**七池全量大池**"
+                      "（lhb/hot/broken/zt/lianban/prev_zt/prev_broken，实测 200+ 只）"
+                      "按**实时资金流通比**（fund_ratio = 当日净额 ÷ 流通市值 × 100，"
+                      "已按盘子归一，可跨票比大小）降序的前 N 只 —— 口径就是「资金为王」，"
+                      "**不是涨幅榜**（涨幅只作第二参照）。"
+                      "表格列 = 代码｜名称｜涨幅%｜资金流通比%｜状态，"
+                      "`tradeable=true` 写「可买池内」，`false` 写「仅观察(日线未过关)」，"
+                      "`limit_up=true`（按**实时涨幅**判的当日封板）写「已封板(盘中买不进)」。"
+                      "`pools` 是**昨日七池**归属（lhb/hot/broken/zt/lianban/prev_zt/prev_broken），"
+                      "写「昨日涨停池/昨日炸板池/龙虎榜」这类即可，**不得**当成今日状态。"
+                      "**只列前若干只、一行一票，明确标注「观察级，不给买点」**："
+                      "这一段的票除 tradeable=true 且已在①出现者外，一律不得写买点/止损/方向；"
+                      "`counts.watch_scored` 是七池里**可评估**（有价、有资金比）进而参与资金排序的只数，"
+                      "`counts.watch_ranked` 是**实际返回**的只数（恒等于 `len(live_watch)`，"
+                      "上限 `QD_SCR_LIVE_TOPN`）；两者差 = 被排序但未进前 N。"
+                      "写一句「七池 N 只 → 可评估 M 只 → 前列 K 只」即可，不要逐只解释谁被放弃。"
+                      "⚠ 别和 `summary.watch` 混：`summary.watch` 是**候选里**的观察区只数，"
+                      "`live_watch` 是**盘中大池**的资金前列，两者口径与票池都不同。"),
             "WEIGHTS": ("candidates 的 score 是加权的确定性分数（weights 给出实际段权重）；"
                         "盘后只有段3。禁止自己重算或改判，禁止给 auction/封板票编方向。"),
             "CLOSE_AUCTION": ("close_auction 只有盘后有；只写 `flag` 为 抢筹/抛压 的票和"

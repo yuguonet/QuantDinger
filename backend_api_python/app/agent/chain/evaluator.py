@@ -585,11 +585,12 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                         # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
                         default_w = 1.0
                         store.upsert_weight(
-                    cur,
-                    """
+                            cur,
+                            """
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('skill', %s, NULL, %s, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
+                            RETURNING name
                         """, (name, default_w))
                         stats["synced"] += 1
                         logger.info("[Evaluator] 新 Skill 注册: %s (weight=%.2f)", name, default_w)
@@ -621,11 +622,12 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     existing_tools = {row["name"] for row in cur.fetchall()}
                     for name in sorted(live_tools - existing_tools):
                         store.upsert_weight(
-                    cur,
-                    """
+                            cur,
+                            """
                             INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
                             VALUES ('tool', %s, NULL, 1.0, 0)
                             ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
+                            RETURNING name
                         """, (name,))
                         stats["tool_synced"] += 1
                     for name in sorted(existing_tools - live_tools):
