@@ -1884,6 +1884,63 @@ def _summarize(cands: List[dict], blocked: List[dict], market: Dict[str, Any],
 
 _ACTION_BY_DIR = {"看多": "buy", "看空": "sell", "中性": "hold", "证据不足": "skip"}
 
+# 判定语义 → 盘后「期望方向」（2026-12-21，TraeCode：命中率信号断点修复）
+#
+# 【断在哪】`_judge` 的产出是**分层档位**（机会区/观察区/偏空区/深亏高发区/证据不足），
+#   而 evaluator 只按 `action` 的三态方向（buy/sell/hold/skip）判对错。
+#   实测 117 行逐票 trace 里 `correct` 只有 1 行非空：因为 `_horizons` 的 direction
+#   绝大多数是「中性/证据不足」⇒ action=hold/skip ⇒ evaluator 判 neutral ⇒
+#   `correct=NULL`。**T+N 的 pnl 全有值（17 条，含 +10.01%），判定规则把它们丢了**。
+#
+# 【怎么修】把档位的**期望方向**显式落进 factors.expect，由 evaluator 通用读取
+#   （evaluator 不出现任何技能名/领域词，只认 up/down/either 三个值）。
+#   语义口径 = **pnl 的符号**（不套 `DIRECTION_THRESHOLD=0.3%`）：
+#   命中率要回答的是「选的票赚没赚钱」，不是「方向有没有超过成本线」。
+#
+# 【为什么观察区也记 up】观察区 = 「有结构但不能追」的观察名单，期望仍是不跌；
+#   与机会区分开记不是靠 expect（两者同为 up），而是靠 factors.verdict ——
+#   盘后按 verdict 分档统计，才能回答「机会区是否真的比观察区准」这个判据有效性问题。
+_EXPECT_BY_VERDICT = {
+    "机会区": "up",
+    "观察区": "up",
+    "偏空区": "down",
+    "深亏高发区": "down",
+    "证据不足": "either",
+}
+
+
+def _expect_of(verdict: str) -> str:
+    """档位 → 期望方向（up/down/either）。未登记档位按 either（不纳入命中率，不猜）。"""
+    return _EXPECT_BY_VERDICT.get(str(verdict or "").strip(), "either")
+
+
+def _frame_ctx(day: str) -> Dict[str, Any]:
+    """当天**情境帧**里的 regime / vol_bucket（条件化胜率的分格键）。
+
+    【为什么读归档而不是现算】`chain/context_frame` 是情境口径的**唯一真源**
+    （阈值走 `QD_CF_*`、当日帧由盘后任务 15:31 落地、同 as_of 幂等覆盖）。
+    在技能里另算一遍等于造第二套口径，下次必然分叉。这里只读当天那一条。
+
+    【取不到就留空】帧未生成/该日缺失 ⇒ 返回空 dict，factors 里不写这两个键。
+    下游（卡片/统计）按「未知」处理，绝不猜 —— 猜错的条件键比没有更糟。
+    """
+    try:
+        from app.agent.chain.context_frame import load_frames
+        want = str(day or "")[:10]
+        if not want:
+            return {}
+        for fr in reversed(load_frames() or []):
+            if str(fr.get("as_of") or "")[:10] == want:
+                out = {}
+                if fr.get("regime"):
+                    out["regime"] = fr["regime"]
+                if fr.get("vol_bucket"):
+                    out["vol_bucket"] = fr["vol_bucket"]
+                return out
+    except Exception:
+        pass
+    return {}
+
 
 def _persist_judgments(cands: List[dict], day: str,
                        session: Dict[str, Any]) -> Dict[str, Any]:
@@ -1893,12 +1950,13 @@ def _persist_judgments(cands: List[dict], day: str,
     `parent_id IS NULL AND exit_date IS NULL AND status='ok' AND stock_code<>''` 的
     **根节点**，按 `timeframe`（`label_spec.resolve_hold_days`）用交易日历算成熟日，
     再把 pnl/correct 写回同一行。所以必须：根节点 + **每个视界一行**。
-    方向经 `action` 映射（buy/sell/hold/skip），`中性` 落 hold —— evaluator 判
-    neutral 时 `correct=NULL`，不会污染胜率统计。
+    方向经 `action` 映射（buy/sell/hold/skip）；**对错判定不走 action**，而走
+    `factors.expect`（见 `_EXPECT_BY_VERDICT`）——否则中性/证据不足档永远判不出对错。
 
     【只在盘后写】盘中的候选顺序与判定随分钟变化，写进去是噪声样本；盘后定稿才落库。
-    【幂等】按 (name, exec_date, stock_code, timeframe) 去重，同一天重复跑不叠加样本。
-    【不拖垮主流程】写库失败只记 `trace.error`，不影响选股结果返回。
+    【委托内核】落库行为（根节点 + 每视界一行 + 幂等 + 写 `factors.expect`）统一在
+    `chain/judgment.record_judgments` —— 本函数只把候选整理成通用判定项。
+    这样"判定落库"不再由技能私有实现，删掉/换掉技能不影响主链路的回评入口。
     """
     if session.get("is_intraday"):
         return {"written": 0, "skipped": "盘中不落库（判定未定稿）"}
@@ -1906,67 +1964,45 @@ def _persist_judgments(cands: List[dict], day: str,
         return {"written": 0, "skipped": "QD_SCR_TRACE 已关闭"}
     if not cands:
         return {"written": 0, "skipped": "无候选"}
+    # 记账名：框架在派发时按档位写好 `QD_SKILL_TRACE_NAME`（`market-screener@strict`
+    # 这类分账名，见 `exec/skill_params.trace_name`）；复盘回放仍可用
+    # `QD_SCR_TRACE_NAME` 强制换名（优先级更高，技能自身的老接口）。
+    trace_name = (os.getenv("QD_SCR_TRACE_NAME", "") or
+                  os.getenv("QD_SKILL_TRACE_NAME", "") or "market-screener")
+    items: List[dict] = []
+    for c in cands:
+        code = str(c.get("code") or "")
+        if not code:
+            continue
+        hz = c.get("horizons") or {}
+        t1 = hz.get("T+1") or {}
+        items.append({
+            "code": code,
+            "name": c.get("name"),
+            # 对错判定的唯一依据（技能领域知识：档位 → 期望方向）
+            "expect": _expect_of(c.get("verdict")),
+            "verdict": c.get("verdict"),
+            "direction": str(t1.get("direction") or "证据不足"),
+            "score": c.get("score"),
+            "confidence": t1.get("confidence"),
+            "analysis": f"{c.get('verdict')}｜" + "；".join(
+                [str(x) for x in (c.get("reasons") or [])][:3]),
+            "factors": {
+                **{k: c.get(k) for k in
+                   ("rank", "theme", "theme_kind", "lead_type", "lead_role",
+                    "lead_kind", "states", "chip", "gate_daily", "buy_plan")
+                   if c.get(k) is not None},
+                # 各视界方向（人工复盘用；对错判定统一走 expect）
+                "hz_dir": {tf: (hz.get(tf) or {}).get("direction")
+                           for tf in ("T+1", "T+3", "T+5")},
+            },
+        })
     try:
-        from app.utils.db import get_db_connection
+        from app.agent.chain.judgment import record_judgments
+        return record_judgments(items, day, trace_name, "market-screener",
+                                ctx=_frame_ctx(day))
     except Exception as e:
-        return {"written": 0, "error": f"db import: {type(e).__name__}: {e}"}
-
-    written = 0
-    # 复盘回放时用 QD_SCR_TRACE_NAME 换成独立名字，避免与真实判断混样本/混权重
-    trace_name = str(os.getenv("QD_SCR_TRACE_NAME", "market-screener"))
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT stock_code, timeframe FROM qd_agent_traces
-                WHERE parent_id IS NULL AND name = %s AND exec_date = %s
-            """, (trace_name, day))
-            # 连接池是 RealDictCursor（store 同款），按键取值；也兼容 tuple 游标
-            seen = set()
-            for r in cur.fetchall():
-                code = (r.get("stock_code") if isinstance(r, dict) else r[0]) or ""
-                tf = (r.get("timeframe") if isinstance(r, dict) else r[1]) or ""
-                seen.add((str(code), str(tf)))
-            for c in cands:
-                code = str(c.get("code") or "")
-                if not code:
-                    continue
-                hz = c.get("horizons") or {}
-                factors = {
-                    "verdict": c.get("verdict"), "rank": c.get("rank"),
-                    "theme": c.get("theme"), "theme_kind": c.get("theme_kind"),
-                    "lead_type": c.get("lead_type"), "lead_role": c.get("lead_role"),
-                    "lead_kind": c.get("lead_kind"),
-                    "score": c.get("score"), "states": c.get("states"),
-                    "chip": c.get("chip"), "gate_daily": c.get("gate_daily"),
-                    "buy_plan": c.get("buy_plan"),
-                }
-                for tf in ("T+1", "T+3", "T+5"):
-                    if (code, tf) in seen:
-                        continue
-                    h = hz.get(tf) or {}
-                    d = str(h.get("direction") or "证据不足")
-                    cur.execute("""
-                        INSERT INTO qd_agent_traces
-                          (layer, exec_date, stock_code, stock_name, name, score,
-                           direction, action, signal, confidence, timeframe,
-                           analysis, factors, status, data_source)
-                        VALUES ('chain', %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s::jsonb, 'ok',
-                                'market-screener')
-                    """, (day, code, str(c.get("name") or ""), trace_name,
-                          _num(c.get("score")), d, _ACTION_BY_DIR.get(d, "skip"),
-                          f"{c.get('verdict')}｜" + "；".join(
-                              [str(x) for x in (c.get("reasons") or [])][:3]),
-                          _num(h.get("confidence")), tf,
-                          f"{c.get('verdict')}｜trigger={h.get('trigger')}"
-                          f"｜invalidate={h.get('invalidate')}",
-                          json.dumps(factors, ensure_ascii=False)))
-                    written += 1
-            conn.commit()
-    except Exception as e:
-        return {"written": written, "error": f"{type(e).__name__}: {e}"}
-    return {"written": written, "dedup": len(cands) * 3 - written}
+        return {"written": 0, "error": f"{type(e).__name__}: {e}"}
 
 
 def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
@@ -1974,12 +2010,18 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
 
     Args:
         day: 目标交易日 YYYY-MM-DD；空 = 当前数据日（盘前/盘中取上一交易日）
-        max_candidates: 可买候选上限（默认 10，≤10）
+        max_candidates: 可买候选上限（默认 10，≤10；档位可在框架层再夹紧）
 
     Returns:
         {"ok", "day", "session", "market", "sector_focus", "summary",
          "candidates", "gate_blocked", "live_watch", "close_auction", "counts",
-         "unknowns", "source_errors", "cache_hits", "report_guide"}
+         "unknowns", "source_errors", "cache_hits", "caliber", "report_guide"}
+        `caliber` 内含 profile 与各阈值实际值（参数审计面）。
+
+    Note:
+        档位/覆盖由**框架层**处理（`exec/skill_params.prepare`）：它在调用本函数前
+        把 `params.yaml` 声明的覆盖写进子进程 env，本函数只用 `_envf/_envi` 现读，
+        因此这里**不含任何参数解析逻辑**——换技能不需要重写这一套。
     """
     day = _resolve_day(day)
     session = _session(day)
@@ -2242,6 +2284,10 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
         "session": session,
         "trace": trace,
         "caliber": {
+            # 生效档位由框架层写入 env（`exec/skill_params`）；阈值实际值在下方
+            # 各条里由 _envf 现读 —— 「回执写的」与「判据用的」必然同一套。
+            "profile": os.getenv("QD_SKILL_PROFILE", "standard"),
+            "max_candidates": max_n,
             "universe": ("七池聚合 → MA10/MA20 多头 + 换手≥4% 过滤；"
                          "封板票**只在盘中剔除**（已封住买不到），盘前/盘后并入候选"),
             "wave": (f"波次=连续 {_envi('QD_SCR_WAVE_BREAK_DAYS', 3)} 个无涨停日断波，"

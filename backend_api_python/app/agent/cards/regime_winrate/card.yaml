@@ -1,0 +1,50 @@
+id: regime_winrate
+name: 市况胜率参考（条件化 T+N）
+layer: eval
+generic: false
+version: 1
+kind: online
+fail_mode: fail-open
+status: shadow
+idea: 把「当前市况格子里策略的历史命中率」在规划前注入，让档位/仓位跟着胜率走，而不是每轮都按满仓口径出手
+purpose: 让盘后 T+N 的判定结果在**决策时刻**可见（此前只在统计报表里，从不影响选择）
+impl: app/agent/cards/regime_winrate/module.py
+hooks: [pre_plan]
+depends: []
+metrics: [regime_winrate_injected, regime_winrate_cell_n, regime_winrate_gap]
+switch: {env: QD_CARD_REGIME_WINRATE, default: shadow}
+budget: {token: 300, calls: 0}
+anti_pattern:
+  strongest_objection: 样本少时格内胜率噪声极大，注入具体数字反而制造虚假确信
+  kill_criteria: 注入后该格命中率不升（对比 shadow 基线） → 回退 shadow 并复核分格口径
+  review_anchor: 分格命中率 vs 全样本基线、格内独立天数、按 verdict 分档的有效性
+domains: [finance]   # 内容只对 A 股条件化语义成立；跨域装配不加载
+
+# ── 拔插配置（2026-12-21，TraeCode）──────────────────────────────────────
+# 【为什么放在 yaml 而不是 module.py】话术与阈值是**可调策略**，不是代码逻辑：
+#   ① 换技能（market-prediction）时档位名不同 —— 模板里不写死任何档位名，
+#      `{best}` 由当格数据算出（命中率最高且样本达标的档位），天然跨技能可用；
+#   ② 盘后 LLM 迭代时只改这份配置，不动 module.py（同 anti_pattern 的
+#      YAML 声明 + 引擎通用执行范式：`cards/anti_pattern/engine.py`）；
+#   ③ 阈值仍以 env 优先（QD_CARD_RWR_MIN_DAYS / QD_CARD_RWR_TTL），yaml 是默认值。
+policy:
+  min_days: 5              # 格内独立天数下限；不足则不注入（env 可覆盖）
+  gap_threshold: -0.05     # 加权 gap < 此值 ⇒ 判「该收紧」
+  # 三视界同时上（2026-12-21 用户裁定）：T+1/T+3/T+5 **分开统计、并列展示**，
+  # 判定用加权平均 gap。同一票三个视界结果常相反，合并会把命中率稀释成噪声。
+  horizon_weights: {T+1: 0.5, T+3: 0.3, T+5: 0.2}
+  # ★ 卡片只表达**意图**，不出现任何技能名或技能参数名（2026-12-21 用户裁定：
+  #   「技能或工具增删对卡片不会有任何影响」）。收紧 = 少买几只 + 打个分账标签，
+  #   具体买到几只由执行技能的排名决定 —— 这一点与技能实现无关，故卡片永不失效。
+  tight_max: 3             # 收紧时的标的上限（意图：只买最靠前的 3 只）
+  tight_profile: strict    # 收紧时的档位标签（仅用于 T+N 分账比较，不携带参数）
+  min_verdict_n: 3         # 分档上榜所需最小样本（低于此不展示该档）
+  # 空 = 通用口径（谁声明 factors.expect 就纳入统计）；
+  # 填来源名（如 market-screener）= 只统计该来源，按需收敛。
+  only_source: ""
+  # 话术只留前缀；调用参数 JSON 由 module 用 tight_* 拼（保证一定合法、可照抄）
+  hint_below: "⇒ 低于基线：本轮收紧，按下面这组参数派发（照抄，勿改键名）："
+  hint_above: >-
+    ⇒ 不低于基线：可正常执行，但仓位仍按个票确定性分配。
+  hint_no_base: >-
+    ⇒ 无全样本基线可比，仅作参考，不据此改变档位。

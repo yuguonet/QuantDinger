@@ -21,7 +21,11 @@ run_skill(name="market-screener", arguments='{"kwargs": {"max_candidates": 10}}'
 ```
 
 - 可选参数：`day`（YYYY-MM-DD，空=当前数据日/盘前与盘中取上一交易日）、
-  `max_candidates`（1-10，默认 10）。
+  `max_candidates`（默认 10；**买几只就说几只**，不要写大再靠正文收窄）。
+- **`profile`**（默认 `standard`）：**只是 T+N 分账标签，不改任何判据**。
+  · `standard` → 记 `market-screener`（与历史样本同池）
+  · 其它任意标签（如 `strict`）→ 记 `market-screener@<标签>`
+  用途是让盘后比较"不同规模/不同判据版本"的命中率，**不要指望它改阈值**。
 - 同轮同名同参重复调用会被执行层去重短路（直接回上次结果）——**不要把它当验证**。
 - 参数写在 `kwargs` 里；顶层直接写同名参数也会被折叠，但推荐 `kwargs` 写法。
 - **没有** `with_auction`：开盘竞价分支已取消（v3.1）。

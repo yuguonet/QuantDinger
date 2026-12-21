@@ -61,6 +61,29 @@ def _job_skill_brew(run_date: date) -> Any:
     return {"brewed": hit}
 
 
+def _job_policy_brew(run_date: date) -> Any:
+    """daily：用 T+N 分格命中率迭代卡片策略配置（写 overlay，不改源码）。
+
+    必须排在 `auto_evaluate` 之后：本轮判定还没回填时迭代等于拿旧数据调参。
+    无样本也会跑（用户 2026-12-21 裁定：「宁愿产生空话也不会忘记接」）——
+    但样本不足时 `policy_brew` 只允许改话术、拒绝改阈值（见其模块头）。
+    """
+    from .policy_brew import brew
+    return brew()
+
+
+def _job_card_judge(run_date: date) -> Any:
+    """daily：卡片裁判 —— 按「有注入 vs 无注入」的 correct 率给每张卡定性。
+
+    这是 `Effect("metric")` 缺失的消费方：此前卡的度量只写 trace/JSONL，
+    没人据此判有效/无效，`kill_criteria` 等于只写给人看。
+    必须排在 `auto_evaluate` 之后（需要本轮 correct 已回填）。
+    只降不升：降级写 `cards/<id>/judge.override.json`，删文件即回滚。
+    """
+    from .card_judge import judge
+    return judge()
+
+
 def _job_plan_cooc(run_date: date) -> Any:
     """weekly：发布 `post_market_weekly`（chain→plan 唯一通道是事件，零 import）。
 
@@ -80,6 +103,8 @@ _JOBS = (
     ("stat_mining", "daily", _job_stat_mining),
     ("v5_collection", "daily", _job_v5_collection),
     ("skill_brew", "daily", _job_skill_brew),
+    ("policy_brew", "daily", _job_policy_brew),
+    ("card_judge", "daily", _job_card_judge),
     ("plan_cooc", "weekly", _job_plan_cooc),
 )
 

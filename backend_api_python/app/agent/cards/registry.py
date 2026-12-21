@@ -11,6 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 import importlib
+import json
+import time
 
 import yaml
 
@@ -19,6 +21,33 @@ from .runtime import CardRuntime, CardSpec
 
 _CARD_DIR = Path(__file__).resolve().parent
 _LOADED = False
+_STATUS = {"active", "shadow", "disabled", "draft"}
+_OVERRIDE_NAME = "judge.override.json"
+
+
+def _resolve_status(data: dict, cdir: Path) -> str:
+    """status 装配：card.yaml 默认 ← `judge.override.json`（未过期才生效）。
+
+    卡片裁判（`chain/card_judge`）**只降不升**，把结论写在卡片自己目录里
+    （不动源码，删文件即回滚；过期自动失效，避免一次噪声样本把卡永久按住）。
+    """
+    st = str(data.get("status"))
+    p = cdir / _OVERRIDE_NAME
+    if not p.is_file():
+        return st
+    try:
+        o = json.loads(p.read_text(encoding="utf-8"))
+        nst = str(o.get("status") or "")
+        if nst not in _STATUS:
+            return st
+        exp = str(o.get("expires") or "")
+        if exp and exp < time.strftime("%Y-%m-%d"):
+            return st
+        logger.info("[card] %s 采用裁判覆盖状态 %s→%s（%s）", data.get("id"), st,
+                    nst, str(o.get("reason") or "")[:60])
+        return nst
+    except Exception:
+        return st
 _REQUIRED = ("id", "name", "layer", "generic", "version", "kind", "fail_mode",
              "status", "impl", "hooks", "metrics", "switch")
 _KINDS = ("online", "prompt", "offline", "asset")
@@ -92,7 +121,7 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             version=int(data.get("version") or 1),
             kind=str(data.get("kind")),
             fail_mode=str(data.get("fail_mode")),
-            status=str(data.get("status")),
+            status=_resolve_status(data, card_yaml.parent),
             impl=str(data.get("impl") or ""),
             hooks=list(data.get("hooks") or []),
             metrics=list(data.get("metrics") or []),

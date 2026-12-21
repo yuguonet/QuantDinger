@@ -300,7 +300,7 @@ def _bump_eval_failure(root_id: int):
 
 
 def evaluate_pending(days_old: int = 1, market: str = "CNStock",
-                     limit: int = 100) -> Dict[str, Any]:
+                     limit: int = 0) -> Dict[str, Any]:
     """评估所有待验证的决策记录。
 
     查找 qd_agent_traces 中 exit_date IS NULL 的根节点，
@@ -383,12 +383,31 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock",
             }
             predicted_dir = action_to_dir.get(action, Direction.NEUTRAL.value)
             actual_dir = actual["direction"]
-            verdict = is_direction_correct(predicted_dir, actual_dir)
 
-            if verdict == "neutral":
-                correct = None
+            # 对错判定（2026-12-21，TraeCode：命中率信号断点修复）
+            #
+            # 【旧行为为什么判不出】只按 action 的三态方向判：hold/skip ⇒ neutral ⇒
+            #   `correct=NULL`。执行型技能的产出是**分层档位**（机会区/观察区/偏空区/
+            #   深亏高发区），落库时 action 多为 hold/skip ⇒ 实测 117 行逐票 trace
+            #   只有 1 行有 correct，T+N 拿了 pnl 也进不了胜率统计。
+            #
+            # 【新口径】记录方（技能）在 `factors.expect` 显式声明期望方向：
+            #   up   ⇒ pnl > 0 为对（选的票确实赚了）
+            #   down ⇒ pnl < 0 为对（该跌的确实跌了，避开即命中）
+            #   either / 缺省 ⇒ 不判定（correct=None，不参与胜率）
+            # 阈值取 0 而非 DIRECTION_THRESHOLD：命中率问的是「赚没赚钱」，
+            #   不是「方向有没有超过 0.3% 的成本线」（后者是 agent 看多/看空的口径）。
+            # evaluator 不认任何技能名/领域词 —— 只认这个通用字段。
+            _expect = str(item.get("expect") or "").strip().lower()
+            if _expect in ("up", "down") and actual.get("pnl_pct") is not None:
+                _pnl = float(actual["pnl_pct"])
+                correct = (_pnl > 0) if _expect == "up" else (_pnl < 0)
             else:
-                correct = verdict == "correct"
+                verdict = is_direction_correct(predicted_dir, actual_dir)
+                if verdict == "neutral":
+                    correct = None
+                else:
+                    correct = verdict == "correct"
 
             from datetime import datetime
             exit_date = None
@@ -993,8 +1012,26 @@ def get_eval_report(days: int = 30) -> Dict[str, Any]:
 # 自动评估入口
 
 def auto_evaluate(days_old: int = 1, market: str = "CNStock") -> Dict[str, Any]:
-    """自动评估闭环：评估待验证决策 → 更新权重 → 生成报告。"""
+    """自动评估闭环：解析判定 → 评估待验证决策 → 更新权重 → 生成报告。"""
     result = {}
+
+    # ① 盘后解析：把「主链路自己得出的结论」转成可回评判定（一次 LLM，可批量合并）
+    #
+    # 为什么在这里而不是主链路交付时（2026-12-21 用户裁定）：
+    #   EvalWorker 本就盘后运行、对实时性无要求；挪到这里后主链路**零额外 LLM**、
+    #   用户零感知延迟，且多轮对话能合并进同一次调用，总调用数最少。
+    # 为什么必须在 evaluate_pending 之前：本轮新写入的逐票行要当场进入回评，
+    #   否则要等到下一个周期才被扫到（样本晚一天进卡片）。
+    # 失败不影响回评（两者互不依赖）。
+    try:
+        from .judgment import extract_pending
+        # 解析只看「昨天及今天」（今日事当日毕）：处理不完的按设计丢弃，
+        # 不跨日兜底——隔天解析的样本会与当时情境脱节。
+        result["extracted"] = extract_pending()
+    except Exception as e:
+        logger.warning("[AutoEval] 判定解析失败（不影响回评）: %s: %s",
+                       type(e).__name__, e)
+        result["extracted"] = {"scanned": 0, "error": str(e)}
 
     try:
         eval_stats = evaluate_pending(days_old=days_old, market=market)

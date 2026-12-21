@@ -292,12 +292,22 @@ def _f(d: Any, key: str) -> Optional[float]:
 
 
 def _closes(kl: Any) -> List[float]:
+    """从 K 线帧抽收盘序列。
+
+    ★ 两套字段名并存（2026-12-21 实测根因）：生产 `get_kline` 的 bar 是**短名**
+      `{t,o,h,l,c,v}`（实测 `kline_index_5m 聚合` 源），而部分真源/测试桩用长名
+      `{"close": ...}`。旧实现只读 `close` ⇒ 30 条指数 K 线全被抽空 ⇒
+      `regime`/`vol_bucket` 恒 None，归档 missing 里写的是"K线不足，无法判状态"
+      —— 看起来像取数失败，实际是字段名没对上。两种都认，短名优先（当前生产口径）。
+    """
     if not isinstance(kl, dict):
         return []
     out = []
     for b in (kl.get("bars") or []):
         if isinstance(b, dict):
-            v = _f(b, "close")
+            v = _f(b, "c")
+            if v is None:
+                v = _f(b, "close")
             if v is not None:
                 out.append(v)
     return out

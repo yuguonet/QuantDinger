@@ -18,6 +18,7 @@ root_id 字段冗余存储根节点 id，方便快速查整棵树。
 from __future__ import annotations
 
 import json
+import os
 import re
 from ..log import logger
 from datetime import date, timedelta
@@ -99,7 +100,23 @@ def _save_node(cur, node: EvalNode, parent_id: Optional[int], root_id: Optional[
     # 子节点继承根节点的 exec_date，避免 NOT NULL 约束报错
     if node.exec_date is None:
         node.exec_date = root_exec_date or date.today()
-    factors_json = json.dumps([f.to_dict() for f in node.factors], ensure_ascii=False)
+    # factors 列是 JSONB，允许两种形态：
+    #   ① List[Factor]（旧路径，需 .to_dict()）；
+    #   ② dict（run 级元数据，如 cards_injected/cards_active —— 2026-12-21 起
+    #      trace_collector 会把本轮生效/注入的卡写进根节点 factors）。
+    # 旧实现无条件 `[f.to_dict() for f in node.factors]`，遇到 dict 会抛
+    # AttributeError ⇒ 整棵决策树不落库（root_id=None），该轮 T+N 回评与卡片
+    # 统计一并丢失（2026-12-21 实盘日志暴露）。这里按类型分派，并容忍 list 内
+    # 混入裸 dict/str，避免再次因形态不一致整树丢失。
+    _factors = node.factors
+    if isinstance(_factors, dict):
+        factors_json = json.dumps(_factors, ensure_ascii=False)
+    elif isinstance(_factors, (list, tuple)):
+        factors_json = json.dumps(
+            [f.to_dict() if hasattr(f, "to_dict") else f for f in _factors],
+            ensure_ascii=False)
+    else:
+        factors_json = "[]"
     output_json = json.dumps(node.output_data, ensure_ascii=False) if node.output_data else None
     input_json = json.dumps(node.input_params, ensure_ascii=False) if node.input_params else None
     # TEXT[] 列需要 PG 数组格式 '{a,b,c}'，不能用 JSON 格式 '["a","b","c"]'
@@ -248,10 +265,22 @@ def query_roots(
     except Exception as e:
         logger.error("[Store] 查询根节点失败: %s", e)
         return []
-def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, Any]]:
-    """查询待验证的根节点（exit_date IS NULL 且足够老）。"""
+def query_pending_verify(days_old: int = 1, limit: int = 0) -> List[Dict[str, Any]]:
+    """查询待验证的根节点（exit_date IS NULL 且足够老）。
+
+    **每个视界独立配额**（2026-12-21 用户裁定）：T+1/T+3/T+5 各取前 N 条，
+    总上限 = 3×N（另有"非三视界"的老数据单独一组）。旧实现用全局 LIMIT，
+    T+3/T+5 的未成熟行会占满槽位把 T+1 挤出队列（饿死）。
+
+    limit=0 ⇒ 读 env `QD_EVAL_PENDING_PER_HORIZON`（默认 100）。
+    """
     from app.utils.db import get_db_connection
 
+    if not limit:
+        try:
+            limit = int(os.getenv("QD_EVAL_PENDING_PER_HORIZON", "") or 100)
+        except (TypeError, ValueError):
+            limit = 100
     cutoff = date.today() - timedelta(days=days_old)
 
     # 毒丸治理（审计  断点C）：
@@ -284,23 +313,33 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
             conn.commit()
 
             cur.execute("""
-                SELECT id, exec_date, stock_code, stock_name, name, action, timeframe
-                FROM qd_agent_traces
-                WHERE parent_id IS NULL
-                  AND exit_date IS NULL
-                  AND status = 'ok'
-                  AND COALESCE(stock_code, '') <> ''
-                  AND exec_date <= %s
-                  -- 【根因修复 2026-12-04】旧 `AND NOT COALESCE(human_reviewed, FALSE)`
-                  -- 是死代码:全 agent/ 内**零写入路径**(set_human_review/set_human_verdict
-                  -- 已删,只剩 del/ 备份),列恒 FALSE/NULL,过滤无效果;却让增量部署的库
-                  -- 若没 human_reviewed 列(只 docker 首跑 migrations 跑过的库才有)整条
-                  -- SQL 抛 UndefinedColumn → 返回 [] → 评估队列恒空、盘后追责闭环静默停摆。
-                  -- 去掉死过滤;若未来要接人工判定,先在 intake 补 set_human_review 写入路径
-                  -- 与 evaluator 读取侧对齐,不应只读不写。
-                ORDER BY exec_date ASC
-                LIMIT %s
-            """, (cutoff, limit))
+                WITH ranked AS (
+                    SELECT id, exec_date, stock_code, stock_name, name, action,
+                           timeframe, factors->>'expect' AS expect,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY COALESCE(timeframe, '')
+                               ORDER BY exec_date ASC) AS rn
+                      FROM qd_agent_traces
+                     WHERE parent_id IS NULL
+                       AND exit_date IS NULL
+                       AND status = 'ok'
+                       AND COALESCE(stock_code, '') <> ''
+                       AND exec_date <= %s
+                       -- 视界粗过滤：自然日近似交易日，挡掉明显未成熟的行
+                       -- （它们不写 exit_date，每天重新入队会占满配额）。
+                       AND (
+                         COALESCE(timeframe, '') NOT IN ('T+1', 'T+3', 'T+5')
+                         OR timeframe = 'T+1'
+                         OR (timeframe = 'T+3' AND exec_date <= %s::date - 3)
+                         OR (timeframe = 'T+5' AND exec_date <= %s::date - 5)
+                       )
+                )
+                SELECT id, exec_date, stock_code, stock_name, name, action,
+                       timeframe, expect
+                  FROM ranked
+                 WHERE rn <= %s
+                 ORDER BY timeframe, exec_date ASC
+            """, (cutoff, date.today(), date.today(), limit))
 
             return [
                 {
@@ -308,6 +347,8 @@ def query_pending_verify(days_old: int = 1, limit: int = 100) -> List[Dict[str, 
                     "stock_code": row['stock_code'], "stock_name": row['stock_name'],
                     "chain_id": row['name'], "action": row['action'],
                     "timeframe": row['timeframe'],
+                    # up/down/either 或 None（未声明 ⇒ 走旧方向三态）
+                    "expect": row['expect'],
                 }
                 for row in cur.fetchall()
             ]

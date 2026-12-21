@@ -336,6 +336,27 @@ def main() -> int:
             for _k in stray:
                 merged[_k] = spec[_k]
             kwargs = merged
+        # 框架级参数：档位与单点覆盖 —— **不进技能签名**，由 exec/skill_params
+        # 统一校验并写进本子进程的环境变量（进程退出即失效，不污染父进程）。
+        # 技能侧零改动：继续 os.getenv 就能读到覆盖值。
+        from app.agent.exec import skill_params as _sp
+        _profile = str(kwargs.pop("profile", "") or "standard")
+        _overrides = kwargs.pop("overrides", None)
+        if isinstance(_overrides, str):
+            try:
+                _overrides = json.loads(_overrides) if _overrides.strip() else None
+            except Exception:
+                print(json.dumps({"ok": False, "error":
+                                  f"overrides 不是合法 JSON: {_overrides[:80]}"},
+                                 ensure_ascii=False))
+                return 2
+        try:
+            _prep = _sp.prepare(_AGENT_ROOT / "skills" / name, name,
+                                _profile, _overrides)
+        except ValueError as e:
+            print(json.dumps({"ok": False, "error": f"参数档位错误: {e}"},
+                             ensure_ascii=False))
+            return 2
         unknown = set(kwargs) - set(sig.parameters)
         if unknown:
             # 模型编造 kwargs（strategy/market_cap/with_mtf…）被拒后

@@ -411,6 +411,9 @@ class AftercareService:
                     total_tokens=_snap["tokens"],
                     model=_snap["model"],
                     cached_tokens=_snap["cached"],
+                    # 卡对照原料：本轮真正生效/注入的卡 id（此前只在内存，落库丢弃）
+                    cards_injected=_snap.get("cards_injected") or [],
+                    cards_active=_snap.get("cards_active") or [],
                 )
                 root_id = collector.flush()
             except Exception:

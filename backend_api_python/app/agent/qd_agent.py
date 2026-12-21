@@ -1374,6 +1374,9 @@ class QDAgent(MimocodeAgent):
             # cards_active/cards_injected——否则默认漏记 post_deliver 卡。
             # ⚠ post_deliver 的返回串仍按既有契约丢弃（交付文本已定稿）。
             self._card_dispatch("post_deliver", message=message, status=status)
+            # 判定登记已移到**盘后**（`chain/judgment.extract_pending`，由 EvalWorker
+            # 调用）：主链路不再为此多跑一次 LLM —— 盘后对实时性无要求，且多轮对话
+            # 可合并进同一次调用，总调用数最少（2026-12-21 用户裁定）。
             # on_trace 当前无卡订阅（扩展点，非死链）：保留单一派发点，订阅方加卡即生效。
             self._card_dispatch("on_trace", message=message, status=status)
             self._aftercare._spawn_tail(message, status, self.trace)

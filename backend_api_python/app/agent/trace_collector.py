@@ -39,12 +39,30 @@ from __future__ import annotations
 
 from .log import logger
 import json
+import os
 import re
 import time
 from datetime import date
 from typing import Any, List, Optional
 
 from .chain.schema import EvalNode, Layer, Status
+
+# 最终回答入库上限（env `QD_TRACE_ANSWER_MAX`，默认 12000，下限 2000）。
+# 2026-12-21 用户裁定：原来硬截 2000 字会丢掉有效标的/依据，盘后解析拿不到完整
+# 原文就等于白解析；放宽到 8K-16K 区间，仍走 env、不硬编码。
+_DEFAULT_ANSWER_MAX = 12000
+
+
+def _answer_max() -> int:
+    try:
+        v = int(os.getenv("QD_TRACE_ANSWER_MAX", "") or _DEFAULT_ANSWER_MAX)
+        return v if v >= 2000 else _DEFAULT_ANSWER_MAX
+    except (TypeError, ValueError):
+        return _DEFAULT_ANSWER_MAX
+
+
+def _clip_answer(text: Any) -> str:
+    return str(text or "")[:_answer_max()]
 from .qd_config import tool_connect_invalid
 from .utils.json_parser import extract_decision
 
@@ -276,7 +294,9 @@ class TraceCollector:
 
     def on_agent_finish(self, final_answer: str, total_steps: int,
                         total_tokens: int, model: str,
-                        cached_tokens: int = 0) -> EvalNode:
+                        cached_tokens: int = 0,
+                        cards_injected: Optional[List[str]] = None,
+                        cards_active: Optional[List[str]] = None) -> EvalNode:
         """Agent 结束，构建完整 EvalNode 树并存库。
 
         cached_tokens（F10，2026-10-17）：命中前缀缓存的 input token 数，
@@ -337,7 +357,7 @@ class TraceCollector:
             # 步数没有专列，进 run 级元数据袋（问责要能读到步数）。
             input_params={"user_query": self.user_query,
                           "total_steps": int(total_steps or 0)},
-            analysis=extracted.get("analysis", final_answer[:2000]),
+            analysis=_clip_answer(extracted.get("analysis") or final_answer),
             score=score,
             direction=direction,
             action=action,
@@ -355,6 +375,14 @@ class TraceCollector:
             total_tokens=(int(total_tokens) if total_tokens else None),
             cached_tokens=(int(cached_tokens) if cached_tokens else None),
         )
+
+        # 卡对照原料（2026-12-21）：本轮真正生效/注入的卡 id。卡片裁判（card_judge）
+        # 靠它与 correct 做前后/强度对比；此前只在内存，落库时被整个丢弃。
+        try:
+            root.factors = {"cards_injected": list(cards_injected or []),
+                            "cards_active": list(cards_active or [])}
+        except Exception:
+            pass
 
         # 挂载 skill 节点（每个 skill 已包含其 tool 子节点）
         for skill_node in self._skill_nodes:
