@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 
 from app.agent.kernel.antihack import AntiHackConfig, AntiHackGuard
-from app.agent.qd_config import QD_CODE_TOOL_NAMES, QDAgentConfig
+from app.agent.qd_config import QDAgentConfig
 from app.agent.runtime.antihack import QDAntiHackConfig
+from app.agent.tools._discovery import discover_all_tool_classes
 
 
 _PROBE = {"tool": "bash", "params": {"command": "git fetch origin"}}
@@ -73,11 +74,16 @@ def test_qd_config_respects_explicit_empty_rules(override):
     assert AntiHackGuard(config.antihack).inspect(_PROBE) is None
 
 
-def test_qd_scan_map_covers_all_code_domain_tools():
-    """编码域每个工具都必须在扫描面里有映射——新增工具漏配即此断言失败。"""
+def test_qd_scan_map_covers_all_discovered_tools():
+    """发现到的每个 BaseTool 都必须在扫描面里有映射——新增工具漏配即此断言失败。
+
+    口径（2026-12-22）：名单不再由 `qd_config` 手工登记（那样新增工具要改两处），
+    改为对 `discover_all_tool_classes()` 做覆盖断言 ⇒ 新增工具文件时，若它的
+    自由文本/路径参数没进 `QD_ANTI_HACK_*_FIELDS`，这里当场红。
+    """
     config = QDAntiHackConfig()
     mapped = set(config.bash_fields) | set(config.path_fields)
-    assert not (set(QD_CODE_TOOL_NAMES) - mapped)
+    assert not (set(discover_all_tool_classes()) - mapped)
     assert "read" in config.path_fields
 
 

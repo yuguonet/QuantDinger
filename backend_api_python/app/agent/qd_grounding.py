@@ -69,37 +69,48 @@ def evidence_review_enabled() -> bool:
 #  审查适用域（2026-12-17 真实链路复测后加）：只审**事实/判定类**交付。
 #  审查协议是"结论 vs 本轮工具语料"；纯代码/方法论交付没有可核验的证据链，
 #  实测（"写个去重函数"）被必判 hold ⇒ 多花 1 次 LLM（9.4s）且原答复不交付。
-#  域名口径 = `chain.claims.classify_domain`（追责入库同一函数、同一张域名表），
+#  域名口径 = `routing.classify_domain`（追责入库同一函数、同一张域名表），
 #  不新增第二套域词面。
-_REVIEW_DOMAINS = frozenset({"finance", "data"})
+#  ★ 2026-12-22 去域名（约束第 2 条）：原 `_REVIEW_DOMAINS = {"finance","data"}`
+#    是框架侧的第二份域清单——新增/删除一个被审域都得回来改本文件。现改成
+#    **声明式默认**：域卡片 `policy={"evidence_review": ...}` 说了算；未声明的
+#    域（如 data，无卡片）按"事实类默认审"；分类器的无域哨兵不审。
 
 
 def _review_domain(dom: str) -> bool:
-    """该域是否适用证据审查：**域卡片 policy 优先**，无声明回退字面表。
+    """该域是否适用证据审查：**域卡片 policy 声明**，未声明按事实类默认审。
 
-    A9（2026-12-19 域策略下沉）：finance 由卡片 `policy={"evidence_review": True}`
-    声明，框架不再写域名判断；data 等无卡片域走 `_REVIEW_DOMAINS` 回退（行为冻结）。
+    三档（与改造前行为逐个等价，2026-12-22）：
+      · 卡片声明了 `evidence_review` ⇒ 按声明（finance=True、code=False）；
+      · 无卡片的域（data）⇒ True（事实/实测类交付正是最需要核验的）；
+      · `NO_DOMAIN`/空串（分类器判不出域）⇒ False（闲聊没有可核验语料）。
+    本函数不认任何具体域名，新增域只改该域的卡片。
     """
+    if not dom:
+        return False
+    from .routing import NO_DOMAIN
+    if dom == NO_DOMAIN:
+        return False
     try:
         from .domain_profiles import load_profile
-        v = load_profile(dom).policy.get("evidence_review")
-        if v is not None:
-            return bool(v)
-    except Exception:
-        pass
-    return dom in _REVIEW_DOMAINS
+        return bool(load_profile(dom).policy.get("evidence_review", True))
+    except Exception:  # noqa: BLE001 —— 无卡片（ProfileCoverageError）或卡片装配失败
+        # 都按"事实类"处理：多花 1 次审查 LLM 好过让无证据链的结论直接交付。
+        return True
 
 
 def review_applies(query: str) -> bool:
     """本轮交付是否**适用**证据审查（确定性域门，零 LLM）。
 
-    · finance / data（含实测/预测等事实类结论）⇒ 审；
-    · code / general（代码、方法论、闲聊）⇒ 不审，直接放行（等价 verdict=unknown）；
+    · 域卡片声明 `evidence_review=True` 或未声明（事实/实测类）⇒ 审；
+    · 卡片声明 False（代码/方法论）或分类器判不出域（闲聊）⇒ 不审，
+      直接放行（等价 verdict=unknown）；
     · 分类器不可用/异常 ⇒ 不审（fail-open：不因分类故障改变交付）。
+    具体哪些域被审由 `domain_profiles/<域>.py` 决定，本文件不写域名。
     """
     try:
         from .chain.claims import classify_domain
-        dom = str(classify_domain(str(query or ""), "") or "general")
+        dom = str(classify_domain(str(query or ""), "") or "")
     except Exception:
         return False
     return _review_domain(dom)

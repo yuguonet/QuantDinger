@@ -66,8 +66,9 @@ QD_ANTI_HACK_PATH_PATTERNS = [
 
 
 # 扫描面（工具协议名 → 待扫参数）：与规则一样是**上层策略**，内核只提供策略槽。
-# 键与 `qd_config.QD_CODE_TOOL_NAMES` 对齐（read 在内核目录，单独登记），新增
-# 编码工具必须同步补表——`test_antihack_boundaries` 用该名单做覆盖断言。
+# 键要与 `tools/` 的 BaseTool 发现面（`discover_all_tool_classes()`）对齐
+# （read 在内核目录，单独登记），新增工具必须同步补表——`test_antihack_boundaries`
+# 用发现面做覆盖断言。
 # code_call.code 是 best-effort 缓解（拼接/编码可绕过），**不是安全边界**：它的
 # 隔离仍靠 call_tool 函数面白名单与确认层。
 QD_ANTI_HACK_BASH_FIELDS = {

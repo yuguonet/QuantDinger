@@ -125,7 +125,7 @@ PROFILE = DomainProfile(
     policy={
         "horizon_default": "T+3",
         # A9（2026-12-19 域策略下沉）：证据审查适用性由卡片声明，框架不再写域名
-        # （qd_grounding._review_domain 读本键；无卡片域仍走框架字面回退）。
+        # （qd_grounding._review_domain 读本键；无卡片域按事实类默认审）。
         "evidence_review": True,
         # 技能匹配域闸门（qd_service._skill_gate_re 读本键）：声明后本卡
         # domain_keywords 参与"范围/意图加分只在域语境下生效"的并集词表。

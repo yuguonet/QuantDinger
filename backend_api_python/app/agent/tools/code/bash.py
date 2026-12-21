@@ -38,8 +38,13 @@ TRUNCATION_PREFIX = "...output truncated...\n"
 
 @dataclass
 class BashToolConfig(ToolConfig):
-    timeout: int = 30
-    max_timeout: int = 300
+    # 默认 120s / 封顶 900s（QD 口径，2026-12-06 实测）：runner 批执行
+    # （`python -m ..._runner @<batch>`）冷启动 ≈5s + 多工具取数，上游默认
+    # 30s/300s 偏紧；且模型常自行压小 timeout 把批执行打断（2.txt exit 124）。
+    # 封顶与父 agent 墙钟 QD_AGENT_WALL=900s 对齐。默认值归本插件（拔插点），
+    # 装配层不再逐工具点名注入 config——改这两个数只改这里。
+    timeout: int = 120
+    max_timeout: int = 900
     cwd: str = ""
     # MiMo-Code's bash budget (Hh / th in bash.ts), shared between head and tail.
     max_output_lines: int = 2000

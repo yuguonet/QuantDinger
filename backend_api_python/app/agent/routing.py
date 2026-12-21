@@ -36,6 +36,11 @@ _ROUTING_KEYWORDS: Dict[str, Tuple[str, ...]] = {
              "帮我看看", "显示"),
 }
 
+# classify_domain 的"无域"哨兵：**不是领域名**，是分类器"判不出归属"的约定值。
+# 消费方（如 qd_grounding 的审查门）靠它区分"未声明域"与"无域"，
+# 不自行复制这个字面量。
+NO_DOMAIN = "general"
+
 
 def _hit_scores(text: str) -> Dict[str, int]:
     """词面计分（路由唯一事实源）：各卡 domain_keywords + 框架路由词（坑 2）。
@@ -79,13 +84,13 @@ def classify_domain(query: str, answer: str = "") -> str:
     """
     text = f"{query or ''}\n{answer or ''}"
     if not text.strip():
-        return "general"
+        return NO_DOMAIN
     scores = _hit_scores(text)
     carded = set(registered_domains())
-    best_dom, best_score = "general", 0
+    best_dom, best_score = NO_DOMAIN, 0
     for dom, sc in scores.items():
         if sc > best_score:
             best_dom, best_score = dom, sc
         elif sc == best_score and sc > 0 and dom in carded and best_dom not in carded:
             best_dom = dom
-    return best_dom if best_score > 0 else "general"
+    return best_dom if best_score > 0 else NO_DOMAIN

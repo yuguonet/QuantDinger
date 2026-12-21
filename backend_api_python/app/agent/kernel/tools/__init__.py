@@ -4,8 +4,9 @@
 【分层定位】本包只剩**工具目录发现器 + `prompts` 加载器**。通用能力工具
 （task/actor/compact/update_plan + subagent 预设）归 `kernel/caps/`；编码域工具
 （bash/write/edit/glob/grep）**不在内核**——它们在 `app/agent/tools/code/`，
-由装配层（`qd_tool_face`）发现后经 `MimocodeAgentConfig.extra_tool_classes`
-注入（DI，见下方 from_config）。内核只认识「通用/机制」工具。
+由装配层（`qd_tool_face`）与默认注册面（`qd_config._default_tool_specs()` 扫描）
+发现后经 `MimocodeAgentConfig.extra_tool_classes` 注入（DI，见下方 from_config）。
+内核只认识「通用/机制」工具。
 
 【为什么动态】旧版是静态 import + 硬编码 `MIMOCODE_TOOL_CLASSES` 映射。现改为
 扫描 [本目录, kernel/caps] 两处、按 BaseTool 子类 `.name` 建映射；
@@ -24,8 +25,9 @@
 【MIMOCODE_CORE_TOOL_NAMES 仍为显式策略表】它是"默认启用哪些工具"的**策略**，
 不是"有哪些工具"的**发现**——compact/actor 存在但默认不启用，故不能由扫描自动
 全量塞进默认配置（会改变行为）。扫描只负责提供 name→class 目录。
-★ 名单里只有**内核目录内**的工具（read/task）：编码域工具由上层在自己的 config
-  `tools` 里显式点名（依赖方向 app → kernel），内核默认配置不再引用域工具名。
+★ 名单里只有**内核目录内**的工具（read/task）：域工具由上层默认注册面
+  （`qd_config._default_tool_specs()` 扫描 `app/agent/tools/`）生成，内核默认
+  配置不再引用任何域工具名（依赖方向 app → kernel）。
 """
 from __future__ import annotations
 
@@ -103,8 +105,8 @@ def _discover_tool_classes() -> dict[str, type[BaseTool]]:
 MIMOCODE_TOOL_CLASSES: dict[str, type[BaseTool]] = _discover_tool_classes()
 
 # MiMo 默认核心集（**策略表**，非发现表）：compact/actor 存在但默认不启用。
-# ★ 只列内核目录内的工具；编码域工具（bash/write/edit/glob/grep）由上层 QD config
-#   显式点名 + extra_tool_classes 注入，内核不认识它们。
+# ★ 只列内核目录内的工具；域工具（tools/<域>/）由上层 QD 的默认注册面扫描登记
+#   + extra_tool_classes 注入，内核不认识它们。
 MIMOCODE_CORE_TOOL_NAMES = ("read", "task")
 
 

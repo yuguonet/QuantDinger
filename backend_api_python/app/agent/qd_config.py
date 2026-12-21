@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """QDAgentConfig —— mimo 原版 MimocodeAgentConfig 之上只加增强项。
 
-从 `qd_agent.py` 拆出（2026-10-13 P3 拆分）。本模块是**纯配置**：不 import 任何
-执行核/工具面模块，只依赖 mimo config 与 os.getenv —— 这样配置能被单独测试，
-也不会在配置期触发工具面冷启动。
+从 `qd_agent.py` 拆出（2026-10-13 P3 拆分）。本模块是**纯配置**：模块级只依赖
+mimo config 与 os.getenv —— 这样配置能被单独测试。唯一例外是
+`_default_tool_specs()`：它在**构造期**（不是 import 期）调 `tools._discovery`
+取注册面（"扫描即注册"，见该函数 docstring），本文件不再点名任何工具/领域名。
 
 【每个 env 旋钮为什么存在】都在对应字段的注释里（多数记着一次实测事故）。
 改动前请先读注释，尤其是这几条踩过坑的：
@@ -218,17 +219,29 @@ _QD_COMPACT_NOTES = (
 # （DefaultAgent.get_model_query_kwargs 返回 registry 全量定义）⇒ 多轮即 token 爆炸。
 CORE_TOOL_DOMAINS = ("common", "meta")
 
-# 编码域 BaseTool 工具名（域 = code）—— 内核目录只管 read/task 这类通用工具，
-# 编码工具装配在 `app/agent/tools/code/`（类经 extra_tool_classes 注入）。
-# ★ 依赖方向 app → kernel：名字由本层显式点名，内核不认识它们。
-# 名单与 tools/code 下实际类保持同步；漏登记 ⇒ config 解析期报
-# Unknown tool type（fail-loud，不会静默少工具）。
-QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob")
 
-# 跨域通用的混合动作入口（domain="common" 常驻）——不属于任何领域包。
-# 2026-12-21 从 tools/code/ 移到 tools/ 根：金融/研究/编码都该"一次写完脚本再跑"，
-# 放在编码目录会与它自己的 domain="common" 自相矛盾（目录名 ≠ 真实归属）。
-QD_COMMON_TOOL_NAMES = ("code_call",)
+def _default_tool_specs() -> List[dict]:
+    """默认注册面 = 内核核心 + `tools/` 扫描到的全部 BaseTool + compact/actor。
+
+    【为什么不再点名具体工具/领域（2026-12-22）】旧版由本文件持有
+    `QD_CODE_TOOL_NAMES` / `QD_COMMON_TOOL_NAMES` 两个名单，等于在主框架里写死
+    "编码域有哪些工具、公共域有哪些工具"：新增一个领域目录就得回来改这里，与
+    该域自己的 `tools/<域>/` 拔插点脱钩（违反 docs/约束.md 第 2 条）。现改为
+    **扫描即注册**：名字来自 `discover_all_tool_classes()`（目录即域，域由类的
+    `.domain` 携带）⇒ 本函数零工具名、零域名，新增/删除工具文件即时生效。
+
+    【为什么不放到装配层（qd_tool_face）】装配层 append 会连**显式覆盖**一起
+    覆盖：actor 子代理用 `tools=[]` 关闭 BaseTool 面（只挂 `operation.tools`
+    白名单里的函数工具），若在装配层补注册，bash/write 会绕过白名单回到子代理
+    手里。默认策略只能落在 default_factory（显式传参即不生效）。
+
+    【只改注册面，不改可见面】域工具注册后仍由 `qd_tool_face._partition_tools`
+    按 `.domain` 分到按需层，不每轮下发 schema（token 口径不变）。
+    """
+    from .tools._discovery import discover_all_tool_classes
+    return [{"tool": n} for n in (*MIMOCODE_CORE_TOOL_NAMES,
+                                  *discover_all_tool_classes())] + [
+        {"tool": "compact"}, {"tool": "actor"}]
 
 
 # 瞬态控制消息（跨轮防泄漏口径）
@@ -483,21 +496,13 @@ class QDAgentConfig(MimocodeAgentConfig):
     instance_template: str = "Your task: {{task}}"
     # 内核核心 + compact + 按需 actor（默认注册但不下发 schema，点名后启用）
     # F15b：核心工具名直接取内核常量（K1 压平后无"上游改名"面，导入失败即启动期炸）
-    # ★ 第 2 步 DI（2026-12-18）：内核核心集只剩通用工具（read/task + compact），
-    #   编码/混合执行 BaseTool 由本层显式点名（QD_CODE_TOOL_NAMES）；类由 qd_tool_face 发现
-    #   tools/code 后经 config.extra_tool_classes 注入 → 注册集合与改造前一致。
-    # ★ bash 超时余量（2026-12-06）：mimo 默认 timeout=30s / max_timeout=300s，
-    #   而 runner 批执行（`python -m ..._runner @<batch>`）冷启动 ≈5s + 多工具取数，
-    #   30s 上限偏紧；且模型常自行压小 timeout 把批执行打断（2.txt exit 124）。
-    #   经 mimo 官方 config 面抬高默认与封顶（不替换工具实例、不改上游代码）：
-    #   默认 120s、封顶 900s，与父 agent 墙钟 QD_AGENT_WALL=900s 对齐。
-    tools: List[Any] = field(
-        default_factory=lambda: [
-            ({"tool": n, "config": {"timeout": 120, "max_timeout": 900}}
-             if n == "bash" else {"tool": n})
-            for n in (*MIMOCODE_CORE_TOOL_NAMES, *QD_COMMON_TOOL_NAMES,
-                      *QD_CODE_TOOL_NAMES)
-        ] + [{"tool": "compact"}, {"tool": "actor"}])
+    # ★ 注册面 = 发现面（2026-12-22）：域 BaseTool（`tools/<域>/` 与 `tools/` 根）
+    #   由 `_default_tool_specs()` 扫描补齐，本类不再点名任何工具名/域名；类仍由
+    #   qd_tool_face 用**同一个发现器**注入 config.extra_tool_classes ⇒ 名字与类同源。
+    # ★ bash 超时余量（2026-12-06）已随工具归位：默认 120s / 封顶 900s 落在
+    #   `tools/code/bash.py::BashToolConfig` 的字段默认值（含事故注释），
+    #   不再由本类逐个点名注入 config。
+    tools: List[Any] = field(default_factory=_default_tool_specs)
     # 通用拦截机制在内核；QD 默认规则与开启策略由运行层显式注入。
     antihack: Any = field(default_factory=QDAntiHackConfig)
     # 提智点 D：压缩摘要金融化（保数字/来源/结论/未完事项）
