@@ -4,13 +4,16 @@
 【通道 1：BaseTool 编码工具（本目录顶层 `bash/write/edit/glob/grep`）】
 它们是 `BaseTool` 子类（`domain = "code"`），**不走** `tools/_provider.py` 的函数
 扫描面（provider 只注册模块级公开函数，类不注册），而由装配层
-`qd_tool_face._build_tool_registry` 经 `_discovery.discover_code_tool_classes()`
-发现后，填进 `MimocodeAgentConfig.extra_tool_classes` → 内核
+`qd_tool_face._build_tool_registry` 经 `tools/_discovery.discover_all_tool_classes()`
+扫描本目录后，填进 `MimocodeAgentConfig.extra_tool_classes` → 内核
 `MimocodeToolRegistry.from_config(..., extra_classes=)` 装配（DI）。
 → 内核不认识任何 code 工具、无全局注册表、无 bootstrap 注入；依赖方向 app → kernel。
 新增编码工具 = 本目录加一个文件（文件名不以 `_` 开头），无需改内核。
-`code_call.py` 虽由本目录发现，但它是跨域混合动作入口，`domain="common"` 常驻；
-`_code_call_runner.py` 是其子进程 bootstrap，只经 `_runner` 调用函数工具。
+`code_call`（跨域混合动作入口，`domain="common"` 常驻）与其子进程 bootstrap
+`_code_call_runner` **已移到 `tools/` 根目录**（2026-12-21）：所有领域都该"一次写
+完整脚本再跑"，它不属于编码域，留在本目录会与 `domain="common"` 自相矛盾。
+它现在由 `tools/_discovery.discover_common_tool_classes()` 扫描发现（装配层
+`qd_tool_face` 不硬 import 任何具体工具类，保持拔插）。
 
 【通道 2：函数工具（`code_tools.py`）】
 域 = 本子目录名 `code`（`ToolProvider` 扫描 `tools/code/*.py` 的公共函数自动注册）。

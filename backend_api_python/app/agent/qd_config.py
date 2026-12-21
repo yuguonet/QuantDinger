@@ -70,6 +70,10 @@ def _tool_connect_defaults() -> "list":
     token 越小越好」降级为按需。不是删能力：仍注册、仍可点名激活 / `search_tools`
     发现 / execute_action 直调 fail-open（三入口可见性 T1 已补），只是不再每步白挂。
     """
+    # ★ 2026-12-21 code_call 不进本名单：它已移到 tools/ 根目录（= common 公共域，
+#   任何时候都加载的工具层），常驻是名实相符。此前那次"越界"的根因不是它常驻，
+#   而是文件在 tools/code/ 子目录（= code 领域）却声明 domain="common" ——
+#   等于让领域工具占 common 的全域名额。修正方式是移文件，不是降级。
     return [w.strip() for w in
             (os.getenv("QD_ON_DEMAND_TOOLS")
              or "run_skill,task,edit,read,write,glob,grep,bash,actor").split(",") if w.strip()]
@@ -219,7 +223,12 @@ CORE_TOOL_DOMAINS = ("common", "meta")
 # ★ 依赖方向 app → kernel：名字由本层显式点名，内核不认识它们。
 # 名单与 tools/code 下实际类保持同步；漏登记 ⇒ config 解析期报
 # Unknown tool type（fail-loud，不会静默少工具）。
-QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob", "code_call")
+QD_CODE_TOOL_NAMES = ("bash", "write", "edit", "grep", "glob")
+
+# 跨域通用的混合动作入口（domain="common" 常驻）——不属于任何领域包。
+# 2026-12-21 从 tools/code/ 移到 tools/ 根：金融/研究/编码都该"一次写完脚本再跑"，
+# 放在编码目录会与它自己的 domain="common" 自相矛盾（目录名 ≠ 真实归属）。
+QD_COMMON_TOOL_NAMES = ("code_call",)
 
 
 # 瞬态控制消息（跨轮防泄漏口径）
@@ -486,7 +495,8 @@ class QDAgentConfig(MimocodeAgentConfig):
         default_factory=lambda: [
             ({"tool": n, "config": {"timeout": 120, "max_timeout": 900}}
              if n == "bash" else {"tool": n})
-            for n in (*MIMOCODE_CORE_TOOL_NAMES, *QD_CODE_TOOL_NAMES)
+            for n in (*MIMOCODE_CORE_TOOL_NAMES, *QD_COMMON_TOOL_NAMES,
+                      *QD_CODE_TOOL_NAMES)
         ] + [{"tool": "compact"}, {"tool": "actor"}])
     # 通用拦截机制在内核；QD 默认规则与开启策略由运行层显式注入。
     antihack: Any = field(default_factory=QDAntiHackConfig)

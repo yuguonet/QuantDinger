@@ -963,8 +963,10 @@ def test_23_preselect_lint():
     # provider 函数扫描面，但已在 DATA_DOMAIN_TOOLS['code'] —— 可用名单按
     # 「注册表口径 = provider ∪ 域类」补齐，否则词典自检会把它们误报为陈旧。
     try:
-        from app.agent.tools.code._discovery import discover_code_tool_classes
-        names += [n for n in discover_code_tool_classes() if n not in names]
+        from app.agent.tools._discovery import discover_all_tool_classes
+        # 目录即域（2026-12-21）：根目录 + 全部领域子目录的 BaseTool 都要进可用
+        # 名单 —— 主框架不写域名，新增域目录自动覆盖。
+        names += [n for n in discover_all_tool_classes() if n not in names]
     except Exception:
         pass
     idx = get_tool_index(defs)

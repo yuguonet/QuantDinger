@@ -16,11 +16,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ...exec.job_runner import JobStalled, run_job
-from ...kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
-from ...paths import backend_root
-from ...runtime.artifacts import create_artifact_dir, write_artifact_text
-from .._observe import _resolve_run_id
+from ..exec.job_runner import JobStalled, run_job
+from ..kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
+from ..paths import backend_root
+from ..runtime.artifacts import create_artifact_dir, write_artifact_text
+from ._observe import _resolve_run_id
 
 
 _RESERVED_HELPERS = ("call_tool", "tools")
@@ -77,7 +77,10 @@ def _tail_preview(text: str, max_bytes: int) -> tuple[str, bool]:
 class CodeCallToolConfig(ToolConfig):
     timeout: int = int(os.getenv("QD_CODE_CALL_TIMEOUT_SECONDS", "120"))
     max_timeout: int = int(os.getenv("QD_CODE_CALL_MAX_TIMEOUT_SECONDS", "900"))
-    preview_bytes: int = int(os.getenv("QD_CODE_CALL_PREVIEW_BYTES", "512"))
+    # 回显窗口。512 字节装不下"15 只票 × 三视界"这类多字段结果，模型看不到
+    # 就会重写 snippet 再试一次（实测 2026-12-21 一轮 4 次 code_call，第 3 次
+    # 只换回 31 字符）；提到 2KB 与"一次写完"配合，仍只回尾部以免灌爆上下文。
+    preview_bytes: int = int(os.getenv("QD_CODE_CALL_PREVIEW_BYTES", "2048"))
     max_code_bytes: int = int(os.getenv("QD_CODE_CALL_MAX_CODE_BYTES", "131072"))
 
     def __post_init__(self) -> None:
@@ -88,7 +91,12 @@ class CodeCallToolConfig(ToolConfig):
 
 
 class CodeCallTool(BaseTool):
-    # 混合动作是跨域通用机制，不是编码域专属；必须常驻而非随 bash 落按需层。
+    # 混合动作是跨域通用机制，不是编码域专属。
+    # ★ 目录即归属（2026-12-21 用户定）：`tools/` 根 = common 公共域（任何时候
+    #   都加载），`tools/code/` = 编码领域，`tools/finance/` = 金融领域。
+    #   本文件已从 tools/code/ 移到根目录 —— 此前"位置在 code 域、domain 写
+    #   common"会让领域工具占全域名额（finance 域也能看到），那才是越界；
+    #   现在放根目录，常驻是名实相符。
     domain = "common"
 
     def _create_config(self, config_dict: dict[str, Any]) -> CodeCallToolConfig:
@@ -101,16 +109,22 @@ class CodeCallTool(BaseTool):
     @property
     def description(self) -> str:
         return (
-            "Execute a Python snippet for composition, exact calculation and batch reads. "
+            "Execute Python for composition, exact calculation and batch reads. "
             "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
             "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names. "
             "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
             "returns {ok, payload, observation, out_file, error}. payload is a convenience view; "
-            "the full original stays in out_file. Read out_file with json/open inside the "
-            "snippet and print only the final compact result. snippet/stdout/stderr/calls "
-            "manifest are saved as artifacts; only a small output tail is returned. "
+            "the full original stays in out_file. "
+            "★ Write the COMPLETE logic in ONE snippet: load the artifacts, transform, "
+            "compute and print the final compact result in a single call. Do NOT send a "
+            "chain of small snippets that each print one field to explore — that burns "
+            "the step budget and typically ends in truncation. If you need to know the "
+            "structure, inspect it inside that same snippet (load once, then print keys "
+            "and the processed result together). "
+            "snippet/stdout/stderr/calls manifest are saved as artifacts; only a small "
+            "output tail is returned, so print only the fields you will cite. "
             "write/edit/bash and confirmation-gated business writes are not available through "
-            "call_tool. On syntax/execution failure, correct the snippet or use ordinary tool_call."
+            "call_tool. On syntax/execution failure, fix the whole snippet and rerun once."
         )
 
     def get_function_parameters(self) -> dict[str, Any]:
@@ -166,7 +180,7 @@ class CodeCallTool(BaseTool):
         if not error:
             try:
                 out, err, rc = run_job(
-                    [sys.executable, "-m", "app.agent.tools.code._code_call_runner",
+                    [sys.executable, "-m", "app.agent.tools._code_call_runner",
                      str(job_dir / "snippet.executed.py.txt")],
                     job_dir=job_dir, timeout_s=timeout_s, env=env,
                     cwd=backend_root(), check_rc=False)

@@ -38,6 +38,8 @@ from .tool_plan import (
     single_target_anchor,
     #  目录预过滤（shrink_catalog 写好两年无人调，接线时补公开导出）
     shrink_catalog, _plan_catalog_limit, single_target_default_tools,
+    #  可选域清单（唯一事实源 = 域卡片注册表；日志/提示词共用同一口径）
+    _plan_domain_names,
     #  F14（E3）：O-14 分级触发改判 schema 总字符数
     schema_chars_of, _preselect_tier_chars, tier_catalog_enabled,
     #  skill 进预选（技能目录 / skill 字段解析 / 两个 env 旋钮）
@@ -78,6 +80,8 @@ __all__ = [
     "single_target_anchor",
     # 目录预过滤（接线）
     "shrink_catalog", "_plan_catalog_limit", "single_target_default_tools",
+    # 可选域清单（唯一事实源 = 域卡片注册表）
+    "_plan_domain_names",
     # O-14 分级触发（F14/E3：改判 schema 总字符数）
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
     # skill 进预选
@@ -121,8 +125,10 @@ def _assemble_domain_tables() -> None:
         # 按类 `.domain` 补进域表，否则 code 域在组展开/域兜底/组描述三条通道里缺席，
         # 只能继续靠 `coding` 私有组特判（2026-12-18 删除特判的前提）。
         try:
-            from ..tools.code._discovery import discover_code_tool_classes
-            for _name, _cls in discover_code_tool_classes().items():
+            from ..tools._discovery import discover_all_tool_classes
+            # 主框架不写域名：扫全部 BaseTool，按类自带的 `.domain` 补进域表；
+            # common 是常驻公共层，不属于任何业务域，故排除。
+            for _name, _cls in discover_all_tool_classes().items():
                 _dom = str(getattr(_cls, "domain", "") or "")
                 if _dom and _dom != "common":
                     tool_domain_map.setdefault(_name, _dom)

@@ -73,7 +73,7 @@ from .tool_index import (  # noqa: F401
 )
 from .plan_io import (  # noqa: F401
     PLAN_PROMPT, PLAN_SYSTEM, _PLAN_FIXED_CHARS,
-    _JSON_OBJECT_RE, _strip_fence,
+    _JSON_OBJECT_RE, _strip_fence, _plan_domain_names,
     build_plan_messages, parse_plan, parse_tool_names, parse_skill_field,
 )
 from .catalog import (  # noqa: F401
@@ -95,6 +95,8 @@ __all__ = [
     # T5 确定性快路由
     "single_target_anchor",
     "shrink_catalog", "_plan_catalog_limit",
+    # 可选域清单（唯一事实源 = 域卡片注册表）
+    "_plan_domain_names",
     # F14（E3）：O-14 分级触发改判 schema 总字符数
     "schema_chars_of", "_preselect_tier_chars", "tier_catalog_enabled",
     "single_target_default_tools", "_SINGLE_STOCK_DOMAINS",

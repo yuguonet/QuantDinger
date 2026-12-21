@@ -400,13 +400,16 @@ class ToolFaceService:
     # 工具注册：mimo 原版 lowercase 目录 + FnToolAdapter 函数工具
     def _build_tool_registry(self, build_core) -> MimocodeToolRegistry:
         """``build_core`` 是 QDAgent 显式注入的内核工厂，不依赖服务继承。"""
-        # 编码域工具（tools/code 的 BaseTool 子类）不在内核目录里 —— 由本层发现
-        # 后经 config.extra_tool_classes 注入（DI）。每 agent 构造时一次，无全局
-        # 注册表、内核零 code 认知；新增/删除 tools/code 下的工具文件即时生效。
-        from .tools.code._discovery import discover_code_tool_classes
+        from .tools._discovery import discover_all_tool_classes
+        # 目录即域：扫 tools/ 根 + 全部领域子目录，域由类的 `.domain` 携带。
+        # ★ 本文件**不写任何域名**（不 import code/finance 专属发现器）——那些是
+        #   领域知识，主框架不该知道；新增领域目录时这里零改动。
+        # ★ 也**不硬 import 任何具体工具类**——否则加一个工具就要改框架，
+        #   破坏 tools 层"扫描即注册"的拔插约束。
+        # 每 agent 构造时扫一次：无全局注册表、内核零域认知，增删文件即时生效。
         self._host.config.extra_tool_classes = {
             **(getattr(self._host.config, "extra_tool_classes", None) or {}),
-            **discover_code_tool_classes(),
+            **discover_all_tool_classes(),
         }
         registry = build_core()  # read/task/compact + 注入的编码工具
 

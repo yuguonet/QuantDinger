@@ -36,6 +36,8 @@ from .plan import (build_skill_catalog, build_skill_catalog_topk,
                         plan_catalog_chars)
 #  F14（E3）：O-14 分级目录的触发条件改判 schema 总字符数
 from .plan import tier_catalog_enabled
+#  可选域清单：与提示词/日志同源（唯一事实源 = 域卡片注册表），主框架不写域名
+from .plan import _plan_domain_names
 
 logger = logging.getLogger(__name__)
 
@@ -553,19 +555,19 @@ class PlanService:
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
         report["domains"] = plan.get("domains") or []
-        # 枚举违规显性化（2026-12-19）：模型写 software/编程 这类词时不归一到
-        # code，也不静默丢弃——按"未声明域"处理（fail-open），并留日志/报告字段
-        # 供观测违规率（口径：提示词强制 chat|code|finance 枚举）。
+        # 枚举违规显性化（2026-12-19）：模型写 software/编程 这类词时不归一到任何
+        # 具体域，也不静默丢弃——按"未声明域"处理（fail-open），并留日志/报告字段
+        # 供观测违规率（口径：提示词强制从域卡片注册表的枚举里选）。
+        # ★ 允许值只从 `_plan_domain_names()` 取：主框架不写任何域名（docs/约束.md 第 2 条），
+        #   否则新增/删除一个域都要回来改这行日志。
         _bad_doms = plan.get("invalid_domains") or []
         if _bad_doms:
             report["invalid_domains"] = list(_bad_doms)
-            try:
-                from .domain_profiles import registered_domains
-                _allow = " | ".join(("chat",) + registered_domains())
-            except Exception:  # noqa: BLE001 —— 仅日志展示
-                _allow = "chat | code | finance"
+            _doms = _plan_domain_names()
+            _allow = " | ".join(("chat",) + tuple(_doms)) if _doms else ""
             logger.warning("[preselect] 领域声明不在枚举内（按未声明处理）: %s；"
-                           "允许值：%s", ",".join(_bad_doms), _allow)
+                           "允许值：%s", ",".join(_bad_doms),
+                           _allow or "chat（域注册表为空/不可用）")
         # 路由是域的唯一事实源（2026-12-19）：非空域时覆盖 plan 自声明域，
         # 供 lint（plan=plan）与 _finish_preselect 域兜底使用。plan 在长文本里
         # 顺手声明域会被记忆污染（实测「继续」→ finance，激活行情工具）。
