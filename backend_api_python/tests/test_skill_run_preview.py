@@ -118,7 +118,7 @@ def test_trim_drops_whole_tail_items_and_keeps_valid_json():
     original_codes = [c["code"] for c in res["analyzed"]]
     preview, note = skill_run._build_preview(res, 8000)   # 人为收紧逼出裁剪
     assert note.get("trimmed") is True
-    assert note["dropped_items"].get("result.analyzed"), "应从 analyzed 整条裁"
+    assert note["dropped_items"].get("analyzed"), "应从 analyzed 整条裁"
 
     obj = json.loads(preview)   # 盲切在这里会 JSONDecodeError
     kept_codes = [c["code"] for c in obj["analyzed"]]
@@ -130,7 +130,7 @@ def test_trim_drops_whole_tail_items_and_keeps_valid_json():
     template_keys = set(_card("000000"))
     for c in obj["analyzed"]:
         assert set(c) == template_keys, f"{c.get('code')} 卡片字段不完整（被半切）"
-    assert note["dropped_items"]["result.analyzed"] == 12 - len(kept_codes)
+    assert note["dropped_items"]["analyzed"] == 12 - len(kept_codes)
     assert len(preview) <= 8000 + 200   # 200 = preview_note 相关序列化余量
 
 

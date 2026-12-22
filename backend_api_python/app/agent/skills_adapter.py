@@ -440,29 +440,6 @@ class QDSkillAdapter:
             if issues:
                 self._skill_issues[info.name] = issues
 
-    @staticmethod
-    def _auto_demoted_reasons(skills) -> Dict[str, str]:
-        """同名人工技能存在时，`auto-<name>` 降为「升级提案」（2026-12-21）。
-
-        【为什么】skill_brewer 会从人工执行型技能的高频链再酿出 auto- 复制品
-        （实测 `auto-market-screener` vs `market-screener`：前者要求按 7 步逐个
-        调 21 个数据工具，后者明令"只调 run_skill、禁止逐工具" ⇒ `QD_SKILL_MAX_
-        AUTOLOAD>1` 时两者可能同时注入，形成互斥指令）。
-
-        【口径（用户定调）】自动件应当是**人工技能的升级版**，不是并列竞品：
-        人工件是事实源，自动件只作待人工评审合并的提案 —— `available=False`
-        使其不进路由/注入面（qd_service 按 available 过滤），但仍可 `read_skill`
-        查看（read_skill 不检查 available）。酿造器本身不改。
-        """
-        manual = {str(n) for n in skills if not str(n).startswith("auto-")}
-        out: Dict[str, str] = {}
-        for name in skills:
-            key = str(name)
-            if key.startswith("auto-") and key[len("auto-"):] in manual:
-                out[key] = (f"同名人工技能 {key[len('auto-'):]} 存在：本件是同名"
-                            f"人工技能的升级提案，需人工评审后合并；不参与路由/注入")
-        return out
-
     def _enforce_tool_contract(self) -> None:
         """P6（2026-11-28）依赖合同校验：frontmatter `tools:` 逐名对注册表。
 
@@ -483,42 +460,32 @@ class QDSkillAdapter:
         registry = _registry_tool_names()
         if registry is None:
             return
-        # 注册表**不完整**时不得据此降级（2026-12-22）：扫描是"一次构建 + 缓存"，
-        # 个别模块导入失败会被跳过；用残缺名单判"声明工具不存在"会把好技能标
-        # unavailable，进而被路由/注入面过滤（表现为"有时候不会调用技能"）。
-        # 只告警并保留上一轮的 verdict，等注册表完整后由出口重验（C2）纠正。
-        try:
-            from .tools._provider import registry_health
-            _ok, _why = registry_health(registry)
-        except Exception as e:  # noqa: BLE001 —— 健康检查不可用 ⇒ 不放宽也不降级
-            logger.debug("[QDSkills] P6 健康检查不可用: %s", e)
-            _ok, _why = True, ""
-        if not _ok:
-            logger.warning("[QDSkills] P6 合同校验跳过（注册表不完整：%s）——不降级任何技能",
-                           _why)
-            return
         self._contract_registry_seen = registry
         # 先算后写（F3）：复位-重算两步改“先算完再一次性落状态”，
         # 消灭多线程下“幽灵技能短暂可用”的瞬态窗口（GIL 下单属性写原子，
         # 但逐个 reset 再逐个 apply 的窗口仍可被读到中间态）。
         verdicts: Dict[str, tuple] = {}
         issues_map: Dict[str, List[str]] = {}
-        demoted = self._auto_demoted_reasons(self._skills)
         for name, info in sorted(self._skills.items()):
             issues: List[str] = []
-            missing = sorted({t for t in (info.tools or []) if t not in registry})
+            # ★ 技能派发工具（run_skill）**不算技能的数据依赖**（2026-12-22）：
+            #   它是框架提供的执行入口，不是技能声明的取数工具。历史事故：启动期
+            #   注册表扫描偶发缺 run_skill ⇒ 依赖合同把 market-screener 判
+            #   unavailable ⇒ 预选目录里看不到它 ⇒ 模型只能逐工具硬跑（三连复现），
+            #   而技能本身一行没动。框架工具缺席属框架问题，不该由技能背。
+            try:
+                from .tools._provider import _SKILL_DISPATCH_TOOL as _dispatch
+            except Exception:  # noqa: BLE001 —— 常量取不到就不排除（退回旧口径）
+                _dispatch = ""
+            missing = sorted({t for t in (info.tools or [])
+                              if t not in registry and t != _dispatch})
             available = True
             reason = ""
             if missing:
                 available = False
                 reason = f"声明工具未在注册表: {missing}"
                 issues.append(reason)
-            elif name in demoted:
-                # 升级提案（同名人工技能存在）：不进注入面；提案不服务，
-                # body lint 的"未声明工具"对它是噪音，故跳过。
-                available = False
-                reason = demoted[name]
-            if info.body and name not in demoted:
+            if info.body:
                 issues.extend(lint_body_tool_refs(info.body, info.tools, registry))
             verdicts[name] = (available, reason)
             if issues:
@@ -537,10 +504,6 @@ class QDSkillAdapter:
             else:
                 logger.warning("[QDSkills] P6 依赖合同告警 %s: %s",
                                name, "; ".join(issues))
-        # 升级提案降级是**有意行为**，用 info 记录（不混进违规/告警噪音）。
-        for _name in demoted:
-            logger.info("[QDSkills] %s 降为升级提案（人工同名技能优先，可用 read_skill 查看）",
-                        _name)
 
     def get_contract_issues(self) -> Dict[str, List[str]]:
         """P6 依赖合同告警的只读口（副本）：{技能名: [告警…]}。"""

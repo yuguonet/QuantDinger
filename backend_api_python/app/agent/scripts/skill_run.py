@@ -12,7 +12,9 @@
 
 输出（stdout，单行 JSON）：
     {"name":..., "ok":bool, "result":<预览，恒为合法 JSON>,
-     "preview_note":<裁剪事实，仅被裁时出现>, "full_path":"<全量结果路径>",
+     "preview_note":<裁剪事实，仅被裁时出现>,
+     "artifact_path":"<artifact 根内指针：read_artifact 唯一可读句柄>",
+     "job_result_path":"<作业目录全量结果：artifact 根外，read_artifact 会拒绝>",
      "elapsed_s":...}
      预览按**整条目**裁剪（2026-10-21）：条目要么完整、要么整条不在，永不盲切
      字符 —— 盲切会把证据卡拦腰斩断，主 agent 拿到半张卡的坏 JSON。裁剪事实放
@@ -133,7 +135,7 @@ _OUT_DIR = _AGENT_ROOT / "tmp" / "skill_output"
 # _DEEP_BUDGET_CHARS=44500（三闸联动，改小前先过测试；env
 # `QD_SKILL_PREVIEW_LIMIT` 可调（≤0/非法回落缺省）。
 _PREVIEW_LIMIT = 47000
-_STR_CUT_MARK = "……【字符串过长已截断；预览已够写结论，勿读 full_path】"
+_STR_CUT_MARK = "……【字符串过长已截断；需要明细用 read_artifact(path=artifact_path)】"
 _STR_CUT_MIN = 128   # 短于此的字符串不参与截断：截了救不回预算，还白毁语义
 _LIST_ITEM_SEP = 2   # json.dumps 缺省分隔符 ", " 的长度（批量估算条目占用用）
 
@@ -168,16 +170,17 @@ def _dict_list_paths(node, path: str):
 
     只裁 dict 列表：条目是自包含对象（证据卡/明细行），整条丢弃语义无损；
     标量列表（themes/missing/errors）语义是"清单"，丢一项就是丢事实，不动。
-    path 以 "result" 为根（该对象在信封里就是 result 字段），列表层级记 "[]"。
+    path 以**载荷根**为空串（与 artifact 同根，模型可原样喂给
+    `read_artifact(json_path=…)`）；列表层级记 "[]"。
     """
     if isinstance(node, dict):
         for k, v in node.items():
-            yield from _dict_list_paths(v, f"{path}.{k}")
+            yield from _dict_list_paths(v, f"{path}.{k}" if path else str(k))
     elif isinstance(node, list):
         if node and all(isinstance(it, dict) for it in node):
             yield path, node
         for it in node:
-            yield from _dict_list_paths(it, f"{path}[]")
+            yield from _dict_list_paths(it, f"{path}[]" if path else "[]")
 
 
 def _drop_tail_items(work, limit: int, preview: str):
@@ -189,7 +192,7 @@ def _drop_tail_items(work, limit: int, preview: str):
     """
     dropped: dict[str, int] = {}
     while len(preview) > limit:
-        candidates = list(_dict_list_paths(work, "result"))
+        candidates = list(_dict_list_paths(work, ""))
         if not candidates:
             break
         path, lst = max(candidates, key=lambda c: len(_dumps(c[1])))
@@ -399,6 +402,24 @@ def main() -> int:
         except Exception:
             full_path = None
 
+    # ★ 结果正文再发一份到 **artifact 根**（2026-12-22）：`read_artifact` 只认
+    #   artifact 根内路径（`runtime/artifacts.resolve_artifact` 拒绝逃逸），而技能
+    #   作业目录 `jobs/<id>/result.json` 在根外 ⇒ 直接把 full_path 交给模型会 failed，
+    #   模型退到 code_call 再失败，实测连打 17 次直到 step_wrapped。这里给一个
+    #   **根内指针**，预览被裁时模型能一次读回被裁字段。
+    artifact_path = ""
+    try:
+        from app.agent.runtime.artifacts import (artifact_run_dir, atomic_write_text,
+                                                 artifact_pointer)
+        _rid = (os.getenv("QD_RUN_ID") or "").strip() or f"skill_{name}"
+        _adir = artifact_run_dir(_rid, create=True)
+        _afile = _adir / f"{name}_{time.strftime('%H%M%S')}.json"
+        atomic_write_text(_afile,
+                          json.dumps(result, ensure_ascii=False, default=str))
+        artifact_path = artifact_pointer(_afile)
+    except Exception:      # fail-open：取不到指针就退回"不要读"的旧口径
+        artifact_path = ""
+
     # 预览按整条目结构化裁剪（永不盲切字符）；裁剪事实进外层信封 preview_note，
     # 技能载荷 result 本身不被元信息污染（契约见 tests/test_skill_run_preview.py）。
     preview, preview_note = _build_preview(result)
@@ -407,22 +428,42 @@ def main() -> int:
         # ★ next_action 放**最前键序**（json.dumps 保序）：主 agent 打开信封先看到
         #   「下一动作=写结论」，再才是 result 明细 ——  实测模型拿预览后
         #   去 read/grep full_path、activate_tools 补枪，烧掉 3~4 轮。
-        "next_action": "直接写结论；禁止 read/grep full_path、activate_tools、bash/python 重算",
-        "result": preview, "full_path": str(full_path) if full_path else "",
+        # ★ 可读句柄**只有一个**（2026-12-22）：`artifact_path`（artifact 根内指针）。
+        #   作业目录 full_path 在 artifact 根外，`read_artifact` 的 resolve_artifact
+        #   会直接拒绝（实测模型拿着 full_path 连试 read_artifact/code_call 各失败，
+        #   连打 10+ 轮到 step_wrapped）。故把它降级为 `job_result_path`（人工排查用），
+        #   并在 next_action 里显式说明它不可读。
+        "next_action": ("直接写结论；禁止 read/grep job_result_path（artifact 根外，read_artifact"
+                        " 会拒绝）、activate_tools、bash/python 重算"
+                        + ("；需要明细用 read_artifact(path=artifact_path)"
+                           if artifact_path else "")),
+        "result": preview,
+        "artifact_path": artifact_path,
+        "job_result_path": str(full_path) if full_path else "",
         "elapsed_s": round(time.time() - t0, 2),
     }
     if preview_note:
         # ★ 被裁时**必须**指回全量（2026-12-22）：原文案是"预览已够写结论，勿读
         #   full_path"，但 `dropped_items` 意味着关键字段可能已经不在预览里
         #   （实测 002439 的买点/止损随 3 条 candidates 一起被裁，模型照着原文案
-        #   直接写"待补"，交付被证据自审判降级）。裁了就要说清楚去哪儿读、读什么。
+        #   直接写"待补"，交付被证据自审判降级）。裁了就要说清楚去哪儿读、读什么；
+        #   路径必须是 **artifact 指针**（见上），否则 read_artifact 直接拒绝。
         envelope["preview_note"] = preview_note
         _paths = list((preview_note.get("dropped_items") or {}).keys())
-        envelope["next_action"] = (
-            "先 read_artifact(path=full_path, max_lines=400) 取回被裁字段再写结论"
-            + (f"（缺失: {', '.join(_paths)}）" if _paths else "")
-            + "；禁止重跑技能、activate_tools、bash/python 重算"
-        )
+        # dropped_items 的路径与 artifact **同根** ⇒ 可直接作为 json_path 原样使用
+        # （历史形态带 `result.` 前缀，是信封字段名而非载荷根，已统一）。
+        _jp = _paths[0] if _paths else ""
+        if artifact_path:
+            envelope["next_action"] = (
+                "先看 result.summary（含 candidate_digest / buyable_detail 等紧凑字段），"
+                "够写结论就直接写；确需明细再 read_artifact(path=%s, json_path=%s, "
+                "max_bytes=16000)（单次窗口有上限，勿逐个下标反复读）；"
+                "禁止重跑技能、activate_tools、bash/python 重算"
+                % (artifact_path, _jp or ""))
+        else:
+            envelope["next_action"] = (
+                "预览已裁剪（%s）；写结论时对缺失字段标注未获取，"
+                "禁止重跑技能、activate_tools、bash/python 重算" % (_jp or "明细"))
         envelope["must_read_paths"] = _paths
     print(json.dumps(envelope, ensure_ascii=False))
     return 0

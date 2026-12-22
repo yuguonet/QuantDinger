@@ -303,6 +303,140 @@ def _wave_for_code(code: str, bars: List[dict], *, min_density: float,
     }
 
 
+def _ema(vals: List[float], n: int) -> List[float]:
+    """指数移动平均（首值即首根收盘，之后按 2/(n+1) 迭代）。"""
+    k = 2.0 / (n + 1)
+    out: List[float] = []
+    e: Optional[float] = None
+    for v in vals:
+        e = v if e is None else v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def _ta_forms(bars: List[dict]) -> Dict[str, Any]:
+    """均线 / MACD 形态标签（日线、前复权；确定性离散值）。
+
+    口径与 market-screener 原 `_ta_forms` 完全一致（MACD 12/26/9，MA 5/10/20，
+    EMA 从窗口首根起算）；2026-12-22 从技能下放到管道，作为日线事实一并落盘。
+    """
+    closes = [float(b["close"]) for b in (bars or [])
+              if b.get("close") is not None and float(b.get("close") or 0) > 0]
+    if len(closes) < 26:
+        return {}
+    out: Dict[str, Any] = {}
+    ema12, ema26 = _ema(closes, 12), _ema(closes, 26)
+    dif = [a - b for a, b in zip(ema12, ema26)]
+    dea = _ema(dif, 9)
+    hist = [(d - e) * 2 for d, e in zip(dif, dea)]
+    out["macd_dif"] = round(dif[-1], 3)
+    out["macd_dea"] = round(dea[-1], 3)
+    out["macd_pos"] = "零轴上" if dif[-1] > 0 else "零轴下"
+    cross = "多头排列" if dif[-1] >= dea[-1] else "空头排列"
+    for i in range(max(1, len(dif) - 3), len(dif)):
+        if dif[i] > dea[i] and dif[i - 1] <= dea[i - 1]:
+            cross = "近3日金叉"
+            break
+        if dif[i] < dea[i] and dif[i - 1] >= dea[i - 1]:
+            cross = "近3日死叉"
+            break
+    out["macd_cross"] = cross
+    if len(hist) >= 2:
+        h0, h1 = hist[-2], hist[-1]
+        if h1 > 0:
+            out["macd_hist"] = "红柱放大" if h1 > h0 else "红柱缩短"
+        else:
+            out["macd_hist"] = "绿柱放大" if h1 < h0 else "绿柱缩短"
+    ma = {n: sum(closes[-n:]) / n for n in (5, 10, 20)}
+    out["ma_align"] = ("多头排列" if ma[5] > ma[10] > ma[20]
+                       else "空头排列" if ma[5] < ma[10] < ma[20] else "均线纠缠")
+    if len(closes) >= 25:
+        ma20_prev = sum(closes[-25:-5]) / 20
+        chg = (ma[20] / ma20_prev - 1) * 100 if ma20_prev else 0.0
+        out["ma20_slope_pct"] = round(chg, 2)
+        out["ma20_slope"] = "上翘" if chg > 0.3 else ("下弯" if chg < -0.3 else "走平")
+    out["ma_spread_pct"] = (round((ma[5] - ma[20]) / ma[20] * 100, 2)
+                            if ma[20] else None)
+    px = closes[-1]
+    out["above_ma_n"] = sum(1 for n in (5, 10, 20) if px > ma[n])
+    if len(closes) >= 26:
+        prev5, prev20 = sum(closes[-10:-5]) / 5, sum(closes[-25:-5]) / 20
+        now5, now20 = sum(closes[-5:]) / 5, sum(closes[-20:]) / 20
+        if prev5 <= prev20 and now5 > now20:
+            out["ma_cross"] = "近5日MA5上穿MA20"
+        elif prev5 >= prev20 and now5 < now20:
+            out["ma_cross"] = "近5日MA5下穿MA20"
+        else:
+            out["ma_cross"] = "无交叉"
+    return out
+
+
+def _daily_facts(bars: List[dict]) -> Optional[Dict[str, Any]]:
+    """从一份日线 bars（前复权）算候选日线事实（2026-12-22 下放到管道）。
+
+    对应原 market-screener `_facts` 的字段与舍入，外加 `ta`（均线/MACD 形态）。
+    公式与 `get_kline`+`_kline_summary` 同口径：ma 3 位、高低点 2 位、量比 3 位；
+    `as_of=day` 的 kline_batch 不包含未收盘的今日 bar，无需再 trim。
+    """
+    valid: List[dict] = []
+    for b in (bars or []):
+        if not isinstance(b, dict):
+            continue
+        c = b.get("close")
+        if c is None:
+            continue
+        try:
+            if float(c) > 0:
+                valid.append(b)
+        except (TypeError, ValueError):
+            continue
+    closes = [float(b["close"]) for b in valid]
+    n = len(closes)
+    if n < 1:
+        return None
+    close = closes[-1]
+    ma5 = round(sum(closes[-5:]) / 5, 3) if n >= 5 else None
+    ma10 = round(sum(closes[-10:]) / 10, 3) if n >= 10 else None
+    ma20 = round(sum(closes[-20:]) / 20, 3) if n >= 20 else None
+    highs = [float(b["high"]) for b in valid if b.get("high") is not None]
+    lows = [float(b["low"]) for b in valid if b.get("low") is not None]
+    high20 = round(max(highs[-20:]), 2) if n >= 20 and len(highs) >= 20 else None
+    low20 = round(min(lows[-20:]), 2) if n >= 20 and len(lows) >= 20 else None
+    vols = [float(b.get("volume") or 0) for b in valid[-5:]]
+    vol_ratio = None
+    if len(vols) >= 5 and vols:
+        avg5 = sum(vols) / 5.0
+        if avg5 > 0:
+            vol_ratio = round(vols[-1] / avg5, 3)
+    ret5 = (round((close / closes[-6] - 1) * 100, 2) if n >= 6 else None)
+    pos20 = (round((close - low20) / (high20 - low20) * 100, 1)
+             if None not in (high20, low20) and high20 != low20 else None)
+    dist_ma20 = (round((close / ma20 - 1) * 100, 2)
+                 if ma20 is not None and ma20 > 0 else None)
+    if None in (ma5, ma10):
+        structure = "未知"
+    elif close > ma5 > ma10:
+        structure = "多头"
+    elif ma20 is not None and close < ma10 and close < ma20:
+        structure = "空头"
+    elif ma20 is None and close < ma10:
+        structure = "空头"
+    else:
+        structure = "震荡"
+    out: Dict[str, Any] = {
+        "close": round(close, 2),
+        "ma5": ma5, "ma10": ma10, "ma20": ma20,
+        "high_20d": high20, "low_20d": low20,
+        "vol_ratio": vol_ratio, "ret5_pct": ret5,
+        "pos20": pos20, "dist_ma20_pct": dist_ma20,
+        "structure": structure,
+    }
+    ta = _ta_forms(valid)
+    if ta:
+        out["ta"] = ta
+    return out
+
+
 def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
     """统计「N天M板」波次（断波口径，2026-12-20 用户锁定）。
 
@@ -324,7 +458,7 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
     分批/反包形态会被显著低估（2026-12-03 002642：连续=2，实际 10天7板）。
     涨停判定按该板阈值 + QD_SCR_LB_TOL 容差（_wave_for_code），不引入第二套阈值。
     """
-    from app.data_sources.screen_query import kline_batch
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
     tol = _env_float("QD_SCR_LB_TOL", 0.2)
     min_density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
     break_days = max(1, _env_int("QD_SCR_WAVE_BREAK_DAYS", 3))
@@ -490,14 +624,21 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
 
     codes = sorted(universe)
     if not codes:
-        return {"kept": {}, "rejected": {}, "meta": {"caliber": "empty", "count": 0}}
+        return {"kept": {}, "rejected": {}, "daily": {},
+                "meta": {"caliber": "empty", "count": 0}}
 
-    from app.data_sources.screen_query import kline_batch
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
     # 波次统计要 wave_lookback 根（默认 60），比均线所需的 slow+12 长；一次取够，
     # 后续 _apply_filter 用同一份 bars 补算候选高度，不再第二次 kline_batch。
+    # 2026-12-22 用户裁定「全部使用前复权」：过滤/波次/日线事实统一走 qfq 视图。
     wave_lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
     kd = kline_batch(codes, days=max(slow + 12, wave_lookback), as_of=day)
     bars_map = kd["codes"]
+    daily: Dict[str, Dict[str, Any]] = {}
+    for _code in codes:
+        _f = _daily_facts(bars_map.get(_code) or [])
+        if _f:
+            daily[_code] = _f
 
     kept: Dict[str, Dict[str, Any]] = {}
     rejected: Dict[str, str] = {}
@@ -578,9 +719,12 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
     return {
         "kept": kept,
         "rejected": rejected,
+        "daily": daily,
         "meta": {"caliber": caliber, "input": len(universe),
                  "kept": len(kept), "fast": fast, "slow": slow,
                  "turnover_min": min_turn, "day": day,
+                 "kline_adj": "qfq", "kline_caliber": kd.get("caliber"),
+                 "daily_filled": len(daily),
                  # 换手口径披露（2026-12-15）：turnover_rate 为 0 的票走了盘中快照补，
                  # 早盘（<10:00）快照换手未累积、会系统性低估候选池；下游交付层据此披露。
                  "turnover_snapshot_used": caliber.endswith("+snapshot_turnover"),
@@ -598,6 +742,9 @@ def screen_pool(day: str, *, with_lhb: bool = True,
     数据本体全量写 tmp 文件、上下文只给路径+计数——观测信封瘦身（全量进
     上下文=几十 KB 观测），模型按需 read(路径) 取节加工。落盘 fail-open
     （失败回退全量进上下文）。与 plan_body/runner 批执行同哲学：数据不丢，信封精简。
+    落盘文件顶层另含 `daily`（2026-12-22 下放）：全 universe 的日线事实（**前复权**：
+    close/ma5/ma10/ma20/high_20d/low_20d/vol_ratio/ret5_pct/pos20/dist_ma20_pct/
+    structure）+ `ta`（均线/MACD 形态标签），供 market-screener 不再重复取日线。
 
     Args:
         day: 目标交易日 YYYY-MM-DD
@@ -643,10 +790,12 @@ def screen_pool(day: str, *, with_lhb: bool = True,
         _d = os.path.join(_root or os.getcwd(), "tmp",
                           "universe_%s.json" % day)
         os.makedirs(os.path.dirname(_d), exist_ok=True)
+        _filtered_out = {k: v for k, v in filtered.items() if k != "daily"}
         with open(_d, "w", encoding="utf-8") as _fh:
             _fh.write(_json.dumps({
                 "day": day, "universe": collected["universe"],
-                "pools": collected["pools"], "filtered": filtered,
+                "pools": collected["pools"], "filtered": _filtered_out,
+                "daily": filtered.get("daily") or {},
                 "close_auction": cau,
             }, ensure_ascii=False))
         _p = _d

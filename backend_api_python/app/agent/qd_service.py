@@ -1264,11 +1264,28 @@ class QDAgentService:
                 # 相关 ≠ 任务属于域——非域语境（无标的且不匹配域闸门）
                 # 只 rank 不 auto，与旧体系"非域问题只保留词典分"同语义。
                 _domain_ctx = has_entity or bool(_skill_gate_re().search(msg_l))
-                _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN
-                              and _domain_ctx)
-                _primary_ok = (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
-                              and bool(best) and (hint_used or _bm25_auto or
+                # ★ 不再用"域闸门"二次过滤 BM25 auto（2026-12-22 实测）：
+                #   「明天买什么股?」BM25 tier=auto / score 45（阈值 2）却被
+                #   `_domain_ctx=False` 拦下（无 6 位代码 + 闸门正则不匹配）⇒ 技能
+                #   永不注入 ⇒ 模型只能逐工具硬跑（status=step_wrapped）。而闸门
+                #   正则本身是**写在主框架里的金融域知识**，违反"主框架不带领域"；
+                #   技能相关性应由技能自己的描述（BM25/alias）判定。
+                _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN)
+                # ★ 去掉 `not g` 前置（2026-12-22）：`g` = "预选没点名技能"，它把
+                #   BM25 高置信（tier=auto / 45 分）也一并拦住 ⇒ 技能时有时无，
+                #   模型只能逐工具硬跑。技能已在目录与工具面上，"plan 没点名"不等于
+                #   "不可用"；注入正文只是给模型一个可调用的入口，用不用由模型判断。
+                _primary_ok = bool(best) and (hint_used or _bm25_auto or
                                               (not _engine_used and best_score >= _SKILL_INJECT_MIN))
+                if not _primary_ok:
+                    # 未注入时的判据快照（观测用）：没有这行就无法区分"没匹配到"
+                    # 与"匹配到了被某道门拦下"，历史排查全靠猜（2026-12-22）。
+                    logger.info("[prefetch] 技能未注入：best=%s tier=%s score=%.1f "
+                                "hint=%s bm25_used=%s bm25_auto=%s plan_g=%s gate=%s",
+                                best or "-", tier_of_best or "-", float(best_score or 0),
+                                hint_used, _bm25_used, _bm25_auto,
+                                bool((self._qd_plan_flags.get(session_id) or {}).get("g", False)),
+                                _domain_ctx)
                 seen = self._skill_seen_for(session_id)
 
                 # 多技能候选编排（MiMo-Code skill-multi-injection

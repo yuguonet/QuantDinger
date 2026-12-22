@@ -30,8 +30,9 @@
      MA10>MA20+换手≥4%）不给买点；买点判据单源仍在 `kept`。
 
 【数据源（全部复用既有工具/数据源，不另建取数链）】
-  · screen_pool          七池 + MA/换手过滤（候选宇宙；全量在返回的 path 文件里）。
-                         盘后额外给 close_auction（kline_1m 尾盘 14:55~15:00 代理量）
+· screen_pool          七池 + MA/换手过滤（候选宇宙；全量在返回的 path 文件里；
+                        顶层另有 daily=全 universe 前复权日线事实+TA 形态，2026-12-22 下放）。
+                        盘后额外给 close_auction（kline_1m 尾盘 14:55~15:00 代理量）
   · stock_rank(limit)    涨停/跌停/炸板计数 + 炸板率（工具已算好，不重算）
   · market_flow_realtime 大盘当日资金方向（state 只在盘中取，其余模式取它=白跑 30s+）
   · market_flow_daily    大盘多日净额序列（5 日方向/分位）
@@ -246,6 +247,7 @@ def _fetch_screen(day: str, with_lhb: bool, with_close_auction: bool
     kept: Dict[str, Any] = {}
     pools: Dict[str, Any] = {}
     cau: Dict[str, Any] = {}
+    daily: Dict[str, Any] = {}
     p = str(res.get("path") or "")
     if p and os.path.isfile(p):
         try:
@@ -254,9 +256,11 @@ def _fetch_screen(day: str, with_lhb: bool, with_close_auction: bool
             kept = ((data.get("filtered") or {}).get("kept")) or {}
             pools = data.get("pools") or {}
             cau = data.get("close_auction") or {}
+            daily = data.get("daily") or {}
         except Exception as e:
             return None, f"screen_pool 落盘文件读取失败: {type(e).__name__}: {e}", False
-    out = {"kept": kept, "pools": pools, "close_auction": cau or (res.get("close_auction") or {}),
+    out = {"kept": kept, "pools": pools, "daily": daily,
+           "close_auction": cau or (res.get("close_auction") or {}),
            "counts": res.get("counts") or {}, "meta": res.get("filtered_meta") or {},
            "missing": res.get("missing") or []}
     # 收盘竞价空表不落缓存：15:00 刚过时 15:00 那根 bar 可能还没写进 kline_1m，
@@ -482,74 +486,6 @@ def _fetch_kline(codes: List[str], day: str
     return res, err, False
 
 
-def _ema(vals: List[float], n: int) -> List[float]:
-    """指数移动平均（首值即首根收盘，之后按 2/(n+1) 迭代）。"""
-    k = 2.0 / (n + 1)
-    out: List[float] = []
-    e: Optional[float] = None
-    for v in vals:
-        e = v if e is None else v * k + e * (1 - k)
-        out.append(e)
-    return out
-
-
-def _ta_forms(bars: List[dict]) -> Dict[str, Any]:
-    """均线 / MACD **形态标签**（确定性、离散），只给写作层参考，不参与定档。
-
-    这些量代码算出来是唯一解（同一份收盘序列必得同一组标签），正是"该由代码算、
-    交给模型判断"的那一类；参数用行业标准（MACD 12/26/9，MA 5/10/20），EMA 从窗口
-    首根起算（75 根已足够收敛，不做额外的预热丢弃）。
-    """
-    closes = [float(b["close"]) for b in bars if _num(b.get("close")) is not None]
-    if len(closes) < 26:
-        return {}
-    out: Dict[str, Any] = {}
-    ema12, ema26 = _ema(closes, 12), _ema(closes, 26)
-    dif = [a - b for a, b in zip(ema12, ema26)]
-    dea = _ema(dif, 9)
-    hist = [(d - e) * 2 for d, e in zip(dif, dea)]
-    out["macd_dif"] = round(dif[-1], 3)
-    out["macd_dea"] = round(dea[-1], 3)
-    out["macd_pos"] = "零轴上" if dif[-1] > 0 else "零轴下"
-    cross = "多头排列" if dif[-1] >= dea[-1] else "空头排列"
-    for i in range(max(1, len(dif) - 3), len(dif)):
-        if dif[i] > dea[i] and dif[i - 1] <= dea[i - 1]:
-            cross = "近3日金叉"
-            break
-        if dif[i] < dea[i] and dif[i - 1] >= dea[i - 1]:
-            cross = "近3日死叉"
-            break
-    out["macd_cross"] = cross
-    if len(hist) >= 2:
-        h0, h1 = hist[-2], hist[-1]
-        if h1 > 0:
-            out["macd_hist"] = "红柱放大" if h1 > h0 else "红柱缩短"
-        else:
-            out["macd_hist"] = "绿柱放大" if h1 < h0 else "绿柱缩短"
-    ma = {n: sum(closes[-n:]) / n for n in (5, 10, 20)}
-    out["ma_align"] = ("多头排列" if ma[5] > ma[10] > ma[20]
-                       else "空头排列" if ma[5] < ma[10] < ma[20] else "均线纠缠")
-    if len(closes) >= 25:
-        ma20_prev = sum(closes[-25:-5]) / 20
-        chg = (ma[20] / ma20_prev - 1) * 100 if ma20_prev else 0.0
-        out["ma20_slope_pct"] = round(chg, 2)
-        out["ma20_slope"] = "上翘" if chg > 0.3 else ("下弯" if chg < -0.3 else "走平")
-    out["ma_spread_pct"] = (round((ma[5] - ma[20]) / ma[20] * 100, 2)
-                            if ma[20] else None)
-    px = closes[-1]
-    out["above_ma_n"] = sum(1 for n in (5, 10, 20) if px > ma[n])
-    if len(closes) >= 26:
-        prev5, prev20 = sum(closes[-10:-5]) / 5, sum(closes[-25:-5]) / 20
-        now5, now20 = sum(closes[-5:]) / 5, sum(closes[-20:]) / 20
-        if prev5 <= prev20 and now5 > now20:
-            out["ma_cross"] = "近5日MA5上穿MA20"
-        elif prev5 >= prev20 and now5 < now20:
-            out["ma_cross"] = "近5日MA5下穿MA20"
-        else:
-            out["ma_cross"] = "无交叉"
-    return out
-
-
 def _vwap_intraday(codes: List[str], hhmm: str,
                    end_day: Optional[str] = None
                    ) -> Tuple[Dict[str, dict], Optional[str]]:
@@ -656,7 +592,7 @@ def _fetch_chip(codes: List[str], day: str
             miss.append(c)
     err = None
     if miss:
-        from app.data_sources.screen_query import kline_batch
+        from app.data_sources.screen_query import kline_batch_qfq as kline_batch
         from ....tools.finance.chip_distribution import _calc_chip_distribution
         lookback = _envi("QD_SCR_CHIP_DAYS", 60)
         try:
@@ -672,8 +608,6 @@ def _fetch_chip(codes: List[str], day: str
             cur = _calc_chip_distribution(bars, stock_code=code, lookback_days=lookback)
             if not isinstance(cur, dict):
                 continue
-            # 均线/MACD 形态与筹码共用同一份 K 线，零额外取数
-            cur["ta"] = _ta_forms(bars)
             prev_bars = ([b for b in bars if str(b.get("time") or "")[:10] <= prev_day]
                          if prev_day else [])
             if len(prev_bars) >= 30:
@@ -1590,7 +1524,8 @@ def _flow_pattern(fd: dict) -> Tuple[Optional[str], Optional[int]]:
 
 def _states(f: Dict[str, Any], flowd: Optional[dict],
             chip_rec: Optional[dict] = None,
-            close: Optional[float] = None) -> Dict[str, Any]:
+            close: Optional[float] = None,
+            ta: Optional[dict] = None) -> Dict[str, Any]:
     """结构性状态标签：只给**离散事实**，不给分数、不给权重、不给加总过程。
 
     【为什么要这层】把 5 项加权后的 78.5 丢给写作模型，等于让它去复述算术；而人的
@@ -1644,12 +1579,13 @@ def _states(f: Dict[str, Any], flowd: Optional[dict],
     out["chip_trend"] = evo.get("trend")
     out["chip_cost_change_pct"] = evo.get("cost_change_pct")
     out["chip_width_change_pp"] = evo.get("width_change_pp")
-    # 均线 / MACD 形态（同一份 K 线算出，仅作参考标签）
-    ta = rec.get("ta") if isinstance(rec.get("ta"), dict) else {}
+    # 均线 / MACD 形态（日线前复权；优先用 screen_pool 下放的 daily.ta，兜底旧 chip ta）
+    ta_forms = (ta if isinstance(ta, dict) else
+                (rec.get("ta") if isinstance(rec.get("ta"), dict) else {}))
     for k in ("macd_pos", "macd_cross", "macd_hist", "ma_align", "ma20_slope",
               "ma20_slope_pct", "ma_spread_pct", "above_ma_n", "ma_cross"):
-        if ta.get(k) is not None:
-            out[k] = ta[k]
+        if ta_forms.get(k) is not None:
+            out[k] = ta_forms[k]
     return out
 
 
@@ -1961,6 +1897,24 @@ def _summarize(cands: List[dict], blocked: List[dict], market: Dict[str, Any],
             }
             for c in buy
         ],
+        # ★ 全量候选紧凑摘要（2026-12-22）：`candidates` 明细约 70KB，而
+        #   `read_artifact` 单次窗口只有 8KB ⇒ 模型只能一只一只读（实测连打
+        #   18 次 read_artifact，prompt 从 28k 涨到 36k）。这里把 15 只的关键
+        #   字段压成一行一只，preview 里直接可见，无需再读明细。
+        "candidate_digest": [
+            {"code": c.get("code"), "name": c.get("name"),
+             "verdict": c.get("verdict"), "lead": c.get("lead_type"),
+             "theme": c.get("theme"), "pos20": c.get("pos20"),
+             "dist_ma20": c.get("dist_ma20_pct"),
+             "struct": c.get("structure"), "ret5": c.get("ret5_pct"),
+             "r20": (c.get("gate_daily") or {}).get("r20"),
+             "r5": (c.get("gate_daily") or {}).get("r5"),
+             "zone": (c.get("buy_plan") or {}).get("zone"),
+             "stop": (c.get("buy_plan") or {}).get("stop"),
+             "conf": ((c.get("horizons") or {}).get("T+1") or {}).get("confidence"),
+             "why": [str(x)[:40] for x in (c.get("reasons") or [])[:2]]}
+            for c in cands
+        ],
         "watch": [c.get("code") for c in watch],
         "avoid": [c.get("code") for c in avoid],
         "blocked": [c.get("code") for c in blocked],
@@ -2163,6 +2117,7 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
 
     pools = (screen or {}).get("pools") or {}
     kept = (screen or {}).get("kept") or {}
+    daily_map = (screen or {}).get("daily") or {}
     zt_map = pools.get("zt") or {}
     broken_map = pools.get("broken") or {}
     cau_meta = (screen or {}).get("close_auction") or {}
@@ -2247,14 +2202,17 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
     extra = [r for r in passed1[max_n:] if _append_ok(r, seal_min)]
     final += extra[:_envi("QD_SCR_APPEND_MAX", 5)]
 
-    # ── 5. K线（≤20）+ 闸2（盘中分钟资金）
+    # ── 5. K线（daily 缺失才回退 get_kline≤20）+ 闸2（盘中分钟资金）
     codes = [r["code"] for r in final]
-    kline, e_kl, hit = _fetch_kline(codes, day)
-    if hit:
-        cache_hits.append("get_kline")
-    if e_kl:
-        source_errors["get_kline"] = e_kl
-        unknowns.append("候选 K 线未获取（结构/位置/触发位不可算）")
+    missing_daily = [c for c in codes if c not in daily_map]
+    kline = None
+    if missing_daily:
+        kline, e_kl, hit = _fetch_kline(missing_daily, day)
+        if hit:
+            cache_hits.append("get_kline")
+        if e_kl:
+            source_errors["get_kline"] = e_kl
+            unknowns.append("候选 K 线未获取（结构/位置/触发位不可算）")
     seg_map: Dict[str, dict] = {}
     if intraday and codes:
         rt_map, e_rt2, hit = _fetch_stock_flow_rt(codes, day, intraday)
@@ -2286,12 +2244,18 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
             unknowns.append("盘中 VWAP 未获取（快照断档）：现价与均价关系缺失")
     cands: List[dict] = []
     for r in final:
-        f = _facts(r["code"], kline)
+        d_info = daily_map.get(r["code"])
+        if isinstance(d_info, dict):
+            f = {k: v for k, v in d_info.items() if k != "ta"}
+            ta_forms = d_info.get("ta") if isinstance(d_info.get("ta"), dict) else None
+        else:
+            f = _facts(r["code"], kline)
+            ta_forms = None
         flowd = flow1.get(r["code"]) or {}
         rec_c = chip_map.get(r["code"])
         cs = _chip_score(rec_c, f.get("close"))
         s3 = _score3(f, flowd, cs)
-        st = _states(f, flowd, rec_c, f.get("close"))
+        st = _states(f, flowd, rec_c, f.get("close"), ta=ta_forms)
         if r.get("lead_rank") and r.get("theme_zt_count"):
             # 板块内涨停时间名次（当日梯队内，越小越早）
             st["theme_rank"] = f"{r['lead_rank']}/{r['theme_zt_count']}"
