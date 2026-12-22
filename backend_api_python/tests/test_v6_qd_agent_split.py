@@ -352,18 +352,17 @@ def test_tool_tier_classification() -> None:
     """分层口径：非 FnToolAdapter 恒必注入；FnToolAdapter 按 domain 分。
 
     ★ 两条都踩过坑：
-      · mimo 原生工具（bash/read…）若被分到按需层 ⇒ 工具面裸掉、
+      · mimo 原生工具（read/task…）若被分到按需层 ⇒ 工具面裸掉、
         连文件都读不了（2026-09-19 故障的直接机制）；
-      · `meta` 域（web_search / format_result）若掉出必注入层 ⇒ 模型想查实时信息
-        却拿不到 web_search（2026-10-01：它们在 tools/_base.py 的 `_MUST_HAVE` 里，
-        本来就被 scan 跳过，再掉一层就彻底没了）。
+      · `meta` 域已于 2026-12-22 删除（web_search 并入根目录 common），
+        不再是"必注入的第二类域"，CORE_TOOL_DOMAINS 只剩 common。
     """
     from types import SimpleNamespace
     from app.agent.tools._fn_adapter import FnToolAdapter
     from app.agent import qd_config
 
-    assert qd_config.CORE_TOOL_DOMAINS == ("common", "meta"), (
-        "CORE_TOOL_DOMAINS 变了 —— meta 域（元工具）必须留在必注入层")
+    assert qd_config.CORE_TOOL_DOMAINS == ("common",), (
+        "CORE_TOOL_DOMAINS 变了 —— 根目录 common 必须覆盖 web_search 等公共工具")
 
     def _f() -> str:
         """[test] 占位工具。"""
@@ -372,11 +371,10 @@ def test_tool_tier_classification() -> None:
     s = _tier_self({
         "bash": object(),                                        # mimo 原生
         "common_tool": FnToolAdapter(_f, domain="common"),
-        "meta_tool": FnToolAdapter(_f, domain="meta"),
         "fin_tool": FnToolAdapter(_f, domain="finance"),
     })
     s._tool_face._sync_tool_tiers()
-    assert set(s._core_names) == {"bash", "common_tool", "meta_tool"}, s._core_names
+    assert set(s._core_names) == {"bash", "common_tool"}, s._core_names
     assert s._on_demand_names == ["fin_tool"], s._on_demand_names
 
 

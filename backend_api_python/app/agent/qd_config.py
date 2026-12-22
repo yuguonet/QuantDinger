@@ -213,11 +213,13 @@ _QD_COMPACT_NOTES = (
 
 
 # 工具分层口径
-# 必注入层 = mimo 原生工具 + 这两个域（tools/ 顶层 common + 元工具 meta）。
-# 其余子域（finance / knowledge …）= 按需层，默认**不下发 schema**。
+# 必注入层 = mimo 原生工具 + tools/ 顶层（domain=common，含 web_search）。
+# 其余子域（finance / knowledge / code …）= 按需层，默认**不下发 schema**。
 # 依据：全量 73 个工具 schema ≈ 12.8k tokens，而 mimo 每轮请求整包下发
 # （DefaultAgent.get_model_query_kwargs 返回 registry 全量定义）⇒ 多轮即 token 爆炸。
-CORE_TOOL_DOMAINS = ("common", "meta")
+# ★ 2026-12-22 去元工具域：原 ("common", "meta") 的 meta 已并入 common
+#   （web_search 变根目录普通工具），不再有第二类"必注入域"。
+CORE_TOOL_DOMAINS = ("common",)
 
 
 def _default_tool_specs() -> List[dict]:

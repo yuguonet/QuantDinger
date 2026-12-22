@@ -694,8 +694,8 @@ def test_14_demo_task_discipline():
           "来源轮次+数据时点" in txt and "必须本轮复核" in txt)
 
 
-def test_16_meta_tools_mounted():
-    print("test 16: 元工具必须挂进工具面（回归：web_search 只在元工具表，模型根本调不到）")
+def test_16_web_search_registered_as_common():
+    print("test 16: web_search 必须是根目录普通工具（回归：曾在独立元工具表，模型根本调不到）")
     import asyncio
     from app.agent.qd_service import QDAgentService
     from app.agent.tools._base import ToolProvider
@@ -705,15 +705,17 @@ def test_16_meta_tools_mounted():
     asyncio.run(svc.chat("随便问一句", session_id="s16"))
     names = svc._get_agent("s16").tool_registry.list_tools()
     prov = ToolProvider.get_or_build()
-    meta_names = set(prov.get_meta_functions())
-    check("元工具已装配（非空）", bool(meta_names), str(meta_names))
+    # 2026-12-22 去元工具表：单表注册 + domain=common ⇒ 随 core 每轮下发。
+    check("web_search 已在注册表且属 common（随 core 下发）",
+          "web_search" in prov.get_functions() and prov.get_domain("web_search") == "common",
+          prov.get_domain("web_search"))
     check("web_search 在工具面", "web_search" in names, str(names))
     #  裁定断链：tools/format_utils.py 已移除（见 _provider.py 头注，
-    # LLM 版 format_result 由 mimo 原生元工具接管），此处从「存在性」反转为「缺席锁」，
-    # 防止有人把已删工具悄悄加回工具面。检查项总数不变（259）。
+    # LLM 版 format_result 由 mimo 原生工具接管），此处从「存在性」反转为「缺席锁」，
+    # 防止有人把已删工具悄悄加回工具面。
     check("format_result 已移出工具面（mimo 原生接管）", "format_result" not in names,
           str(names))
-    check("发现元工具已挂", {"list_resources", "search_resources", "activate_tools"} <= set(names),
+    check("发现工具已挂", {"list_resources", "search_resources", "activate_tools"} <= set(names),
           str(names))
     check("旧发现动词已从工具面摘除（v52 统一口接管）",
           not ({"list_tools", "search_tools", "list_skills",
@@ -1029,7 +1031,7 @@ def test_23_preselect_lint():
 def test_24_tool_grading():
     """工具分层（2026-10-01 用户裁定口径）——两级，按需层由预选/activation 激活。
 
-      一级 必选：tools/ 顶层（common）+ mimo 原生 + 元工具 → 每轮全量下发
+      一级 必选：tools/ 顶层（common）+ mimo 原生 → 每轮全量下发
       二级 域内：tools/<子目录>（finance/knowledge…）→ 按任务筛选后激活
 
     本用例专治一个真问题：
@@ -3394,7 +3396,7 @@ if __name__ == "__main__":
               test_10_empty_reply_fallback, test_11_prefetch_no_pollution,
               test_12_retry_independent_budget, test_13_empty_response_nudge,
               test_14_demo_task_discipline, test_15_realtime_info_must_search,
-              test_16_meta_tools_mounted, test_17_tool_tiering,
+              test_16_web_search_registered_as_common, test_17_tool_tiering,
               test_18_activate_and_auto_activate, test_19_availability_probe,
               test_20_prefetch_trace, test_21_tool_preselect,
               test_22_context_window_single_source, test_23_preselect_lint,

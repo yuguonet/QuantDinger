@@ -6,9 +6,10 @@
      >** QD_SCR_WAVE_MIN_DENSITY(默认0.5)；波首=断波后首个涨停。实现唯一在
      `tools/finance/screen_pool._zt_wave_stats`，本文件只消费 `wave_zt`。
   ② 龙头：**盘后**=同板块/概念内**最先涨停**者（整个板块成员中选，封板池∪炸板池，
-     时间取分时首次涨停；同 2 分钟内涨停记龙一/二/三，秒→封单）；**盘中**=只在
-     该板块**已识别的龙头/跟风梯队内**按「谁先领涨」重排（领涨=量价齐升：涨幅与
-     资金流入同时靠前，单边大不算）。
+     时间取分时首次涨停）；排序**先比封住/没封住、再比时间**（炸板严格说没涨停，只能算
+     触及，须让位于封板票），组内**前 3 名**记龙一/二/三（不再用"2 分钟内"截断）；
+     **盘中**=只在该板块**已识别的龙头/跟风梯队内**按「谁先领涨」重排（领涨=量价齐升：
+     涨幅与资金流入同时靠前，单边大不算）。
      板块=细分行业优先（成员≥2）→ 概念（去噪后≥2）；行业与题材冲突以行业为准；
      组内最高板（≥2 且高于最早、且必须是封板票）=空间高度；同一只=双料。
   ③ 排序：龙头档 → |2−连板| → 封单↓ → 代码，取前 10；「<3板 且 强封单+开板0」
@@ -776,10 +777,32 @@ def _hhmmss(t: str) -> Optional[int]:
 
 
 def _within(t: str, t0: str, minutes: int) -> bool:
+    """是否落在「同批启动」时间窗内：**按整分钟计**，且允许略早于基准。
+
+    【为什么按整分钟】用户口径（2026-12-22）：09:25 竞价撮合到 09:30 开盘之间没有
+    连续竞价，时间差应按有效交易分钟看 —— 09:32:04 与 09:30:02 视为「相差 2 分钟」。
+    若按秒比（122 秒 > 120 秒）会被判出局，实测 600650 就认不上龙二。
+    【为什么允许早于基准】炸板票的竞价时刻归一到 09:30:00 后，可能比一字板的
+    首笔成交（09:30:02）早几秒，但它仍属同一批启动（603069 就是这样）。
+    """
     a, b = _hhmmss(t), _hhmmss(t0)
     if a is None or b is None:
         return False
-    return 0 <= a - b <= minutes * 60
+    return abs(a - b) // 60 <= minutes
+
+
+def _norm_zt_time(t: str) -> str:
+    """把**集合竞价撮合时刻**归一到开盘，避免与首笔成交时刻混排。
+
+    炸板池记的是竞价撮合（实测 603069=09:25:01、002682=09:25:00），封板池记的是
+    首笔成交（600611 一字板=09:30:02）。两者不在同一根时间轴上：直接比会把
+    「竞价即触板」的炸板票排到「开盘即封」的一字板前面（2026-12-22 用户实测：
+    603069 抢了龙一）。竞价区间内的时刻统一视为开盘 09:30:00，再由
+    `_order` 用**收盘封板状态**决定谁在前。
+    """
+    if _within(t, "09:25", _envi("QD_SCR_AUCTION_WINDOW_MIN", 6)):
+        return "09:30:00"
+    return t
 
 
 def _touch_map(zt_map: Dict[str, Any], broken_map: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -791,7 +814,8 @@ def _touch_map(zt_map: Dict[str, Any], broken_map: Dict[str, Any]) -> Dict[str, 
     炸板的那只）判成不存在，候选于是全落"跟风"（2026-12-20 用户实测指出）。
     盘后用的就是这份历史分时时间；盘中不另立口径，只随新增涨停刷新顺序。
 
-    `kind` 区分封板/炸板：炸板票可认龙一/龙二/龙三，但**不参与空间高度**
+    `kind` 区分封板/炸板：炸板票可认龙一/龙二/龙三（**仅当组内没有更早的封板票**——
+    盘后排序先比封住/没封住，再比时间），但不参与空间高度
     （没封住的板不能作为高度标尺，也没有封单可比）。
     """
     out: Dict[str, Dict[str, Any]] = {}
@@ -846,8 +870,11 @@ def _theme_map(codes: List[str], touch_map: Dict[str, Any], *,
 
     【龙头的两套口径（2026-12-20 用户裁定）】
       · **盘后**：同板块/概念内**最先涨停**者 = 龙一（在 `touch_map`=当日封板∪炸板
-        的全市场成员里选，等价于"整个板块/概念中选"）；同 2 分钟内涨停记龙二/龙三
-        （秒 → 封单）；组内最高板（≥2、高于最早、且是封板票）=空间高度；同一只=双料。
+        的全市场成员里选，等价于"整个板块/概念中选"）；排序**先比封住/没封住、再比时间**，
+        组内前 3 名记龙二/龙三（2026-12-22 实测：一字板 600611 09:30:02 是龙一，
+        竞价触及的炸板 603069 09:25:01 只能是龙三 —— 竞价时刻与首笔成交不在同一根
+        时间轴上，不能直接混排）；组内最高板（≥2、高于最早、且是封板票）=空间高度；
+        同一只=双料。
       · **盘中**：只在**该板块已识别的龙头/跟风梯队内**（即 touch 成员，不重新把整个
         板块扫一遍）按「谁先领涨」重排。领涨 = **量价齐升**：当日涨幅与资金流入强度
         （`fund_circ_ratio`，已按流通市值归一）两条轴各自排名，取较差名次排序——
@@ -904,7 +931,17 @@ def _theme_map(codes: List[str], touch_map: Dict[str, Any], *,
         涨幅/资金同时为正的排在最前（量价齐升），单边强的不算领涨。
         """
         if not use_live:
-            return sorted(mem, key=lambda c: (_t(c), -_h(c), -_seal(c), c))
+            # 盘后口径 = **最先涨停**，两件事分开做：
+            #   ① 时间归一：竞价撮合时刻（09:25）→ 开盘 09:30:00（`_norm_zt_time`），
+            #      否则"竞价即触板"的炸板票会排到"开盘即封"的一字板前面；
+            #   ② 身份判定：**收盘是否封板**（`_sealed`，来自封板池/炸板池归属）——
+            #      收盘还封着的才是"涨停"，炸板只是"触及"，故封板票优先；
+            #      组内若一只封板票都没有，炸板票按时间补位（可认龙一）。
+            # 【坑】原写法 `_t(c)` 空串会排在所有时间之前（"" < "09:30"），
+            #   无时间的票会直接当龙一；统一按 "99:99:99" 沉底。
+            return sorted(mem, key=lambda c: (0 if _sealed(c) else 1,
+                                              _norm_zt_time(_t(c)) or "99:99:99",
+                                              -_h(c), -_seal(c), c))
         cp_rank = {c: i for i, c in enumerate(
             sorted([c for c in mem if _cp(c) is not None],
                    key=lambda c: (-_cp(c), _t(c) or "99:99:99", c)), 1)}
@@ -941,10 +978,18 @@ def _theme_map(codes: List[str], touch_map: Dict[str, Any], *,
         for i, c in enumerate(ordered, 1):
             ranks.setdefault(c, {})[key] = i
         lead = ordered[0]
-        basis = "盘中量价齐升" if use_live else "分时涨停时间"
-        # 盘后：同 2 分钟内涨停 → 龙一/龙二/龙三；盘中：涨幅前三即领涨序
-        bucket = (ordered[:3] if use_live
-                  else [c for c in ordered if _within(_t(c), _t(lead), 2)][:3])
+        basis = "盘中量价齐升" if use_live else "封板优先+分时涨停时间"
+        # 龙一/二/三 = 该板块内**同批启动**的前 3 只。盘后：与龙一（归一后时间）相差
+        # ≤ `QD_SCR_LEAD_WINDOW_MIN`(2) 整分钟 —— 09:25 竞价到 09:32 视为 2 分钟（`_within`），
+        # 否则 600650(09:32:04) 因差 122 秒被截断、连龙二都认不上（2026-12-22 实测）。
+        # 盘中：领涨序前 3。
+        if use_live:
+            bucket = ordered[:3]
+        else:
+            t_lead = _norm_zt_time(_t(lead))
+            bucket = [c for c in ordered
+                      if _within(_norm_zt_time(_t(c)), t_lead,
+                                 _envi("QD_SCR_LEAD_WINDOW_MIN", 2))][:3]
         for i, c in enumerate(bucket, 1):
             roles.setdefault(c, {})[key] = {"lead_seq": i, "role": f"龙{'一二三'[i - 1]}",
                                             "basis": basis}
@@ -1467,13 +1512,8 @@ def _intraday_regime(snap: dict, focus: Dict[str, Any]) -> Dict[str, Any]:
                        "涨幅vs上证) + 范围提示；均只作参考，不改 verdict、不删候选"}
 
 
-def _attach_sector_rank(cands: List[dict], focus: Dict[str, Any]) -> None:
-    """把「本板块资金榜名次」贴回每只票的 states（**板块级**强弱，不是个股级）。
-
-    focus 的 top 只留前 5（盘后）或前 N（盘中），名次只在榜内可比：进榜 →
-    `sector_rank=名次` + `sector_top5=True`；不在榜 → `sector_rank=None`
-    （含义是"板块资金不靠前"，**不是**"板块资金流出"，写作层别改写）。
-    """
+def _sector_index(focus: Dict[str, Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """板块资金榜前 5 索引：{(kind, name): {rank, net_5d_yi}}。"""
     idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for kind in ("industry", "concept"):
         for i, t in enumerate(((focus.get(kind) or {}).get("top") or []), 1):
@@ -1481,14 +1521,32 @@ def _attach_sector_rank(cands: List[dict], focus: Dict[str, Any]) -> None:
             if nm:
                 idx[(kind, nm)] = {"rank": i,
                                    "net_5d_yi": t.get("net_5d_yi", t.get("net_yi"))}
-    for c in cands:
-        st = c.get("states")
-        if not isinstance(st, dict):
-            continue
-        hit = idx.get((str(c.get("theme_kind") or ""), str(c.get("theme") or "")))
-        st["sector_rank"] = hit["rank"] if hit else None
-        st["sector_net_5d_yi"] = hit["net_5d_yi"] if hit else None
-        st["sector_top5"] = bool(hit)
+    return idx
+
+
+def _stamp_sector(st: Dict[str, Any], r: Dict[str, Any],
+                  idx: Dict[Tuple[str, str], Dict[str, Any]]) -> None:
+    """把「本板块资金榜名次」写回 states（**板块级**强弱，不是个股级）。
+
+    进榜 → `sector_rank=名次` + `sector_top5=True`；不在榜 → `sector_rank=None`
+    （含义是"板块资金不靠前"，**不是**"板块资金流出"，写作层别改写）。
+    必须在 `_judge` 之前调用：2026-12-22 起 `sector_top5=false` 参与降档。
+    """
+    kind = str(r.get("theme_kind") or "")
+    nm = str(r.get("theme") or "")
+    hit = idx.get((kind, nm)) if kind in ("industry", "concept") and nm else None
+    st["sector_rank"] = hit["rank"] if hit else None
+    st["sector_net_5d_yi"] = hit["net_5d_yi"] if hit else None
+    st["sector_top5"] = bool(hit)
+
+
+def _sector_checked(r: Dict[str, Any], focus: Dict[str, Any]) -> bool:
+    """该票的板块资金榜数据是否可用（不可用时不因 sector_top5=false 降档）。"""
+    kind = str(r.get("theme_kind") or "")
+    nm = str(r.get("theme") or "")
+    if kind not in ("industry", "concept") or not nm:
+        return False
+    return bool((focus.get(kind) or {}).get("available"))
 
 
 def _flow_pattern(fd: dict) -> Tuple[Optional[str], Optional[int]]:
@@ -1596,7 +1654,8 @@ def _states(f: Dict[str, Any], flowd: Optional[dict],
 
 
 def _judge(f: Dict[str, Any], w: Dict[str, Any], c: Dict[str, Any],
-           states: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+           states: Optional[Dict[str, Any]] = None,
+           sector_checked: bool = False) -> Dict[str, Any]:
     """确定性结论 = **分层判据**（非补偿），不是 5 项加权求和。
 
     顺序（前一条命中即定档，后续不再翻）：
@@ -1604,7 +1663,9 @@ def _judge(f: Dict[str, Any], w: Dict[str, Any], c: Dict[str, Any],
       ② 位置硬否决：乖离MA20>15% 且 20日位置>95 → 深亏高发区
       ③ 结构主档：均线空头 → 偏空区（资金/筹码再好也不改）
       ④ 高位不判机会：20日位置>85 或 乖离>15% → 最多观察区
-      ⑤ 均线多头 + 非高位 + 资金非双流出 → 机会区
+      ⑤ 均线多头 + 非高位 + 资金非双流出 → 机会区；但以下先降为观察区：
+        · 炸板龙头（lead_type=龙头 且 lead_kind=炸板）不判机会区
+        · 所属板块未进资金榜前5（sector_top5=false，仅板块数据可用时判）
       ⑥ 其余（震荡/高位/资金缺失）→ 观察区
     量价、筹码只在 reasons 里做状态标注，**不参与加减**（参考项）。
     `score` 只用于 T+1 把握度与跨轮复测，**不参与定档**。
@@ -1654,6 +1715,16 @@ def _judge(f: Dict[str, Any], w: Dict[str, Any], c: Dict[str, Any],
     # ⑤/⑥
     verdict = ("机会区" if (struct == "多头" and not high and not flow_bad)
                else "观察区")
+    if verdict == "机会区":
+        flags: List[str] = []
+        # 2026-12-22 用户裁定：炸板龙头、板块未进资金榜前5 均不判机会区（降为观察区）
+        if c.get("lead_type") == "龙头" and c.get("lead_kind") == "炸板":
+            flags.append("炸板龙头不判机会区")
+        if sector_checked and st.get("sector_top5") is False:
+            flags.append("所属板块未进资金榜前5")
+        if flags:
+            verdict = "观察区"
+            reasons = flags + reasons
     return {"verdict": verdict, "reasons": reasons[:5]}
 
 
@@ -2068,6 +2139,11 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
     if e_rt or e_dl:
         unknowns.append("大盘资金方向未获取")
 
+    # 市场/板块聚焦提前算：_judge 的 sector_top5 降档依赖它（后续 regime/写作复用同一份）
+    market = _market_view(limit_res, flow_rt, flow_daily)
+    focus = _sector_focus(flow_rt, sector, market, intraday)
+    sec_idx = _sector_index(focus)
+
     pools = (screen or {}).get("pools") or {}
     kept = (screen or {}).get("kept") or {}
     zt_map = pools.get("zt") or {}
@@ -2218,7 +2294,9 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
             blocked.append({"code": r["code"], "name": r.get("name"),
                             "gate": "盘中资金", "reasons": gr["reasons"]})
             continue
-        judged = _judge(f, w, r, st)
+        _stamp_sector(st, r, sec_idx)
+        judged = _judge(f, w, r, st,
+                        sector_checked=_sector_checked(r, focus))
         cands.append({
             **r, **f,
             # score 只用于 T+1 把握度与跨轮复测；**不再外露 weights/分项**，
@@ -2237,10 +2315,7 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
     for i, c in enumerate(cands, 1):
         c["rank"] = i
 
-    # ── 7. 市场 / 板块聚焦 / 收盘竞价
-    market = _market_view(limit_res, flow_rt, flow_daily)
-    focus = _sector_focus(flow_rt, sector, market, intraday)
-    _attach_sector_rank(cands, focus)
+    # ── 7. 收盘竞价（market/focus 已在前面算好，供 verdict 降档用）
     # 盘中三层事实（大盘 → 板块 → 范围提示）：只作参考，不改 verdict、不删候选
     regime: Dict[str, Any] = {}
     if intraday:
@@ -2295,7 +2370,10 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                      "波首=断波后首个涨停"),
             "leader": ("**盘后**：同板块/概念内（细分行业优先，成员≥2；行业单只才用去噪概念）"
                        "**当日最先涨停**者=龙一，在整个板块/概念成员中选（封板 ∪ 炸板，"
-                       "时间取分时首次涨停）；同 2 分钟内涨停记龙二/龙三（秒→封单）。"
+                       "时间取分时首次涨停）；**排序先比封住/没封住、再比时间**"
+                       "（炸板只能算「触及涨停」，须让位于封板票；竞价时刻 09:25 与"
+                       "首笔成交 09:30 不在同一根时间轴上，不能直接混排），"
+                       "组内前 3 名记龙一/二/三。"
                        "**盘中**：只在**该板块已识别的龙头/跟风梯队内**按「谁先领涨」"
                        "重排——领涨=**量价齐升**（当日涨幅与资金流入强度同时靠前，"
                        "两条轴取较差名次；单边大不算），涨幅前三记龙一/二/三。"
@@ -2305,7 +2383,8 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                              "板块内的候选集：盘后用分时涨停时间，盘中用**量价齐升**（涨幅+资金流入，"
                              "按流通市值归一）但**不**"
                              "把未涨停的板块成员拉进来；炸板票可认龙一/龙二/龙三但标"
-                             " `lead_kind=炸板`，且不参与「空间高度」（没封住不算高度）；"
+                             " `lead_kind=炸板`（**组内有更早封板票时只能排在其后**），"
+                             "且不参与「空间高度」（没封住不算高度）；"
                              "`leader_basis` 标明该档是按分时涨停时间、实时涨幅还是板高认定的"),
             "rank": ("**盘后**：龙头档 → |2−连板| → 封单↓ → 代码；**盘中**："
                      "实时资金流通比(fund_ratio)降序优先，同额再按前述规则③兜底"
@@ -2313,8 +2392,11 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
             "weights": ("**分层判据（非补偿）**：盘中是段1(最近5分钟)0.2/段2(09:30→T−5min)0.3/"
                         "段3(日线)0.5 的三段合成；盘后只用段3。段3 内部不再是加权求和，"
                         "而是——结构主档（空头→偏空区，否决）→ 位置（20日位置>85 或乖离>15%"
-                        "不判机会）→ 资金（5/20日双流出不判机会；闸1已挡）→ 量价/筹码只做"
-                        "状态标注。`score` 只用于 T+1 把握度与跨轮复测，**不参与定档**；"
+                        "不判机会）→ 资金（5/20日双流出不判机会；闸1已挡）→ "
+                        "**炸板龙头（lead_kind=炸板）不判机会区 → 观察区** → "
+                        "**所属板块未进资金榜前5（sector_top5=false，板块数据可用时）"
+                        "不判机会区 → 观察区**；量价/筹码只做状态标注。"
+                        "`score` 只用于 T+1 把握度与跨轮复测，**不参与定档**；"
                         "weights/分项不外露，写作层不得复述或二次加权"),
             "gates": (f"闸1（日线资金）**只拦真差的**：20日<{_envf('QD_SCR_GATE_D20', 0.0):g}% "
                       f"且 5日<{_envf('QD_SCR_GATE_D5', 0.0):g}% 双负 **且** 数据日单日仍在"
@@ -2417,7 +2499,7 @@ def run(day: str = "", max_candidates: int = 10) -> Dict[str, Any]:
                            "**结构状态列必须带均线形态与 MACD**（ma_align·ma20_slope·"
                            "macd_pos·macd_cross），不能只写结构/位置/乖离；"
                            "**表格一行一票**，禁止把两只票挤进同一行或漏掉行首竖线。"
-                           "lead_kind=炸板 的龙头必须写成「炸板龙头（当日涨停最早但收盘未封住）」；"
+                           "lead_kind=炸板 的龙头必须写成「炸板龙头（当日涨停最早但收盘未封住）」（且**不判机会区**，verdict 已降为观察区）；"
                            "leader_basis 只需在表下一句注明（盘后=分时涨停时间｜盘中=盘中量价齐升｜"
                            "空间高度=板高），不必逐行重复。"
                            "盘中龙头的 live_change_pct / live_fund_ratio（涨幅%、资金流入占流通市值%）"

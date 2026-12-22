@@ -76,7 +76,6 @@ from ._schema_gen import (  # noqa: F401
 #   是可变 list，重建即静默失效（详见文件头）。
 #   （`_SUPERSEDED_BY_MERGE` 名单已于  AP.8 整体删除，不再 re-export。）
 from ._provider import (  # noqa: F401
-    _MUST_HAVE,
     _TOOL_MODULE_IMPORT_FAILURES,
     _TOOL_DECL_ISSUES,
     ToolProvider,
@@ -212,7 +211,6 @@ __all__ = [
     "Tool", "ToolResult", "as_code_envelope",
     # re-export（保持历史导入面）
     "ToolProvider", "func_to_openai_schema",
-    "_MUST_HAVE",
     "_TOOL_MODULE_IMPORT_FAILURES", "_is_tool_function",
     "_serialize", "_to_tsv", "_strip_nulls",
 ]

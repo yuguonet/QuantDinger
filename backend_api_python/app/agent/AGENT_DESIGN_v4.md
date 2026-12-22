@@ -183,7 +183,7 @@ backend_api_python/app/agent/
 │   ├── capability_tools.py   # search_capabilities / call_capability / list_capabilities
 │   ├── memory_tools.py       # remember / recall
 │   ├── format_utils.py       # 元工具 format_result(_MUST_HAVE,不进注册表)
-│   ├── web_search_tools.py   # 元工具 web_search(博查/Tavily/baidusearch/SearXNG 四引擎降级)
+│   ├── web_search_tools.py   # 元工具 web_search(AnySearch/DeepSeek 串行主力 + 博查/SearXNG 并行兜底)
 │   ├── _base.py              # Tool ABC + ToolResult(含 metadata 槽,F16) + re-export(下划线=非工具)
 │   ├── _provider.py          # ToolProvider 注册表(扫描/注册/查询；_domains 由目录派生)
 │   ├── _schema_gen.py        # OpenAI schema + 「什么是工具函数」判据

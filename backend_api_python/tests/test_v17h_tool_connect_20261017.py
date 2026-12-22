@@ -153,7 +153,7 @@ def test_default_derivation_unchanged(monkeypatch):
 
 def test_disabled_excluded_but_registered(monkeypatch):
     """disabled：面/目录消失，但注册表与 defs 仍在（回退可救）。"""
-    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
+    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "common")))
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
     s._tool_face._sync_tool_tiers()
     assert "fin_tool" not in s._core_names and "fin_tool" not in s._on_demand_names
@@ -168,7 +168,7 @@ def test_disabled_excluded_but_registered(monkeypatch):
 def test_partition_rules_unchanged_by_default():
     """默认 env 下三分组与改造前逐位一致（v6 分层口径回归）。"""
     s = _face_stand(_fn_tools(("bash", None), ("common_tool", "common"),
-                              ("meta_tool", "meta"), ("fin_tool", "finance")),
+                              ("meta_tool", "common"), ("fin_tool", "finance")),
                     on_demand=())
     s._tool_face._sync_tool_tiers()
     assert set(s._core_names) == {"bash", "common_tool", "meta_tool"}, s._core_names
@@ -215,7 +215,7 @@ def test_snapshot_has_connect_fields():
     """
     from app.agent.trace_collector import tool_face_snapshot
 
-    s = _face_stand(_fn_tools(("meta_tool", "meta"), ("fin_tool", "finance"),
+    s = _face_stand(_fn_tools(("meta_tool", "common"), ("fin_tool", "finance"),
                               ("dead_tool", "finance")),
                     on_demand=("fin_tool",))
     import os
@@ -258,7 +258,7 @@ def test_activate_tools_refuses_disabled(monkeypatch):
     act2 = s2._tool_face.activate_tools(["fin_tool"])
     assert act2["activated"] == ["fin_tool"], act2
     # ── 以上是回归栅栏；以下才上禁用 env ──
-    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
+    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "common")))
     monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
     s._tool_face._sync_tool_tiers()
     act = s._tool_face.activate_tools(["fin_tool"])
@@ -273,7 +273,7 @@ def test_apply_tool_connect_refreshes_per_run(monkeypatch):
     agent 按 session 缓存 ⇒ 配置在进程内冻结（G2 病根）；刷新点挂在
     `reset_run_activation()`（_run_inner 每 run 调用）⇒ 改 env 下一 run 生效。
     """
-    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "meta")))
+    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "common")))
     s._tool_face._sync_tool_tiers()
     assert "fin_tool" in s._on_demand_names and s._disabled_names == []
     # 模拟"运维在两次请求之间改了 env"：不重建 agent，只再跑一次每 run 刷新
@@ -299,7 +299,7 @@ def test_partition_is_a_complete_covering_of_registry():
     静默滑进/滑出面而无人察觉。本断言把"面 == 注册表"钉成不变量：
     互斥（三层两两不相交）+ 全覆盖（并集 == registry）。
     """
-    tools = _fn_tools(("meta_tool", "meta"), ("common_tool", "common"),
+    tools = _fn_tools(("meta_tool", "common"), ("common_tool", "common"),
                       ("fin_a", "finance"), ("fin_b", "finance"),
                       ("bash", None), ("knowledge_tool", "knowledge"))
     s = _face_stand(tools, on_demand=("fin_a",))
@@ -314,17 +314,21 @@ def test_partition_is_a_complete_covering_of_registry():
         f"core∩on_demand={set(s._core_names) & set(s._on_demand_names)}")
 
 
-def test_must_have_is_meta_and_outside_registry():
-    """F17：`_MUST_HAVE` 是元工具模块（走 get_meta），不进注册表、不参与分层。
+def test_no_meta_domain_in_tiering():
+    """F17 反转（2026-12-22 去元工具表）：不许再有 meta 域这个分层档位。
 
-    若哪天它出现在注册表里，分层对账口径（registry == core∪on_demand∪disabled）
-    就要重定——本断言把这个前提显式钉住，避免口径漂移。
+    原断言守「`_MUST_HAVE` 元工具不进注册表、不参与分层」（两张表分离）。
+    机制删除后反向钉住：
+      · 真实 provider 里 web_search 必须是普通注册表工具、domain=common；
+      · 任何工具都不许再标 domain="meta"（否则说明第二通道回潮）；
+      · 分层口径仍是「无域/common ⇒ 必注入，业务域 ⇒ 按需」。
     """
-    from app.agent.tools._provider import _MUST_HAVE
+    from app.agent.tools._base import ToolProvider
+    p = ToolProvider.get_or_build()
+    assert p.get_domain("web_search") == "common"
+    metas = sorted(n for n in p.get_functions() if p.get_domain(n) == "meta")
+    assert metas == [], f"meta 域已删除，不得回潮: {metas}"
 
     s = _face_stand(_fn_tools(("fin_a", "finance"), ("common_tool", "common")))
     s._tool_face._sync_tool_tiers()
-    reg = set(s.tool_registry.list_tools())
-    assert _MUST_HAVE, "_MUST_HAVE 不得为空（元工具清单是硬契约）"
-    assert (_MUST_HAVE & reg) == set(), (
-        f"元工具不得进入注册表分层对账: 命中={_MUST_HAVE & reg}")
+    assert "common_tool" in s._core_names and "fin_a" not in s._core_names

@@ -64,7 +64,6 @@ def test_base_is_thin_now() -> None:
 @pytest.mark.parametrize("name", [
     "Tool", "ToolResult", "ToolProvider", "func_to_openai_schema",
     "as_code_envelope",
-    "_MUST_HAVE",
     "_TOOL_MODULE_IMPORT_FAILURES", "_is_tool_function",
 ])
 def test_base_reexports_public_surface(name: str) -> None:
@@ -168,7 +167,7 @@ def test_kernel_functions_absent_from_registry() -> None:
     from app.agent.tools._base import ToolProvider
     reg = set(ToolProvider.get_or_build().get_tool_names())
     leaked = [n for mod in _KERNEL_MODULES
-              for n in ("func_to_openai_schema", "probe_tools", "availability_text",
+              for n in ("func_to_openai_schema", "probe_tools",
                         "as_code_envelope", "FnToolAdapter", "_to_tsv", "_serialize")
               if n in reg]
     assert not leaked, f"内核函数泄漏进工具面：{leaked}"
@@ -337,26 +336,20 @@ def test_provider_register_get_search() -> None:
     assert p.search("贝塔 行情 查询") != [], "短语检索必须能兜底命中"
 
 
-def test_meta_table_separate_from_registry() -> None:
-    """元工具只在 get_meta()，注册表工具只在 get()——2026-09-21 事故的根因。
+def test_web_search_is_plain_registry_tool() -> None:
+    """web_search 自 2026-12-22 起是**根目录普通工具**：单表、可 get()、domain=common。
 
-    两者互相取不到是**设计**（元工具必须每阶段在场），不是 bug。
+    历史（2026-09-21 事故）：它曾在 `_MUST_HAVE` 独立元工具表里，scan_directory
+    跳过 ⇒ `provider.get("web_search")` 恒 None，误用 get() 的消费方直接拿不到。
+    元工具表已整体删除；本用例把"不得回潮"钉住：
+      · 真实 provider 注册表里必须有 web_search，且域名是 common；
+      · 不得再出现 get_meta / _meta_tools / get_meta_functions 这类第二通道。
     """
-    p = tools_provider.ToolProvider()
-
-    def some_tool():
-        """某工具。"""
-    p.register("some_tool", some_tool)
-    p._meta_tools["web_search"] = some_tool
-
-    assert p.get("web_search") is None, "元工具不得出现在注册表"
-    assert p.get_meta("web_search") is some_tool
-
-    # ★ 反向也必须成立：注册表里的工具**不能**从 get_meta() 取到。
-    #   若有人"顺手"给 get_meta 加了 `or self._tools.get(name)` 兜底，
-    #   两表就合并了 —— 元工具"每阶段必在场"的设计随之失效
-    #   （phase 白名单只认白名单、不与 common 求并集，注册进注册表反会被丢掉）。
-    assert p.get_meta("some_tool") is None, "注册表工具不得从 get_meta() 取到（两表必须分离）"
+    p = tools_provider.ToolProvider.get_or_build()
+    assert "web_search" in p.get_functions(), "web_search 必须在注册表里"
+    assert p.get_domain("web_search") == "common", "web_search 属根目录 common 域"
+    for gone in ("get_meta", "get_meta_functions", "_meta_tools"):
+        assert not hasattr(p, gone), f"元工具第二通道已删除，不得恢复：{gone}"
 
 
 def test_superseded_tools_not_registered() -> None:

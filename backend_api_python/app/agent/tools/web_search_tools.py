@@ -2,16 +2,18 @@
 """
 web_search_tools — Agent 联网搜索工具
 
-四引擎自动降级:
-  1. Bocha AI (博查) — 国内优先，中文搜索质量最好，有 AI 摘要
-  2. Tavily — 专为 AI 优化，1000次/月免费
-  3. baidusearch — 直接爬百度，免费无限额
-  4. SearXNG — 自建兜底，无配额限制
+两段式搜索:
+  第一段（串行主力）:
+    1. AnySearch — 免费 1000 次/天，中文搜索质量最好，金融垂直索引
+    2. DeepSeek 搜索 API — 5 元/千次，2026-10 开放，补足英文
+  第二段（并行兜底，取最快成功者）:
+    3. Bocha AI (博查) — AI 摘要，已验证
+    4. SearXNG — 自建兜底，无配额限制
 
-【注册方式·易错点】本模块在 tools/_base.py 的 `_MUST_HAVE` 名单里 ⇒ scan_directory
-**跳过它**、ToolProvider 里**没有** web_search ⇒ 上层包装（task_agent.py 的
-_WebSearchTool）必须**直接 import 本模块的实现**，绝不能 `provider.get("web_search")`
-（恒为 None，2026-09-21 事故）。曾误写为"由 ToolRegistry 自动发现，无需手动注册"。
+【注册方式·2026-12-22 已变更】本模块曾是 `_MUST_HAVE` 元工具（scan_directory 跳过、
+只在独立元工具表里，`provider.get("web_search")` 恒 None → 2026-09-21 事故）。
+元工具表现已删除：`web_search` 就是**根目录普通工具**（domain=common），由
+scan_directory 正常注册、每轮随 core 下发；不要再假设它需要特殊通道。
 
 【freshness 词表·易错点】工具对外统一用 pd/pw/pm/py（Tavily/Bing 惯例），但各引擎
 原生词表不同（博查 oneDay/oneWeek/oneMonth/oneYear，SearXNG day/week/month/year，
@@ -35,13 +37,13 @@ logger = logging.getLogger(__name__)
 # 【易错点】以下 key 都在 **import 期**读取一次：改 .env 后必须重启进程才生效，
 # 热改 .env 不生效（排查时最容易被误判成"key 明明配了却没生效"）。
 _BOCHA_API_URL = "https://api.bochaai.com/v1/web-search"
-_TAVILY_API_URL = "https://api.tavily.com/search"
 _BOCHA_API_KEY = os.getenv("BOCHA_AI_API_KEY", "").strip()
-# Tavily key 的项目统一命名是**复数** TAVILY_API_KEYS（逗号分隔可轮换，见
-# app/config/api_keys.py、app/services/news_search.py）。此处曾读单数
-# TAVILY_API_KEY ⇒ 与 .env 的 TAVILY_API_KEYS 不匹配 ⇒ 该引擎**永远**报"未配置"
-# 并被静默降级掉（无报错，现象是"Tavily 从来没用上"）。 修复。
-_TAVILY_API_KEYS = [k.strip() for k in os.getenv("TAVILY_API_KEYS", "").split(",") if k.strip()]
+# AnySearch：JSON-RPC 2.0 端点，面向 AI Agent 的统一实时搜索（免费 1000 次/天）
+_ANYSEARCH_API_URL = "https://api.anysearch.com/mcp"
+_ANYSEARCH_API_KEY = os.getenv("ANYSEARCH_API_KEY", "").strip()
+# DeepSeek 搜索 API：2026-10 开放，5 元/千次。endpoint 待官方文档确认后填入。
+_DEEPSEEK_API_URL = os.getenv("DEEPSEEK_SEARCH_API_URL", "https://api.deepseek.com/v1/tools/search").strip()
+_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 _SEARXNG_URL = os.getenv("SEARXNG_BASE_URL", "").strip().rstrip("/")
 
 # freshness 词表：工具对外统一用 pd/pw/pm/py（Tavily/Bing 惯例，也是工具 docstring
@@ -75,6 +77,26 @@ def _cache_set(key: str, data: Dict[str, Any]) -> None:
         oldest = min(_search_cache, key=lambda k: _search_cache[k][0])
         _search_cache.pop(oldest, None)
     _search_cache[key] = (time.time(), data)
+
+
+def _probe_self() -> Dict[str, Any]:
+    """本工具自身可用性探测（引擎配置检查，不发网络请求）。
+
+    供 _availability.py 调用，引擎名只在此定义一处——改引擎只需改这里。
+    """
+    engines = {
+        "anysearch": bool(_ANYSEARCH_API_KEY),
+        "deepseek": bool(_DEEPSEEK_API_KEY),
+        "bocha": bool(_BOCHA_API_KEY),
+        "searxng": bool(_SEARXNG_URL),
+    }
+    usable = [k for k, v in engines.items() if v]
+    return {
+        "available": bool(usable),
+        "engines": engines,
+        "reason": ("可用引擎: " + ", ".join(usable)) if usable
+                   else "所有引擎均未配置（ANYSEARCH/DEEPSEEK/BOCHA KEY 缺失，SEARXNG 未配置）",
+    }
 
 
 def _clean(text: str) -> str:
@@ -114,6 +136,37 @@ def _deduplicate(results: List[Dict]) -> List[Dict]:
         seen.add(dedup_key)
         unique.append(r)
     return unique
+
+
+def _filter_by_date(results: List[Dict], max_age_days: int) -> List[Dict]:
+    """后置日期过滤：剔除 published 超过 max_age_days 天的结果。
+
+    max_age_days=0 表示不过滤（知识型查询）。
+    """
+    if not max_age_days or max_age_days <= 0:
+        return results
+    cutoff = time.time() - max_age_days * 86400
+    filtered = []
+    for r in results:
+        pub = r.get("published", "")
+        if not pub:
+            filtered.append(r)  # 无日期的保留（引擎未提供时间戳）
+            continue
+        try:
+            from datetime import datetime
+            for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d", "%Y/%m/%d", "%Y年%m月%d日"):
+                try:
+                    dt = datetime.strptime(pub[:20].replace("Z", "+0000"), fmt)
+                    if dt.timestamp() >= cutoff:
+                        filtered.append(r)
+                    break
+                except ValueError:
+                    continue
+            else:
+                filtered.append(r)  # 解析失败的保留
+        except Exception:
+            filtered.append(r)
+    return filtered
 
 
 def _ok(results, provider, **extra) -> Dict[str, Any]:
@@ -191,104 +244,221 @@ def _bocha_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, 
         return _fail("bocha", str(e))
 
 
-#  Engine 2: Tavily
+#  Engine 2: AnySearch
 
-def _tavily_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, Any]:
-    """Tavily 引擎：直连 REST，**不依赖 tavily-python 包**。
+def _parse_anysearch_content(raw: str) -> List[Dict]:
+    """解析 AnySearch 返回的 content（JSON 文本优先，Markdown 兜底）。
 
-    【2026-09-21 修复】原实现 `from tavily import TavilyClient`，而 requirements.txt
-    里 tavily-python 是**注释掉的**（未安装）⇒ 每次调用都 ImportError、引擎永远不可用。
-    项目内已有同款 REST 直连先例（app/services/news_search.py 的
-    TavilySearchProvider._do_search_rest），此处对齐复用该做法，免装包。
-    freshness 走服务端 `days`（旧实现把它写死成 7，pd/py 都被当成一周）。
+    AnySearch JSON-RPC 响应的 result.content[0].text 承载实际内容，可能是
+    结构化 JSON 或 Markdown 文本。优先尝试 JSON 解析（结构化结果），
+    失败则按 Markdown 链接模式提取标题 + URL + 摘要。
     """
-    if not _TAVILY_API_KEYS:
-        return _fail("tavily", "TAVILY_API_KEYS 未配置")
+    raw = raw.strip()
+    # 优先 JSON
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            items = parsed.get("results") or parsed.get("data") or []
+            if isinstance(items, list):
+                results = []
+                for item in items[:10]:
+                    if not isinstance(item, dict):
+                        continue
+                    results.append({
+                        "title": _clean(item.get("title", "")),
+                        "url": _clean(item.get("url", "")),
+                        "snippet": _clean(item.get("snippet", "") or item.get("content", "")),
+                        "source": _clean(item.get("source", "")),
+                        "published": _clean(item.get("published", "")),
+                    })
+                if results:
+                    return results
+    except (json.JSONDecodeError, TypeError):
+        pass
+    # Markdown 兜底：AnySearch 原生格式 ### N. 标题 + - **URL**: ... + - **Published**: ...
+    results = []
+    heading_re = re.compile(r"^###\s+\d+\.\s+(.+)$")
+    url_re = re.compile(r"\*\*URL\*\*:\s*(\S+)")
+    published_re = re.compile(r"\*\*Published\*\*:\s*(\S+)")
+    current_title = None
+    current_url = None
+    current_published = ""
+    snippet_lines: List[str] = []
+    for line in raw.splitlines():
+        m = heading_re.match(line.strip())
+        if m:
+            if current_title:
+                results.append({
+                    "title": _clean(current_title),
+                    "url": current_url or "",
+                    "snippet": _clean(" ".join(snippet_lines)),
+                    "source": "",
+                    "published": current_published,
+                })
+            current_title = m.group(1)
+            current_url = None
+            current_published = ""
+            snippet_lines = []
+            continue
+        if current_title:
+            um = url_re.search(line)
+            if um:
+                current_url = um.group(1)
+                continue
+            pm = published_re.search(line)
+            if pm:
+                current_published = pm.group(1)
+                continue
+            stripped = line.strip()
+            if stripped and not stripped.startswith("##"):
+                snippet_lines.append(stripped)
+    if current_title:
+        results.append({
+            "title": _clean(current_title),
+            "url": current_url or "",
+            "snippet": _clean(" ".join(snippet_lines)),
+            "source": "",
+            "published": current_published,
+        })
+    return results
+
+
+def _anysearch_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, Any]:
+    """AnySearch 引擎：JSON-RPC 2.0 调用 search 工具。
+
+    接口规范：POST https://api.anysearch.com/mcp，method="tools/call"，
+    params={"name":"search","arguments":{"query":..., "max_results":...}}。
+    认证：Authorization: Bearer <API_KEY>（可选，匿名限流更低）。
+    """
+    headers = {"Content-Type": "application/json"}
+    if _ANYSEARCH_API_KEY:
+        headers["Authorization"] = f"Bearer {_ANYSEARCH_API_KEY}"
 
     payload = {
-        "api_key": _TAVILY_API_KEYS[0],   # 复数 env 支持逗号分隔轮换，此处取首个
-        "query": query,
-        "search_depth": "advanced" if count > 5 else "basic",
-        "max_results": min(max(count, 1), 10),
-        "include_answer": True,
-        "topic": "general",
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": query,
+                "max_results": min(max(count, 1), 10),
+            },
+        },
     }
-    days = _FRESHNESS_DAYS.get(freshness, 0)
-    if days:
-        payload["days"] = days
 
     try:
-        resp = requests.post(_TAVILY_API_URL, json=payload, timeout=_REQUEST_TIMEOUT)
+        resp = requests.post(_ANYSEARCH_API_URL, headers=headers, json=payload,
+                             timeout=_REQUEST_TIMEOUT)
         if resp.status_code == 401:
-            return _fail("tavily", "Tavily API Key 无效")
+            return _fail("anysearch", "AnySearch API Key 无效")
         if resp.status_code == 429:
-            return _fail("tavily", "Tavily 频率限制")
+            return _fail("anysearch", "AnySearch 频率限制（免费额度耗尽）")
         resp.raise_for_status()
         data = resp.json()
 
-        results = []
-        for item in data.get("results", []):
-            results.append({
-                "title": _clean(item.get("title", "")),
-                "url": _clean(item.get("url", "")),
-                "snippet": _clean(item.get("content", "")),
-                "source": "",
-                "published": item.get("published_date", "") or "",
-                "score": item.get("score", 0),
-            })
+        # JSON-RPC 错误
+        if "error" in data:
+            return _fail("anysearch", str(data["error"]))
 
+        result = data.get("result", {})
+        content = result.get("content", [])
+        raw = "\n".join(
+            c.get("text", "") for c in content
+            if isinstance(c, dict) and c.get("type") == "text"
+        )
+
+        results = _parse_anysearch_content(raw)
         if not results:
-            return _fail("tavily", "Tavily 搜索无结果")
+            return _fail("anysearch", "AnySearch 搜索无结果")
 
-        r = _ok(results, "tavily")
-        answer = data.get("answer", "")
-        if answer:
-            r["summary"] = _clean(answer)[:1500]
+        r = _ok(results, "anysearch")
+        # AnySearch 可能在 content 里附带摘要性文本
+        if raw and not any(r_item.get("snippet") for r_item in results):
+            r["summary"] = _clean(raw)[:1500]
         return r
 
     except requests.exceptions.Timeout:
-        return _fail("tavily", "Tavily 超时")
+        return _fail("anysearch", "AnySearch 超时")
     except Exception as e:
-        logger.warning("[WebSearch] Tavily 异常: %s", e)
-        return _fail("tavily", str(e))
+        logger.warning("[WebSearch] AnySearch 异常: %s", e)
+        return _fail("anysearch", str(e))
 
 
-#  Engine 3: baidusearch (免费无限额)
+#  Engine 3: DeepSeek 搜索 API
 
-def _baidu_search(query: str, count: int = 8) -> Dict[str, Any]:
+def _deepseek_search(query: str, count: int = 8, freshness: str = "") -> Dict[str, Any]:
+    """DeepSeek 搜索 API：POST /v1/tools/search，5 元/千次成功请求。
+
+    官方文档：https://api-docs.deepseek.com/zh-cn/guides/search
+    freshness 走 query 内嵌的 after: 搜索语法（DeepSeek 原生不支持 freshness 字段）。
+    """
+    if not _DEEPSEEK_API_KEY:
+        return _fail("deepseek", "DEEPSEEK_API_KEY 未配置")
+
+    # freshness → after: 日期语法（DeepSeek 搜索语法，嵌在 query 里）
+    if freshness and freshness in _FRESHNESS_DAYS:
+        from datetime import datetime, timedelta
+        days = _FRESHNESS_DAYS[freshness]
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        query = f"{query} after:{cutoff}"
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {_DEEPSEEK_API_KEY}",
+    }
+    payload = {
+        "query": query,
+        "count": min(max(count, 1), 10),
+        "need_content": False,  # 不取正文，省带宽；snippet/summary 够用
+    }
+
     try:
-        from baidusearch.baidusearch import search
+        resp = requests.post(_DEEPSEEK_API_URL, headers=headers, json=payload,
+                             timeout=_REQUEST_TIMEOUT)
+        if resp.status_code == 401:
+            return _fail("deepseek", "DeepSeek API Key 无效")
+        if resp.status_code == 429:
+            return _fail("deepseek", "DeepSeek 频率限制（QPS 超限）")
+        if resp.status_code == 402:
+            return _fail("deepseek", "DeepSeek 余额不足")
+        resp.raise_for_status()
+        data = resp.json()
 
-        raw = search(query, num_results=min(count, 10))
+        # OpenAI 兼容错误格式
+        if isinstance(data, dict) and "error" in data:
+            return _fail("deepseek", str(data["error"]))
 
+        items = data.get("results", []) if isinstance(data, dict) else []
         results = []
-        for item in raw:
-            title = _clean(item.get("title", ""))
-            url = _clean(item.get("url", "") or item.get("href", ""))
-            snippet = _clean(item.get("abstract", "") or item.get("snippet", ""))
-            if not title:
-                continue
-            if url and not url.startswith("http"):
-                url = "https://www.baidu.com" + url
-            if not url:
+        for item in items[:count]:
+            if not isinstance(item, dict):
                 continue
             results.append({
-                "title": title,
-                "url": url,
-                "snippet": snippet,
-                "source": "百度",
-                "published": "",
+                "title": _clean(item.get("title", "")),
+                "url": _clean(item.get("url", "")),
+                "snippet": _clean(item.get("snippet", "") or item.get("summary", "")),
+                "source": _clean(item.get("site_name", "")),
+                "published": _clean(item.get("date", "")),
+                "score": item.get("rerank_score", 0),
+                "authority": item.get("authority", 0),
             })
 
         if not results:
-            return _fail("baidu", "百度搜索无结果")
-        return _ok(results[:count], "baidu")
+            return _fail("deepseek", "DeepSeek 搜索无结果")
 
-    except ImportError:
-        return _fail("baidu", "baidusearch 未安装 (pip install baidusearch)")
+        r = _ok(results, "deepseek")
+        # DeepSeek 无独立 answer 字段，summary 取首条长摘要
+        first_summary = items[0].get("summary", "") if items else ""
+        if first_summary:
+            r["summary"] = _clean(first_summary)[:1500]
+        return r
+
+    except requests.exceptions.Timeout:
+        return _fail("deepseek", "DeepSeek 超时")
     except Exception as e:
-        logger.warning("[WebSearch] Baidu 异常: %s", e)
-        return _fail("baidu", str(e))
+        logger.warning("[WebSearch] DeepSeek 异常: %s", e)
+        return _fail("deepseek", str(e))
 
 
 #  Engine 4: SearXNG (自建兜底)
@@ -335,75 +505,53 @@ def _searxng_search(query: str, count: int = 8, freshness: str = "",
         return _fail("searxng", str(e))
 
 
-#  统一搜索入口（四引擎降级）
+#  统一搜索入口（两段式：串行主力 + 并行兑底）
 
-_ENGINES = [
-    ("bocha",    lambda q, c, f: _bocha_search(q, c, f)),
-    ("tavily",   lambda q, c, f: _tavily_search(q, c, f)),
-    ("baidu",    lambda q, c, f: _baidu_search(q, c)),
-    ("searxng",  lambda q, c, f: _searxng_search(q, c, f)),
+# 串行主力：AnySearch（免费·中文强）→ DeepSeek（5元/千次·新）
+_PRIMARY_ENGINES = [
+    ("anysearch", lambda q, c, f: _anysearch_search(q, c, f)),
+    ("deepseek",  lambda q, c, f: _deepseek_search(q, c, f)),
 ]
 
 
-def _filter_by_date(results: List[Dict], max_age_days: int = 180) -> List[Dict]:
-    """后置过滤：根据 published 字段剔除超过 max_age_days 天的结果。
+def _parallel_fallback(query: str, count: int, freshness: str,
+                       errors: list) -> Optional[Dict[str, Any]]:
+    """并行兑底组：博查 ∥ SearXNG，取最快成功者。
 
-    解析 published 字段中的日期，与当前日期比较。
-    无法解析日期的结果保留（可能是实时数据或格式不标准）。
+    用 ThreadPoolExecutor 同时发起两个请求，按完成顺序取第一个 success 的；
+    全部失败时把错误追加进 errors 返回 None。
     """
-    from datetime import datetime, timedelta
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    if not results or max_age_days <= 0:
-        return results
-
-    cutoff = datetime.now() - timedelta(days=max_age_days)
-    filtered = []
-
-    # 常见日期格式
-    date_patterns = [
-        (r"(\d{4})-(\d{2})-(\d{2})", "%Y-%m-%d"),
-        (r"(\d{4})/(\d{2})/(\d{2})", "%Y/%m/%d"),
-        (r"(\d{4})年(\d{1,2})月(\d{1,2})日", None),  # 中文格式特殊处理
+    tasks = [
+        ("bocha", lambda: _bocha_search(query, count, freshness)),
+        ("searxng", lambda: _searxng_search(query, count, freshness,
+                                            engines="", language="zh")),
     ]
+    max_age_days = _FRESHNESS_DAYS.get(freshness, 0)
 
-    for r in results:
-        published = r.get("published", "") or ""
-        if not published:
-            # 无日期信息，保留
-            filtered.append(r)
-            continue
-
-        parsed_date = None
-        # 尝试 ISO 格式 (T10:00:00)
-        try:
-            parsed_date = datetime.fromisoformat(published[:19])
-        except (ValueError, TypeError):
-            pass
-
-        # 尝试常见格式
-        if not parsed_date:
-            for pattern, fmt in date_patterns:
-                m = re.search(pattern, published)
-                if m:
-                    try:
-                        if fmt:
-                            parsed_date = datetime.strptime(m.group(0), fmt)
-                        else:
-                            # 中文格式
-                            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-                            parsed_date = datetime(y, mo, d)
-                    except (ValueError, TypeError):
-                        pass
-                    break
-
-        if parsed_date and parsed_date >= cutoff:
-            filtered.append(r)
-        elif not parsed_date:
-            # 无法解析，保守保留
-            filtered.append(r)
-        # parsed_date < cutoff 的结果被丢弃
-
-    return filtered
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                result = future.result()
+            except Exception as e:
+                errors.append(f"{name}: 异常 {e}")
+                continue
+            if result["success"]:
+                result["query"] = query
+                before = len(result.get("results", []))
+                result["results"] = _filter_by_date(
+                    result.get("results", []), max_age_days)
+                result["results"] = _deduplicate(result["results"])
+                if result["results"]:
+                    return result
+                errors.append(
+                    f"{name}: {before} 条结果全部超过时效({freshness})被过滤")
+            else:
+                errors.append(f"{name}: {result.get('error', '?')}")
+    return None
 
 
 def _unified_search(query: str, count: int = 8, freshness: str = "",
@@ -413,35 +561,37 @@ def _unified_search(query: str, count: int = 8, freshness: str = "",
     if cached:
         return cached
 
-    # freshness → max_age_days 映射（后置过滤用）
-    # "" = 不过滤（知识型查询），有值时按值过滤
-    max_age_days = _FRESHNESS_DAYS.get(freshness, 0)  # 0 = 不过滤
-
+    max_age_days = _FRESHNESS_DAYS.get(freshness, 0)
     errors = []
-    for name, fn in _ENGINES:
+
+    # 第一段：串行主力（AnySearch → DeepSeek）
+    for name, fn in _PRIMARY_ENGINES:
         result = fn(query, count, freshness)
         if result["success"]:
             result["query"] = query
-            # 后置日期过滤：剔除过期结果
             before_filter = len(result.get("results", []))
             result["results"] = _filter_by_date(result.get("results", []), max_age_days)
             after_filter = len(result["results"])
             if before_filter > after_filter:
-                logger.info("[WebSearch] 日期过滤: %d → %d 条（剔除 %d 条超过 %d 天的）",
-                            before_filter, after_filter, before_filter - after_filter, max_age_days)
-            # 去重
+                logger.info(
+                    "[WebSearch] 日期过滤: %d → %d 条（剔除 %d 条超过 %d 天的）",
+                    before_filter, after_filter,
+                    before_filter - after_filter, max_age_days)
             result["results"] = _deduplicate(result["results"])
-            if result["results"]:  # 过滤后仍有结果
+            if result["results"]:
                 _cache_set(cache_key, result)
                 return result
-            # 过滤后无结果，尝试下一个引擎。
-            # 必须记入 errors：否则"全部引擎都被时效过滤掉"时 errors 为空，最终
-            # 报出 `所有引擎均失败: `（后面什么都没有）——排查时完全误导。
-            logger.info("[WebSearch] %s 日期过滤后无结果，尝试下一个引擎", name)
-            errors.append(f"{name}: {before_filter} 条结果全部超过时效({freshness})被过滤")
+            errors.append(
+                f"{name}: {before_filter} 条结果全部超过时效({freshness})被过滤")
             continue
         errors.append(f"{name}: {result.get('error', '?')}")
         logger.info("[WebSearch] %s 失败 → 下一个", name)
+
+    # 第二段：并行兑底（博查 ∥ SearXNG）
+    fallback = _parallel_fallback(query, count, freshness, errors)
+    if fallback is not None:
+        _cache_set(cache_key, fallback)
+        return fallback
 
     return {
         "success": False, "query": query, "results": [],

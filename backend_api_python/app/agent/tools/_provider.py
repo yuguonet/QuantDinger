@@ -6,16 +6,15 @@
 
 ★ 为什么这份注册表不能随便 new
   `get_or_build()` 里固化了**唯一构建口径**（扫顶层 domain=common + 扫子目录
-  domain=子目录名 + 装配元工具表）。此前 qd_agent._scan_tool_provider 另写了一份，
-  消费方各自 `ToolProvider()` 现造就拿不到元工具 —— 历史事故：web_search 因只在
-  元工具表、注册表恒 None 而整体不可用。消费方一律走 get_or_build()。
+  domain=子目录名）。此前 qd_agent._scan_tool_provider 另写了一份，口径一漂就
+  静默丢工具。消费方一律走 get_or_build()。
 
-★ 两张表，别混用（2026-09-21 事故根因）
-  - `_tools`：注册表。get() / get_functions() / get_schemas() 走这里。
-  - `_meta_tools`：元工具表（`_MUST_HAVE` 模块的公开函数），只由 get_meta() 取。
-  元工具（web_search / format_result）必须**每个阶段都在场**，包括 planner 显式
-  声明 0 工具的阶段，所以走独立通道而不能并进注册表。
-  消费方误用 get() 取元工具 ⇒ 恒 None ⇒ 联网搜索整体不可用。
+★ 单表（2026-12-22 去元工具表）
+  历史上 `web_search` 走独立的 `_meta_tools` 表（`_MUST_HAVE` 名单），只因老 planner
+  在"声明 0 工具"阶段只认白名单、不与 common 域求并集。现工具面每轮下发 core +
+  activated，而根目录 = common ∈ CORE_TOOL_DOMAINS ⇒ 根目录工具天然常驻，
+  第二张表已无理由存在；两张表互查不到的坑（2026-09-21 事故根因）随之消失。
+  web_search 现与其它根目录工具一样：注册表注册、domain="common"。
 
 ★ 包前缀推导
   `cls.__module__.rsplit(".", 1)[0]` 兼容两种跑法：生产以 backend_api_python 为根
@@ -46,16 +45,9 @@ logger = logging.getLogger(__name__)
 #   新增内核模块只要按下划线命名就自动退出扫描。
 #   `__init__.py` 也以 `_` 开头，同一规则覆盖，不需要单独登记。
 
-# 元工具模块（通过 tools=[] 注入，provider **注册表**不扫描）。
-# （易错点·）"不扫描"的后果是这两个模块的函数**不在注册表里**：
-#   provider.get("web_search") / provider.get("format_result") 恒为 None。
-# 消费方（task_agent.py 的 _WebSearchTool / _FormatResultTool）**只能**用
-# provider.get_meta(name) —— 它查的是 _load_meta_tools 装出来的元工具表。
-#  事故正是消费方误用了 get()：web_search 直接返回
-# {"error": "web_search 工具不可用"}、format_result 静默降级成 str(result)[:2000]。
-# 注：format_utils 模块已于  移出（其 LLM 版 format_result 由 mimo 原生
-# 元工具 + 各工具内联 TSV 取代，见 del/format_utils.py），此处不再列入必加载。
-_MUST_HAVE = {"web_search_tools"}
+# 元工具模块名单已删除（2026-12-22）。`web_search_tools.py` 现在就是普通根目录
+# 工具模块（domain=common），由 scan_directory 正常注册；不要恢复"不扫但单独装表"
+# 的第二通道——那会让 provider.get("web_search") 恒 None（2026-09-21 事故根因）。
 
 # 工具模块导入失败登记表：`_load_domain_tools` 遇到 ImportError 只
 # warning 后 `continue`，属于**静默降级**——日志没人盯时工具面悄悄缺一大块，而
@@ -135,11 +127,8 @@ class ToolProvider:
         """取全局默认 provider；不存在则**按统一口径**扫描构建并缓存。
 
         【为什么要有这个方法·2026-10-01】provider 的构建口径（扫顶层 domain=common
-        + 扫子目录 domain=子目录名 + 元工具表）此前在 qd_agent._scan_tool_provider
-        里**另写了一份**。工具分层需要「元工具（web_search/format_result）也必须拿到」，
-        消费方若各自 `ToolProvider()` 现造一个，就拿不到 get_meta() 里的元工具
-        （历史事故：web_search 因只在元工具表、注册表恒 None 而整体不可用）。
-        单一口径收敛到此处，消费方一律 get_or_build()。
+        + 扫子目录 domain=子目录名）此前在 qd_agent._scan_tool_provider 里**另写了
+        一份**，口径一漂就静默丢工具。单一口径收敛到此处，消费方一律 get_or_build()。
 
         包前缀从本模块的 __module__ 推导（app.agent.tools / tools），
         兼容"生产以 backend_api_python 为根"与"cli 把 app/agent 放进 sys.path"两种跑法。
@@ -162,9 +151,6 @@ class ToolProvider:
     def __init__(self):
         self._tools: Dict[str, Callable] = {}
         self._domains: Dict[str, str] = {}       # name → domain
-        # 元工具（_MUST_HAVE 模块的公开函数）：**不进注册表**、不进 planner schema，
-        # 仅供 task_agent 的包装层按工具名取实现。见 _load_meta_tools 的说明。
-        self._meta_tools: Dict[str, Callable] = {}
         # 可被 selected_domain 选中的域，只由 tools/<子目录> 推导（见 scan_subdirectories）
         self._selectable_domains: set = set()
         self._schema_cache: Optional[List[dict]] = None
@@ -178,27 +164,18 @@ class ToolProvider:
     #   默认改为从本模块 __name__ 推导（app.agent.tools | tools 两种加载法均正确），
     #   与 get_or_build() 同源；显式传参的调用方不受影响。
     def scan_directory(self, tools_dir: Path, domain: str = "common",
-                       package_prefix: str = __name__.rsplit(".", 1)[0],
-                       load_meta: bool = True):
-        """扫描目录下所有 .py，自动注册公开函数。
-
-        `_MUST_HAVE` 里的模块**不进注册表**（下方 continue 跳过），但它们的公开函数
-        会被装进独立的元工具表 —— 两件事同源，故都在本方法内完成，避免新增调用点
-        被遗漏（元工具表漏装配 ⇒ 联网搜索/格式化整体不可用，2026-09-21 事故）。
+                       package_prefix: str = __name__.rsplit(".", 1)[0]):
+        """扫描目录下所有 .py，自动注册公开函数（根目录 = common，子目录 = 域）。
 
         Args:
             tools_dir: 目录路径
             domain: 领域名（默认 common）
             package_prefix: 导入包前缀。**默认从本模块 __name__ 推导**
                 （app.agent.tools）——勿改回硬编码 "tools"，见上方 2026-10-19 注释。
-            load_meta: 是否顺带装配元工具表。子目录扫描传 False —— 元工具模块只在
-                tools/ 顶层，对每个子目录都找一遍会刷出一堆"模块缺失"假告警。
         """
-        if load_meta:
-            self._load_meta_tools(tools_dir, package_prefix)
         for py_file in sorted(tools_dir.glob("*.py")):
             module_name = py_file.stem
-            if module_name.startswith("_") or module_name in _MUST_HAVE:
+            if module_name.startswith("_"):
                 continue
             try:
                 mod = importlib.import_module(f"{package_prefix}.{module_name}")
@@ -219,31 +196,6 @@ class ToolProvider:
                 continue
             self._register_module_functions(mod, domain)
 
-    # 元工具表（_MUST_HAVE）
-    # （为什么与注册表分开·）元工具（web_search / format_result）必须
-    # **每个阶段都在场**，包括 planner 显式声明 0 工具的阶段 —— 而 phase 白名单分支
-    # （task_agent.py）只认白名单、不与 common 域求并集，注册进注册表反而会被丢掉。
-    # 故它们走 `tools=[]` 通道；本表只做"工具名 → 实现"的绑定。
-    # 【易错点】消费方**只能**用 get_meta()，不能用 get()：get() 查的是注册表，
-    # 这两个模块被 scan_directory 跳过 ⇒ 恒为 None。 事故即由此而来。
-    # 好处是模块改名/迁移只改本文件的 _MUST_HAVE，不波及消费方（消费方只认工具名）。
-    def _load_meta_tools(self, tools_dir: Path, package_prefix: str) -> None:
-        for module_name in sorted(_MUST_HAVE):
-            py_file = tools_dir / f"{module_name}.py"
-            if not py_file.exists():
-                logger.warning("[ToolProvider] 元工具模块缺失：%s", py_file)
-                continue
-            try:
-                mod = importlib.import_module(f"{package_prefix}.{module_name}")
-            except Exception:
-                logger.error("[ToolProvider] 元工具模块导入失败：%s（该元工具不可用）",
-                             module_name, exc_info=True)
-                continue
-            for attr_name in dir(mod):
-                obj = getattr(mod, attr_name)
-                if _is_tool_function(obj, mod):
-                    self._meta_tools[attr_name] = obj
-
     def scan_subdirectories(self, tools_dir: Path,
                             package_prefix: str = __name__.rsplit(".", 1)[0]):
         """扫描子目录，子目录名即 domain（同时登记为"可选域"）。
@@ -260,8 +212,7 @@ class ToolProvider:
                 continue
             self._selectable_domains.add(sub.name)
             self.scan_directory(sub, domain=sub.name,
-                                package_prefix=f"{package_prefix}.{sub.name}",
-                                load_meta=False)  # 元工具只在 tools/ 顶层装配
+                                package_prefix=f"{package_prefix}.{sub.name}")
 
     def register(self, name: str, func: Callable, domain: str = "common"):
         """手动注册单个函数。"""
@@ -304,24 +255,6 @@ class ToolProvider:
     def get_functions(self) -> Dict[str, Callable]:
         """executor 用：name → callable。"""
         return dict(self._tools)
-
-    def get_meta(self, name: str) -> Optional[Callable]:
-        """取元工具实现（`_MUST_HAVE` 模块的公开函数）；未装配返回 None。
-
-        注意：与 get() 查的是**两张不同的表**——元工具只在 get_meta() 里，
-        注册表工具只在 get() 里，互相取不到（2026-09-21 事故根因）。
-        """
-        return self._meta_tools.get(name)
-
-    def get_meta_functions(self) -> Dict[str, Callable]:
-        """全部元工具 {name: func}（2026-10-01）。
-
-        【为什么需要】mimo 执行核的工具面由 `get_functions()` 一次性装配；元工具
-        （web_search / format_result）不在注册表里 ⇒ 只取 get_functions() 会**整体漏掉
-        web_search**，而 prompt 却硬性要求实时信息必须调用它（模型撞墙后只能瞎答）。
-        装配工具面时必须是 get_functions() + get_meta_functions() 两表并集。
-        """
-        return dict(self._meta_tools)
 
     def get_schemas(self) -> List[dict]:
         """planning 用：OpenAI Function Calling schema 列表（带缓存）。"""

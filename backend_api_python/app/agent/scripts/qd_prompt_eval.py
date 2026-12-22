@@ -140,14 +140,15 @@ def _model_stats(svc: QDAgentService) -> Dict[str, int]:
 
 
 def _domain_map() -> Dict[str, str]:
-    """工具名 → 域（按需层判定用；mimo 原生归 'mimo'）。"""
+    """工具名 → 域（按需层判定用；mimo 原生归 'mimo'）。
+
+    2026-12-22 起单表：web_search 与其它根目录工具一样 domain=common，
+    不再有独立的 "meta" 兜底项。
+    """
     try:
         from app.agent.tools._base import ToolProvider
         p = ToolProvider.get_or_build()
-        dom = {n: p.get_domain(n) for n in p.get_functions()}
-        for n in p.get_meta_functions():
-            dom[n] = "meta"
-        return dom
+        return {n: p.get_domain(n) for n in p.get_functions()}
     except Exception:
         return {}
 

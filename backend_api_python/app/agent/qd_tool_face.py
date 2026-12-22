@@ -7,16 +7,16 @@
 【分层的由来】全量 73 个工具 schema ≈ 12.8k tokens，而 mimo 每轮请求**整包下发**
 （`DefaultAgent.get_model_query_kwargs` 返回 registry 全量定义）⇒ 多轮即 token 爆炸。
 故切成两层：
-  · 必注入层（core）：mimo 原生工具 + domain ∈ {common, meta}，每轮都下发；
+  · 必注入层（core）：mimo 原生工具 + tools/ 顶层（domain 为空或 `common`），每轮都下发；
   · 按需层（on_demand）：子域金融/知识工具，默认**不下发**，靠预选或
     search_resources→activate_tools 激活后才进本轮 schema。
 
 【三条易错点，都踩过】
-  1. 元工具（web_search / format_result）在 `tools/_base.py` 的 `_MUST_HAVE` 名单里
-     ⇒ `scan_directory` 跳过 ⇒ `provider.get_functions()` 里**没有** web_search。
-     迁移 mimo 后只取 get_functions() ⇒ 模型根本没有 web_search 可调，而 system
-     prompt 却硬性要求"实时信息必须调用 web_search" ⇒ 天气类任务模型撞墙瞎答。
-     ⇒ 元工具必须一并收进来并标 domain="meta"（见 `_collect_tool_functions`）。
+  1. 工具面必须**两表并集**：根目录/子目录的注册表工具（`get_functions()`）
+     外加……没有外加了（2026-12-22 去元工具表）：`web_search` 曾是 `_MUST_HAVE`
+     独立表里的元工具，迁移 mimo 后只取 `get_functions()` ⇒ 模型根本没 web_search
+     可调，而 system prompt 硬性要求"实时信息必须调用 web_search" ⇒ 天气类任务
+     撞墙瞎答。现在 web_search 就是根目录普通工具（domain="common"），单表即可。
   2. 层 fail-open：模型可能直接点名"已注册但本轮未激活"的按需工具（上一轮文档里
      见过名字/网关透传）。原版抛 ToolException(Unknown tool) 让它卡住重试；
      `execute_action` 里就地激活放行 —— 多花一步 schema，好过整轮死胡同。
@@ -137,7 +137,7 @@ class ToolFaceService:
                      expand_overrides 展开到成员**，单项优先、组间冲突
                      disabled 最严格胜出；再赢过 base）
           之后     = resident 走既有规则（extra_core→core / BaseTool 按 domain
-                     （""/common/meta→core，业务域→on_demand）/
+                     （""/common→core，业务域→on_demand）/
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
         ★ 默认 env 下与改造前逐位一致——v6 分层测试 + p9 基线是判据。
         """
@@ -184,12 +184,14 @@ class ToolFaceService:
                 core.append(name)
             elif not isinstance(tool, FnToolAdapter):
                 # BaseTool（mimo 原生 / 内核 caps / 上层注入的域工具）按 `domain` 分：
-                #   ""（通用：read/task/update_plan/compact/actor）、common、meta ⇒ 必注入；
+                #   ""（通用：read/task/update_plan/compact/actor）、common ⇒ 必注入；
                 #   业务域（如 code 的 bash/edit/write/glob/grep）⇒ 按需层。
                 # ★ 这是有意行为变更（第 2 步 DI）：域工具不再因"非 FnToolAdapter"
                 #   而无条件核心化；默认 env 下结果不变（它们本就在 on_demand 名册），
                 #   只有显式 on_demand_tools=[] 时才会生效为按需。
-                if domain in ("", "common", "meta"):
+                # ★ 2026-12-22 去元工具域：原 meta 分支已并入 common（web_search
+                #   是根目录普通工具），只剩"有无域"两档。
+                if domain in ("", "common"):
                     core.append(name)
                 else:
                     on_demand.append(name)
@@ -202,10 +204,9 @@ class ToolFaceService:
     def _sync_tool_tiers(self) -> None:
         """快照工具定义并按域切分必注入层 / 按需层 / 禁用层。
 
-        【必注入层的判定】非 FnToolAdapter（BaseTool：mimo 原生 + 内核 caps +
-        上层注入的域工具）看 `domain`：""/common/meta 必注入，业务域（code…）按需；
-        FnToolAdapter 看 domain：common（tools/ 顶层）与 meta（元工具：web_search /
-        format_result）必注入，子域（finance/knowledge…）按需。
+        【必注入层的判定】两类工具同一条判据：`domain` 为空（内核机制工具）或
+        `common`（tools/ 根目录，含 web_search）⇒ 必注入；业务子域
+        （finance/knowledge/code…）⇒ 按需层。2026-12-22 起没有 meta 特例。
         【三分组来源】`_apply_tool_connect()`（T7 覆盖在其内叠加）。
         """
         defs = {}
@@ -434,23 +435,21 @@ class ToolFaceService:
         return registry
 
     def _collect_tool_functions(self) -> list:
-        """收集 (func, domain) —— 显式挂靠优先，否则扫描 provider（含**元工具**）。
+        """收集 (func, domain) —— 显式挂靠优先，否则扫描 provider 注册表。
 
-        【易错点·2026-10-01 事故】web_search / format_result 在 tools/_base.py 的
-        `_MUST_HAVE` 名单里 ⇒ scan_directory **跳过它们** ⇒ provider.get_functions()
-        里**没有** web_search。旧系统靠 provider.get_meta() 单独取用；迁移到 mimo 后
-        只取了 get_functions() ⇒ **模型根本没有 web_search 可调**，而 system prompt
-        却硬性要求"实时信息必须调用 web_search" ⇒ 天气/新闻类任务模型撞墙后只能瞎答。
-        故元工具必须一并收进来，并标 domain="meta"（必注入层）。
+        【历史易错点·2026-10-01 事故，2026-12-22 已拆除机制】web_search 曾在
+        `_MUST_HAVE` 名单里被 scan_directory 跳过、只存在于独立的元工具表；迁移
+        mimo 后只取 `get_functions()` ⇒ 模型根本没有 web_search 可调，而 system
+        prompt 却硬性要求"实时信息必须调用 web_search" ⇒ 天气/新闻类任务撞墙瞎答。
+        现在 web_search 是根目录普通工具（domain="common"），单表即全覆盖；
+        不要再引入第二张表（`provider.get("web_search")` 恒 None 的坑）。
         """
         explicit = getattr(self._host.config, "tool_functions", None)
         if explicit:
             return [(fn, "common") for fn in explicit]
         from .tools._base import ToolProvider
         provider = ToolProvider.get_or_build()
-        out = [(f, provider.get_domain(n)) for n, f in provider.get_functions().items()]
-        out += [(f, "meta") for f in (provider.get_meta_functions() or {}).values()]
-        return out
+        return [(f, provider.get_domain(n)) for n, f in provider.get_functions().items()]
 
     # 每轮动态上下文（注入本轮 task，不进 system）
     def _dynamic_context_text(self, task):

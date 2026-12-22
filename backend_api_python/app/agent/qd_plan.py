@@ -260,7 +260,7 @@ class PlanService:
         # 空域/通用任务（2026-12-20 用户反馈修正）：路由判「无域」不再走无工具直答
         # —— 那会让"今天北京天气"这类**无域但需要工具**的请求完全没有 web_search
         # 等基础工具（实测答"无法查询天气"）。改为交主链 run：core 层
-        # （tools/ 根目录 common/meta + mimo 原生，见 qd_config.CORE_TOOL_DOMAINS）
+        # （tools/ 根目录 common + mimo 原生，见 qd_config.CORE_TOOL_DOMAINS）
         # 默认下发，不预选任何域工具（selected=[]），成本≈一次普通对话轮。
         # 开关 QD_DOMAIN_ROUTE_CHAT=0 可关（关 ⇒ 空域仍走原 plan 路径）。
         _route = None

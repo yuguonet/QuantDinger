@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """工具可用性探测 —— 启动期自检，把"能不能用"写进工具地图（2026-10-01）。
 
-背景（根因）：web_search 依赖 BOCHA_AI_API_KEY / TAVILY_API_KEYS / baidusearch /
+背景（根因）：web_search 依赖 ANYSEARCH_API_KEY / DEEPSEEK_API_KEY / BOCHA_AI_API_KEY /
 SEARXNG_BASE_URL 四路引擎之一。KEY 全缺时，**工具面依然挂着 web_search**，
 模型照常调用、次次返回"所有引擎均失败"——它被放鸽子之后只能瞎答（天气案例）。
 模型侧无从预知，只能先浪费一轮调用、甚至据此编造。
@@ -20,7 +20,6 @@ SEARXNG_BASE_URL 四路引擎之一。KEY 全缺时，**工具面依然挂着 we
 """
 from __future__ import annotations
 
-import importlib.util
 import logging
 import os
 import time
@@ -48,27 +47,18 @@ def _load_web_search_module():
 
 
 def _probe_web_search() -> Dict[str, Any]:
-    """web_search 可用性：四引擎任一可用即整体可用。"""
+    """web_search 可用性：委托 web_search_tools._probe_self() 探测引擎配置。
+
+    引擎名只定义在 web_search_tools 内，此处不碰——改引擎只需改那边。
+    """
     m = _load_web_search_module()
     if m is None:
         return {"available": False, "reason": "web_search_tools 模块不可用", "engines": {}}
 
-    engines = {
-        # bocha / tavily 看 KEY 是否配置；baidu 看包是否安装；searxng 看 URL 是否配置
-        "bocha": bool(getattr(m, "_BOCHA_API_KEY", "")),
-        "tavily": bool(getattr(m, "_TAVILY_API_KEYS", [])),
-        "baidu": importlib.util.find_spec("baidusearch") is not None,
-        "searxng": bool(getattr(m, "_SEARXNG_URL", "")),
-    }
-    usable = [k for k, v in engines.items() if v]
-    info: Dict[str, Any] = {
-        "available": bool(usable),
-        "engines": engines,
-        "reason": ("可用引擎: " + ", ".join(usable)) if usable else "所有引擎均未配置（BOCHA/TAVILY KEY 缺失，baidusearch 未安装，SEARXNG 未配置）",
-    }
+    info = m._probe_self()
 
     # 真实连通性探测（可选）：配置说可用 ≠ 打得通（KEY 失效/欠费/被墙都是常见态）
-    if usable and os.getenv("QD_TOOL_PROBE_LIVE", "").lower() in ("1", "true", "yes"):
+    if info["available"] and os.getenv("QD_TOOL_PROBE_LIVE", "").lower() in ("1", "true", "yes"):
         try:
             r = m.web_search("QuantDinger 连通性自检", count=1, freshness="")
             live_ok = bool(r.get("success"))
@@ -109,15 +99,3 @@ def probe_tools(force: bool = False) -> Dict[str, Any]:
             out[name] = {"available": False, "reason": f"探测异常: {e}"}
     _CACHE, _CACHE_TS = out, time.time()
     return dict(out)
-
-
-def availability_text(tools: Dict[str, Any] | None = None) -> str:
-    """把探测结果渲染成给模型看的一行文本（进系统提示的工具地图）。"""
-    info = tools if tools is not None else probe_tools()
-    if not info:
-        return "（未探测）"
-    lines = []
-    for name, d in sorted(info.items()):
-        flag = "可用" if d.get("available") else "不可用"
-        lines.append(f"- {name}: {flag} —— {d.get('reason', '')}")
-    return "\n".join(lines)

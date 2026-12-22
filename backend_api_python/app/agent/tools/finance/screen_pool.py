@@ -15,13 +15,14 @@
 短中线池常量（工具 docstring 声明，可 env 覆盖）：
   · 均线快/慢/换手下限：QD_SCR_MA_FAST=10 / QD_SCR_MA_SLOW=20 / QD_SCR_TURNOVER_MIN=4.0
   · 池来源：涨停池/炸板池/龙虎榜/人气榜/连板/昨日首板/昨日炸板（七池聚合，_pools 原口径；历史池已移除）
+    连板池口径（2026-12-22 改）：当日连续涨停天数 >= QD_SCR_LB_MIN（默认 2），即 continuous_zt_days
 """
 from __future__ import annotations
 
 
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.utils.logger import get_logger
@@ -53,13 +54,7 @@ def _norm_code(raw: Any) -> str:
     return ""
 
 
-def _prev_trading_days(end: str, n: int) -> List[str]:
-    """从 end 往前取 n 个自然日字符串（交易日过滤交给下游池接口，空日返回 []）。"""
-    try:
-        d = datetime.strptime(str(end)[:10], "%Y-%m-%d")
-    except ValueError:
-        return []
-    return [(d - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
+
 
 
 def _settled_day(day: str = "") -> str:
@@ -163,8 +158,8 @@ def _load_zt(day: str) -> Dict[str, Dict[str, Any]]:
     wave_density/wave_low_price = 从**K线低位启动的首板**起统计的「N天M板」波次，
     断板密度 < QD_SCR_WAVE_MIN_DENSITY(默认50%) 的部分不并入——5天2板(40%)
     这类散板不算高度。**高度判定用 wave_zt，continuous_zt_days 只表达"连续"**
-    （断一天即归零，会把高位反包股压成 1~2 板）。涨停判定口径与 _load_lianban
-    完全一致（close/prev_close 达该板阈值 + 容差），不新增第二套阈值；
+    （断一天即归零，会把高位反包股压成 1~2 板）。涨停判定按该板阈值 +
+    QD_SCR_LB_TOL 容差（与波次统计同口径），不新增第二套阈值；
     K 线取数失败时该批字段缺失（下游回退连续口径）。
     """
     from app.data_sources.cn_stock_ext import limit_pool
@@ -327,7 +322,7 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
 
     为什么必须重算：continuous_zt_days 是**严格连续**口径，断一天即归零，高位
     分批/反包形态会被显著低估（2026-12-03 002642：连续=2，实际 10天7板）。
-    涨停判定复用 _load_lianban 既有口径，不引入第二套阈值。
+    涨停判定按该板阈值 + QD_SCR_LB_TOL 容差（_wave_for_code），不引入第二套阈值。
     """
     from app.data_sources.screen_query import kline_batch
     tol = _env_float("QD_SCR_LB_TOL", 0.2)
@@ -362,55 +357,31 @@ def _close_auction_rows(day: str, codes: List[str]) -> Tuple[Dict[str, Dict[str,
     return rows, miss
 
 
-def _load_lianban(day: str, window: Optional[int] = None,
-                 minimum: Optional[int] = None) -> Dict[str, int]:
-    """e 连板池：最近 window 个交易日内涨停天数 >= minimum 的股票。
+def _load_lianban(day: str, zt: Optional[Dict[str, Dict[str, Any]]] = None,
+                  minimum: Optional[int] = None) -> Dict[str, int]:
+    """e 连板池：当日涨停池中「连续涨停天数 >= minimum」的股票。
 
-    口径按用户裁定「涨停天数占 80%或以上」= 滚动 10 日涨停 >= 8 天，
-    容忍中间断板（与 continuous_zt_days 的严格连续口径不同）。
-    涨停判定用日线 close/prev_close 涨幅达到该板涨跌停阈值（容差 env）。
+    口径按用户裁定（2026-12-22，B 方案「连续涨停」）：
+      · 复用涨停池的 continuous_zt_days（严格连续，断一天即归零），
+        与市场日常「连板」语义一致；
+      · 默认 minimum=2（1 板是首板，不算连板），env QD_SCR_LB_MIN 可覆盖；
+      · 数据来源优先复用 `_collect` 已取到的当日 `zt`（单一事实源，不重复取数）；
+        未传入时自行按日取 limit_up_pool。
+    返回 {code: 连板天数}。
     """
-    from app.data_sources.screen_query import kline_batch
-
-    w = window if window is not None else _env_int("QD_SCR_LB_WINDOW", 10)
-    m = minimum if minimum is not None else _env_int("QD_SCR_LB_MIN", 8)
-    tol = _env_float("QD_SCR_LB_TOL", 0.2)
-
-    days = _prev_trading_days(day, w + 12)
-    if not days:
-        return {}
-    universe: Set[str] = set()
-    for d in days:
-        try:
-            from app.data_sources.cn_stock_ext import limit_pool
-            for r in limit_pool("limit_up_pool", trade_date=d, with_remote=False):
-                code = _norm_code(r.get("stock_code"))
-                if code:
-                    universe.add(code)
-        except Exception as e:
-            logger.debug("[SCR] 连板池扫描日 %s 库读失败: %s", d, e)
-    if not universe:
-        return {}
-
-    bars = kline_batch(universe, days=w + 12, as_of=day)["codes"]
+    m = minimum if minimum is not None else _env_int("QD_SCR_LB_MIN", 2)
+    if zt is None:
+        from app.data_sources.cn_stock_ext import limit_pool
+        zt = {}
+        for r in limit_pool("limit_up_pool", trade_date=day):
+            code = _norm_code(r.get("stock_code"))
+            if code:
+                zt[code] = {"continuous_zt_days": int(r.get("continuous_zt_days") or 0)}
     out: Dict[str, int] = {}
-    for code, arr in bars.items():
-        # 只数最近 window 个交易日（2026-12-21 修）：原先对整个 w+12=22 根窗口累加，
-        # 判据被放宽成「22 日内 8 板」——实测 12-14 入选的 4 只按 10 日重算 0 只达标。
-        arr = arr[-int(w):]
-        if len(arr) < 2:
-            continue
-        cnt = 0
-        for i in range(1, len(arr)):
-            prev_close = float(arr[i - 1].get("close") or 0)
-            close = float(arr[i].get("close") or 0)
-            if prev_close <= 0 or close <= 0:
-                continue
-            pct = (close - prev_close) / prev_close * 100
-            if pct >= _limit_frac(code) * 100.0 - tol:
-                cnt += 1
-        if cnt >= m:
-            out[code] = cnt
+    for code, rec in (zt or {}).items():
+        days = int((rec or {}).get("continuous_zt_days") or 0)
+        if days >= m:
+            out[code] = days
     return out
 
 
@@ -443,7 +414,7 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     hot = _load_hot(day)
     broken = _load_broken(day)
     zt = _load_zt(day)
-    lianban = _load_lianban(day)
+    lianban = _load_lianban(day, zt=zt)
     prev_zt = _load_prev_zt(day)
     prev_broken = _load_prev_broken(day)
 
@@ -623,10 +594,10 @@ def screen_pool(day: str, *, with_lhb: bool = True,
                 with_close_auction: bool = False) -> Dict[str, Any]:
     """全市场选股管道（七池加载 → 均线/换手过滤），Agent/技能直调。
 
-    落盘渐进披露（2026-12-11 用户裁定）：数据本体全量写 tmp 文件、上下文
-    只给路径+计数+前5锚点——观测信封瘦身（全量进上下文=几十 KB 观测），
-    模型按需 read(路径) 取节加工。落盘 fail-open（失败回退全量进上下文）。
-    与 plan_body/runner 批执行同哲学：数据不丢，信封精简。
+    落盘渐进披露（2026-12-11 用户裁定；2026-12-22 去掉 top5 示例字段）：
+    数据本体全量写 tmp 文件、上下文只给路径+计数——观测信封瘦身（全量进
+    上下文=几十 KB 观测），模型按需 read(路径) 取节加工。落盘 fail-open
+    （失败回退全量进上下文）。与 plan_body/runner 批执行同哲学：数据不丢，信封精简。
 
     Args:
         day: 目标交易日 YYYY-MM-DD
@@ -681,10 +652,15 @@ def screen_pool(day: str, *, with_lhb: bool = True,
         _p = _d
     except Exception:
         _p = ""
-    # 板块统计前移（2026-12-11 用户裁定）：zt_count/broken_count/seal_sum 是
-    # 纯数据聚合（pool×board 的涨停数/炸板数/封单合计），管道算好随 counts
-    # 返回——技能/模型不再自己算（减小 AI 计算量）。与 _boards.board_signals
-    # 同 key 口径（(pool, board)）。仅统计 kept（过滤后）票。
+    # 板块统计前移（2026-12-11 用户裁定；2026-12-22 注释纠偏）：
+    # zt_count/broken_count/seal_sum_yi 是对**当日涨停池 zt + 炸板池 broken 全量**
+    # 的纯数据聚合（不按 kept 过滤，被拒票同样计入），管道算好随 counts 返回
+    # ——技能/模型不再自己算（减小 AI 计算量）：
+    #   · zt_count[key]      zt 池归属该板块的只数
+    #   · broken_count[key]  broken 池归属该板块的只数
+    #   · seal_sum_yi[key]   zt 池归属该板块的封单额合计（单位亿元，round 2）
+    # key 为 "{kind}|{board}"，kind ∈ {industry, concept}；
+    # 板块归属来自 screen_query.board_members(kind="both")，一股多板块会各计一次。
     _zt = {}
     _brk = {}
     _seal = {}
@@ -719,16 +695,13 @@ def screen_pool(day: str, *, with_lhb: bool = True,
 
     if _p:
         kept = filtered["kept"]
-        top5 = sorted(kept)[:5]
         return {
             "day": day,
             "counts": {"universe": len(collected["universe"]),
                        "kept": len(kept),
                        "pools": {k: len(v) for k, v in collected["pools"].items()},
                        "boards": {"zt_count": _zt, "broken_count": _brk,
-                                 "seal_sum_yi": {k: round(v / 1e8, 2)
-                                                for k, v in _seal.items()}}},
-            "top5": [kept[c] for c in top5],
+                                   "seal_sum_yi": _seal}},
             "close_auction": cau,
             "path": _p,
             "按需读取": ('执行到对应步骤时用 read(file_path="%s") 取全量——'

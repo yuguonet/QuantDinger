@@ -6,7 +6,7 @@
 **根因**（原注释随迁）：规划器已声明任务类型=方法论（用户问方法、非取证任务）
 时，域内数据工具直调被拦，逼模型基于注入的技能框架/检索结果直接合成方法论
 答案。根除 1.log seq2-16「方法论问题被跑成 15 次取数管线」的病灶。只拦 FnToolAdapter
-域内工具（finance/knowledge/schedule…），common/meta（检索、元工具）与 mimo
+域内工具（finance/knowledge/schedule…），common（检索、根目录工具）与 mimo
 原生工具（read/grep/glob/bash…）不动——方法论合成仍可读技能/检索。
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ def check(action: dict, task_mode: str,
         dom = str(getattr(tool, "domain", "") or "")
     except Exception:
         dom = ""
-    if not dom or dom in ("common", "meta"):
+    if not dom or dom == "common":
         return None
     return {"output": (f"[方法论轮门控] 本轮是方法论问答"
                       f"（任务类型=方法论），工具 {name}（域 {dom}）"

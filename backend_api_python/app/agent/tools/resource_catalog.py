@@ -58,7 +58,7 @@ from typing import Any, List, Optional, Tuple
 #  函数体逐字保真，仅改 _ 前缀）
 
 def _provider():
-    """取全局 provider（与 QDAgent 扫描同源同口径 —— 否则元工具/子域工具会对不上）。"""
+    """取全局 provider（与 QDAgent 扫描同源同口径 —— 否则根目录/子域工具会对不上）。"""
     from ._base import ToolProvider
     return ToolProvider.get_or_build()
 

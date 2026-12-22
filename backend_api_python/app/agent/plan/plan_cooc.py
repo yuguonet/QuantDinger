@@ -477,8 +477,8 @@ def heldout_recall(pairs: Sequence[dict],
 def _core_names() -> set:
     """必选层近似集合（离线拿不到 QDAgent._core_names，按同一分级口径拼）。
 
-    验收口径里「实际调用工具 ∈ 预选面」只针对**按需层**：必选层（common 域 +
-    元工具 + mimo 原生）每轮本来就在场，算 miss 会把召回冤枉地拉低。
+    验收口径里「实际调用工具 ∈ 预选面」只针对**按需层**：必选层（common 域工具，
+    含 web_search + mimo 原生）每轮本来就在场，算 miss 会把召回冤枉地拉低。
     拼不齐就当空集（= 不剔除，退回未过滤口径），不阻断。
     """
     core: set = set()
@@ -486,9 +486,8 @@ def _core_names() -> set:
         from ..tools._base import ToolProvider
         p = ToolProvider.get_or_build()
         core |= set(p.list_by_domain("common"))
-        core |= set(p.get_meta_functions())
     except Exception as e:
-        logger.debug("[plan-cooc] core(common/meta) 取失败: %s: %s",
+        logger.debug("[plan-cooc] core(common) 取失败: %s: %s",
                      type(e).__name__, e)
     # 内核核心工具名直接取常量（K1 压平后无"上游改名"面；导入失败即启动期炸）
     from ..kernel.tools import MIMOCODE_CORE_TOOL_NAMES

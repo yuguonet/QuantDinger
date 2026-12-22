@@ -111,11 +111,13 @@ def _verdict(records: List[dict], cost_max: float = COST_MAX,
 #  实验臂
 
 def _all_tool_names() -> List[str]:
-    """生产工具面全名单（函数工具 + 元工具）——对照臂从这里摘 run_skill。"""
+    """生产工具面全名单（单表：函数工具；web_search 已于 2026-12-22 并入注册表）。
+
+    对照臂从这里摘 run_skill。
+    """
     from app.agent.tools._base import ToolProvider
     p = ToolProvider.get_or_build()
-    names = set(p.get_functions() or {}) | set(p.get_meta_functions() or {})
-    return sorted(names)
+    return sorted(set(p.get_functions() or {}))
 
 
 def arm_whitelist(arm: str, names: Optional[List[str]] = None) -> List[str]:

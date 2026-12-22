@@ -298,7 +298,9 @@ if _agent_type != "code":
         "[启动] AGENT_TYPE=%s 不受支持，本系统仅支持 CodeAgent 形态，已按 code 运行", _agent_type)
 # 工具架构：
 #   - ToolProvider 统一注册（tools/ 通用 + 子目录领域工具），一次扫描两种输出（函数 + schema）
-#   - 必选工具（web_search/format_result 等元工具 + 执行层动词）→ 元工具走 tools=[] 注入
+#   - 必选工具（tools/ 根目录 common 工具 + 执行层动词）随 core 每轮下发
+#     （2026-12-22 去元工具表：web_search/format_result 已是根目录普通工具，
+#      不再单独走 tools=[] 注入）
 #   - 领域工具 → executor.custom_tools，LLM 通过统一发现口 search_resources 检索、activate_tools 激活
 #   - 全量工具 schema → planning YAML {{tool_list}}，供外部 plan 引用工具名
 #   - 统一发现口：list_resources/search_resources 是唯一发现入口（skill/tool/
