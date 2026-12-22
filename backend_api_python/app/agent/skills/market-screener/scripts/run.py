@@ -1944,6 +1944,23 @@ def _summarize(cands: List[dict], blocked: List[dict], market: Dict[str, Any],
         "headline": head,
         "session_mode": session.get("mode"),
         "buyable": [c.get("code") for c in buy],
+        # 可买票的**执行字段**必须住在 summary（2026-12-22）：
+        # run_skill 的预览按"整条目从尾部丢"裁剪（scripts/skill_run.py::_build_preview），
+        # `candidates` 全量明细被裁掉时，买点/止损/把握度会一起消失，模型只能写
+        # "待补"（实测 002439 交付被证据自审判降级）。summary 是小结构、恒不被裁，
+        # 故把"买什么价、止损多少、三视界方向"复述在这里；明细仍以 candidates 为准。
+        "buyable_detail": [
+            {
+                "code": c.get("code"), "name": c.get("name"),
+                "zone": (c.get("buy_plan") or {}).get("zone"),
+                "stop": (c.get("buy_plan") or {}).get("stop"),
+                "verdict": c.get("verdict"),
+                "confidence": ((c.get("horizons") or {}).get("T+1") or {}).get("confidence"),
+                "hz_dir": {tf: ((c.get("horizons") or {}).get(tf) or {}).get("direction")
+                           for tf in ("T+1", "T+3", "T+5")},
+            }
+            for c in buy
+        ],
         "watch": [c.get("code") for c in watch],
         "avoid": [c.get("code") for c in avoid],
         "blocked": [c.get("code") for c in blocked],

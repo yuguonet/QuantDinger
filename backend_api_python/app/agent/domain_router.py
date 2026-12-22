@@ -213,8 +213,11 @@ def route_domains(query: str, hint: str = "",
     history：最近几轮 user/assistant 文本（可空）。有上文时模型能区分「继续上文」
     与「纯应答/闲聊」，避免「好的/继续」这类短句丢上下文。
     source: pattern(正则兜底) | llm | keyword(词面兜底) | off
+    degraded: **路由 LLM 尝试过但不可用**（异常/坏输出）⇒ 后续走正则/词面兜底。
+        与「确定性单域先行(pattern)」「LLM 关闭」区分开：那两种是设计内路径，不算降级。
+        消费方（qd_plan）据此在**规划之前**先做一次外部方法检索（版本3流程）。
     """
-    empty = {"domains": [], "primary": "", "source": "off"}
+    empty = {"domains": [], "primary": "", "source": "off", "degraded": False}
     if not enabled():
         return empty
     routes = _routes()
@@ -229,26 +232,33 @@ def route_domains(query: str, hint: str = "",
     # 多域命中仍交 LLM——正则没有 primary/多标签优先级信息；无命中同理（含
     # 「闲聊 vs 隐式任务」的判定，必须问 LLM）。
     if len(hits) == 1 and _env_on("QD_DOMAIN_ROUTE_PATTERN_FIRST", "1"):
-        return {"domains": hits, "primary": hits[0], "source": "pattern"}
+        return {"domains": hits, "primary": hits[0], "source": "pattern",
+                "degraded": False}
 
+    degraded = False
     if _env_on("QD_DOMAIN_ROUTE_LLM"):
         try:
             doms, prim, _raw = _llm_route(text, routes, history=history)
-            return {"domains": doms, "primary": prim, "source": "llm"}
+            return {"domains": doms, "primary": prim, "source": "llm",
+                    "degraded": False}
         except _RouteParseError as e:
             # 坏输出 ≠ 空域：必须继续往下走正则/词面兜底。
             logger.warning("[domain_router] LLM 输出不可用，回落正则/词面: %s", e)
+            degraded = True
         except Exception as e:  # noqa: BLE001 —— 路由失败不阻断主链
             logger.warning("[domain_router] LLM 选域失败(fail-open): %s: %s",
                            type(e).__name__, e)
+            degraded = True
 
     if hits:
-        return {"domains": hits, "primary": hits[0], "source": "pattern"}
+        return {"domains": hits, "primary": hits[0], "source": "pattern",
+                "degraded": degraded}
     try:
         from .routing import hit_domains
         kw = [d for d in hit_domains(text) if d in routes]
         if kw:
-            return {"domains": kw, "primary": kw[0], "source": "keyword"}
+            return {"domains": kw, "primary": kw[0], "source": "keyword",
+                    "degraded": degraded}
     except Exception as e:  # noqa: BLE001
         logger.debug("[domain_router] 词面兜底失败: %s", e)
-    return {"domains": [], "primary": "", "source": "keyword"}
+    return {"domains": [], "primary": "", "source": "keyword", "degraded": degraded}

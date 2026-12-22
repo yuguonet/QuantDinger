@@ -1,0 +1,21 @@
+id: web_ref
+name: 回炉外部方法参考
+layer: cognition
+generic: true
+version: 1
+kind: online
+fail_mode: fail-open
+status: active
+idea: 被打回（失败/交付缺口/换参）时先上网搜一次「方法与排查方向」，把参考喂给下一轮规划，而不是让模型凭记忆重新规划
+purpose: 提高回炉轮的重规划质量（方法层面提智）；参考只进规划输入，不当本轮证据
+impl: app/agent/cards/web_ref/module.py
+hooks: [on_replan]
+depends: []
+metrics: [web_ref_searched, web_ref_hit]
+# 与 retrieve/web_ref.py 的 mode() 默认值保持同值（默认 active，2026-12-22 转正）
+switch: {env: QD_WEB_REF, default: active}
+budget: {token: 800, calls: 1}
+anti_pattern:
+  strongest_objection: 网络结果噪音大且可能夹带错误方法；注入错误参考比不注入更贵
+  kill_criteria: 回炉轮成功率不升，或参考里的数字被当数据引用（溯源拦截率上升）→ 回退
+  review_anchor: 回炉轮成功率、web_ref_hit、注入后 plan 变化率

@@ -323,8 +323,34 @@ class PlanService:
         # 实测「继续」被长期记忆污染成 finance，激活了行情工具）。
         _route_ms = round((_time.perf_counter() - _t_route0) * 1000, 1)
         _t_plan0 = _time.perf_counter()
-        report = self._run_external_plan(task, route=_route)
+        # ── 版本3（route 降级）：先检索再规划 ──────────────────────────────
+        # 路由 LLM 尝试过但不可用（落正则/词面）时，域判断本就不可靠，不值得再
+        # 盲 plan 一次：先取一份外部方法参考，随首次 plan 的 user 输入进去。
+        _pre_ref = ""
+        if _route and _route.get("degraded") and _route.get("domains"):
+            _pre_ref = self._web_reference(_q, reason="路由降级")
+        report = self._run_external_plan(task, route=_route, reference=_pre_ref)
         report["route_ms"] = _route_ms
+        # ── 版本2（首轮判坏）：检索 → 带参考重规划（**唯一接线处**） ─────────
+        # 两次 plan 都从这一处进出，执行层回炉循环零改动。
+        if self._plan_bad(report):
+            _why = self._empty_route(report)
+            _ref2 = _pre_ref or self._web_reference(_q, reason=_why, prior=report)
+            if _ref2:
+                # 首轮兜底可能已激活域工具：重规划前清空激活面，否则两次选择叠加
+                # （no_pick 已不兜底，但 lint_void 一支首轮仍按第三层兜过）。
+                try:
+                    self._host._tool_face.reset_run_activation()
+                except Exception:  # noqa: BLE001 —— 清空失败也不阻断重规划
+                    pass
+                _first = report
+                report = self._run_external_plan(
+                    task, route=_route, reference=_ref2, retry_from=_first)
+                report["prerun_retry"] = {
+                    "from": _why,
+                    "first_reason": str(_first.get("reason") or "")[:200]}
+                logger.info("[preselect] 首轮判坏(%s) → 外部参考重规划: %s",
+                            _why, (_q or "")[:40])
         report["plan_ms"] = round((_time.perf_counter() - _t_plan0) * 1000, 1)
         if _run_message != _q:
             report["run_message"] = _run_message
@@ -376,11 +402,18 @@ class PlanService:
         return False
 
     def _run_external_plan(self, task: str | dict,
-                           route: Optional[dict] = None) -> dict:
+                           route: Optional[dict] = None,
+                           reference: str = "",
+                           retry_from: Optional[dict] = None) -> dict:
         """run 前用 **1 次轻量 LLM** 把「预计要用的工具」直接激活进首轮。
 
         route: `domain_router.route_domains` 的结果（可空）。非空域时作为本轮
             **域事实**覆盖 plan 自声明域，供 lint 与域兜底使用。
+        reference: 外部方法参考文本（`retrieve.web_ref` 产出）。非空时拼进 plan 的
+            user 输入（不是 planner_context）——参考属"任务输入"，且要保持 query
+            对共现排序/域判断的可见性。
+        retry_from: 首轮判坏时的上一轮 report。非空 ⇒ 本次是"带参考的重规划"，
+            会把上一轮框架拼进输入（防维度漂移，口径同执行层回炉的 `_prior_text`）。
 
         Returns:
             {"enabled","selected","reason","catalog_size","unknown","raw"}
@@ -410,6 +443,20 @@ class PlanService:
         # 不拼进 query——user 模板的 {query} 出现两次，拼接会注入两遍且被
         # 800 字符截断切成半句。query 本身保持纯用户问题，供共现排序/域判断/兜底使用。
         _planner_ctx = str(getattr(self._host, "_planner_context", "") or "").strip()
+        # ── 外部方法参考 / 判坏重规划（2026-12-22） ─────────────────────────
+        # 两个来源共用本入口（"唯一接线处"）：
+        #   ① route 降级预检索：reference 由 plan_prerun 传入，走 user 侧；
+        #   ② 首轮判坏重规划：retry_from 非空，带上轮框架防漂移。
+        # 都拼进 query 而非 planner_context —— 参考属"任务输入"，且 query 还要
+        # 供共现排序/域判断使用（保持可见）。
+        if reference:
+            report["reference"] = True
+            query = (str(query or "") + "\n\n" + str(reference)).strip()
+        if isinstance(retry_from, dict) and retry_from:
+            _rctx = self._retry_context(retry_from)
+            if _rctx:
+                report["retry"] = True
+                query = (str(query or "") + "\n\n" + _rctx).strip()
         report["query"] = query[:200]
 
         # 路由结论由 plan_prerun 传入（route 参数）；本函数不再自行跑旁路。
@@ -555,6 +602,9 @@ class PlanService:
         report["goal"] = plan.get("goal", "")
         report["deliverables"] = plan.get("deliverables") or []
         report["domains"] = plan.get("domains") or []
+        # 解析标记（2026-12-22）：`_plan_bad` 用它判"输出跑偏"（未解析出结构化 plan
+        # 且拿不到 goal）。只做观测/触发判据，不改变下游行为。
+        report["parsed"] = bool(plan.get("parsed"))
         # 枚举违规显性化（2026-12-19）：模型写 software/编程 这类词时不归一到任何
         # 具体域，也不静默丢弃——按"未声明域"处理（fail-open），并留日志/报告字段
         # 供观测违规率（口径：提示词强制从域卡片注册表的枚举里选）。
@@ -674,6 +724,73 @@ class PlanService:
             return "skipped"
         return "unknown"
 
+    def _plan_bad(self, report: dict) -> bool:
+        """首轮 plan 是否**判坏**（版本2「检索→重规划」的唯一触发判据）。
+
+        只认三类**语义性**坏；基础设施错误（调用失败）不在此列——那是 fail-open
+        走原路的事，重检索也救不回 LLM 不可用：
+          · no_pick   ：域非空但模型一个工具都没点（方法论/纯问答的矛盾信号）
+          · lint_void ：lint 判定整体误判、选择被作废
+          · parsed=False：未解析出结构化 plan（`parsed` 的真源是 bool(goal)）
+        """
+        if not report.get("enabled"):
+            return False
+        why = self._empty_route(report)
+        if why in ("no_pick", "lint_void"):
+            return True
+        return report.get("parsed") is False
+
+    def _web_reference(self, query: str, *, reason: str = "",
+                       prior: Optional[dict] = None) -> str:
+        """预检索外部方法参考（与回炉卡 `cards/web_ref` **同源同缓存**）。
+
+        返回可注入文本；空串 = 不注入（off/失败/未命中），调用方按"无参考"继续。
+        shadow 模式**仍执行检索**（只为观测命中率），但不返回文本 ⇒ 线上行为不变。
+        """
+        try:
+            from .retrieve import web_ref as _wref
+            if not _wref.enabled():
+                return ""
+            bits = [reason] if reason else []
+            if isinstance(prior, dict):
+                _g = str(prior.get("goal") or "").strip()
+                if _g:
+                    bits.append(_g[:40])
+            q = _wref.build_query(str(query or ""), bits)
+            if not q:
+                return ""
+            m = _wref.fetch_reference(q)
+            if _wref.active() and m.get("ok"):
+                return str(m.get("text") or "")
+            logger.info("[web_ref] 预检索（mode=%s hits=%s reason=%s）",
+                        _wref.mode(), m.get("hits"), reason or "-")
+            return ""
+        except Exception as e:  # noqa: BLE001 —— 提智旁支 fail-open
+            logger.debug("[web_ref] 预检索跳过(fail-open): %s", e)
+            return ""
+
+    @staticmethod
+    def _retry_context(prior: dict) -> str:
+        """判坏重规划的"纠偏输入"：上一轮框架 + 明确的修正要求。
+
+        口径同执行层回炉的 `_prior_text`：不带框架重规划会从零开始、维度漂移
+        （六维解答漂成五维的同类病灶）。
+        """
+        goal = str(prior.get("goal") or "").strip()
+        dels = [str(x).strip() for x in (prior.get("deliverables") or [])
+                if str(x).strip()]
+        text = str(prior.get("plan_text") or "").strip()
+        if not (goal or dels or text):
+            return ""
+        parts = ["【上一轮规划框架（保持维度结构、勿漂移；本轮须修正工具选择）】"]
+        if goal:
+            parts.append("目标：" + goal[:400])
+        if dels:
+            parts.append("交付物：" + "；".join(dels[:8])[:300])
+        if text:
+            parts.append("框架原文：\n" + text[:1200])
+        return "\n".join(parts)
+
     def _finish_preselect(self, report: dict, query: str, names: List[str],
                           plan: Optional[dict] = None) -> dict:
         """预选收口：**空手而归时不许落回裸必选层**，按 plan 声明域补核心子集。
@@ -697,6 +814,9 @@ class PlanService:
 
         【克制】零 LLM 成本；plan 没声明域就一个不补，宁可让模型走 search_tools，
         也不硬塞（"天气"任务不会被塞股票工具）。
+        **例外（2026-12-22 用户裁定）**：`no_pick`（模型明确说不用工具）不进兜底——
+        强塞会把方法论问题拖成取数管线；方法类问题缺参考由 plan_prerun 的
+        「检索→重规划」承担。
 
         【第三层兜底 = 观测，2026-10-01】兜底也没补上时（含"预选调用失败"——
         此时没有域声明可用），旧系统的处置是 `plan_domain_empty_degraded`
@@ -714,6 +834,13 @@ class PlanService:
             return report
         if not names:
             # 可用候选本身就是空的 ⇒ 不是预选的锅，不计入分子也不计入分母
+            return report
+        # ★ 2026-12-22 用户裁定：`no_pick`（模型明确未点名，多为方法论/纯问答）
+        #   **不进兜底**——强塞域工具会把方法论问题拖成取数管线，结尾被溯源门判死、
+        #   整篇不交付（实测「如何选一只好的股票?」三轮各塞 4 个行情工具）。
+        #   兜底只服务基础设施失败（预选调用失败 / lint 作废）；方法类问题缺参考，
+        #   由 plan_prerun 的「检索→重规划」负责，不靠塞工具。
+        if self._empty_route(report) == "no_pick":
             return report
         try:
             fb, doms = fallback_domain_tools(names, plan=plan)

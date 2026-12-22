@@ -1230,9 +1230,15 @@ class QDAgent(MimocodeAgent):
             self.last_user_query = _pq or str(task or "")
             self._qd_pending_last_query = ""
             _round = 0
+            # 续跑轮合并到原 root（2026-12-22）：同一 run 的所有轮次共享 run_key，
+            # 落库时按它找回第一轮的 root 行做合并，而不是每轮新开一棵树。
+            import uuid as _uuid
+            self._qd_run_key = _uuid.uuid4().hex
+            self._qd_round_no = 0
             status, message = "empty", ""
             while True:
                 _round += 1
+                self._qd_round_no = _round
                 # I（瘦身）：第1轮传完整 prefetch task（含记忆/RAG/技能卡，模型首轮需要）；
                 #   第2轮起只传回炉摘要（上一轮结论/未覆盖）——避免整 task 逐轮重追加造成
                 #   token 复利 + 旧技能卡残留（history 里首轮 task 仍在，模型据它接着做）。
@@ -1299,8 +1305,9 @@ class QDAgent(MimocodeAgent):
                                                      uncovered=list(_uncovered or []))
                 # CR-3 修复（2026-12-17 审计）：ledger 回炉台账摘要注入 replan_hint——
                 # 此前 inject_context 全丢弃（无条件 `_`），台账外置记忆断电。
-                if _rinj:
-                    self._replan_hint = (self._replan_hint or "") + "\n" + _rinj
+                # ★ 2026-12-22 修复哑炮：原先在此处 append，随后下面 `_replan_hint = ...`
+                #   整段赋值把它覆盖 ⇒ 任何 on_replan 注入（台账/外部参考）都进不了下一轮。
+                #   现改为**等 hint 组装完**再拼接（见下方 1332 附近），注入不再被吞。
                 if _uncovered:
                     self._replan_hint = (
                         f"第{_round}轮 Idle 但交付核对未覆盖："
@@ -1329,6 +1336,10 @@ class QDAgent(MimocodeAgent):
                         self._replan_hint += (
                             f"\n已有结果落盘(full_path)：{_fp}；据其读明细，勿整段重跑技能。")
                     self._qd_force_replan = ""   # 消费一次（禁用名单/锚点跨轮保留）
+                # on_replan 卡片注入（ledger 台账 / web_ref 外部参考）在 hint 组装完
+                # 之后拼接：此前先拼后赋值被覆盖，属哑炮（2026-12-22 修）。
+                if _rinj:
+                    self._replan_hint = (self._replan_hint or "") + "\n" + _rinj
                 if self.trace is not None:
                     try:
                         self.trace.emit("plan_replan", round=_round, status=status)

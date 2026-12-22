@@ -412,7 +412,18 @@ def main() -> int:
         "elapsed_s": round(time.time() - t0, 2),
     }
     if preview_note:
-        envelope["preview_note"] = str(preview_note) + "；预览已够写结论，勿读 full_path"
+        # ★ 被裁时**必须**指回全量（2026-12-22）：原文案是"预览已够写结论，勿读
+        #   full_path"，但 `dropped_items` 意味着关键字段可能已经不在预览里
+        #   （实测 002439 的买点/止损随 3 条 candidates 一起被裁，模型照着原文案
+        #   直接写"待补"，交付被证据自审判降级）。裁了就要说清楚去哪儿读、读什么。
+        envelope["preview_note"] = preview_note
+        _paths = list((preview_note.get("dropped_items") or {}).keys())
+        envelope["next_action"] = (
+            "先 read_artifact(path=full_path, max_lines=400) 取回被裁字段再写结论"
+            + (f"（缺失: {', '.join(_paths)}）" if _paths else "")
+            + "；禁止重跑技能、activate_tools、bash/python 重算"
+        )
+        envelope["must_read_paths"] = _paths
     print(json.dumps(envelope, ensure_ascii=False))
     return 0
 

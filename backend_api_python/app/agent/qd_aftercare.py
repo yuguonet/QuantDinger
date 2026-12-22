@@ -269,6 +269,41 @@ _ABNORMAL_RUN_STATUS = tuple(s.value for s in (
     _RunStatus.STEP_WRAPPED, _RunStatus.ERROR))
 
 
+_PLAN_DIAG_KEYS = ("reason", "enabled", "parsed", "empty_face", "prerun_retry",
+                   "reference", "retry", "route_signal", "domains", "fallback",
+                   "route_ms", "plan_ms")
+
+
+def _strip_prefetch(text: str) -> str:
+    """剥掉 prefetch 注入块，只留用户原问。
+
+    两种拼装形态都见过：`块\\n\\n[用户问题]\\n原句`（有前导换行）与
+    `[用户问题]\\n原句`（块在行首，旧实现只认前者 ⇒ 落库成 "[用户问题]"）。
+    """
+    t = str(text or "")
+    for mk in ("\n[用户问题]\n", "[用户问题]\n"):
+        if mk in t:
+            return t.split(mk, 1)[1].strip()
+    return t.strip()
+
+
+def _plan_diag(report) -> dict:
+    """预选/路由诊断的**落库精简版**（2026-12-22）。
+
+    此前这些字段只在日志里（`plan` 列为空）⇒ 事后无法从 DB 判断某轮是否走了
+    「route 降级预检索 / 首轮判坏重规划」，也无法按原因聚合。这里只保留判据与
+    计数，丢掉 raw / query / catalog（体量大且可复算）。
+    """
+    if not isinstance(report, dict) or not report:
+        return {}
+    out = {k: report.get(k) for k in _PLAN_DIAG_KEYS if report.get(k) not in (None, "", [], {})}
+    try:
+        out["selected_n"] = len(report.get("selected") or [])
+    except Exception:
+        pass
+    return out
+
+
 class AftercareService:
     """run 收尾与轨迹服务；显式持有宿主，异步提交仍由方法调用触发。"""
 
@@ -280,14 +315,13 @@ class AftercareService:
         try:
             from .trace_collector import TraceCollector
             sid = current_session_id() or "default"
-            query = task if isinstance(task, str) else str(task)
-            # task 是 **prefetch 加工后**的文本（记忆/技能/RAG 块 + 用户问题），
-            # 直接落库会让 qd_agent_traces.user_query 变成一坨注入块，复盘时看不到
-            # 用户到底问了什么（实测首条修复记录就是 "[相关技能：auto-stock-analyze]…"）。
-            # 这里剥掉注入前缀，只留 [用户问题] 之后的原文。
-            marker = "\n[用户问题]\n"
-            if marker in query:
-                query = query.split(marker, 1)[1]
+            query = _strip_prefetch(task if isinstance(task, str) else str(task))
+            # 续跑轮（2026-12-22）：task 是「（续跑第N轮）…」摘要，不是用户原问；
+            # 用它落 user_query 会让原问题丢失。换回宿主记录的用户原问。
+            if query.startswith("（续跑第"):
+                _orig = _strip_prefetch(getattr(self._host, "last_user_query", "") or "")
+                if _orig:
+                    query = _orig
             return TraceCollector(session_id=sid, user_query=query[:2000])
         except Exception:
             return None
@@ -367,6 +401,12 @@ class AftercareService:
             # ⇒ 落库恒空、card_baseline 永远分不出 A 组。
             "cards_active": list(getattr(self._host, "_qd_cards_active", None) or []),
             "cards_injected": list(getattr(self._host, "_qd_cards_injected", None) or []),
+            # 预选诊断（2026-12-22）：只留判据字段，供 factors.plan_diag 落库。
+            "plan_diag": _plan_diag(getattr(self._host, "last_plan_report", None)),
+            # 续跑轮合并（2026-12-22）：同一 run 的所有轮共享 run_key，
+            # store 按它把本轮并入首轮 root；round 仅用于日志对账。
+            "run_key": str(getattr(self._host, "_qd_run_key", "") or ""),
+            "round": int(getattr(self._host, "_qd_round_no", 0) or 0),
         }
 
         # 追责 / C3P / 案例同样必须绑定本轮快照，不能在后台读取已复用的宿主。
@@ -414,8 +454,9 @@ class AftercareService:
                     # 卡对照原料：本轮真正生效/注入的卡 id（此前只在内存，落库丢弃）
                     cards_injected=_snap.get("cards_injected") or [],
                     cards_active=_snap.get("cards_active") or [],
+                    plan_diag=_snap.get("plan_diag") or {},
                 )
-                root_id = collector.flush()
+                root_id = collector.flush(run_key=_snap.get("run_key") or None)
             except Exception:
                 pass
             _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")

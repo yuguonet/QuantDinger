@@ -26,7 +26,7 @@ class _Collector:
     def on_agent_finish(self, **kwargs):
         pass
 
-    def flush(self):
+    def flush(self, run_key=None):
         if self._entered is not None:
             self._entered.set()
         if self._release is not None:

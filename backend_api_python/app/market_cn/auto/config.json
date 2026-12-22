@@ -1,9 +1,8 @@
 {
   "live_probe": true,
   "present_persist": {
-    "enabled": true,
     "warmup": 25,
-    "_note": "写路径切换点。⚠ `enabled` 是**死键**：`core.runtime.evaluate._rows_by_record` 无条件调 `present_daily.persist_days`，不看本值；生产零消费者读 `enabled()`。 真正决定 signals 行源的是顶层 `scan_writer`：`record` = 折叠内核 Record.ready 投影（唯一判定，单一事实源）；`scan_day` = 旁路到门表引擎 `_rows_by_scan_day`（第二条判定路径，生产无人推进 present 切片）。 2026-10-09 由 `scan_day` 切回 `record`（P0-2）：证据 = 全市场两 writer 逐字段对拍 2026-06-17（5183 票 / 28 行 / 差异 0+0）与 2026-10-09（5209 票 / 2 行 / 差异 0+0），另 4 个判定日两侧皆空按假绿跳过 ⇒ 方向一致但样本薄，回滚 = 本值改回 scan_day（单点）。 后处理链（U1~U4 / 同族去重 / daily_limit）与 DB 变异（purge/supersede/范围）不受本键影响。 warmup：切片根 data/market_cn_cache/present_state 为空时暖机 N 个交易日，之后只推当日。"
+    "_note": "⚠ 2026-12-21 收敛: 原 `enabled` 键是死键（`scan._rows_by_record` 无条件调 `present_daily.persist_days`，不看本值；生产零消费者读 `enabled()`），已删除 —— 留着一个没人读的开关只会误导。真正的行源开关 = 顶层 `scan_writer`（record=折叠 Record.ready 投影，scan_day/scan=对拍回滚位）。warmup 保留：切片根 data/market_cn_cache/present_state 为空时暖机 N 个交易日，之后只推当日。"
   },
   "scan_writer": "record",
   "ref_tree": {
@@ -33,13 +32,6 @@
         "15:00"
       ],
       "interval_sec": 60
-    },
-    "tail_oversold": {
-      "windows": [
-        "14:50",
-        "15:00"
-      ],
-      "interval_sec": 60
     }
   },
   "strategies": {
@@ -66,6 +58,11 @@
       "daily_limit": 0,
       "winrate": 80.7,
       "_params_note": "2026-09-26 amp_min 10→8: 120d n=274→306, 胜率82.8→82.7, 盈亏比2.15→2.04。14:50起滚动买入(观察窗至15:00)。★ 2026-10-09 终态②/D4: 原 `params` 覆盖已**删除** —— 参数事实源单源到 strategies/tail_oversold.yaml 的 params (yaml 已补齐 stop_pct/hold_days); config.params 对盘中策略不再生效。"
+    },
+    "v1": {
+      "label": "V1",
+      "daily_limit": 20,
+      "_note": "2026-10-10 回归上线 (yaml meta.enabled=true; 2026-10-09 曾退役归档)。胜率未配 —— 回归时未重跑回测, winrate=None 由前端按缺省处理, 不引用旧口径数字。"
     },
     "g56": {
       "label": "五重共振",

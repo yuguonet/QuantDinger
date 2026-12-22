@@ -483,6 +483,20 @@ class QDSkillAdapter:
         registry = _registry_tool_names()
         if registry is None:
             return
+        # 注册表**不完整**时不得据此降级（2026-12-22）：扫描是"一次构建 + 缓存"，
+        # 个别模块导入失败会被跳过；用残缺名单判"声明工具不存在"会把好技能标
+        # unavailable，进而被路由/注入面过滤（表现为"有时候不会调用技能"）。
+        # 只告警并保留上一轮的 verdict，等注册表完整后由出口重验（C2）纠正。
+        try:
+            from .tools._provider import registry_health
+            _ok, _why = registry_health(registry)
+        except Exception as e:  # noqa: BLE001 —— 健康检查不可用 ⇒ 不放宽也不降级
+            logger.debug("[QDSkills] P6 健康检查不可用: %s", e)
+            _ok, _why = True, ""
+        if not _ok:
+            logger.warning("[QDSkills] P6 合同校验跳过（注册表不完整：%s）——不降级任何技能",
+                           _why)
+            return
         self._contract_registry_seen = registry
         # 先算后写（F3）：复位-重算两步改“先算完再一次性落状态”，
         # 消灭多线程下“幽灵技能短暂可用”的瞬态窗口（GIL 下单属性写原子，

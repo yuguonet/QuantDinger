@@ -70,14 +70,20 @@ def _ensure_trace_columns(cur) -> None:
     _TRACE_COLUMNS_ENSURED = True
 
 
-def save_tree(root: EvalNode) -> Optional[int]:
+def save_tree(root: EvalNode, run_key: Optional[str] = None) -> Optional[int]:
     """将整棵 EvalNode 树写入 qd_agent_traces。
+
+    Args:
+        run_key: 本次 run 的稳定标识（qd_agent 每 run 生成一次）。同一 run 的
+            **续跑轮**会带同一个 run_key ⇒ 找到首轮 root 后**合并**进去
+            （子步挂到该 root 下、摘要字段以最后一轮为准、token 累加），
+            而不是每轮新开一棵树。缺省 None ⇒ 旧行为（每轮独立 root）。
 
     递归写入：根节点 → skill 子节点 → tool 叶子节点。
     已有 id 的节点做 UPDATE，没有的做 INSERT。
 
     Returns:
-        root_id（根节点的数据库 id），失败返回 None
+        root_id（根节点的数据库 id；合并时为首轮 root），失败返回 None
     """
     from app.utils.db import get_db_connection
 
@@ -85,6 +91,17 @@ def save_tree(root: EvalNode) -> Optional[int]:
         with get_db_connection() as conn:
             cur = conn.cursor()
             _ensure_trace_columns(cur)
+            _merged = _find_root_by_run_key(cur, run_key) if run_key else None
+            if _merged:
+                root_id = _merge_round(cur, root, _merged["id"], run_key)
+                conn.commit()
+                logger.info("[Store] 续跑轮合并到原 root_id=%d round_steps=%d",
+                            root_id, len(root.children))
+                return root_id
+            if run_key:
+                if not isinstance(root.factors, dict):
+                    root.factors = {}
+                root.factors["run_key"] = run_key
             root_id = _save_node(cur, root, parent_id=None, root_id=None,
                                  root_exec_date=root.exec_date or date.today())
             conn.commit()
@@ -94,6 +111,78 @@ def save_tree(root: EvalNode) -> Optional[int]:
     except Exception as e:
         logger.error("[Store] 保存决策树失败: %s", e, exc_info=True)
         return None
+
+
+def _find_root_by_run_key(cur, run_key: str):
+    """按 `factors->>'run_key'` 找同 run 的首轮 root（无索引：root 行极少）。"""
+    try:
+        cur.execute("""
+            SELECT id FROM qd_agent_traces
+            WHERE parent_id IS NULL AND layer = 'chain'
+              AND factors->>'run_key' = %s
+            ORDER BY id ASC LIMIT 1
+        """, (str(run_key),))
+        return cur.fetchone()
+    except Exception as e:  # noqa: BLE001 —— 合并失败退回"每轮独立 root"
+        logger.debug("[Store] run_key 查询不可用(按独立 root 继续): %s", e)
+        return None
+
+
+def _merge_round(cur, root: EvalNode, root_id: int, run_key: str) -> int:
+    """把续跑轮并入首轮 root：子步追加 + 摘要更新 + token 累加。
+
+    【为什么以最后一轮摘要为准】root 行代表"这一问的最终答复"，续跑轮才是
+    用户真正看到的结论；历史轮次的过程保留在子步里（analysis 各自独立）。
+    【为什么 token 累加】一轮 3 次回炉的消耗都算这一问的成本，否则评估侧
+    只能看到最后一轮的零头。
+    """
+    cur.execute("SELECT COALESCE(MAX(step_order), 0) AS mx FROM qd_agent_traces "
+                "WHERE root_id = %s", (root_id,))
+    _row = cur.fetchone() or {}
+    offset = int(_row.get("mx") or 0)
+    for i, child in enumerate(root.children):
+        child.step_order = offset + i + 1
+        _save_node(cur, child, parent_id=root_id, root_id=root_id,
+                   root_exec_date=root.exec_date or date.today())
+    # 摘要字段以本轮为准；token 累加；factors 合并（保留 run_key 与卡片并集）
+    _factors = root.factors if isinstance(root.factors, dict) else {}
+    cur.execute("SELECT factors, total_tokens, cached_tokens, elapsed_ms "
+                "FROM qd_agent_traces WHERE id = %s", (root_id,))
+    old = cur.fetchone() or {}
+    _of = old.get("factors")
+    if isinstance(_of, str):
+        try:
+            _of = json.loads(_of)
+        except Exception:
+            _of = {}
+    _of = _of if isinstance(_of, dict) else {}
+    merged = dict(_of)
+    merged.update(_factors)
+    merged["run_key"] = run_key
+    for _k in ("cards_active", "cards_injected"):
+        _u = list(dict.fromkeys([*(_of.get(_k) or []), *(_factors.get(_k) or [])]))
+        if _u:
+            merged[_k] = _u
+    cur.execute("""
+        UPDATE qd_agent_traces SET
+            status=%s, direction=%s, action=%s, signal=%s, confidence=%s,
+            score=%s, timeframe=%s, analysis=%s, output_summary=%s, plan=%s,
+            factors=%s, stock_code=%s, stock_name=%s, data_source=%s,
+            total_tokens=%s, cached_tokens=%s, elapsed_ms=%s
+        WHERE id=%s
+    """, (
+        root.status, root.direction, root.action, root.signal, root.confidence,
+        root.score, root.timeframe, root.analysis,
+        (json.dumps(root.output_data, ensure_ascii=False) if root.output_data else None),
+        root.plan, json.dumps(merged, ensure_ascii=False),
+        str(root.stock_code or "")[:32], str(root.stock_name or "")[:64],
+        root.data_source,
+        (int(old.get("total_tokens") or 0) + int(root.total_tokens or 0)) or None,
+        (int(old.get("cached_tokens") or 0) + int(root.cached_tokens or 0)) or None,
+        float(old.get("elapsed_ms") or 0) + float(root.elapsed_ms or 0),
+        root_id,
+    ))
+    return root_id
 def _save_node(cur, node: EvalNode, parent_id: Optional[int], root_id: Optional[int],
                root_exec_date: Optional[date] = None) -> int:
     """递归保存单个节点及其子节点。"""

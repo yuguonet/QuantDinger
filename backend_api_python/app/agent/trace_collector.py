@@ -296,11 +296,15 @@ class TraceCollector:
                         total_tokens: int, model: str,
                         cached_tokens: int = 0,
                         cards_injected: Optional[List[str]] = None,
-                        cards_active: Optional[List[str]] = None) -> EvalNode:
+                        cards_active: Optional[List[str]] = None,
+                        plan_diag: Optional[dict] = None) -> EvalNode:
         """Agent 结束，构建完整 EvalNode 树并存库。
 
         cached_tokens（F10，2026-10-17）：命中前缀缓存的 input token 数，
         由调用方从 `model.token_stats.cache_read_tokens` 透传（缺省 0=未上报）。
+        plan_diag（2026-12-22）：预选/路由诊断摘要（reason / prerun_retry /
+        reference / empty_face…）。此前只进日志 ⇒ 事后无法从 DB 判断某轮是否
+        走了「检索→重规划」，也无法按原因聚合。字段已由调用方裁剪，勿塞 raw。
         """
         # 防空
         if not final_answer:
@@ -381,6 +385,9 @@ class TraceCollector:
         try:
             root.factors = {"cards_injected": list(cards_injected or []),
                             "cards_active": list(cards_active or [])}
+            # 预选/路由诊断（2026-12-22）：与卡片字段同袋，供事后按原因聚合。
+            if isinstance(plan_diag, dict) and plan_diag:
+                root.factors["plan_diag"] = plan_diag
         except Exception:
             pass
 
@@ -398,12 +405,16 @@ class TraceCollector:
         self._root = root
         return root
 
-    def flush(self) -> Optional[int]:
-        """将组装好的 EvalNode 树写入 SQL。调用方在确认成功后调用。"""
+    def flush(self, run_key: Optional[str] = None) -> Optional[int]:
+        """将组装好的 EvalNode 树写入 SQL。调用方在确认成功后调用。
+
+        run_key（2026-12-22）：同一 run 的续跑轮带同一个 key，store 据此把本轮
+        合并进首轮 root（而不是每轮新开一棵树）。
+        """
         if not self._root:
             return None
         from .chain import store
-        execution_id = store.save_tree(self._root)
+        execution_id = store.save_tree(self._root, run_key=run_key)
         self._root.id = execution_id
         return execution_id
 

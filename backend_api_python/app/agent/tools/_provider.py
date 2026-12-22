@@ -83,6 +83,25 @@ def _note_decl_issue(entry: str) -> None:
 _SKILL_DISPATCH_TOOL = "run_skill"
 
 
+def registry_health(names=None) -> tuple:
+    """注册表能否作**合同校验依据**：`(ok, reason)`；ok=False 表示扫描不完整。
+
+    【为什么需要】注册表是"一次扫描 + 缓存"，个别工具模块 ImportError 只 warning
+    后跳过（见 `_TOOL_MODULE_IMPORT_FAILURES`），缓存后整进程都缺那一块。此时
+    拿残缺名单去跑技能的依赖合同校验，会把**本身没问题**的技能判成 unavailable
+    （2026-12-22 实测：注册表缺 `run_skill` ⇒ market-screener 被标不可用 ⇒
+    路由/注入面过滤掉它，表现为"有时候不会调用技能"）。
+
+    判据只认两条客观事实：① 有模块导入失败；② 缺技能派发工具（所有技能都声明
+    它，缺了必然说明扫描没跑完）。
+    """
+    if _TOOL_MODULE_IMPORT_FAILURES:
+        return False, f"工具模块导入失败 {len(_TOOL_MODULE_IMPORT_FAILURES)} 个"
+    if names is not None and _SKILL_DISPATCH_TOOL not in set(names):
+        return False, f"注册表缺技能派发工具 {_SKILL_DISPATCH_TOOL}"
+    return True, ""
+
+
 # （零名单纪律·AP.8）tools/ 目录（含子目录）**全部自发现**，不再有
 # 任何"模块级/函数级屏蔽名单"。旧工具归组化中被聚合工具取代的
 # 18 个实现（get_market_fund_flow→_market_fund_flow/search_stock_intel/analyze_trend 等）已降级为
