@@ -755,7 +755,10 @@ class PlanService:
             if isinstance(prior, dict):
                 _g = str(prior.get("goal") or "").strip()
                 if _g:
-                    bits.append(_g[:40])
+                    # 不在此截断（2026-12-23）：40 字符会从半个词处切断英文/长句，
+                    # 而 goal 的"条件/对象"多在后半句。长度统一由 build_query 的
+                    # query 总预算收口（一个出口、一个上限，调用方不再各拍数字）。
+                    bits.append(_g)
             q = _wref.build_query(str(query or ""), bits)
             if not q:
                 return ""

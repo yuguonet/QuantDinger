@@ -372,6 +372,7 @@ class AkshareBasicProvider:
         "cn_fundamental": lambda **kw: _rows_object(fetch_cn_fundamental_akshare(kw["code"])),
         "cn_financial": lambda **kw: _rows_object(fetch_cn_financial_indicators(kw["code"])),
         "stock_basic": lambda **kw: fetch_stock_basic(),
+        "stock_concepts": lambda **kw: fetch_stock_concepts(),
         "trading_calendar": lambda **kw: fetch_trading_calendar(),
     }
 

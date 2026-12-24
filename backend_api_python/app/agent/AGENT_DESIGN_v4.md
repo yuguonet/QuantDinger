@@ -4,6 +4,7 @@
 > 1. **本包就是本文描述的执行系统**，现名 `app/agent/`（`app.agent.*`）；旧 agentcore 骨架已整体退役，本文不再描述。
 > 2. **本文描述现状**（代码即文档），不写改动史；历史沿革查 git 历史或各模块头注。
 > 3. **工具面一级域化 + preexec 退役**（v4 现行）：域 = `tools/<目录>` 名，零词典零声明；多工具取数走主循环 bash 脚本。详见 §3.3 / 附录 B。
+> 4. **全流程细节（分支/子流程/外围/错误处理）见 `docs/AGENT_FLOW_v1.md`**——本文描述"是什么"，那份描述"怎么走"。
 >
 > **两编分界**
 > - **上编 · 执行系统** = **现状**（代码即文档，描述今天跑着的东西）
@@ -26,6 +27,8 @@
 > - 2026-12-19 晚同步（署名：TeleAgent）：**K2 内核瘦身 + K3 混合动作/上下文外置已落地**（总纲 `内核重构_总纲_20261218_TraeCode.md`，K0~K3 批次）——① **K2**：内核行数硬门（≤1.5k）取消（实测保留循环/上下文/子代理边界语义需 3723 行，强压会变重写），改以「内核不反向依赖上层 + 无领域默认规则 + B0 边界行为回归」验收；`AntiHackGuard` 通用规则留 `kernel/antihack.py`，SWE/git/eval 规则迁 `runtime/antihack.py` 由 QDAgentConfig 显式注入；`AftercareService._finish_collector` 退役、`_spawn_tail` 唯一收尾 owner（异步收尾跨轮快照 `_snap` 修复竞态）；② **K3**：`runtime/artifacts.py` artifact 根（原子写+受限读取唯一原语，`read_artifact` 行游标/UTF-8 边界、拒二进制）；`code_call` 混合动作（`tools/code/code_call.py`，domain=common 常驻，子进程 `job_runner`+`_code_call_runner.py` 注入 `call_tool`，只走 ToolProvider 函数面、不开放 write/edit/bash）；预算/步数耗尽共用一次性无工具合成，新增终态 `step_wrapped`（RunStatus 9 终态）；③ 全量 **2491 passed + 1 目录外既有 scheduler 失败**，smoke 359/361；25 题非严格参照 67.1（历史 75.5），code_call 63/65 成功、nested=0。**B4 严格质量门禁状态 needs-verification**（缺 pre-B4 可执行快照与同模型受控 A/B，不得以 +3.7 或局部测试通过替代）。packs/stores（K4/K5）未落地。冲突处以代码为准。
 
 > - 2026-12-20 同步（署名：TeleAgent）：**域路由层**（`domain_router.py`，路由/答复分离）+ **skill_state 中性层**（skill_registry/skill_events 自 chain/ 迁出，plan↔chain 隐藏反向依赖收口）+ **片段补丁**（`fragment_patch.py`，A1 用法微调经验挂片段，源文哈希失效）+ **skills 三技能删除**（strategy-debug/auto-backtest/stock-analyzer，仅余 market-screener/market-prediction/auto-agent）。v3（docs/）目录树同步。冲突处以代码为准。
+
+> - 2026-12-23 同步（署名：TeleAgent）：**web_ref 卡（回炉外部方法参考，active）**——被打回时先上网搜一次方法参考喂给下一轮规划，薄壳 + `retrieve/web_ref.py` 唯一实现三路共用（路由降级预检索 / plan 判坏重规划 / 执行层回炉），`QD_WEB_REF` 一处管三路、参考≠证据不进溯源；**regime_winrate 卡（shadow，finance 专属）**——市况格子历史命中率规划前注入；**回评链路四步法**——`auto_evaluate` 新增 `chain/judgment.extract_pending`（LLM 抽 code/verdict/expect，宽松契约），判对错改 pnl 算术（无 LLM），样本入库技能逐票/对话批量双来源互斥；卡片 14→16。冲突处以代码为准。
 
 ---
 
@@ -266,7 +269,8 @@ backend_api_python/app/agent/
 │   ├── env.py / model.py   # K2：执行环境/模型支撑上移
 │
 ├── retrieve/      ★ K2：工具+技能统一索引（两段式检索：域先验→域内 top-k→全局合并）
-│   └── index.py      #   名/别名/关键词(BM25)/历史成功率；常驻核心集不参与检索
+│   ├── index.py      #   名/别名/关键词(BM25)/历史成功率；常驻核心集不参与检索
+│   └── web_ref.py    # ★ 外部方法参考唯一实现(2026-12-22)：三路共用检索/缓存/措辞
 │
 ├── breakers/      [11 py] ★ P4-1 断路器 interceptor 化(2026-12-15)：`_execute_action_impl`
 │                           #   的 7 段判据抽成独立模块，调度体收敛至百行内
@@ -294,12 +298,13 @@ backend_api_python/app/agent/
 │                             #   对外 blocks/resolve/require/scan_targets 四函数；
 │                             #   域缺席 = resolve 返回 None → 调用方降级，不是 ImportError
 │
-├── cards/         [14 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
+├── cards/         [16 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
 │                           #   runtime.py(钩子总线) / registry.py(manifest 动态装载)
 │                           #   ledger / anti_pattern / num_linter / self_check /
 │                           #   memory_loop / failure_mining / fewshot / calibration /
 │                           #   eval_trio / prediction / route / termination /
 │                           #   actionable_error / caliber
+│                           #   + web_ref(回炉外部方法参考,active) / regime_winrate(市况胜率,shadow)
 │
 ├── skills/       [3 目录]  market-screener / market-prediction / auto-agent
 │                           （2026-12-19~20 删除 strategy-debug / auto-backtest / stock-analyzer
@@ -990,6 +995,9 @@ SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 
 卡级对照基线（`card_baseline.py --split-by`）的原料，准入判定（kill_criteria）的对照面。
 单测：`pytest app/agent/cards -q`（26 passed）；指标 JSONL `tmp/card_metrics.jsonl`。
 
+> ★ **新增两卡（2026-12-22）**：**web_ref（回炉外部方法参考，active，`on_replan` hook）**——被打回（失败/交付缺口/换参）时先上网搜一次「方法与排查方向」，把参考喂给下一轮规划，而不是让模型凭记忆重新规划。**薄壳**——检索/缓存/措辞全在 `retrieve/web_ref.py`（唯一实现，三路共用同一 query 拼装、同缓存、同「非证据」措辞、同一开关）：① 路由降级（`qd_plan.plan_prerun`：路由 LLM 不可用落正则/词面兜底 ⇒ 先检索再跑 plan）；② 首轮 plan 判坏（no_pick / lint 作废）⇒ 带参考重规划；③ 执行层回炉（卡 `on_replan`）⇒ 注入 `_replan_hint` 供下一轮规划。开关 `QD_WEB_REF=off|shadow|active`（默认 active，一处管三路）；进程内 TTL 缓存 `QD_WEB_REF_TTL`（默认 600s，底层 web_search 另有 120s 短缓存）。**参考 ≠ 证据**：只进规划输入，不进 `observation_corpus`，不参与数字溯源；结尾显式禁止引用其中数字。fail-open：检索异常/无结果 ⇒ 只回 metric 不注入。
+> **regime_winrate（市况胜率参考，shadow，`pre_plan` hook）**——把「当前市况格子里策略的历史命中率」在规划前注入，让档位/仓位跟着胜率走（此前只在统计报表里、从不影响选择）。finance 域专属（`domains: [finance]`，跨域装配不加载）；话术与阈值在 yaml 拔插配置（不写死档位名）；开关 `QD_CARD_REGIME_WINRATE` 默认 shadow（对照观测后再转正）。
+
 ### 3.17 混合动作与上下文外置（`code_call` + artifact，K3）
 
 > 总纲 `内核重构_总纲_20261218_TraeCode.md` H 节落地：**动作表示用混合式**——确定性操作走结构化
@@ -1074,11 +1082,13 @@ QDAgent._run_inner()
 
 | job | 频率 | 内容 |
 |---|---|---|
-| `auto_evaluate` | daily | 纯 T+N 评估：`evaluate_pending()`（写 `qd_agent_traces`）→ `resolve_due_claims(limit=200)` → `weight_feed.feed()` |
+| `auto_evaluate` | daily | 四步回评：`judgment.extract_pending()`（LLM 抽 code/verdict/expect）→ `evaluate_pending()`（pnl 算术判对错，无 LLM）→ `resolve_due_claims(limit=200)` → `weight_feed.feed()` |
 | `stat_mining` | daily | ②统计层切片挖掘（只读，§5.4） |
 | `v5_collection` | daily | v5 盘后采集（情境帧 D1/D2，不可重建） |
 | `skill_brew` | daily | 技能酿造（`skill_brewer.brew_skills`） |
 | `plan_cooc` | weekly（ISO 周幂等 + DOW 门控） | 共现权重 `build_and_save_weights` |
+
+> ★ **回评链路四步法（2026-12-22）**：`auto_evaluate` = ① `judgment.extract_pending`（LLM 一次调用抽 code/verdict/expect，**宽松契约**：能解析出三字段就进回评，解析不出就不进，框架不设 schema 门）→ ② `evaluate_pending`（读已落库 expect 与真实 pnl_pct 算术判对错，**无 LLM**——否则同一笔 pnl 今天判对明天判错，权重失去意义）→ ③ resolve → ④ weight_feed。样本入库两条互斥来源：技能逐票（技能脚本自己写 `qd_agent_traces`，确定性）+ 对话批量（`extract_pending`，LLM）；`extract_pending` SQL 排除 stock_code 非空的行，互不替代。
 
 各 job **独立 try（fail-soft，失败互不影响）**；`auto_evaluate` 失败仍 raise 回外层 except（保持 worker 健康计失败语义）。周幂等键记 `traces/maintenance_state.json`（比「today==周五」抗停摆；整周漏跑下周从全量历史重算，无实质损失）。
 

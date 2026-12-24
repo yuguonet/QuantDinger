@@ -14,6 +14,11 @@
   7. code_call 估算省步率：1 - 父 code_call 数 / 嵌套工具调用数（非实测 A/B）。
 
 token=0 输出（fail-open：trace/DB 不可用时退出码 0 但 metrics 全 null+note）。
+
+预选效用读数以 `tool_plan → tool_face_ready → tool_call` 执行轮为单位，计量单位是
+**工具-轮次**（每轮去重集合，不是调用次数）：候选覆盖含常驻层（active∪core）；
+未用 schema token 只覆盖按需层，且是 token-round 累积与 schema 长度估算，非 tokenizer
+精确值。搜索结果只存哈希，无法可靠识别「未预选后经搜索发现」的工具名，该指标留空。
 """
 from __future__ import annotations
 from ..paths import AGENT_ROOT, backend_root
@@ -69,12 +74,173 @@ def _segments(days: int) -> list:
     return out
 
 
+def _preselection_utility(days: int) -> dict:
+    """Measure candidate use per execution round without changing online selection."""
+    cutoff = (datetime.now() - timedelta(days=days)).timestamp()
+    if not TRACE.is_file():
+        return {"note": "trace 文件不存在", "rounds": 0}
+
+    # TraceAdapter.run_id identifies a cached agent/session, not an individual
+    # request. Pair events within that stream by tool-face boundaries instead.
+    def event_ts(event):
+        try:
+            return float(event.get("ts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    streams: dict[str, list] = {}
+    unidentified_events = 0
+    for line in TRACE.read_text(encoding="utf-8", errors="replace").splitlines()[-50000:]:
+        try:
+            event = json.loads(line)
+        except Exception:
+            continue
+        trace_id = str(event.get("run_id") or "")
+        if trace_id:
+            streams.setdefault(trace_id, []).append(event)
+        elif event.get("event") in ("tool_plan", "tool_face_ready", "tool_call"):
+            unidentified_events += int(event_ts(event) >= cutoff)
+
+    rounds = []
+    unpaired_plans = 0
+    unpaired_faces = 0
+    for events in streams.values():
+        pending_candidates = None
+        active_round = None
+
+        def finish_round():
+            nonlocal active_round
+            if active_round is not None:
+                rounds.append(active_round)
+                active_round = None
+
+        for event in events:
+            kind = event.get("event")
+            if kind == "tool_plan":
+                if pending_candidates is not None:
+                    unpaired_plans += int(pending_candidates["ts"] >= cutoff)
+                pending_candidates = {
+                    "selected": {
+                        str(name) for name in (event.get("selected") or [])
+                        if isinstance(name, str) and name
+                    },
+                    "task_mode": str(event.get("task_mode") or "").strip() or "unknown",
+                    "ts": event_ts(event),
+                }
+            elif kind == "tool_face_ready":
+                finish_round()
+                if pending_candidates is None:
+                    unpaired_faces += int(event_ts(event) >= cutoff)
+                    active_round = None
+                    continue
+                active_round = {
+                    "selected": pending_candidates["selected"],
+                    "task_mode": pending_candidates["task_mode"],
+                    "used": set(),
+                    "active": {str(x) for x in (event.get("active_tool_names") or [])},
+                    "core": {str(x) for x in (event.get("core_tool_names") or [])},
+                    "tokens": event.get("per_tool_tokens") or {},
+                    "started_at": event_ts(event),
+                }
+                pending_candidates = None
+            elif kind == "tool_call" and active_round is not None:
+                tool = str(event.get("tool") or "")
+                if tool:
+                    active_round["used"].add(tool)
+            elif kind == "tool_face_final":
+                finish_round()
+
+        finish_round()
+        if pending_candidates is not None:
+            unpaired_plans += int(pending_candidates["ts"] >= cutoff)
+
+    measured = [item for item in rounds if item["started_at"] >= cutoff]
+
+    def _acc(bucket: dict, item: dict) -> None:
+        bucket["rounds"] += 1
+        bucket["candidate_pairs"] += len(item["selected"])
+        bucket["candidate_pairs_used"] += len(item["selected"] & item["used"])
+        bucket["used_pairs"] += len(item["used"])
+        bucket["used_in_face_pairs"] += len(item["used"] & (item["active"] | item["core"]))
+
+    def _empty() -> dict:
+        return {"rounds": 0, "candidate_pairs": 0, "candidate_pairs_used": 0,
+                "used_pairs": 0, "used_in_face_pairs": 0}
+
+    def _ratio(num: int, den: int):
+        return round(num / den, 4) if den else None
+
+    def _row(bucket: dict) -> dict:
+        return {
+            "rounds": bucket["rounds"],
+            "candidate_pairs": bucket["candidate_pairs"],
+            "candidate_pairs_used": bucket["candidate_pairs_used"],
+            "candidate_use_rate": _ratio(bucket["candidate_pairs_used"],
+                                         bucket["candidate_pairs"]),
+            "used_pairs": bucket["used_pairs"],
+            "used_in_face_rate": _ratio(bucket["used_in_face_pairs"], bucket["used_pairs"]),
+        }
+
+    overall = _empty()
+    by_mode: dict = {}
+    unused_tool_rounds: dict = {}
+    unused_schema_tokens = 0
+    unused_tokens_unpriced = 0
+    for item in measured:
+        _acc(overall, item)
+        mode = item["task_mode"] or "unknown"
+        _acc(by_mode.setdefault(mode, _empty()), item)
+        for name in (item["active"] - item["used"]):
+            unused_tool_rounds[name] = unused_tool_rounds.get(name, 0) + 1
+            if name in item["tokens"]:
+                unused_schema_tokens += int(item["tokens"].get(name) or 0)
+            else:
+                unused_tokens_unpriced += 1
+
+    return {
+        "unit": "工具-轮次（每轮去重，不是调用次数）",
+        "rounds": len(measured),
+        "rounds_with_candidates": sum(1 for item in measured if item["selected"]),
+        "candidate_pairs": overall["candidate_pairs"],
+        "candidate_pairs_used": overall["candidate_pairs_used"],
+        "candidate_pairs_unused": (
+            overall["candidate_pairs"] - overall["candidate_pairs_used"]),
+        "candidate_use_rate": _ratio(overall["candidate_pairs_used"],
+                                     overall["candidate_pairs"]),
+        "used_pairs": overall["used_pairs"],
+        "used_in_face_pairs": overall["used_in_face_pairs"],
+        "used_in_face_rate": _ratio(overall["used_in_face_pairs"], overall["used_pairs"]),
+        "selected_share_of_used_tools": _ratio(overall["candidate_pairs_used"],
+                                               overall["used_pairs"]),
+        "unused_schema_tokens": unused_schema_tokens,
+        "unused_tokens_unpriced": unused_tokens_unpriced,
+        "unused_tool_rounds_top5": sorted(unused_tool_rounds.items(),
+                                          key=lambda kv: -kv[1])[:5],
+        "by_task_mode": {mode: _row(bucket) for mode, bucket in sorted(by_mode.items())},
+        "unpaired_plan_events": unpaired_plans,
+        "unpaired_tool_face_events": unpaired_faces,
+        "unidentified_events": unidentified_events,
+        "discovered_unselected_tool_names": None,
+        "discovery_note": (
+            "tool_result 仅记录输出哈希，无法还原搜索结果中的工具名；"
+            "不能据此判定未预选后经搜索发现的工具。"
+        ),
+        "scope_note": (
+            "used_in_face_rate 分子含常驻层（active∪core）；unused_schema_tokens 只覆盖"
+            "按需层（core 仅有 core_schema_tokens 总数，无法逐工具归因），且为"
+            "token-round 累积、schema 长度估算；unused_tool_rounds_top5 为工具在各轮"
+            "未被调用的次数，不是唯一工具数。"
+        ),
+    }
+
+
 def compute(days: int) -> dict:
     segs = _segments(days)
     total = len(segs)
     if total == 0:
         return {"note": "近 %d 天无 run 段（trace 空或全超龄）" % days,
-                "total_runs": 0}
+                "total_runs": 0,
+                "preselection_utility": _preselection_utility(days)}
     fields = {"tool_banned": 0, "status_grounding_failed": 0, "case_injected": 0,
               "claim_dropped": 0, "claim_extracted": 0,
               "candidate_cover_hit": 0, "candidate_cover_total": 0,
@@ -195,6 +361,7 @@ def compute(days: int) -> dict:
     return {
         "window_days": days,
         "total_runs": total,
+        "preselection_utility": _preselection_utility(days),
         "metrics": {
             "candidate_pipeline_hit_rate": round(
                 fields["candidate_cover_hit"] / fields["candidate_cover_total"], 4)
@@ -226,8 +393,12 @@ def compute(days: int) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--preselection-only", action="store_true",
+                    help="只读预选候选使用率，不查询数据库或其它指标")
     args = ap.parse_args(argv)
-    out = compute(args.days)
+    out = ({"window_days": args.days,
+            "preselection_utility": _preselection_utility(args.days)}
+           if args.preselection_only else compute(args.days))
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 

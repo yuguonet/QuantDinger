@@ -50,6 +50,11 @@ CAPS: Dict[str, CapSpec] = {
                                    "QD_EXT_TIMEOUT_CN_FIN_REPORT", is_object, timeout=40.0),
     "stock_basic": CapSpec("stock_basic", "sequential", (),
                            "QD_EXT_TIMEOUT_STOCK_BASIC", is_rows),
+    # stock_tags: 全市场个股行业 + 概念 + 省份 + 股本（em_basic：CORETHEME
+    # 三分区全量分页 + 腾讯行情批量市值反推）。全量同步体量大，timeout=300。
+    # 失败语义 fail-open 在落库侧（basicinfo_db 按字段值判非空才覆盖）。
+    "stock_tags": CapSpec("stock_tags", "sequential", (),
+                          "QD_EXT_TIMEOUT_STOCK_TAGS", is_rows, timeout=300.0),
     # trading_calendar: 整表无参（provider 签名不收 date）；validator 必须 is_rows，
     # 写成 is_object 会让 akshare 源的信封恒判不合协议。
     "trading_calendar": CapSpec("trading_calendar", "sequential", (),

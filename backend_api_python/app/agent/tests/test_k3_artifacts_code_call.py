@@ -307,6 +307,58 @@ def test_metrics_readout_code_call_rates(tmp_path, monkeypatch):
     assert result["raw"]["code_call_nested_failed"] == 1
 
 
+def test_metrics_readout_preselection_utility_pairs_each_trace_stream(tmp_path, monkeypatch):
+    import time
+    from app.agent.scripts import metrics_readout
+
+    now = time.time()
+    events = [
+        {"run_id": "session-a", "event": "tool_plan", "selected": ["alpha", "beta"]},
+        {"run_id": "session-b", "event": "tool_plan", "selected": ["gamma"]},
+        {"run_id": "session-a", "event": "tool_face_ready", "ts": now},
+        {"run_id": "session-b", "event": "tool_face_ready", "ts": now},
+        {"run_id": "session-b", "event": "tool_call", "tool": "gamma"},
+        {"run_id": "session-a", "event": "tool_call", "tool": "alpha"},
+        {"run_id": "session-a", "event": "tool_call", "tool": "common_tool"},
+        {"run_id": "session-a", "event": "tool_face_final"},
+        {"run_id": "session-b", "event": "tool_face_final"},
+        {"run_id": "session-a", "event": "tool_plan", "selected": ["unused"]},
+        {"run_id": "session-a", "event": "tool_face_ready", "ts": now},
+        {"run_id": "session-a", "event": "tool_face_final"},
+    ]
+    trace = tmp_path / "qd_agent_runs.jsonl"
+    trace.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    monkeypatch.setattr(metrics_readout, "TRACE", trace)
+
+    result = metrics_readout._preselection_utility(30)
+
+    assert result["rounds"] == 3
+    assert result["rounds_with_candidates"] == 3
+    assert result["selected_tool_rounds"] == 4
+    assert result["selected_tool_rounds_used"] == 2
+    assert result["selected_tool_rounds_unused"] == 2
+    assert result["candidate_use_rate"] == 0.5
+    assert result["selected_share_of_used_tools"] == 0.6667
+    assert result["discovered_unselected_tool_names"] is None
+
+
+def test_metrics_readout_preselection_only_skips_database_metrics(tmp_path, monkeypatch, capsys):
+    from app.agent.scripts import metrics_readout
+
+    trace = tmp_path / "qd_agent_runs.jsonl"
+    trace.write_text("", encoding="utf-8")
+    monkeypatch.setattr(metrics_readout, "TRACE", trace)
+    monkeypatch.setattr(
+        metrics_readout, "compute",
+        lambda days: (_ for _ in ()).throw(AssertionError("full metrics should not run")),
+    )
+
+    assert metrics_readout.main(["--days", "30", "--preselection-only"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["window_days"] == 30
+    assert result["preselection_utility"]["rounds"] == 0
+
+
 def test_code_call_failure_is_not_trace_success(tmp_path):
     from app.agent.audit.trace_adapter import TraceAdapter
     trace = TraceAdapter(out_dir=tmp_path)

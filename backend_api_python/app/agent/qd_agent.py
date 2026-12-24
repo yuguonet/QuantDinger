@@ -87,7 +87,7 @@ from .qd_tool_face import warmup_tool_face, ToolFaceService
 from .qd_plan import PlanService
 from .qd_guards import GuardService
 from .qd_budgeting import BudgetService, register_budget_hooks
-from .qd_aftercare import AftercareService, register_aftercare_hooks
+from .qd_aftercare import AftercareService, _strip_prefetch, register_aftercare_hooks
 from .qd_grounding import GroundingService, _label_hold
 
 
@@ -1195,7 +1195,8 @@ class QDAgent(MimocodeAgent):
             self._qd_force_replan = ""              # 换参回炉理由（拼进 hint 后消费一次清空）
             self._qd_last_skill_fp = ""             # 最近成功 run_skill 的 full_path 锚点（复用）
             # 自适应步数预算：显式 QD_STEP_LIMIT（>0）优先；否则由
-            # `_run_inner` 按规划文本步骤数设 3×step+2（上限 24），run 结束恢复原值。
+            # `_run_inner` 按「## 执行阶段」步骤数设 5×step+4（上限 QD_PLAN_STEP_CAP=64），
+            # run 结束在 `_run_inner` 的恢复点还原原值。
             self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
             self._qd_plan_body_paths = []
             _cap = _plan_rounds_cap()
@@ -1227,7 +1228,11 @@ class QDAgent(MimocodeAgent):
             # demo/native 工具场景放行编造数字（test_4 回归根因）。
             # 每 run 重设（防会话复用残留）；续写内联版由 plan_prerun 放 pending 优先。
             _pq = str(getattr(self, "_qd_pending_last_query", "") or "")
-            self.last_user_query = _pq or str(task or "")
+            # 回炉轮的 task 是 prefetch 拼装块（记忆/RAG/技能正文 + `[用户问题]`）。
+            # 直接落成 last_user_query 会让下游把技能正文当用户问句：实测
+            # 2026-12-23 web_ref 检索词被污染成 `[相关技能：market-screener]…`，
+            # 预选 goal 同样被带偏。统一剥成用户原问再挂（与 qd_aftercare 同源）。
+            self.last_user_query = _pq or _strip_prefetch(str(task or ""))
             self._qd_pending_last_query = ""
             _round = 0
             # 续跑轮合并到原 root（2026-12-22）：同一 run 的所有轮次共享 run_key，
@@ -1646,10 +1651,19 @@ class QDAgent(MimocodeAgent):
             if _dels and _plan_mode != "F":   # 锻造轮禁答：不列用户交付要求（否则 agent 会去交付而非锻造）
                 lines.append("交付要求（交付时须逐条覆盖）：")
                 lines += [f"  {i}. {d}" for i, d in enumerate(_dels, 1)]
-            # 自适应步数预算：仅模式 G 的 plan_text 带 ### N. 步骤时按步数放大。
+            # 自适应步数预算：仅模式 G 的「## 执行阶段」按步数放大。
+            # 2026-12-23：原正则只认 `### N.`，而 G 模板实际输出 `1.`（task_plan.yaml
+            # 执行阶段示例），恒不命中 ⇒ 预算从未放大。改为限定执行阶段段落、兼容
+            # `1.` 与 `### 1.` 两种写法（模型两种都会写）。
             import re as _re
-            _step_count = 0 if _skill else len(_re.findall(r'^###\s+\d+\.', _plan_text or '', _re.M))
-            if _step_count > 0 and int(getattr(self, "_qd_step_limit_orig", 0) or 0) <= 0:
+            _stage = _re.search(r'^##\s+执行阶段\s*$(.*?)(?=^##\s+|\Z)',
+                                _plan_text or '', _re.M | _re.S)
+            _step_count = 0 if (_skill or not _stage) else len(
+                _re.findall(r'^\s*(?:#{2,4}\s*)?\d+\.', _stage.group(1), _re.M))
+            # 放大条件 = 用户**未显式**设 QD_STEP_LIMIT（`step_limit_explicit`）。
+            # 不能用 `_qd_step_limit_orig <= 0`：默认档会被 MAX_TOOL_ROUNDS 填成正数，
+            # 该判据恒不成立（2026-12-23 实测）。
+            if _step_count > 0 and not getattr(self.config, "step_limit_explicit", False):
                 # 上限放宽（2026-12-11）：24 → 48（env 可调）——大规划 3k 字
                 # 场景（回测框架级）按旧上限 3×步骤+2 会被腰斩；倍数同步 3→4。
                 self.config.step_limit = min(

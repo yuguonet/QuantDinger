@@ -129,9 +129,9 @@ def test_executable_skills_matches_single_source(_reset_cache):
     from app.agent.scripts.skill_run import EXECUTABLE_SKILLS as WL
     got = qs._executable_skills()
     assert got == dict(WL), "取到的白名单必须等于真源（不是抄一份）"
-    # 2026-12-20：stock-analyzer 已从工作区移除 ⇒ 不再硬编码该键；只钉住
-    # 「至少有一个真实可执行技能」且键为连字符口径（真源仍由目录自动发现保证）。
-    assert "market-screener" in got, f"可执行技能名单异常：{sorted(got)}"
+    assert got, "可执行技能名单为空（技能目录自动发现失效）"
+    assert all("_" not in k for k in got), (
+        f"EXECUTABLE_SKILLS 键应为连字符口径（与目录名统一）：{sorted(got)}")
 
 
 def test_qd_service_does_not_read_skill_run(_reset_cache):
@@ -264,12 +264,13 @@ def test_executable_lookup_hits_after_normalization():
     钉住：①白名单键就是连字符口径；②归一化后的名字仍是白名单里的有效键。
     """
     wl = qs._executable_skills()
-    # 2026-12-20：stock-analyzer 已移除；「连字符口径」用现存键验证即可。
-    assert "market-screener" in wl, (
+    assert wl, "EXECUTABLE_SKILLS 为空（技能目录自动发现失效）"
+    _name = sorted(wl)[0]
+    assert "_" not in _name, (
         f"EXECUTABLE_SKILLS 键应为连字符口径（与显示名/目录名统一）：{sorted(wl)}")
-    fk = _FakeSkillsNames({"market-screener": "market-screener"})
-    canon = qs._canonical_skill_name(fk, "market-screener")
-    assert canon == "market-screener", "归一化应幂等（显示名==目录名）"
+    fk = _FakeSkillsNames({_name: _name})
+    canon = qs._canonical_skill_name(fk, _name)
+    assert canon == _name, "归一化应幂等（显示名==目录名）"
     assert wl.get(canon) is not None, (
         "归一化后未命中 EXECUTABLE_SKILLS ⇒ _prefetch 会退化为灌正文（分发卡片功能失效）")
 
@@ -361,3 +362,41 @@ def test_run_inner_consumes_prefetch_force_tools():
         "不会被激活（解耦修复失效）")
     assert "activate_tools(_force," in src.replace(" ", "").replace("\t", ""), (
         "未在 _run_inner 里对 force 工具调用 activate_tools")
+
+
+class _FakeSkillsBm25(_FakeSkillsForPrefetch):
+
+    def __init__(self, cands, mapping, hits, bodies=None):
+        super().__init__(cands, mapping, bodies)
+        self._hits = list(hits)
+
+    def match_skills(self, message, top_k=3):
+        return list(self._hits)
+
+
+def _bm25_auto_skills():
+    return _FakeSkillsBm25(
+        [{"name": "market-screener", "description": "全市场选股"}],
+        {"market-screener": "market_screener"},
+        [{"name": "market-screener", "tier": "auto", "score": 0.5,
+          "matched_by": "bm25"}],
+        bodies={"market-screener": "正文"})
+
+
+def test_prefetch_g_mode_bm25_auto_listed_not_injected(monkeypatch):
+    monkeypatch.setattr(qs, "_executable_skills", lambda: {})
+    svc = qs.QDAgentService(skills=_bm25_auto_skills())
+    svc._qd_plan_flags["s"] = {"g": True}
+    report = _prefetch_report(monkeypatch, svc)
+    blk = [b for b in report["blocks"] if b.get("kind") == "skill"][0]
+    assert blk["injected"] is False
+    assert blk["chars"] == 0
+    assert "market-screener" in blk["rank_hint"]
+
+
+def test_prefetch_non_g_bm25_auto_injected(monkeypatch):
+    monkeypatch.setattr(qs, "_executable_skills", lambda: {})
+    svc = qs.QDAgentService(skills=_bm25_auto_skills())
+    report = _prefetch_report(monkeypatch, svc)
+    blk = [b for b in report["blocks"] if b.get("kind") == "skill"][0]
+    assert blk["injected"] is True

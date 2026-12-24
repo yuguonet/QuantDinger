@@ -3,10 +3,16 @@
 ## 项目：QuantDinger
 - **本地调试根目录**: D:/QuantDinger
 - **用途**: A股量化交易系统，小资金中短线快速复利,追求单位时间收益比
-- **调试技术栈**: Python 后端 (Flask + mimo agents + quantdinger) + Vue 前端 + PostgreSQL
+- **调试技术栈**: Python 后端 (Flask + quantdinger) + Vue 前端 + PostgreSQL
 - **用户环境**: Windows10 + 64G, D:\QuantDinger, powershell, vscode, 虚拟环境 Python 3.12
-- **虚拟环境位置**: D:\QuantDinger\.venv 也就是当前系统根目录下.venv目录
+- **虚拟环境**: D:\QuantDinger\.venv 也就是当前系统根目录下.venv目录
 - **前后端根目录**: 前端运行(Docker)根目录: QuantDinger-Vue 后端运行(Docker)根目录:backend_api_python
+- **核心内容**:
+    backend_api_python/app/agent/    智能体
+    backend_api_python/app/watchlist    自选股列表
+    backend_api_python/app/screener    筛股器
+    backend_api_python/app/data_source    数据源
+
 ## 关键设计文档
 - docs目录中及根目录/当前系统目录下
 
@@ -39,6 +45,7 @@
 - 文件代码长度不作为问题处理
 - tmp*,test*,del*目录内的文件以及tmp*,test*,开头的文件都可以随意删除和重建,不影响项目整体结构和功能
 - 子项目以模块形式存在,每个模块一个目录,内部都以相对路径为准,临时文件,测试文件,守卫文件不在约束范围内
+- 所有实测都需要加载虚拟环境才能正常运行
 
 ## 数据库
 - **类型**: PostgreSQL, 两个库:库1:CNStock_db 库2:QuantDinger_db

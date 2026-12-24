@@ -51,13 +51,17 @@ basicinfo_db.py — A股全市场股票基本信息读写
   数据同步策略
 ═══════════════════════════════════════════════════════════════════════════════
 
-  sync_from_remote() 做的是"全量代码列表同步"，只拉代码+名称+交易所：
-    源1: 巨潮资讯 all_stock.json（HTTP，单次请求，沪深北交所全覆盖）
-    源2: 新浪财经 Market_Center API（备选，分页）
-    源3: AkShare stock_info_a_code_name()（兜底）
+  sync_from_remote() 做的是"全量同步"：代码+名称+交易所 + 行业(L1) + 概念
+  + 省份 + 总股本/流通股本。
+    清单源: coord_basic "stock_basic"（cninfo/akshare/zzshare 多源自动选源降级）
+    行业/概念/省份/股本: coord_basic "stock_tags"（provider_basic/em_basic：
+      CORETHEME 行业/概念/板块三分区（em_get 标准通道）+ 腾讯行情批量市值
+      反推股本 —— 裸 requests 过不了东财 CDN 指纹拦截，2026-12-23 收敛）。
 
-  行业、股本、市盈率等「详情字段」不全量拉（6000 只逐个取太慢），
-  详情字段（行业、股本等）按需单只补充。
+  行业取申万 L1（滤除 L2/L3 子级如"电机Ⅱ/Ⅲ"），省份取地域板块
+  （剥"板块"后缀），概念滤除融资融券/深股通等噪声属性标签，股本取
+  腾讯行情市值/价格反推（流通/总比例自洽校验防字段漂移）。
+  市盈率等其余详情字段仍按需单只补充。
 
   UPSERT 冲突策略：
     - symbol 已存在 → 更新名称和交易所（这两个可能变）
@@ -125,6 +129,13 @@ MARKET = "CNStock"
 #   - VARCHAR 长度留余量，避免截断
 #   - 数值字段用 DOUBLE PRECISION（市值可能超 2^31）
 #   - updated_at 自动记录最后写入时间，用于判断数据新鲜度
+# 旧库升级：province 列后加（2026-12-23 新增）。CREATE TABLE IF NOT EXISTS
+# 不会给已存在的表补列，须显式 ALTER；幂等，重复执行安全。
+_PROVINCE_MIGRATION_DDL = (
+    "ALTER TABLE stock_basic_info "
+    "ADD COLUMN IF NOT EXISTS province VARCHAR(50) DEFAULT ''"
+)
+
 TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS stock_basic_info (
     symbol    VARCHAR(10)  PRIMARY KEY,   -- 6位纯数字代码，如 600519
@@ -132,6 +143,7 @@ CREATE TABLE IF NOT EXISTS stock_basic_info (
     market_cn        VARCHAR(10)  NOT NULL,       -- 交易所：SH(沪) / SZ(深) / BJ(北)
     industry      VARCHAR(50)  DEFAULT '',     -- 所属行业（如 "白酒"），按需补充
     concepts      TEXT         DEFAULT '',     -- 所属概念（逗号分隔，如 "锂电池,新能源"），按需补充
+    province      VARCHAR(50)  DEFAULT '',     -- 省份（如 "广东"），地域板块归属，按需补充
     list_date     VARCHAR(20)  DEFAULT '',     -- 上市日期（如 "2001-08-27"），按需补充
     total_shares  DOUBLE PRECISION DEFAULT 0,  -- 总股本（股），按需补充，0 表示未知
     circ_shares   DOUBLE PRECISION DEFAULT 0,  -- 流通股本（股），按需补充
@@ -260,6 +272,8 @@ class StockBasicDB:
         with pool.cursor() as cur:
             # 建表
             cur.execute(TABLE_DDL)
+            # 旧库补列（province，幂等）
+            cur.execute(_PROVINCE_MIGRATION_DDL)
             # 建索引（逐条执行，单条失败不影响其他）
             for ddl in INDEX_DDLS:
                 cur.execute(ddl)
@@ -305,7 +319,8 @@ class StockBasicDB:
 
         ── Args ──
             stocks: 股票信息列表，每条至少包含 symbol 和 name
-                    可选字段: market_cn, industry, list_date, total_shares, circ_shares, status
+                    可选字段: market_cn, industry, concepts, province,
+                              list_date, total_shares, circ_shares, status
 
         ── Returns ──
             {
@@ -349,6 +364,7 @@ class StockBasicDB:
                 market_cn,                       # market_cn
                 item.get("industry", ""),        # industry（默认空串）
                 item.get("concepts", ""),        # concepts（默认空串，逗号分隔）
+                item.get("province", ""),        # province（默认空串）
                 item.get("list_date", ""),       # list_date（默认空串）
                 float(item.get("total_shares", 0) or 0),  # total_shares（None → 0）
                 float(item.get("circ_shares", 0) or 0),   # circ_shares
@@ -367,7 +383,7 @@ class StockBasicDB:
 
         sql = """
             INSERT INTO stock_basic_info
-                (symbol, name, market_cn, industry, concepts, list_date,
+                (symbol, name, market_cn, industry, concepts, province, list_date,
                  total_shares, circ_shares, status, updated_at)
             VALUES %s
             ON CONFLICT (symbol) DO UPDATE SET
@@ -380,6 +396,7 @@ class StockBasicDB:
                 --   如果 new 非空   → NULLIF 返回 new → COALESCE 返回 new
                 industry   = COALESCE(NULLIF(EXCLUDED.industry, ''), stock_basic_info.industry),
                 concepts   = COALESCE(NULLIF(EXCLUDED.concepts, ''), stock_basic_info.concepts),
+                province   = COALESCE(NULLIF(EXCLUDED.province, ''), stock_basic_info.province),
                 list_date  = COALESCE(NULLIF(EXCLUDED.list_date, ''), stock_basic_info.list_date),
                 -- 数值字段：只在新值 > 0 时覆盖（0 表示"未知"，不覆盖已知值）
                 total_shares = CASE WHEN EXCLUDED.total_shares > 0 THEN EXCLUDED.total_shares ELSE stock_basic_info.total_shares END,
@@ -506,6 +523,7 @@ class StockBasicDB:
                 "market_cn": str,       -- 交易所：SH / SZ / BJ
                 "industry": str,        -- 所属行业，如 "白酒"
                 "concepts": str,        -- 所属概念（逗号分隔），如 "锂电池,新能源"
+                "province": str,         -- 省份，如 "贵州"
                 "list_date": str,       -- 上市日期，如 "2001-08-27"
                 "total_shares": float,  -- 总股本（股），0 表示未知
                 "circ_shares": float,   -- 流通股本（股）
@@ -526,7 +544,7 @@ class StockBasicDB:
         with pool.cursor() as cur:
             # 优先级1: 按 symbol 精确匹配
             cur.execute(
-                "SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                "SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                 "       total_shares, circ_shares, status, updated_at "
                 "FROM stock_basic_info WHERE symbol = %s",
                 (keyword,),
@@ -537,7 +555,7 @@ class StockBasicDB:
 
             # 优先级2: 按 name 精确匹配
             cur.execute(
-                "SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                "SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                 "       total_shares, circ_shares, status, updated_at "
                 "FROM stock_basic_info WHERE name = %s",
                 (keyword,),
@@ -581,7 +599,7 @@ class StockBasicDB:
         pool = self._get_pool()
         with pool.cursor() as cur:
             cur.execute(
-                f"SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                f"SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                 f"       total_shares, circ_shares, status, updated_at "
                 f"FROM stock_basic_info {where} ORDER BY symbol",
                 params,
@@ -625,7 +643,7 @@ class StockBasicDB:
                 pool = self._get_pool()
                 with pool.cursor() as cur:
                     cur.execute(
-                        "SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                        "SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                         "       total_shares, circ_shares, status, updated_at "
                         "FROM stock_basic_info "
                         "WHERE (symbol LIKE %s OR name LIKE %s) AND status = 'active' "
@@ -817,7 +835,7 @@ class StockBasicDB:
         if status:
             with pool.cursor() as cur:
                 cur.execute(
-                    "SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                    "SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                     "       total_shares, circ_shares, status, updated_at "
                     "FROM stock_basic_info "
                     "WHERE concepts LIKE %s AND status = %s ORDER BY symbol",
@@ -827,7 +845,7 @@ class StockBasicDB:
         else:
             with pool.cursor() as cur:
                 cur.execute(
-                    "SELECT symbol, name, market_cn, industry, concepts, list_date, "
+                    "SELECT symbol, name, market_cn, industry, concepts, province, list_date,"
                     "       total_shares, circ_shares, status, updated_at "
                     "FROM stock_basic_info "
                     "WHERE concepts LIKE %s ORDER BY symbol",
@@ -927,16 +945,16 @@ class StockBasicDB:
 
         ── 同步范围 ──
 
-        只同步「代码 + 名称 + 交易所」这三个基础字段。
-        行业、市值、市盈率等详情字段不在此同步（太慢），
-        按需单只补充。
+        1. 代码 + 名称 + 交易所（全量 UPSERT）
+        2. 行业 + 概念 + 省份 + 总股本/流通股本（一次 `stock_tags`，
+           经 data_sources 标准通道；行业滤 L2/L3、概念滤噪声标签、
+           股本腾讯行情市值/价格反推）
 
         ── 数据源 ──
 
-        统一走 app/data_sources 的 `stock_basic` kind（coord_basic）：
-        provider_basic 现有 cninfo / sina / akshare 三家，选源、排序、
-        降级、熔断全在 data_sources 层内完成；本模块只发一次调用，
-        不再自建兜底链（2026-10-28 外围收敛方案 §2）。
+        统一走 app/data_sources 的 coordinate()（coord_basic）：
+        本模块不再直连任何远程接口（2026-12-23 收敛：裸 requests
+        过不了东财 CDN 指纹拦截，直连代码已全部移除）。
 
         失败 → 返回 {"source": "none", "fetched": 0}
 
@@ -972,6 +990,10 @@ class StockBasicDB:
         result = self.upsert_stocks(stocks)
         result["source"] = source
         result["fetched"] = len(stocks)
+
+        # ── 行业/概念/省份/股本同步（一次 stock_tags，data_sources 标准通道）──
+        tags_result = self._update_tags()
+        result["tags"] = tags_result
 
         # ── 停牌/退市检测 ──
         # 各数据源只返回当前有交易的股票，停牌/退市的不会出现。
@@ -1083,6 +1105,200 @@ class StockBasicDB:
         return stocks, out.get("source") or "none"
 
     # ────────────────────────────────────────────────────────────────────
+    # 行业/概念/省份/股本同步（一次 stock_tags，经 data_sources 标准通道）
+    # 2026-12-23：直连 HTTP 全部移除（东财 CDN 指纹拦截裸 requests）。
+    # 行业 L1 过滤 / 概念噪声过滤是落库侧域知识，数据源层只给原始值。
+    # 概念数据源：CORETHEME 概念分区（探测结论：akshare 概念实现在本环境
+    # 全不通，push2 封、同花顺成分接口 code_map 缺失、富途缺板块名）。
+    # ────────────────────────────────────────────────────────────────────
+
+    # 噪声概念标签：不构成「明显概念和明显板块」（与旧版同表）
+    _SKIP_CONCEPT_NAMES = frozenset({
+        "融资融券", "深股通", "沪股通", "MSCI中国", "标准普尔", "富时罗素",
+        "HS300_", "上证180_", "上证50_", "央视50_", "东方财富热股",
+        "百元股", "低价股", "高价股", "大盘股", "中盘股", "小盘股",
+        "权重股", "行业龙头", "机构重仓", "证金持股", "社保重仓",
+        "预盈预增", "预亏预减", "业绩报告", "年报", "半年报",
+        "新股", "次新股", "ST板块", "退市警示",
+        # 申万二级/三级子行业标签，不应作为概念
+        "电机Ⅱ", "电机Ⅲ",
+    })
+
+    def _update_tags(self) -> Dict[str, Any]:
+        """全市场行业 + 概念 + 省份 + 股本（一次 stock_tags）。
+
+        ── 数据通道 ──
+          coordinate("stock_tags") → em_basic（CORETHEME 行业/概念/板块三分区
+          + 腾讯行情批量市值反推股本）
+
+        ── 合并语义 ──
+          - 行业：DB ∪ remote（并集去重排序），滤 L2/L3 子级
+          - 概念：DB ∪ remote（并集去重排序），滤噪声属性标签
+          - 省份：DB ∪ remote（并集去重排序），BOARD_TYPE 已预分区无需过滤
+          - 总股本/流通股本：远程非零才覆盖（0 = 未知/失败，保留库内旧值）
+          - 整条 remote 失败（ok=False）→ 跳过，fail-open，不动库内数据
+
+        ── Returns ──
+            {"industry": n, "province": n, "concepts": n,
+             "total_shares": n, "circ_shares": n, "updated": n}
+        """
+        from app.data_sources.coord_basic import coordinate
+
+        out = coordinate("stock_tags")
+        rows = (out.get("data") or {}).get("rows") or []
+        if not out.get("ok") or not rows:
+            logger.warning("[tags] stock_tags 拉取失败: %s", out.get("error"))
+            return {"industry": 0, "province": 0, "concepts": 0,
+                    "total_shares": 0, "circ_shares": 0, "updated": 0, "errors": 1}
+
+        new_industry: Dict[str, str] = {}
+        new_concepts: Dict[str, str] = {}
+        new_province: Dict[str, str] = {}
+        new_total: Dict[str, float] = {}
+        new_circ: Dict[str, float] = {}
+        for r in rows:
+            code = str(r.get("code") or "").strip()
+            if not code or len(code) != 6 or not code.isdigit():
+                continue
+            ind = str(r.get("industry") or "")
+            con = str(r.get("concepts") or "")
+            prov = str(r.get("province") or "")
+            ts = float(r.get("total_shares") or 0)
+            cs = float(r.get("circ_shares") or 0)
+            if ind:
+                new_industry[code] = ind
+            if con:
+                new_concepts[code] = con
+            if prov:
+                new_province[code] = prov
+            if ts > 0:
+                new_total[code] = ts
+            if cs > 0:
+                new_circ[code] = cs
+
+        return self._write_tags(new_industry, new_concepts, new_province,
+                                new_total, new_circ)
+
+    def _write_tags(self, new_industry: Dict[str, str], new_concepts: Dict[str, str],
+                    new_province: Dict[str, str],
+                    new_total: Dict[str, float], new_circ: Dict[str, float]) -> Dict[str, Any]:
+        """DB ∪ remote 合并写回行业（L1 过滤）+ 概念（滤噪声）+ 省份 + 股本。
+
+        先读库内现值再并 remote：失败/空值不会冲掉已有详情（与 upsert_stocks
+        的 COALESCE 策略一致）；行业/概念/省份整串覆盖写回（合并后可能为空，
+        空串也写，用于清掉历史 L2/L3 子级 / 噪声标签 / 旧省份）。
+        """
+        pool = self._get_pool()
+
+        with pool.cursor() as cur:
+            cur.execute(
+                "SELECT symbol, industry, concepts, province, "
+                "       total_shares, circ_shares FROM stock_basic_info"
+            )
+            old_industry: Dict[str, str] = {}
+            old_concepts: Dict[str, str] = {}
+            old_province: Dict[str, str] = {}
+            old_total: Dict[str, float] = {}
+            old_circ: Dict[str, float] = {}
+            for sym, ind, con, prov, ts, cs in cur.fetchall():
+                if ind:
+                    old_industry[sym] = ind
+                if con:
+                    old_concepts[sym] = con
+                if prov:
+                    old_province[sym] = prov
+                if ts and ts > 0:
+                    old_total[sym] = float(ts)
+                if cs and cs > 0:
+                    old_circ[sym] = float(cs)
+
+        def _merge_str(old_map: Dict[str, str], new_map: Dict[str, str],
+                      is_noise=lambda name: False) -> Dict[str, str]:
+            """UTF-8 文本字段并集合并；is_noise 判定在合并两侧都做（清历史噪声）。"""
+            merged: Dict[str, str] = {}
+            for code in set(old_map) | set(new_map):
+                tags = set()
+                for src in (old_map.get(code, ""), new_map.get(code, "")):
+                    for t in src.split(","):
+                        t = t.strip()
+                        if t and not is_noise(t):
+                            tags.add(t)
+                merged[code] = ",".join(sorted(tags))
+            return merged
+
+        merged_industry = _merge_str(old_industry, new_industry,
+                                    is_noise=lambda n: "Ⅱ" in n or "Ⅲ" in n)
+        merged_concepts = _merge_str(old_concepts, new_concepts,
+                                     is_noise=lambda n: n in self._SKIP_CONCEPT_NAMES)
+        merged_province = _merge_str(old_province, new_province)
+
+        with pool.cursor() as cur:
+            cur.execute("SELECT symbol FROM stock_basic_info")
+            db_codes = {row[0] for row in cur.fetchall()}
+
+        target = ({c for c in merged_industry} | {c for c in merged_concepts}
+                  | {c for c in merged_province} | set(new_total) | set(new_circ)) & db_codes
+        skipped = ({c for c in merged_industry} | {c for c in merged_concepts}
+                   | {c for c in merged_province} | set(new_total)
+                   | set(new_circ)) - db_codes
+        if skipped:
+            logger.info("[tags] %d 只不在 DB（跳过）", len(skipped))
+
+        now = datetime.now()
+        updated = 0
+        batch = []
+        for code in target:
+            batch.append((
+                merged_industry.get(code, ""),
+                merged_concepts.get(code, ""),
+                merged_province.get(code, ""),
+                new_total.get(code, 0.0),
+                new_circ.get(code, 0.0),
+                now,
+                code,
+            ))
+            if len(batch) >= 500:
+                updated += self._batch_update_tags(pool, batch)
+                batch = []
+        if batch:
+            updated += self._batch_update_tags(pool, batch)
+
+        logger.info("[tags] updated=%d (行业=%d 概念=%d 省份=%d 总股本=%d 流通=%d)",
+                    updated, len(merged_industry), len(merged_concepts),
+                    len(merged_province), len(new_total), len(new_circ))
+        return {
+            "industry": len(merged_industry), "concepts": len(merged_concepts),
+            "province": len(merged_province),
+            "total_shares": len(new_total), "circ_shares": len(new_circ),
+            "updated": updated,
+        }
+
+    @staticmethod
+    def _batch_update_tags(pool, batch) -> int:
+        """批量 UPDATE 行业/概念/省份/股本（股本非零覆盖，文本整串覆盖）。"""
+        updated = 0
+        with pool.connection() as conn:
+            cur = conn.cursor()
+            for ind, con, prov, ts, cs, ts_time, code in batch:
+                cur.execute(
+                    """
+                    UPDATE stock_basic_info SET
+                        industry      = %s,
+                        concepts      = %s,
+                        province      = %s,
+                        total_shares  = CASE WHEN %s > 0 THEN %s ELSE total_shares END,
+                        circ_shares   = CASE WHEN %s > 0 THEN %s ELSE circ_shares  END,
+                        updated_at    = %s
+                    WHERE symbol = %s
+                    """,
+                    (ind, con, prov, ts, ts, cs, cs, ts_time, code),
+                )
+                updated += cur.rowcount
+            conn.commit()
+            cur.close()
+        return updated
+
+    # ────────────────────────────────────────────────────────────────────
     # 详情补充（按需单只，非全量同步）
     # ────────────────────────────────────────────────────────────────────
 
@@ -1097,8 +1313,8 @@ class StockBasicDB:
 
         列顺序与 SELECT 语句一致：
           0: symbol, 1: name, 2: market_cn, 3: industry, 4: concepts,
-          5: list_date,  6: total_shares,  7: circ_shares,
-          8: status,    9: updated_at
+          5: province, 6: list_date, 7: total_shares, 8: circ_shares,
+          9: status,   10: updated_at
 
         注意：float(row[x] or 0) 处理 NULL → 0.0 的转换。
         """
@@ -1108,12 +1324,13 @@ class StockBasicDB:
             "market_cn":     row[2],
             "industry":   row[3],
             "concepts":   row[4],
-            "list_date":  row[5],
-            "total_shares":  float(row[6] or 0),
-            "circ_shares":   float(row[7] or 0),
+            "province":   row[5],
+            "list_date":  row[6],
+            "total_shares":  float(row[7] or 0),
+            "circ_shares":   float(row[8] or 0),
             # pe_ratio / pb_ratio 已移除（2026-09-26），不再从 DB 返回
-            "status":     row[8],
-            "updated_at": row[9].isoformat() if row[9] else None,
+            "status":     row[9],
+            "updated_at": row[10].isoformat() if row[10] else None,
         }
 
     def close(self):

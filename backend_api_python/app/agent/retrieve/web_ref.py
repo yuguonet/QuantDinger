@@ -128,7 +128,9 @@ def build_query(base: str, reason_bits: Optional[Iterable[str]] = None) -> str:
         return ""
     bits = [humanize_reason(x) for x in (reason_bits or ()) if str(x).strip()]
     tail = (" " + " ".join(bits[:3])) if bits else ""
-    return (b[:160] + " 方法 步骤" + tail).strip()
+    # 统一预算（2026-12-23）：base 不再单独截 160（会把长句/英文切半），改由
+    # **整条 query** 收口 200 字符——调用方传完整文本，长度只在这一个出口决定。
+    return (b + " 方法 步骤" + tail).strip()[:200]
 
 
 # ── 结果格式化（唯一措辞） ────────────────────────────────────────────

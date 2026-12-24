@@ -546,6 +546,12 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   QD_STEP_LIMIT 精确控制（与旧 CodeAgent 路径 MAX_TOOL_ROUNDS 同源语义）。
     #   默认 0 = 保持既有行为（不新增硬停），设为正数才生效。
     step_limit: int = field(default_factory=lambda: _safe_env_int("QD_STEP_LIMIT", 0))
+    # 是否由 QD_STEP_LIMIT 显式指定。`_run_inner` 的自适应步数预算只在**未显式指定**时
+    # 才按规划步数放大：默认档 step_limit 会被 agent.py 的 MAX_TOOL_ROUNDS
+    # （AGENT_MAX_STEPS × QD_STEP_SCALE）填成正数，不能用 `step_limit <= 0` 判断
+    # 「用户没设」——2026-12-23 实测该条件恒不成立，放大从未生效。
+    step_limit_explicit: bool = field(
+        default_factory=lambda: bool((os.getenv("QD_STEP_LIMIT") or "").strip()))
     # 整个请求（含空回复轻推轮 + 溯源重写轮）的**累计步数**上限。
     # 0 = 自动取 step_limit + run_step_grace（给重试轮留几步，不让它们瞬死）；
     # step_limit 也为 0 ⇒ 保持 0（不限制）——不拿 grace 单独凑出一个人造上限。

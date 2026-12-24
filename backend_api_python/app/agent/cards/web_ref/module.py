@@ -25,14 +25,21 @@ from ..runtime import Effect
 
 
 def _query(ctx: Dict) -> str:
-    """搜什么：用户原问 + 上一轮失败原因关键词（聚焦"方法与排查"，不搜行情数据）。"""
+    """搜什么：**任务目标（goal）** + 失败原因关键词（聚焦"方法与排查"，不搜行情数据）。
+
+    【为什么基座不取用户字面（2026-12-23 用户裁定）】
+    续问（"继续"/"好的"/"嗯"）本身没有检索语义，拿它搜必然空转；而"哪些词算续问"
+    用词表/正则穷举不尽。goal 是规划器从「用户问题 + 上下文」提炼出的**核心**，
+    天然可检索且零枚举。上一轮没有规划（如首轮即回炉）才退回用户原问；两者都没有
+    ⇒ 不检索——没有核心时不该硬搜再怪检索，检索只对"query 是否表达核心"负责。
+    """
     agent = ctx.get("agent")
     if agent is None:
         return ""
-    base = str(getattr(agent, "last_user_query", "") or "").strip()
+    rep = getattr(agent, "last_plan_report", None) or {}
+    base = str((rep.get("goal") if isinstance(rep, dict) else "") or "").strip()
     if not base:
-        rep = getattr(agent, "last_plan_report", None) or {}
-        base = str((rep.get("goal") if isinstance(rep, dict) else "") or "").strip()
+        base = str(getattr(agent, "last_user_query", "") or "").strip()
     if not base:
         return ""
     bits: List[str] = []

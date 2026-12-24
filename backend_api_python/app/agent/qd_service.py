@@ -1271,12 +1271,16 @@ class QDAgentService:
                 #   正则本身是**写在主框架里的金融域知识**，违反"主框架不带领域"；
                 #   技能相关性应由技能自己的描述（BM25/alias）判定。
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN)
-                # ★ 去掉 `not g` 前置（2026-12-22）：`g` = "预选没点名技能"，它把
-                #   BM25 高置信（tier=auto / 45 分）也一并拦住 ⇒ 技能时有时无，
-                #   模型只能逐工具硬跑。技能已在目录与工具面上，"plan 没点名"不等于
-                #   "不可用"；注入正文只是给模型一个可调用的入口，用不用由模型判断。
-                _primary_ok = bool(best) and (hint_used or _bm25_auto or
-                                              (not _engine_used and best_score >= _SKILL_INJECT_MIN))
+                # ★ 2026-12-23 口径（用户裁定）：**plan 是总规划器，没点名 = 不可用**。
+                #   G 模式下 BM25 auto 不注入技能正文——12-22 去掉 `not g` 属错误裁定：
+                #   它让技能正文与动态 plan_text 并存（同一个 run 两套执行指导），
+                #   还会经 `_qd_declared_calls` 把 planner 没选中的技能参数当成偏离基线。
+                #   保留的是"可发现"而非"可用"：不进正文，只落一行候选名单（见 _rank_hint），
+                #   模型确需时自行 read_skill 取正文。
+                _g = bool((self._qd_plan_flags.get(session_id) or {}).get("g", False))
+                _primary_ok = bool(best) and (hint_used or (
+                    not _g and (_bm25_auto or
+                                (not _engine_used and best_score >= _SKILL_INJECT_MIN))))
                 if not _primary_ok:
                     # 未注入时的判据快照（观测用）：没有这行就无法区分"没匹配到"
                     # 与"匹配到了被某道门拦下"，历史排查全靠猜（2026-12-22）。
@@ -1321,8 +1325,7 @@ class QDAgentService:
                             _inject_list.append(_cn)
                     except re.error:
                         continue
-                if (not (self._qd_plan_flags.get(session_id) or {}).get("g", False)) \
-                        and _bm25_used and _domain_ctx:
+                if (not _g) and _bm25_used and _domain_ctx:
                     for m in _bm25:
                         _mn = str(m.get("name") or "")
                         if (not _mn or _mn in _inject_list
@@ -1427,7 +1430,9 @@ class QDAgentService:
                 _rank_hint = ""
                 _rank_names: list = []
                 _rank_pool = list(_overflow)
-                if not hit and _bm25_used and _domain_ctx:
+                # G 模式下"名单提示"不受域闸门限制：正文都没注入，名单只是发现入口
+                # （12-23：否则无标的的 G 任务看得到 plan_text、却看不到任何技能名）。
+                if not hit and _bm25_used and (_domain_ctx or _g):
                     for m in _bm25:
                         _rank_pool.append(str(m.get("name") or ""))
                 for _n in _rank_pool:
@@ -1440,8 +1445,11 @@ class QDAgentService:
                     _rank_hint = (
                         "[技能提示] 本题可能还与以下技能相关："
                         + "、".join(_rank_names)
-                        + "；不确定是否适用，需要时 read_skill(name=…) 查看，"
-                          "无关则忽略。不要因本提示而主动拉取技能正文。")
+                        + "。若判定本题确属该技能的适用领域，"
+                          "**应先 `read_skill(name=…)` 取正文再作答**，"
+                          "并按技能规定的口径与输出结构交付，"
+                          "不要用其它工具自行拼装替代（那会绕过技能内规定的判断与准入规则）；"
+                          "判定无关则忽略本提示。")
                     parts.append(_rank_hint)
                     capture_items.append({"kind": "skill_rank", "text": _rank_hint,
                                           "chars": len(_rank_hint),
