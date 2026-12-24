@@ -1442,9 +1442,19 @@ class QDAgentService:
                     _rank_names.append(_n)
                 _rank_names = _rank_names[:3]
                 if _rank_names:
+                    # 路线1（2026-12-24 用户裁定，对齐 Claude Code 渐进披露 Layer 1）：
+                    #   名单不能只给裸名字——模型看 "market-screener" 猜不出它干什么，
+                    #   也就无从判断"该不该 read_skill"。这里补上 description（截断 60 字），
+                    #   把"选择权交回模型"：描述可见 → 模型自判 → 需要时 read_skill 取正文。
+                    _desc_of = {str(c.get("name") or ""): str(c.get("description") or "")
+                                for c in (cands or []) if isinstance(c, dict)}
+                    _labelled = []
+                    for _n in _rank_names:
+                        _d = (_desc_of.get(_n) or "").strip()
+                        _labelled.append(f"{_n}（{_d[:60]}）" if _d else _n)
                     _rank_hint = (
                         "[技能提示] 本题可能还与以下技能相关："
-                        + "、".join(_rank_names)
+                        + "；".join(_labelled)
                         + "。若判定本题确属该技能的适用领域，"
                           "**应先 `read_skill(name=…)` 取正文再作答**，"
                           "并按技能规定的口径与输出结构交付，"
