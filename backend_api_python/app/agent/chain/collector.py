@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional
 from ..log import logger
 
 from . import context_frame, sampler
-from ._jsonl import read_jsonl
+from ._jsonl import read_jsonl, update_jsonl
 from ..utils.env_helpers import _env_int as _env_int_impl
 
 
@@ -63,17 +63,23 @@ def universe_path(as_of: str) -> Path:
 
 
 def _append_universe(rec: Dict[str, Any]) -> Path:
-    """落盘一日样本。**同 as_of 覆盖**（幂等，补跑不重复）。"""
+    """落盘一日样本。**同 as_of 覆盖**（幂等，补跑不重复）。
+
+    M5 修复 2026-12-26：旧实现 read→append→`write_text` 整文件重写（无文件锁、
+    非原子）——与补跑并发会吞行/读半写（C 类不可重建数据）。改用
+    `utils.jsonl_io.update_jsonl`（跨进程锁 + tmp+fsync+os.replace 原子 RMW，
+    与 context_frame.append_frame 同一套）。
+    """
     key = str(rec.get("as_of") or "")[:10]
     path = universe_path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [r for r in read_jsonl(path) if str(r.get("as_of") or "")[:10] != key]
-    rows.append(rec)
-    rows.sort(key=lambda r: str(r.get("as_of") or ""))
-    path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in rows)
-        + ("\n" if rows else ""),
-        encoding="utf-8")
+
+    def _mut(rows: List[Dict[str, Any]]) -> None:
+        rows[:] = [r for r in rows
+                   if str(r.get("as_of") or "")[:10] != key]
+        rows.append(rec)
+        rows.sort(key=lambda r: str(r.get("as_of") or ""))
+
+    update_jsonl(path, _mut, read_fn=read_jsonl)
     return path
 
 

@@ -214,7 +214,30 @@ def _kind_map(profiles: Mapping[str, DomainProfile]) -> Dict[str, str]:
     return out
 
 
+def _check_enabled_coverage(profiles: Mapping[str, DomainProfile]) -> None:
+    """启用域必须有卡片（coverage_gap）——装配期 fail-fast（H8 修复 2026-12-26）。
+
+    旧 `_assemble` 只扫目录：删/改名一张 enabled 域卡片时启动不报错，与
+    `ProfileCoverageError` 宣称的「进程拒绝带病上线」相反（运行期 `load_profile`
+    首次才抛，且路由词面会静默吞掉）。
+
+    装配期只校验内置静态默认 `DOMAIN_POLICY`（不读库：启动装配不应依赖 DB 可用；
+    库中运维开关由 `_policy.enabled_domains()` 在运行期读，库擅自启用无卡域仍会
+    在 `load_profile` 处显性抛错）。
+    """
+    try:
+        from . import _policy
+        enabled = _policy.enabled_domains(policy=_policy.DOMAIN_POLICY)
+    except Exception:
+        return
+    missing = sorted(str(d) for d in enabled if d not in profiles)
+    if missing:
+        raise ProfileCoverageError(
+            "enabled 域缺少卡片（coverage_gap）：%s" % ", ".join(missing))
+
+
 _PROFILES: Dict[str, DomainProfile] = _assemble()
+_check_enabled_coverage(_PROFILES)
 _KIND_TO_DOMAIN: Dict[str, str] = _kind_map(_PROFILES)
 logger.debug("[domain_profiles] 急切装配完成：%s", sorted(_PROFILES))
 

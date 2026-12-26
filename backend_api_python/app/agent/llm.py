@@ -284,6 +284,12 @@ def _freeze(obj: Any) -> Any:
 #   QD_LLM_THINKING=off → 注入 thinking={"type":"disabled"}（mimo 经 extra_body 透传）
 #   其他/缺省          → 不注入，走服务端默认
 _THINKING_ENV = "QD_LLM_THINKING"
+_THINKING_OFF_VALUES = ("off", "0", "false", "disabled", "disable")
+
+
+def _thinking_disabled() -> bool:
+    """QD_LLM_THINKING 是否显式关闭思考（M15：complete() 与 direct 通道共用同一判据）。"""
+    return (os.getenv(_THINKING_ENV) or "").strip().lower() in _THINKING_OFF_VALUES
 
 
 def _with_thinking_default(extra: dict) -> dict:
@@ -291,8 +297,7 @@ def _with_thinking_default(extra: dict) -> dict:
 
     调用方已显式给了 `thinking`（自定义开关）时不覆盖。
     """
-    mode = (os.getenv(_THINKING_ENV) or "").strip().lower()
-    if mode not in ("off", "0", "false", "disabled", "disable"):
+    if not _thinking_disabled():
         return extra
     out = dict(extra)
     mk = dict(out.get("model_kwargs") or {})
@@ -725,6 +730,13 @@ def complete_direct(
         body["temperature"] = temperature
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
+    # M15 修复 2026-12-26：与 complete()/get_model 同口径——QD_LLM_THINKING=off
+    # 时 direct 通道也注入思考关闭（旧实现遗漏 ⇒ 推理模型照样烧思考 token）。
+    if _thinking_disabled():
+        body["thinking"] = {"type": "disabled"}
+
+    class _NonRetryableHTTP(RuntimeError):
+        """4xx（非 408/429）重试无意义，立即失败。"""
 
     last_err: Optional[Exception] = None
     for attempt in range(1, max(1, int(attempts)) + 1):
@@ -737,7 +749,12 @@ def complete_direct(
                 timeout=(10.0, float(tmo)),      # (连接, 读取)
             )
             if resp.status_code != 200:
-                raise RuntimeError("HTTP %s: %s" % (resp.status_code, resp.text[:200]))
+                _sc = int(resp.status_code)
+                _msg = "HTTP %s: %s" % (_sc, resp.text[:200])
+                # M15：4xx（除超时/限流）不重试——旧实现对 401/400/404 也空等重试。
+                if 400 <= _sc < 500 and _sc not in (408, 429):
+                    raise _NonRetryableHTTP(_msg)
+                raise RuntimeError(_msg)
             data = resp.json()
             choice = ((data.get("choices") or [{}])[0].get("message") or {})
             usage = data.get("usage") or {}
@@ -756,6 +773,8 @@ def complete_direct(
             last_err = e
             _log_direct_call(spec, messages, None, (_perf_counter() - t0) * 1000.0,
                              attempt, "%s: %s" % (type(e).__name__, str(e)[:160]))
+            if isinstance(e, _NonRetryableHTTP):
+                raise
             if attempt < max(1, int(attempts)):
                 _time.sleep(float(gap_s))
     raise last_err if last_err else RuntimeError("complete_direct: 无尝试")

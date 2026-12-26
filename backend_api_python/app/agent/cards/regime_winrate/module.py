@@ -63,7 +63,7 @@ _DEFAULT_TTL = 600.0
 # 缺文件/缺字段 ⇒ 用下面这份极简默认（不给具体档位名，保持跨技能通用）。
 _POLICY_DEFAULT: Dict[str, Any] = {
     "min_days": 5, "gap_threshold": -0.05, "tight_max": 3, "min_verdict_n": 3,
-    "hint_below": "⇒ 低于基线：本轮收紧，标的数压到 {tight_max} 以内。",
+    "hint_below": "⇒ 低于基线：本轮收紧（按下方意图执行）。",
     "hint_above": "⇒ 不低于基线：可正常执行。",
     "hint_no_base": "⇒ 无全样本基线可比，仅作参考。",
 }
@@ -220,16 +220,17 @@ def _fmt_cell(regime: str, vol: str,
     if gap is None:
         lines.append(str(pol.get("hint_no_base") or "").strip())
     elif gap < gap_th:
-        # 卡片只表达意图：档位标签 + 标的数上限，**不含任何技能参数名**。
-        # JSON 由代码拼（非模板占位符）：保证一定合法，模型可原样照抄。
+        # 卡片只表达意图：档位标签 + 标的上限（约束 #15：不出现技能名/技能参数名）。
+        # B7 修复 2026-12-26：删去旧 `kwargs: {"max_candidates": ...}` JSON——那让
+        # 卡片直接生成技能参数名载荷（技能改参/增删即失效）；模型据下行意图用
+        # 目标技能自身文档的参数执行。
+        lines.append(str(pol.get("hint_below") or "").strip())
         try:
-            import json
-            call = {"profile": str(pol.get("tight_profile") or "strict"),
-                    "kwargs": {"max_candidates": int(pol.get("tight_max") or 3)}}
-            lines.append(str(pol.get("hint_below") or "").strip())
-            lines.append(json.dumps(call, ensure_ascii=False))
+            _tight_n = int(pol.get("tight_max") or 3)
+            _prof = str(pol.get("tight_profile") or "strict")
+            lines.append(f"收紧意图：本轮标的上限 {_tight_n} 只；档位标签 {_prof}。")
         except Exception:
-            lines.append(str(pol.get("hint_below") or "").strip())
+            pass
     else:
         lines.append(str(pol.get("hint_above") or "").strip())
     return "\n".join(lines), gap, ok_n

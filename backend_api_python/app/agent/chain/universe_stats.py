@@ -50,8 +50,11 @@ def _years_tables(d0: date, d1: date) -> list:
     P2-5a（2026-12-15）：表名收口进 FinanceAdapter.kline_1d_tables
     （kline_1D_%d 是 A 股表名判据；pack 化时表名声明随 finance pack）。
     """
-    from .adapter import finance_adapter
-    return finance_adapter().kline_1d_tables(d0.year, d1.year)
+    from .adapter import domain_adapter
+    _ad = domain_adapter()
+    if _ad is None:
+        return []
+    return _ad.kline_1d_tables(d0.year, d1.year)
 
 
 def _sel(years: list) -> str:

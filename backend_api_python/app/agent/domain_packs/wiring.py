@@ -38,6 +38,7 @@ from ..utils.env_helpers import _warn_once
 __all__ = [
     "PACK_BINDINGS", "PackBindingError",
     "blocks", "resolve", "require", "scan_targets", "summary_projector",
+    "deliverables", "outcome_extra_keys",
 ]
 
 
@@ -57,24 +58,18 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
             "prob_contract": "finance.context_blocks:_prob_contract_block",
             "pup_inject": "finance.context_blocks:_pup_inject_block",
         },
-        # 能力扫描目标（相对 domain_packs/ 的 json 路径）
-        "scan_targets": "finance/capability_scan.json",
         # trace 抽取词表整模块（缺席 = 抽取降级为空词表）
         "extractors": "finance.extractors",
-        # 能力层让位判定词表（getter，返回词集合）
-        "vocab": "finance.vocab:finance_generic_names",
         # T+N 验证链取数适配器（存在即"该域有内建 adapter"）
         "adapter": "finance.adapter:FinanceAdapter",
-        # 域内核心子集排序钩子（A3：原 tool_plan 的 finance 特判）
-        "core_order": "finance.core_order:order",
-        # 单标的十维代表表（A5：原 tool_plan 的 A 股工具名表）
-        "dim_tools": "finance.core_order:SINGLE_STOCK_DIM_TOOLS",
         # 大结果结论摘要投影（工具名 → 投影器；缺 = 观测层只给结构摘要）
         "summary_projectors": "finance.observe_projection:PROJECTORS",
-        # 面向单标的（个股）分析的域标记（A4：原 _SINGLE_STOCK_DOMAINS 字面量）
-        "single_target": True,
         # 工具契约提示（工具名 → 一句契约；真实调用后由框架注入一次，见 tool_hint）
         "tool_hints": "finance.tool_hints:TOOL_HINTS",
+        # 问句 → 期望交付物抽取器（qd_agent delivery_check 输入源；按域门控）
+        "deliverables": "finance.query_deliverables:extract_deliverables",
+        # outcome 扩展字段键（evaluation_store adapter_data 过滤；B4 2026-12-26 迁入）
+        "outcome_extra_keys": "finance.outcome_keys:OUTCOME_EXTRA_KEYS",
     },
 }
 
@@ -152,6 +147,64 @@ def require(domain: Any, key: Any) -> Any:
         raise PackBindingError(
             f"域 {domain!r} 绑定 {key!r} 解析失败（引用={spec.get(key)!r}）")
     return val
+
+
+def deliverables(domains: Any, query: str) -> List[str]:
+    """按域集合抽取「期望交付物」（B1，2026-12-26；无声明/未知域返回 []）。
+
+    domains 为空/None ⇒ 遍历 PACK_BINDINGS 全部声明域（兼容路由关闭/未判域时的
+    旧行为）；单域抽取器异常只跳过该域（warn-once），不阻断其他域/主链。
+    结果去重保序。
+    """
+    keys: List[str] = []
+    if isinstance(domains, (list, tuple, set)):
+        keys = [str(d).strip() for d in domains if str(d or "").strip()]
+    if not keys:
+        keys = [str(d) for d in PACK_BINDINGS if str(d or "").strip()]
+    out: List[str] = []
+    seen_dom = set()
+    for dom in keys:
+        if dom in seen_dom:
+            continue
+        seen_dom.add(dom)
+        fn = resolve(dom, "deliverables")
+        if not callable(fn):
+            continue
+        try:
+            for it in (fn(str(query or "")) or []):
+                s = str(it).strip()
+                if s and s not in out:
+                    out.append(s)
+        except Exception as e:      # noqa: BLE001 —— 单域抽取失败不拖累其他域
+            _warn_once(f"wiring.deliverables:{dom}",
+                       "[wiring] deliverables 抽取失败（该域跳过）%s: %s: %s",
+                       dom, type(e).__name__, e)
+    return out
+
+
+def outcome_extra_keys(domains: Any = None) -> tuple:
+    """遍历域集合（空=全部声明域）声明的 outcome 扩展字段键（去重保序）。
+
+    消费方：`chain/evaluation_store` 的 adapter_data 字段过滤（原 `_FINANCE_ONLY_KEYS`
+    常量 B4 2026-12-26 迁 pack）；缺席/解析失败按 "该域无声明" 跳过。
+    """
+    if isinstance(domains, (list, tuple, set)) and domains:
+        keys_dom = [str(d).strip() for d in domains if str(d or "").strip()]
+    else:
+        keys_dom = [str(d) for d in PACK_BINDINGS if str(d or "").strip()]
+    out: List[str] = []
+    seen = set()
+    for dom in keys_dom:
+        if dom in seen:
+            continue
+        seen.add(dom)
+        vals = resolve(dom, "outcome_extra_keys")
+        if isinstance(vals, (list, tuple)):
+            for k in vals:
+                s = str(k).strip()
+                if s and s not in out:
+                    out.append(s)
+    return tuple(out)
 
 
 def summary_projector(tool_name: Any) -> Any:

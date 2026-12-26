@@ -41,7 +41,7 @@ PROFILE = DomainProfile(
         # 证据审查（qd_grounding._review_domain 读本键）：审查协议是"结论 vs 本轮
         # 工具语料"，代码/方法论交付没有可核验证据链（实测"写个去重函数"被必判
         # hold ⇒ 白花 1 次 LLM 且原答复不交付）⇒ 本域显式声明不审。
-        # 未声明的域按事实类默认审（2026-12-22 去框架域名表，开关归卡片）。
+        # 未声明的域不审（qd_grounding 2026-12-24 裁定：仅显式声明 evidence_review 的域审）。
         "evidence_review": False,
     },
 )

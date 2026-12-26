@@ -43,7 +43,8 @@ _ERROR_FALSY = (None, "", [], {}, False)
 def _is_error_payload(result: Any) -> bool:
     """错误 payload 判定（结果级 success/fail 二元，取优 mimo/opencode 契约）：
 
-    · ok/success 显式 False → 失败；
+    · success 显式 False → 失败；ok 显式 False 且无结果键（纯元数据）→ 失败
+      （带 reason/diagnostics/kind/target 等结果键的 ok=False 是校验结论，照常透传）；
     · status=='error' → 失败；
     · error 键为**真值**（非 None/""/空容器/False）→ 失败（含与数据键同存——工具违反二元
       契约，整条丢弃、不落盘，K6 真漏根因）；
@@ -52,8 +53,13 @@ def _is_error_payload(result: Any) -> bool:
     """
     if not isinstance(result, dict):
         return False
-    if result.get("ok") is False or result.get("success") is False:
+    if result.get("success") is False:
         return True
+    if result.get("ok") is False:
+        # H3 修复 2026-12-26：`ok=False` 可能是"校验结论"（verify 工具返回
+        # ok=False + reason/diagnostics）——只有无结果键（纯元数据）才当错误通道。
+        if not (set(result) - _ERROR_EXTRA_KEYS):
+            return True
     if str(result.get("status", "")).strip().lower() == "error":
         return True
     if result.get("error") not in _ERROR_FALSY:
@@ -169,7 +175,8 @@ class FnToolAdapter(BaseTool):
             return ToolOutput(output=text, success=False, metadata=metadata)
         if _is_error_payload(result):
             # 根因修复（规格 §4.3 H/§7）：error/ok=False/status=error 且无数据键，统一转失败通道。
-            _msg = result.get("error") or result.get("message") or result.get("msg") or "unknown error"
+            _msg = (result.get("error") or result.get("message")
+                    or result.get("msg") or result.get("reason") or "unknown error")
             return ToolOutput(output=f"Error: {_msg}",
                               success=False, metadata=metadata)
 

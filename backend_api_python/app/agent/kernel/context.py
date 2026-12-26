@@ -400,6 +400,12 @@ import time
 COMPACT_BOUNDARY_PREFIX = "[compact boundary]"
 COMPACT_SUMMARY_PREFIX = "[compact summary]"
 COMPACT_ORIGINAL_USER_ISSUE_PREFIX = "[original user issue]"
+# 压缩后保留的「最近工具输出原文」快照（W-05，2026-12-26 改为单条 user 消息）。
+# 【为什么不是 assistant(tool_calls)+tool 原样保留】见 kernel/agent._recent_tool_tail：
+# 旧 assistant 工具调用会被模型原样复读并带着同一 tool_call_id 重放；tool 正文里的
+# `<context_usage>` 页脚是过期用量信号会被模型当真。改单条只读快照后，
+# grounding 语料侧用这个前缀识别并继续把原文算进本轮语料（W-05 本意不变）。
+RETAINED_TOOL_PREFIX = "[compacted tool outputs]"
 CODEX_SUMMARY_PREFIX = (
     "Another language model started to solve this problem and produced a summary of its thinking process. "
     "You also have access to the state of the tools that were used by that language model. Use this "
@@ -419,6 +425,11 @@ def is_compact_boundary_message(message: dict) -> bool:
 
 def is_compact_summary_message(message: dict) -> bool:
     return message.get("role") == "user" and str(message.get("content") or "").startswith(COMPACT_SUMMARY_PREFIX)
+
+
+def is_retained_tool_message(message: dict) -> bool:
+    """压缩后保留的工具观测快照（只读证据块；不是 tool 角色，见 RETAINED_TOOL_PREFIX）。"""
+    return message.get("role") == "user" and str(message.get("content") or "").startswith(RETAINED_TOOL_PREFIX)
 
 
 def is_original_user_issue_anchor_message(message: dict) -> bool:
@@ -603,7 +614,9 @@ __all__ = [
     "COMPACT_ORIGINAL_USER_ISSUE_PREFIX",
     "COMPACT_SUMMARY_PREFIX",
     "CODEX_SUMMARY_PREFIX",
+    "RETAINED_TOOL_PREFIX",
     "is_codex_summary_message",
+    "is_retained_tool_message",
     "build_summary_request_message",
     "build_local_compacted_history",
     "create_compact_boundary_message",

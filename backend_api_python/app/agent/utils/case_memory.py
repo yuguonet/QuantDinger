@@ -18,9 +18,12 @@
 扩展不可依赖），embedding 走 `rag/embeddings.py` 工厂（env EMBEDDING_*）；无 embedding
 配置时退化为 2-gram 词面相似（零外呼），检索质量降级但通道不断。
 
-检索加权（用户方案原文语义）：
+检索加权（用户方案原文语义 + W-25 收紧，2026-12-26）：
   · label=incorrect → **硬排除**（错误结论不许以 few-shot 自我复制——比没记忆更危险）；
-  · label=pending → 降权（默认 0.5×）；label=correct → 全权重；
+  · label=pending → **同样排除**：未定论案例不得以"正面示范"身份进 prompt
+    （原先 0.5× 降权仍会把它送到模型眼前；W-25 裁定改为只走 correct 通道，
+     待 T+N 回填为 correct 后自然进入）；
+  · label=correct → 全权重；
   · 近重复（彼此相似度 >0.95）只留最新且已验证的一条。
 
 易错点：
@@ -66,8 +69,6 @@ CASE_SIM_MIN = float(os.getenv("CASE_SIM_MIN", "0.35") or "0.35")
 CASE_DUP_SIM = float(os.getenv("CASE_DUP_SIM", "0.95") or "0.95")
 # 检索扫描上限（与 PgVectorStore 同款"限扫"策略；小规模全量余弦足够）
 CASE_SCAN_LIMIT = 2000
-# pending 降权系数
-_PENDING_WEIGHT = 0.5
 # few-shot 注入条数上限（接线；金例成本 ≤ 500 tokens/例的预算约束）
 CASE_INJECT_TOP_K = int(os.getenv("CASE_INJECT_TOP_K", "3") or "3")
 
@@ -392,6 +393,10 @@ def retrieve_cases(query: str, top_k: int = 3,
         label = str((outcome or {}).get("label") or "pending")
         if label == "incorrect":
             continue                                   # 硬排除：错误结论不许自我复制
+        # W-25（2026-12-26）：pending 也不得作正面示范——原来 0.5× 降权仍会把它
+        # 送到模型眼前（"校验中"的案例其实是未经验证的方法论）。只留 correct 通道。
+        if label != "correct":
+            continue
         sim = 0.0
         if q_vec and emb_json:
             try:
@@ -403,7 +408,7 @@ def retrieve_cases(query: str, top_k: int = 3,
             sim = _lex_sim(query, summary)
         if sim < CASE_SIM_MIN:
             continue                                   # 宁缺毋滥
-        weight = 1.0 if label == "correct" else _PENDING_WEIGHT
+        weight = 1.0
         # 标签同型加成（只调序不过滤，见 docstring）
         try:
             row_tags = row_tags if isinstance(row_tags, list) else json.loads(row_tags or "[]")
@@ -506,6 +511,7 @@ def format_case_injection(cases: Sequence[dict],
     if not cases:
         return ""
     lines = ["【历史相似案例——仅作参考，不要照搬结构】"]
+    rendered = 0
     for c in cases:
         digest = c.get("plan_digest") or []
         tools = []
@@ -525,11 +531,15 @@ def format_case_injection(cases: Sequence[dict],
             if unc:
                 line += "当时未交付：" + "；".join(unc)
             lines.append(line)
+            rendered += 1
             if with_checklist:
                 lines.extend(_checklist_lines((c.get("outcome") or {}).get("evidence")))
             continue
-        tag = "T+N 校验正确" if label == "correct" else "校验中（未定论）"
-        line = '- 任务"%s"：%s。' % (summary, tag)
+        # 检索通道已排除 pending/未定论（见 retrieve 侧过滤）；本函数只把 correct 当正例。
+        # 防御：直接调用时混入非 correct 标签一律跳过——未定论案例绝不能当正例注入。
+        if label != "correct":
+            continue
+        line = '- 任务"%s"：T+N 校验正确。' % summary
         if tools:
             line += "工具链骨架（候选，非处方）：" + " → ".join(tools[:6]) + "。"
         if fmode:
@@ -539,8 +549,12 @@ def format_case_injection(cases: Sequence[dict],
             # 而不是只给工具链骨架。
             line += "当时未交付：" + "；".join(unc) + "。"
         lines.append(line)
+        rendered += 1
         if with_checklist:
             lines.extend(_checklist_lines((c.get("outcome") or {}).get("evidence")))
+    if not rendered:
+        # 无任何可注入案例（如全为 pending/未定论）⇒ 返回空串，宁缺毋滥不占上下文。
+        return ""
     lines.append("（以上为历史个案；市况/口径不同必须自行重新论证，不要照抄结论。）")
     return "\n".join(lines)
 

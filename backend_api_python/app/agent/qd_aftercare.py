@@ -467,7 +467,9 @@ class AftercareService:
             try:
                 from .chain.metrics import capture_run_metrics
                 capture_run_metrics(getattr(trace, "run_id", "") or "",
-                                   status, _snap.get("steps"))
+                                   status, _snap.get("steps"),
+                                   tokens=_snap.get("tokens") or 0,
+                                   cached=_snap.get("cached") or 0)
             except Exception:
                 pass
             try:

@@ -274,21 +274,40 @@ def value_in_corpus(value, corpus: str, *, corpus_text: str = None,
     return any(numbers_match(v, c, allow_pct_scale=allow_pct) for c in vals)
 
 
+def _token_grounded(tok: str, v, corpus: str, cvals: list, allow_pct: bool) -> bool:
+    """单个数值 token 是否可溯源（H9 修复 2026-12-26）。
+
+    `v` 必须是 `_number_tokens` 的归一值（已乘亿/万/千、带符号）——旧实现只用
+    `float(raw)`，把「2.5亿」拿去和语料里的 250000000 比 ⇒ 真数据恒判不溯源。
+    `tok in corpus` 原样子串命中仍保留（最快、零误伤）。
+    """
+    if tok in corpus:
+        return True
+    if isinstance(v, (int, float)):
+        return any(numbers_match(float(v), c, allow_pct_scale=allow_pct) for c in cvals)
+    return False
+
+
 def _grounded_count(nums: list, corpus: str) -> int:
     """按变体归一计可溯源数（check_grounding 用；比原样子串宽松）。
 
     P0-4b：`allow_pct_scale` 按语料是否带 % 决定——语料无 % 则禁 /100 变体，
     防编造 3.2 借语料 320"溯源"。
+    兼容两种入参：`(raw, 归一值)` 元组（推荐，见 H9）或原始数字串（旧调用方）。
     """
     cvals = _corpus_values(corpus)
     allow_pct = "%" in (corpus or "")
     n = 0
-    for tok in nums:
-        try:
-            v = float(tok.replace(",", ""))
-        except Exception:
-            continue
-        if tok in corpus or any(numbers_match(v, c, allow_pct_scale=allow_pct) for c in cvals):
+    for item in nums:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            tok, v = str(item[0]), item[1]
+        else:
+            tok = str(item)
+            try:
+                v = float(tok.replace(",", ""))
+            except Exception:
+                continue
+        if _token_grounded(tok, v, corpus, cvals, allow_pct):
             n += 1
     return n
 
@@ -591,8 +610,12 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         if _na:
             _nv = float(_na.group(0).replace(",", ""))
             if _segs:
-                _vals = extract_numbers(" ".join(_segs[tool]))
-                _in = any(numbers_match(_nv, x) for x in _vals)
+                _seg_text = " ".join(_segs[tool])
+                _vals = extract_numbers(_seg_text)
+                # M14 修复 2026-12-26：分段分支同样按该段语料是否带 % 决定
+                # allow_pct_scale（原先裸用默认 True，比整份语料分支更宽松）。
+                _in = any(numbers_match(_nv, x, allow_pct_scale=("%" in _seg_text))
+                          for x in _vals)
             else:
                 _in = any(numbers_match(_nv, x, allow_pct_scale=_allow_pct) for x in _cvals)
             if not _in:
@@ -628,8 +651,11 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
     scan_text = _strip_code(text)
     # 唯一数字词法（P1-3，2026-12-19）：`12,345.6` 是一个数，不再被拆成 `345.6`。
     # 忽略 0/1/2 这类噪音数值（两位有效字符以下）。
-    nums = [raw for raw, _v in _number_tokens(scan_text)
-            if len(raw.lstrip("0.")) >= 2]
+    # H9 修复 2026-12-26：保留 `(raw, 归一值)` 对——比例门/未溯源清单都用归一值
+    # （亿/万/千换算 + 符号），与 verify_spans 口径一致。
+    _pairs = [(raw, v) for raw, v in _number_tokens(scan_text)
+              if len(raw.lstrip("0.")) >= 2]
+    nums = [raw for raw, _v in _pairs]
     # P0-4a（2026-12-13）：空语料加严分支——本轮零工具输出、答复却含 ≥2 个
     # ≥2 位有效数字 ⇒ 无来源可溯源，拦下逼删/改"未获取"（此前 corpus 空直接
     # return True 整门跳过，实测编造数字的根因之一）。
@@ -671,10 +697,12 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
                 return True, ""         # 强溯源直接通过（短路，不跑比例）
 
     # （span 级标注核验已在上方执行过——同一份 scan_text，重复调用无意义，2026-12-17 删除）
-    grounded = _grounded_count(nums, corpus)
+    grounded = _grounded_count(_pairs, corpus)
     if grounded / len(nums) < 0.3:
-        ungrounded = [n for n in nums
-                      if not (n in corpus or value_in_corpus(n, corpus))][:10]
+        _cvals = _corpus_values(corpus)
+        _allow_pct = "%" in (corpus or "")
+        ungrounded = [raw for raw, v in _pairs
+                      if not _token_grounded(raw, v, corpus, _cvals, _allow_pct)][:10]
         guide = (
             f"数字溯源失败（{len(nums)} 个数值仅 {grounded} 个可溯源）。"
             f"以下数值在工具输出中找不到，疑似编造：{ungrounded}。"
@@ -687,12 +715,15 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
         )
         return False, guide
 
-    decimal_nums = [n for n in nums if "." in n and _to_float(n) >= 1.0]
-    if len(decimal_nums) >= 4:
-        dec_grounded = _grounded_count(decimal_nums, corpus)
-        if dec_grounded / len(decimal_nums) < 0.5:
-            dec_un = [n for n in decimal_nums
-                      if not (n in corpus or value_in_corpus(n, corpus))][:10]
+    decimal_pairs = [(raw, v) for raw, v in _pairs
+                     if "." in raw and _to_float(raw) >= 1.0]
+    if len(decimal_pairs) >= 4:
+        _cvals = _corpus_values(corpus)
+        _allow_pct = "%" in (corpus or "")
+        dec_grounded = _grounded_count(decimal_pairs, corpus)
+        if dec_grounded / len(decimal_pairs) < 0.5:
+            dec_un = [raw for raw, v in decimal_pairs
+                      if not _token_grounded(raw, v, corpus, _cvals, _allow_pct)][:10]
             guide = (
                 f"数字溯源失败（价格/金额类：{len(decimal_nums)} 个小数数值仅 {dec_grounded} 个可溯源）。"
                 f"以下价格/金额类小数在工具输出中找不到（疑似编造）：{dec_un}。"

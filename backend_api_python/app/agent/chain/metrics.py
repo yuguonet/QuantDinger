@@ -33,11 +33,16 @@ def _ensure_dir() -> None:
         pass
 
 
-def capture_run_metrics(run_id: str, status: str = "", steps: int = 0) -> None:
+def capture_run_metrics(run_id: str, status: str = "", steps: int = 0,
+                        tokens: int = 0, cached: int = 0) -> None:
     """每 run 收尾落一行（aftercare _collect 调用——fail-open 绝不阻断主链）。
 
-    只落**可得字段**（run_id/status/steps/ts）；五指标由读数脚本按 trace 聚合——
-    采集点零行为风险（不改 trace 事件、不依赖 DB）。
+    只落**可得字段**（run_id/status/steps/tokens/cached/cache_hit_rate/ts）；
+    其余指标由读数脚本按 trace 聚合——采集点零行为风险（不改 trace 事件、不依赖 DB）。
+
+    W-09（2026-12-26）：补 `tokens/cached/cache_hit_rate`。此前缓存只进 trace 单行，
+    日更 JSONL 里没有 ⇒ "改提示词/改工具目录是否提升前缀缓存"无法按天看趋势。
+    `cache_hit_rate = cached/total`，total 含输出 ⇒ 口径是**下界**，趋势可用、绝对值偏保守。
     """
     try:
         _ensure_dir()
@@ -46,6 +51,10 @@ def capture_run_metrics(run_id: str, status: str = "", steps: int = 0) -> None:
             "run_id": str(run_id or ""),
             "status": str(status or ""),
             "steps": int(steps or 0),
+            "tokens": int(tokens or 0),
+            "cached_tokens": int(cached or 0),
+            "cache_hit_rate": (round(int(cached or 0) / int(tokens), 4)
+                               if int(tokens or 0) else None),
         }
         # 写侧单源（v51 守卫同口径）：append_jsonl 持锁——并发采集不交错半行。
         from ..utils.jsonl_io import append_jsonl as _app

@@ -30,8 +30,11 @@ logger = logging.getLogger(__name__)
 
 
 # F25 run 阶段机（显式时序合同，取代隐式 bool `_plan_prerun`）
-#  idle → primed（service 预跑成功）→ running（`_run_inner` 已消费）→ idle（收尾/兜底）
+#  idle → primed（service 预跑成功）→ running（`_run_inner` 曾消费）→ idle（收尾/兜底）
 #  真源 `_qd_run_phase_value`；`_plan_prerun` 退化为派生只读视图 ⇒ 调用点零改。
+#  【现状（M1 2026-12-26 核对）】外部规划/预选退役后 `_run_inner` 不再消费
+#  `_plan_prerun_done()` ⇒ 该状态机当前**无生产调用方**；API 与状态迁移仍由
+#  tests/test_v17q_run_phase_state_machine 守卫，保留待未来恢复预选时消费（非死代码）。
 _PHASE_IDLE = "idle"
 _PHASE_PRIMED = "primed"
 _PHASE_RUNNING = "running"
@@ -219,7 +222,7 @@ class PlanService:
         if not skill_name or getattr(self._host, "skills", None) is None:
             return []
         try:
-            _catalog, skill_tools_map = build_skill_catalog(self._host.skills)
+            _, skill_tools_map = build_skill_catalog(self._host.skills)
         except Exception:
             return []
         valid = list(getattr(self._host, "_on_demand_names", None) or [])
@@ -234,8 +237,9 @@ class PlanService:
         【为什么从 `_run_inner` 提到 service 侧】路由结论（续问内联文本 / 域事实）
         要当**强提示**传进 `_prefetch` ⇒ 必须先于 prefetch；而
         `reset_run_activation()` 必须先于路由（否则上 run 的残留激活挤占 FIFO
-        名额）⇒ 两者一起前移。`_run_inner` 经 `_plan_prerun_done()` 跳过重跑
-        ——它内部的 reset 会**清掉**本轮刚激活的工具面。
+        名额）⇒ 两者一起前移。历史链路 `_run_inner` 曾经 `_plan_prerun_done()`
+        跳过重跑（其内部 reset 会清掉本轮刚激活的工具面）；外部规划退役后
+        `_run_inner` 已无预选重跑段（M1 2026-12-26 核对注释）。
 
         【工具面归模型自选】不再跑预选 LLM：报告 `selected` 恒空、`plan_text`/`skill`
         恒空串 ⇒ 下游按空报告自然退化，工具由模型经 Layer 1 目录 +
@@ -276,6 +280,7 @@ class PlanService:
                     # K4（2026-12-20）：本轮路由域按 run 落到宿主，供 pre_plan
                     # 卡片装配使用（pre_plan 早于 plan 产出 task_spec）。
                     self._host._qd_run_domains = []
+                    self._host._qd_pending_run_domains = []
                     self._plan_prerun = True
                     logger.info("[route] 空域通用任务（core 工具链）: %s", _q[:40])
                     return report
@@ -319,6 +324,9 @@ class PlanService:
             report["run_message"] = _run_message
         self._host.last_plan_report = report
         self._host._qd_run_domains = _doms
+        # H1 修复 2026-12-26：run() 入口消费 pending 一次性转移（不直接清 _qd_run_domains，
+        # 否则刚路由出的域被抹掉 ⇒ pre_plan 的 _run_domains() 恒空）。
+        self._host._qd_pending_run_domains = list(_doms)
         self._plan_prerun = True
         logger.info("[preselect] 工具交模型自选（domains=%s）", _doms)
         return report
@@ -327,7 +335,9 @@ class PlanService:
     #  【为什么】`_plan_prerun`（一次性 bool）+ `reset_run_activation` +
     #  service finally 清标记构成隐式时序合同，跨 3 文件互相约定、无一处声明。
     #  升级为显式 phase ⇒ 调用点（`plan_prerun` 写 True /
-    #  `qd_service.py:797` 写 False / `qd_agent.py:292` 读 done）零改动。
+    #  service finally 写 False / 历史 `_run_inner` 读 done）零改动。
+    #  【现状（M1 2026-12-26）】外部规划退役后 `_run_inner` 不再消费 done；
+    #  状态机由 test_v17q 守卫并保留 API，待未来恢复预选时再接消费点。
     @property
     def _qd_run_phase(self) -> str:
         return getattr(self._host, "_qd_run_phase_value", _PHASE_IDLE)
@@ -350,9 +360,11 @@ class PlanService:
         """消费 run 阶段机的一次性迁移：`primed → running`（F25）。
 
         service 预跑成功 ⇒ phase=primed（`plan_prerun` 写 `_plan_prerun=True`）；
-        `_run_inner` 读到 True ⇒ 跳过自身 reset+路由。读即迁移到 running，再读返 False；
-        已 running 时重复消费 ⇒ 告警不抛（fail-loud 记痕）。run 中途异常没读到时，
-        由 service 的 finally 兜底（`_plan_prerun=False` ⇒ phase 回 idle，防跨 run 残留）。
+        历史 `_run_inner` 读到 True 会跳过自身 reset+路由（当前 external-plan
+        退役后无生产消费者，仅由 test_v17q 守卫）。读即迁移到 running，再读返
+        False；已 running 时重复消费 ⇒ 告警不抛（fail-loud 记痕）。run 中途异常
+        没读到时，由 service 的 finally 兜底（`_plan_prerun=False` ⇒ phase 回
+        idle，防跨 run 残留）。
         """
         phase = self._qd_run_phase
         if phase == _PHASE_PRIMED:

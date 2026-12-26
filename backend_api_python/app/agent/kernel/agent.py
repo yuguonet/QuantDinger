@@ -11,6 +11,7 @@ Selected via ``agent.type: mimocode-agent`` in YAML.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections.abc import Callable
@@ -22,10 +23,12 @@ from .antihack import AntiHackConfig, AntiHackGuard
 from .errors import FormatError, TerminatingException
 from .step import DefaultAgent, DefaultAgentConfig, _collect_tool_calls
 from .context import (
+    RETAINED_TOOL_PREFIX,
     build_summary_request_message,
     create_compact_boundary_message,
     create_compact_summary_message,
     format_compact_summary,
+    is_compact_boundary_message,
     messages_for_compaction,
     original_user_issue_anchor_message,
     split_leading_system_messages,
@@ -33,6 +36,94 @@ from .context import (
 from .tools import MIMOCODE_CORE_TOOL_NAMES, MimocodeToolRegistry
 from .caps.state import new_tool_state
 from .context import rough_token_count_estimation_for_messages
+
+
+_CONTEXT_USAGE_BLOCK_RE = re.compile(r"\n*<context_usage>.*?</context_usage>\s*", re.S)
+
+
+def _tool_names_by_call_id(messages: list) -> dict:
+    """tool_call_id → 工具名（从 assistant.tool_calls 预扫；tool 消息自身不带工具名）。"""
+    out: dict = {}
+    for m in messages:
+        if str(m.get("role") or "") != "assistant":
+            continue
+        for tc in (m.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "")
+            tid = str(tc.get("id") or "")
+            if tid and name:
+                out[tid] = name
+    return out
+
+
+def _recent_tool_tail(messages: list, keep: int, max_chars: int = 8000) -> list:
+    """压缩后保留的「最近工具观测」快照（W-05，2026-12-26；同日改为**单条 user 只读块**）。
+
+    保留的是最近 N 条工具输出**原文**（最新优先取、总量 ≤ max_chars），
+    不再保留 assistant(tool_calls)+tool 的原样消息组。
+
+    【为什么改（2026-12-26 13:18 实测 run）】
+      · 原样保留的旧 assistant 工具调用会被模型**复读**并带同一 tool_call_id 重放
+        （step 8 重放了 step 5/6/7 的 activate_tools/run_skill/compact，白跑一次 run_skill）；
+      · tool 正文末尾的 `<context_usage>~36000/36044 (98%) Call compact…</context_usage>`
+        是**当时的**用量快照，压缩后早已过期（实际 13.5k/36k=37%）——模型照它继续调
+        compact ⇒ 与 no_progress 断路器（同参第 3 次起短路不执行）叠成死循环。
+    所以：不保留 assistant tool_calls（模型无从复读/无从取 id）；页脚 `<context_usage>`
+    一律剥掉（瞬时信号不得沉淀进历史）；`compact` 自身那轮跳过（压缩后无用）。
+    角色用 user（不是 tool）：避免孤儿 tool 消息违反 wire 契约；grounding 语料侧以
+    `RETAINED_TOOL_PREFIX` 识别这条快照并继续把原文计入本轮语料（W-05 本意不变）。
+    `keep<=0` 或 `QD_COMPACT_KEEP_TOOL=0` ⇒ 返回 []，行为回到旧版（全丢）。
+    """
+    if keep <= 0 or not messages:
+        return []
+    names = _tool_names_by_call_id(messages)
+    blocks: list = []          # [(工具名, 文本)]，收集时新→旧
+    i = len(messages) - 1
+    while i >= 0 and len(blocks) < keep:
+        m = messages[i]
+        role = str(m.get("role") or "")
+        if role == "tool":
+            i -= 1
+            name = names.get(str(m.get("tool_call_id") or ""), "")
+            if name == "compact":
+                continue       # 压缩自身那轮压缩后无用，且会诱导模型再调 compact
+            text = m.get("content")
+            if not isinstance(text, str):
+                text = "" if text is None else json.dumps(text, ensure_ascii=False)
+            text = _CONTEXT_USAGE_BLOCK_RE.sub("", text).strip()
+            if text:
+                blocks.append((name or "tool", text))
+            continue
+        if role == "assistant":
+            i -= 1
+            continue
+        # H10 修复 2026-12-26：user/system 注入（tool_hint / 卡片 advise / 交付核对 /
+        # 上轮压缩快照等）常紧跟在工具结果之后，原实现见 user 即 break ⇒ 扫描首条
+        # 就停、blocks 恒空。改为跳过这类消息继续找最近工具观测；压缩边界处停止
+        # （边界之前的历史已被摘要，不再复活）。
+        if role in ("user", "system"):
+            if is_compact_boundary_message(m):
+                break
+            i -= 1
+            continue
+        break
+    if not blocks:
+        return []
+    blocks.reverse()           # 旧 → 新
+    # 超预算：先丢最早的整块；只剩一块再截断（保留"最新证据"比保留格式重要）
+    while len(blocks) > 1 and sum(len(t) for _n, t in blocks) > max_chars:
+        blocks.pop(0)
+    if len(blocks[0][1]) > max_chars:
+        blocks[0] = (blocks[0][0], blocks[0][1][:max_chars] + "\n…（压缩保真截断）")
+    header = (
+        f"{RETAINED_TOOL_PREFIX}\n"
+        "以下为压缩前最近若干次工具输出的原文快照（只读证据，不是新的调用请求——"
+        "请直接引用其中的数据，不要照抄成工具调用再执行一遍）：\n"
+    )
+    body = "\n".join(f"--- tool={n} ---\n{t}" for n, t in blocks)
+    return [{"role": "user", "content": header + body}]
 
 # 内核零角色提示词：默认只用一句中性引导；具体角色/领域提示词由上层 config 注入
 # （如 QD 的 qd_core_base.txt + qd_system.txt）。上层未注入时保持通用、可运行。
@@ -239,12 +330,19 @@ class MimocodeAgent(DefaultAgent):
         anchor_msg = original_user_issue_anchor_message(self.messages)
         boundary = create_compact_boundary_message(compact_count=self._compact_count, pre_tokens=pre_tokens)
         summary_msg = create_compact_summary_message(summary)
+        # W-05 压缩保真（2026-12-26）：摘要之后保留最近 N 条工具观测**原文**（单条只读
+        # user 快照，见 _recent_tool_tail）。原实现把 tool 消息全丢 ⇒ 压缩后数字溯源
+        # 语料为空（grounding 误拦）、<path> 锚点丢失（重复取数）；同日修正：不再原样
+        # 保留 assistant(tool_calls) 组（会被模型复读重放）与页脚 <context_usage>（过期信号）。
+        keep = int(os.getenv("QD_COMPACT_KEEP_TOOL", "6") or "6")
+        recent = _recent_tool_tail(self.messages, keep)
         # Reassigning self.messages bypasses add_message's file dump; write the
         # injected messages through it so the on-disk transcript records the cut.
         compacted_messages = [*system_messages, boundary]
         if anchor_msg is not None:
             compacted_messages.append(anchor_msg)
         compacted_messages.append(summary_msg)
+        compacted_messages.extend(recent)
         self.messages = compacted_messages
         self._compact_count += 1
         if self.msg_path:
@@ -252,6 +350,8 @@ class MimocodeAgent(DefaultAgent):
             if anchor_msg is not None:
                 self._append_msg_to_file(anchor_msg)
             self._append_msg_to_file(summary_msg)
+            for _m in recent:
+                self._append_msg_to_file(_m)
         self.logger.info(
             f"Compacted conversation (#{self._compact_count}): ~{pre_tokens} tokens -> summary "
             f"({len(self.messages)} messages retained)."

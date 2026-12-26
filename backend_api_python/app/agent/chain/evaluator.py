@@ -155,12 +155,15 @@ def _get_actual_return(
             logger.debug("[Evaluator] 交易日历不可用，退回默认窗口: %s", _e)
         # 上限保护：防止 from_date 极早时取回海量 K 线（阈值可配，禁止硬编码语义）
         _cap = int(os.getenv("QD_EVAL_KLINE_MAX", "500"))
-        if _need > _cap:
+        _capped = _need > _cap
+        if _capped:
             _need = _cap
-        # P2-5a（2026-12-15）：CNStockDataSource 直连收口进 FinanceAdapter
-        # （行为冻结：同一数据源同一 window 口径）
-        from .adapter import finance_adapter
-        raw = finance_adapter().get_daily_bars(stock_code, _need)
+        # B3（2026-12-26）：经组合根取域适配器（不再直连 finance pack）
+        from .adapter import domain_adapter
+        _ad = domain_adapter()
+        if _ad is None:
+            return None
+        raw = _ad.get_daily_bars(stock_code, _need)
 
         # BUG-8（2026-12-14）：_ts_to_date 内嵌函数删——与 kline_feed._to_date_str
         # 重复实现（时间戳→YYYY-MM-DD 单源）；统一走 kline_feed 避免口径漂移。
@@ -183,6 +186,7 @@ def _get_actual_return(
             return None
 
         base_idx = None
+        _first_kd = None
         for i, k in enumerate(klines):
             if not isinstance(k, dict):
                 continue
@@ -194,11 +198,20 @@ def _get_actual_return(
                 k_date = date.fromisoformat(normalized)
             except (ValueError, TypeError):
                 continue
+            if _first_kd is None:
+                _first_kd = k_date
             if k_date >= from_date:
                 base_idx = i
                 break
 
         if base_idx is None:
+            return None
+        # M4 修复 2026-12-26：`_cap` 截断后窗口最早一根已晚于 from_date ⇒ base_idx=0
+        # 会再次触发上面注释记录过的「与 from_date 脱钩」错算。窗口不覆盖 from_date
+        # 就不交卷（按失败处理），绝不拿错位窗口算收益。
+        if _capped and base_idx == 0 and _first_kd is not None and _first_kd > from_date:
+            logger.debug("[Evaluator] from_date=%s 超出 K 线窗口（cap=%s，最早=%s）⇒ 不计算",
+                         from_date, _cap, _first_kd)
             return None
 
         base_close = klines[base_idx].get("c", 0)
@@ -1357,9 +1370,29 @@ def _run_eval_cycle(mode: str = "normal") -> dict:
         from .maintenance import run_post_market_maintenance
         _maint = run_post_market_maintenance()
         result = _maint.get("auto_evaluate") or {}
-        if result.get("error"):
-            raise RuntimeError(result["error"])   # eval 失败沿用原健康语义(计失败)
-        evaluated = result.get("evaluation", {}).get("evaluated", 0)
+        ev = result.get("evaluation") if isinstance(result, dict) else None
+        ev = ev if isinstance(ev, dict) else {}
+        # H6 修复 2026-12-26：auto_evaluate 内部 fail-soft，失败会写进
+        # `result["evaluation"]` 子键（errors/error），顶层 `result` 不含 error 键。
+        # 旧判据只看顶层 ⇒ 评估全失败仍被记成成功（last_success_at 是自愈/补跑的
+        # 完成标识 ⇒ 自愈与健康探针全部失真）。成功判据必须看 evaluation 子键。
+        _errs: list = []
+        if isinstance(result, dict) and result.get("error"):
+            _errs.append(str(result.get("error")))
+        if ev.get("error"):
+            _errs.append(str(ev.get("error")))
+        try:
+            _n_err = int(ev.get("errors") or 0)
+        except (TypeError, ValueError):
+            _n_err = 0
+        if _n_err > 0:
+            _errs.append("评估错误 %d 条" % _n_err)
+        if _errs:
+            raise RuntimeError("; ".join(_errs)[:500])   # eval 失败沿用原健康语义(计失败)
+        try:
+            evaluated = int(ev.get("evaluated") or 0)
+        except (TypeError, ValueError):
+            evaluated = 0
         _worker_health["consecutive_failures"] = 0
         _worker_health["total_successes"] += 1
         _worker_health["last_success_at"] = _worker_health["last_run_at"]

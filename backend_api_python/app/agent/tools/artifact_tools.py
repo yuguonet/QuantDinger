@@ -37,12 +37,17 @@ def _is_repeat(key: tuple) -> bool:
     """同参数读取在窗口内重复 → True（内容未变，重复送上下文纯浪费 token）。"""
     now = time.time()
     ts = _RECENT_READS.get(key)
-    if ts is not None and now - ts < _REPEAT_WINDOW_SEC:
-        return True
+    return bool(ts is not None and now - ts < _REPEAT_WINDOW_SEC)
+
+
+def _remember_read(key: tuple) -> None:
+    """记录一次**成功**读取（M13 修复 2026-12-26：失败不占坑，防失败重试被伪报 repeat）。"""
+    now = time.time()
+    if key in _RECENT_READS:
+        _RECENT_READS.move_to_end(key)
     _RECENT_READS[key] = now
     while len(_RECENT_READS) > _RECENT_LIMIT:
         _RECENT_READS.popitem(last=False)
-    return False
 
 
 def _read_subtrees(path: str, paths: list, max_bytes: int) -> str:
@@ -122,7 +127,10 @@ def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
                 "max_bytes to fetch different data.)\n</content>" % path)
     _batch = [p.strip() for p in re.split(r"[,\n]", str(json_paths or "")) if p.strip()]
     if len(_batch) > 1:
-        return _read_subtrees(path, _batch, max_bytes)
+        _res = _read_subtrees(path, _batch, max_bytes)
+        if not (isinstance(_res, ToolResult) and not _res.success):
+            _remember_read(_key)
+        return _res
     if len(_batch) == 1 and not str(json_path or "").strip():
         json_path = _batch[0]
     if str(json_path or "").strip():
@@ -136,8 +144,10 @@ def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
                       % (view["shown_bytes"], view["subtree_bytes"]))
         else:
             footer = "(End of subtree - %d bytes)" % view["subtree_bytes"]
-        return ("<path>%s</path>\n<type>json:subtree</type>\n<content>\n%s\n%s\n</content>"
+        _out = ("<path>%s</path>\n<type>json:subtree</type>\n<content>\n%s\n%s\n</content>"
                 % (path, view["content"], footer))
+        _remember_read(_key)
+        return _out
     try:
         view = read_artifact_text(path, offset=offset, byte_offset=byte_offset,
                                   max_bytes=max_bytes, max_lines=max_lines)
@@ -154,8 +164,10 @@ def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
                        'or a different offset.')
     else:
         footer = "(End of data - total %s records)" % view["total_records"]
-    return ("<path>%s</path>\n<type>%s</type>\n<content>\n%s\n%s\n</content>"
+    _out = ("<path>%s</path>\n<type>%s</type>\n<content>\n%s\n%s\n</content>"
             % (path, suffix, view["content"], footer))
+    _remember_read(_key)
+    return _out
 
 
 __all__ = ["read_artifact"]

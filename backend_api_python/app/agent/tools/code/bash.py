@@ -1,8 +1,9 @@
 """MiMo non-Codex Bash tool.
 
 The execution path is intentionally close to the copied CC tool. MiMo's
-session cwd is supplied by the agent context; Bash itself starts a fresh shell,
-so a command-local ``cd`` does not persist.
+session cwd is supplied by the agent context; Bash itself starts a fresh shell.
+【W-18，2026-12-26】命令**以 `cd <dir>` 开头且执行成功**时，本工具把目标目录写回
+`context["state"]["cwd"]`，使后续调用从同一目录开始（历史：`cd` 不跨调用持久）。
 
 Output is bounded here with MiMo-Code's budgets (``bash.ts``: 2000 lines /
 50 KB) but in the head+tail shape of the agent-level ``truncate_middle``: the
@@ -22,6 +23,7 @@ would lose a test run's first traceback for good. ``MimocodeAgentConfig`` sets
 """
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -257,6 +259,8 @@ class BashTool(BaseTool):
                 metadata=metadata,
             )
         rc = returncode if returncode is not None else -1
+        if rc == 0:
+            self._persist_cwd(command, cwd, context)
         output = output or "(no output)"
         if rc != 0:
             # Metadata is not rendered, and for `false` / `test -e` / `grep -q`
@@ -264,6 +268,32 @@ class BashTool(BaseTool):
             # not always failure.
             output += f"\n(exit code {rc})"
         return ToolOutput(output=output, success=rc == 0, metadata={**metadata, "returncode": rc})
+
+    @staticmethod
+    def _persist_cwd(command: str, cur_cwd: str, context: Any) -> None:
+        """W-18：成功执行后，若命令以 `cd <dir>` 开头（含 `cd x && ...`），把目标目录
+        写回 `context["state"]["cwd"]`，让后续调用从同一目录开始。
+
+        只认**开头**的 `cd`（`a && cd b` 这种中段 cd 不改后续会话目录，语义难保证）；
+        `-` / 空 / 不存在目录一律不写（保持 fail-safe，绝不把会话指向坏路径）。
+        """
+        m = re.match(r"^\s*cd\s+(.+?)\s*(?:&&|;|\|\||$)", command)
+        if not m:
+            return
+        target = m.group(1).strip().strip("'\"")
+        if not target or target == "-":
+            return
+        try:
+            if os.path.isabs(target) or target.startswith("~"):
+                target = os.path.expanduser(target)
+            else:
+                target = os.path.normpath(os.path.join(cur_cwd or os.getcwd(), target))
+        except (OSError, ValueError):
+            return
+        if os.path.isdir(target) and isinstance(context, dict):
+            st = context.get("state")
+            if isinstance(st, dict):
+                st["cwd"] = target
 
     @staticmethod
     def _extract_command(params: Any) -> str:

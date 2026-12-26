@@ -29,7 +29,20 @@ _PACKS = Path(__file__).resolve().parent
 _AGENT_ROOT = _PACKS.parent       # app/agent —— 相对导入还原的基准
 
 _REQUIRED_KEYS = ("name", "adapter", "context_blocks", "prompts",
-                  "backtest_bridge", "extractors", "vocab")
+                  "backtest_bridge", "extractors")
+
+# M8（2026-12-26）：组合根绑定键必须在此登记（= 有框架消费方）——未登记的新键
+# 即"死绑定"（旧物资 vocab/core_order/dim_tools/scan_targets/single_target 已清理）。
+# 新增绑定时同步在此登记消费方；删消费方必须同批删绑定点。
+_LIVE_BINDING_KEYS = {
+    "context_blocks": "wiring.blocks ← qd_service",
+    "adapter": "chain/adapter.domain_adapter ← evaluator/kline_feed/universe_stats",
+    "extractors": "trace_collector",
+    "summary_projectors": "tools/_observe",
+    "tool_hints": "qd_agent._notify_tool_called",
+    "deliverables": "qd_agent.step",
+    "outcome_extra_keys": "chain/evaluation_store",
+}
 
 # 依赖面判据（约束 C1 / 拔插化，2026-12-19 P1-7）：
 #   · pack 是 PLUGIN——不许 import 任何 `_` 私有模块（框架私有实现）；
@@ -174,9 +187,13 @@ def lint_bindings() -> Dict[str, List[str]]:
         missing = [n for n in declared if n not in loaded]
         for name in missing:
             out["bindings"].append(f"{domain}.context_blocks[{name}] 装载失败")
-        # ② 其余绑定点：require（严格解析）+ 文件落位（模块文件在 pack 内）
+        # ② 其余绑定点：先查是否登记了消费方（死绑定直接报错），再 require + 文件落位
         for key in spec:
             if key == "context_blocks":
+                continue
+            if key not in _LIVE_BINDING_KEYS:
+                out["bindings"].append(
+                    f"{domain}.{key} 无消费者登记（死绑定；登记表见 _LIVE_BINDING_KEYS）")
                 continue
             if key == "scan_targets":
                 p = _PACKS / str(spec[key])

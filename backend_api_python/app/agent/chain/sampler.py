@@ -120,9 +120,6 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
             logger.error("[sampler] 工具 %r 不在注册表（改名/下架未同步），该源降级为不可用", name)
         return fn
 
-    _fn_stock_rank = _tool("stock_rank")
-    
-    
     _fn_sector_board = _tool("sector_board")
     _fn_sector_members = _tool("sector_members")
 
@@ -148,9 +145,22 @@ def _default_sources() -> Dict[str, Callable[..., Any]]:
             return None
 
     def _hot(n: int) -> Optional[dict]:
+        """热榜前 n 名（M3 修复 2026-12-26：旧实现忽略 `n` ⇒ HOT_RANK_N 调参无效）。
+
+        `stock_rank(view="hot")` 契约为**全量**（无 limit 参数），故在此按 n 截断
+        （count 同步为截断后条数，total 保留全量总数）。
+        """
         try:
             out = _fn_stock_rank(view="hot")
-            return out if isinstance(out, dict) else None
+            if not isinstance(out, dict):
+                return None
+            k = int(n or 0)
+            stocks = out.get("stocks")
+            if k > 0 and isinstance(stocks, list) and len(stocks) > k:
+                out = dict(out)
+                out["stocks"] = stocks[:k]
+                out["count"] = len(out["stocks"])
+            return out
         except Exception as e:
             logger.debug("[sampler] 热榜失败: %s", e)
             return None

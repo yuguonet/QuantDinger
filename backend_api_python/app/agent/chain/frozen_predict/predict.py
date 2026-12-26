@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,6 +41,10 @@ ZHUANG_VOL_WINDOW = 20
 ZHUANG_BASE_VOL_WINDOW = 60
 #: 最少样本：特征窗 + 1 根次日标签（训练）/ 对齐
 MIN_BARS = 60
+
+#: H7（2026-12-26）：predict_next_day 会临时覆盖模块级权重（horizon_N），
+#: 覆盖窗必须与所有预测调用互斥，且 try/finally 还原——防并发串味/异常残留。
+_PRED_WEIGHTS_LOCK = threading.Lock()
 
 
 def _closes(klines: Sequence[Dict[str, Any]]) -> List[float]:
@@ -419,6 +424,21 @@ def zhuang_signal(stock_klines: Sequence[Dict[str, Any]],
 # 3. 合成：T+1 P(涨) + 预期收益
 # ═══════════════════════════════════════════════════════════════════
 
+def _horizon_weights(horizon: int) -> Optional[Dict[str, Any]]:
+    """读 pred_weights.json 的 horizon_N 子 dict（缺失/损坏/读盘失败 → None，不抛）。"""
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        _wpath = _P(__file__).resolve().with_name("pred_weights.json")
+        if not _wpath.is_file():
+            return None
+        _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
+        _hw = _payload.get("horizon_%d" % max(1, int(horizon)))
+        return _hw if isinstance(_hw, dict) and _hw else None
+    except Exception:
+        return None
+
+
 def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
                      market_klines: Sequence[Dict[str, Any]],
                      chip_core: Optional[Dict[str, Any]] = None,
@@ -442,44 +462,46 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
     if not stock_klines or len(stock_klines) < MIN_BARS:
         return None
 
-    # T+N 系数装载（horizon≠1）：pred_weights.json 的 horizon_N 子 dict 临时覆盖，
-    # 预测后还原——单次调用隔离（不影响其他调用方的 T+1 系数）。
-    if horizon != 1:
+    # T+N 系数装载（horizon≠1）：pred_weights.json 的 horizon_N 子 dict 临时覆盖。
+    # H7 修复 2026-12-26：
+    #   · 覆盖/还原与特征计算+预测整体进同一把锁——否则并发线程的 T+1 计算会穿插
+    #     读到 horizon_N 系数（模块全局权重的隐含串味）；T+1 调用也必须持锁。
+    #   · try/finally 保证任何异常（坏 K 线/特征异常）都还原冻结 T+1 系数——旧实现
+    #     无 finally ⇒ 异常后全局权重永久停在被覆盖态。
+    with _PRED_WEIGHTS_LOCK:
+        _restore = False
+        if horizon != 1:
+            try:
+                from . import model as _model
+                _hw = _horizon_weights(horizon)
+                if _hw:
+                    _restore = bool(_model.load_pred_weights(_hw))
+            except Exception:
+                _restore = False
         try:
-            import json as _json
-            from pathlib import Path as _P
-            from . import model as _model
-            _wpath = _P(__file__).resolve().with_name("pred_weights.json")
-            if _wpath.is_file():
-                _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
-                _hw = _payload.get("horizon_%d" % max(1, int(horizon)))
-                if isinstance(_hw, dict) and _hw:
-                    _model.load_pred_weights(_hw)
-        except Exception:
-            pass
+            m_klines = list(market_klines or [])
+            mfeats = market_raw_features(m_klines) if m_klines else {}
+            mres = market_score_from_features(mfeats) if mfeats else {"p_up": 0.5, "logit": 0.0, "breakdown": {}}
 
-    m_klines = list(market_klines or [])
-    mfeats = market_raw_features(m_klines) if m_klines else {}
-    mres = market_score_from_features(mfeats) if mfeats else {"p_up": 0.5, "logit": 0.0, "breakdown": {}}
+            sfeats = stock_raw_features(stock_klines, chip_core)
+            br = beta_regime(stock_klines, m_klines)
+            zh = zhuang_signal(stock_klines, chip_core, m_klines)
 
-    sfeats = stock_raw_features(stock_klines, chip_core)
-    br = beta_regime(stock_klines, m_klines)
-    zh = zhuang_signal(stock_klines, chip_core, m_klines)
-
-    pred = model.predict_from_features(
-        stock_feats=sfeats,
-        market_feats=mfeats,
-        regime=br.get("regime") or "unknown",
-        zhuang_score=zh.get("score"),
-        beta=br.get("beta"),
-    )
-    # 还原 T+1 系数（单次调用隔离——预测值已产出，含 pred=None 早退路径）
-    if horizon != 1:
-        try:
-            from . import model as _model
-            _model.load_pred_weights(None)
-        except Exception:
-            pass
+            pred = model.predict_from_features(
+                stock_feats=sfeats,
+                market_feats=mfeats,
+                regime=br.get("regime") or "unknown",
+                zhuang_score=zh.get("score"),
+                beta=br.get("beta"),
+            )
+        finally:
+            # 还原 T+1 系数（含 pred=None / 异常早退路径）
+            if _restore:
+                try:
+                    from . import model as _model
+                    _model.load_pred_weights(None)
+                except Exception:
+                    pass
 
     if pred is None:
         return None

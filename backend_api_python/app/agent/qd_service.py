@@ -55,14 +55,47 @@ def _mem_read(name: str, coro, default=None):
         return default
 
 
-_STOCK_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")  # A股代码（前后非数字防前缀碰瓷）
+_SUBJECT_CODE_RE_CACHE = {"epoch": -1, "re": None}
+
+
+def _subject_code_re():
+    """标的代码正则（B2 修复 2026-12-26）：聚合各域卡片 `subject.code_pattern`。
+
+    旧实现硬编码 A 股 6 位代码形态在 `qd_*.py`；现由卡片声明、框架只做通用合并
+    （按注册表 epoch 缓存）。没有卡片声明 ⇒ None。
+    """
+    try:
+        from .domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return None
+    if _SUBJECT_CODE_RE_CACHE.get("epoch") == ep:
+        return _SUBJECT_CODE_RE_CACHE.get("re")
+    pats = []
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        subj = getattr(prof, "subject", None)
+        pat = str(getattr(subj, "code_pattern", "") or "").strip()
+        if pat:
+            pats.append(pat)
+    rx = None
+    if pats:
+        try:
+            rx = re.compile("|".join("(?:%s)" % p for p in pats))
+        except re.error:
+            rx = None
+    _SUBJECT_CODE_RE_CACHE.update(epoch=ep, re=rx)
+    return rx
 
 
 def _relevance(query: str, text: str) -> int:
     """粗相关度：query 的词/中文二元组在 text 中的命中数（预取防污染闸门）。
 
-    P0-b（2026-12-03）代码硬约束：query 含 6 位股票代码时，text 必须**完整
-    含至少一个** query 中的代码，否则直接 0 分。背景：二元组（"30""24"
+    P0-b（2026-12-03）代码硬约束：query 含标的代码（域卡片 subject.code_pattern）时，
+    text 必须**完整含至少一个** query 中的代码，否则直接 0 分。背景：二元组（"30""24"
     "防守""进攻"）在无关历史里也极易凑满 2 分闸门——实测 trace 10691，含代码
     提问时旧播报/旧结论被误注入；问某只票时，只有真正谈过同一只票的历史
     才算相关（代码完整匹配是必要条件，不单独充分，仍需二元组 ≥2）。无代码
@@ -72,7 +105,8 @@ def _relevance(query: str, text: str) -> int:
     t = (text or "").lower()
     if not q or not t:
         return 0
-    codes = set(_STOCK_CODE_RE.findall(q))
+    _rx = _subject_code_re()
+    codes = {m.group(0) for m in _rx.finditer(q)} if _rx is not None else set()
     if codes and not any(
             re.search(r"(?<!\d)%s(?!\d)" % re.escape(c), t) for c in codes):
         return 0
@@ -108,10 +142,11 @@ def _followup_allows_code(message: str) -> bool:
     """本问句是否「指代/追问」——是才允许补上一轮标的码。
 
     两道闸（缺一不可）：
-      ① 域闸：分类器判出的域必须是 `NO_DOMAIN`（general）或 finance。判成 code /
-         data 等其它具体域 ⇒ 与股票无关，直接拒绝（跑马灯类代码任务在这里被挡）。
+      ① 域闸：分类器判出的域必须是 `NO_DOMAIN`（未判出域）或卡片声明了
+         `policy.followup_code_patch=True` 的域（B2 修复 2026-12-26：旧硬编码
+         finance 改为卡片声明；其它具体域直接拒绝——跑马灯类代码任务在这里被挡）。
       ② 词面闸：问句须含指代/追问词（"它/那只/再分析/继续…"）。新问句即使属于
-         finance（"明天买什么股?"）也不补码——那是全市场筛选，不是问上一只票。
+         同类域（"明天买什么股?"）也不补码——那是全市场筛选，不是问上一只票。
     分类器异常按"不放行"处理（宁可不补，也不能跨标的污染检索）。
     """
     if not message:
@@ -122,9 +157,59 @@ def _followup_allows_code(message: str) -> bool:
         dom = str(classify_domain(str(message), "") or "")
     except Exception:
         return False
-    if dom and dom not in (NO_DOMAIN, "finance"):
-        return False
+    if dom and dom != NO_DOMAIN:
+        try:
+            from .domain_profiles import load_profile
+            _pol = getattr(load_profile(dom), "policy", None) or {}
+            if not bool(_pol.get("followup_code_patch")):
+                return False
+        except Exception:
+            return False
     return bool(_FOLLOWUP_RE.search(message))
+
+
+_LT_MEM_HEAD = "[长期记忆·需本轮复核]"
+
+
+def _long_term_memory_block(memory, message: str, cap: int = 200) -> tuple[str, dict]:
+    """长期记忆单段（W-25，2026-12-26）：只检索跨会话 `long_term_memory`，**不带会话近史**。
+
+    【为什么只补这一段】2026-12-26 删 `[PLANNER_ONLY]` 链路时把 memory 块整体移除：
+    会话近史本来就在 `agent.messages` 里（无需二次注入），但 `long_term_memory` 的
+    跨会话偏好/事实**没有任何替代通道** ⇒ 这是纯降智残留，故单独补回。
+    与 `cards/memory_loop` 不重复：那边读 traces 的事故教训，这里读用户长期偏好。
+
+    闸门沿用旧实现同口径：逐条 `_relevance(message, content) >= 2`（防文不对题），
+    总长 ≤ cap 字符（默认 200，见主报告 §13.3 的"记忆注入准入门槛"）。
+    fail-open：无 memory / 检索异常 / 无命中 都返回 ("", {"injected": False, ...})。
+    """
+    if memory is None:
+        return "", {"kind": "long_term_memory", "injected": False, "chars": 0,
+                    "reason": "memory 未构造"}
+    try:
+        rows = _mem_read("lt_search",
+                         memory.search(message, limit=3, session_id="long_term_memory"),
+                         []) or []
+    except Exception as e:  # noqa: BLE001 —— 读侧 fail-open
+        return "", {"kind": "long_term_memory", "injected": False, "chars": 0,
+                    "reason": f"长期记忆读取异常（fail-open）: {e}"}
+    lines: list[str] = []
+    total = 0
+    for r in rows[:3]:
+        c = str((r or {}).get("content") or "")
+        if not c or _relevance(message, c) < 2:
+            continue
+        piece = "- " + _clip(c, 120)
+        if total + len(piece) > cap:
+            break
+        lines.append(piece)
+        total += len(piece)
+    if not lines:
+        return "", {"kind": "long_term_memory", "injected": False, "chars": 0,
+                    "reason": f"无相关长期记忆（候选 {len(rows)} 条，均未过相关度闸）"}
+    text = _LT_MEM_HEAD + "\n" + "\n".join(lines)
+    return text, {"kind": "long_term_memory", "injected": True, "chars": len(text),
+                  "reason": f"跨会话长期记忆命中 {len(lines)} 条（相关度≥2）"}
 
 
 def _rag_block(retriever, message: str, session_id: str = "", memory=None,
@@ -346,14 +431,55 @@ def _should_store_assistant(text: str) -> bool:
 #      skill_brewer.maybe_revise / weight_hints 其余层）保留不动
 #      （tool 层已于 2026-12-24 退役，weight_hints 现存 skill/chain/domain/domain_calib）。
 #      本函数（关键词回落路径）回归纯确定性：注入阈值看本函数的原始分。
-_SCOPE_SINGLE = ("单只", "个股", "目标股票")     # 个股类技能
-_SCOPE_SCREEN = ("全市场", "筛选")              # 选股/全市场类
-_INTENT_RULES = (
-    # (query 动作词, 技能描述对应词, 加分)
-    (re.compile(r"分析|诊断|研判|怎么样|怎么看|能不能买|走势"), re.compile(r"分析|诊断|研判"), 1),
-    (re.compile(r"查询|查一下|查查|多少|现价|最新价|行情|报价|多少钱"), re.compile(r"查询|行情|最新|涨跌幅"), 1),
-    (re.compile(r"策略|不出信号|为什么不出|卡在哪|参数|调参"), re.compile(r"策略|调试"), 1),
-)
+# B2 修复 2026-12-26：技能匹配的范围/意图词表移到域卡片
+# （policy.skill_scope_terms / skill_intent_rules），框架只做跨卡聚合 + 缓存。
+_SKILL_SIGNALS_CACHE: dict = {"epoch": -1, "single": (), "screen": (), "rules": ()}
+
+
+def _skill_signals():
+    """聚合各域卡片声明的技能匹配信号（按注册表 epoch 缓存）。
+
+    Returns: (single_terms: tuple, screen_terms: tuple,
+              rules: tuple[(re.Pattern, re.Pattern, int)])
+    """
+    try:
+        from .domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return (), (), ()
+    if _SKILL_SIGNALS_CACHE.get("epoch") == ep:
+        return (_SKILL_SIGNALS_CACHE["single"], _SKILL_SIGNALS_CACHE["screen"],
+                _SKILL_SIGNALS_CACHE["rules"])
+    single: list = []
+    screen: list = []
+    rules: list = []
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        pol = getattr(prof, "policy", None) or {}
+        scope = pol.get("skill_scope_terms") or {}
+        if hasattr(scope, "get"):
+            for w in (scope.get("single") or ()):
+                s = str(w or "").strip()
+                if s and s not in single:
+                    single.append(s)
+            for w in (scope.get("screen") or ()):
+                s = str(w or "").strip()
+                if s and s not in screen:
+                    screen.append(s)
+        rx = pol.get("skill_intent_rules") or ()
+        if isinstance(rx, (list, tuple)):
+            for item in rx:
+                try:
+                    q_s, d_s, add = item
+                    rules.append((re.compile(str(q_s)), re.compile(str(d_s)), int(add)))
+                except Exception:
+                    continue
+    out = (tuple(single), tuple(screen), tuple(rules))
+    _SKILL_SIGNALS_CACHE.update(epoch=ep, single=out[0], screen=out[1], rules=out[2])
+    return out
 _SKILL_INJECT_MIN = 2   # 注入阈值（总分）
 
 # 超大技能渐进式加载：正文 > 此预算时，注入改为
@@ -664,13 +790,14 @@ def _skill_score(desc_l: str, keys, msg_l: str, has_entity: bool) -> int:
     # 非金融语境 ⇒ 不加分（防"跑马灯"类误注入，见上方闸门注释）
     if not has_entity and not _skill_gate_re().search(msg_l):
         return base
+    _single, _screen, _rules = _skill_signals()
     bonus = 0
     if has_entity:
-        if any(w in desc_l for w in _SCOPE_SINGLE):
+        if any(w in desc_l for w in _single):
             bonus += 2
-    elif any(w in desc_l for w in _SCOPE_SCREEN):
+    elif any(w in desc_l for w in _screen):
         bonus += 2
-    for q_rx, d_rx, add in _INTENT_RULES:
+    for q_rx, d_rx, add in _rules:
         if q_rx.search(msg_l) and d_rx.search(desc_l):
             bonus += add
     return base + bonus
@@ -937,7 +1064,8 @@ class QDAgentService:
                 if _mr:
                     parts.append(_mr)
                     blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
-                                   "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
+                                   "_probe": _mr,
+                                   "reason": "域注入块 market_rules"})
             # 域纪律（2026-12-26 恢复：外部规划器退役后它曾随 [PLANNER_ONLY] 一起被剥离，
             # 实际从未进过主 agent；现文档已瘦身到判断/输出口径，故直接常驻主任务）。
             if _discipline_block:
@@ -945,11 +1073,14 @@ class QDAgentService:
                 if _dc:
                     parts.append(_dc)
                     blocks.append({"kind": "discipline", "injected": True, "chars": len(_dc),
+                                   "_probe": _dc,
                                    "reason": "域纪律(取证契约/数值口径/输出格式)"})
             if _prob_contract_block:
                 _pc, _pc_blk = _prob_contract_block()
                 if _pc:
                     parts.append(_pc)
+                    if isinstance(_pc_blk, dict):
+                        _pc_blk["_probe"] = _pc
                     blocks.append(_pc_blk)
             if _pup_inject_block:
                 _ec = str((resolve_info or {}).get("entity_code") or "").strip()
@@ -966,6 +1097,7 @@ class QDAgentService:
                 if _pb:
                     parts.append(_pb)
                     blocks.append({"kind": "p_up_ref", "injected": True, "chars": len(_pb),
+                                   "_probe": _pb,
                                    "reason": "冻结基线当日T+1标定概率(%s)" % _ec})
         # 时间/实体增强后的用户问题（F2 返工）：解析器（TimeResolver 等）把
         # 相对日词**就地标注**进 effective_input（如「后天()」）。必须把它作为
@@ -1117,6 +1249,7 @@ class QDAgentService:
 
                 _injected_names: list = []
                 _skill_chars = 0
+                _skill_probe = ""   # W-26：本块注入正文的代表串（首段实际入盘的文本），供尾部真值断言
                 for _skill_name in _inject_list:
                     _best_canon = _canonical_skill_name(self.skills, _skill_name)
                     if _skill_name in seen:
@@ -1134,6 +1267,7 @@ class QDAgentService:
                             f"只看某小节用 read_skill(name=\"{_skill_name}\", heading=\"…\")。{_ptr_tail}{_route}")
                         parts.append(_ptr)
                         _skill_chars += len(_ptr)
+                        _skill_probe = _skill_probe or _ptr
                         capture_items.append({"kind": "skill", "text": _ptr,
                                               "chars": len(_ptr),
                                               "source_ref": f"skill:{_skill_name}:pointer"})
@@ -1145,6 +1279,7 @@ class QDAgentService:
                         blk = _dispatch_card(_skill_name, _spec_exec)
                         parts.append(f"[技能分发卡片：{_skill_name}]\n{blk}")
                         _skill_chars += len(blk) + len(_skill_name) + 10
+                        _skill_probe = _skill_probe or f"[技能分发卡片：{_skill_name}]\n{blk}"
                         capture_items.append({"kind": "skill", "text": blk,
                                               "chars": len(blk),
                                               "source_ref": f"skill:{_skill_name}:dispatch"})
@@ -1173,6 +1308,7 @@ class QDAgentService:
                         f"（按序执行：技能已给出⇒**先走技能流程**；"
                         f"取数工具已在工具面可**直调**，无需 search_resources）")
                     _skill_chars += len(blk) + len(_skill_name) + 30
+                    _skill_probe = _skill_probe or f"[相关技能：{_skill_name}]\n{blk}"
                     capture_items.append({"kind": "skill", "text": blk,
                                           "chars": len(blk),
                                           "source_ref": f"skill:{_skill_name}:body"})
@@ -1243,6 +1379,7 @@ class QDAgentService:
                 _skill_resolved = best if hit else ""
                 blocks.append({"kind": "skill", "injected": hit,
                                "chars": _skill_chars if hit else 0,
+                               "_probe": _skill_probe,
                                "relevance": best_score,
                                "name": best or "", "names": list(_injected_names),
                                "hint": str(skill_hint or ""),
@@ -1268,7 +1405,16 @@ class QDAgentService:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
                                "reason": f"匹配异常（fail-open）: {e}"})
-        # RAG 命中（参考资料）——外部规划器退役后**唯一保留的自动注入块**：
+        # 长期记忆（W-25，2026-12-26 补回）：只跨会话 long_term_memory 一段，不带会话近史
+        # （近史已在 agent.messages 里；跨会话偏好/事实无其它通道）。
+        _lt_txt, _lt_blk = _long_term_memory_block(getattr(self, "memory", None), message)
+        if _lt_txt:
+            parts.append(_lt_txt)
+        if _lt_blk:
+            if _lt_txt and isinstance(_lt_blk, dict):
+                _lt_blk["_probe"] = _lt_txt
+            blocks.append(_lt_blk)
+        # RAG 命中（参考资料）——与长期记忆同为**常驻注入块**：
         # 知识库命中属"参考资料"，不构成"执行判断污染"（当初转 planner-only 的理由），
         # 故回到主任务、不带 [PLANNER_ONLY] 标记（2026-12-26）。
         _rag_txt, _rag_blk, _rag_cap = _rag_block(
@@ -1277,9 +1423,31 @@ class QDAgentService:
         if _rag_txt:
             parts.append(_rag_txt)
         if _rag_blk:
+            if _rag_txt and isinstance(_rag_blk, dict):
+                _rag_blk["_probe"] = _rag_txt
             blocks.append(_rag_blk)
         if _rag_cap:
             capture_items.append(_rag_cap)
+        # W-26（2026-12-26）：trace 里 `injected=True` 必须是**真值**——块的正文
+        # 必须真出现在最终 task 文本里，否则一律回写 False 并记原因。
+        # 背景：块构造点与 parts 入盘点分散在七八处，历史上有"块标注入但正文没进
+        # 上下文"的谎报（如块 injected 为 True 而对应 _txt 为空 ⇒ parts 未 append）。
+        # 判据用块自带的 `_probe`（该块首段实际准备入盘的文本）做子串比对；
+        # 无 probe 的块（结构性/纯留痕块）不参与断言。校验后统一 pop 掉 `_probe`
+        # 再落 report，避免污染 trace JSON。
+        _final_task = ("\n\n".join(parts) + f"\n\n[用户问题]\n{_user_q}"
+                       if parts else _user_q)
+        for _b in blocks:
+            if not isinstance(_b, dict):
+                continue
+            _probe = str(_b.pop("_probe", "") or "").strip()
+            if not _b.get("injected"):
+                continue
+            if _probe and _probe[:80] not in _final_task:
+                _b["injected"] = False
+                _b["chars"] = 0
+                _b["reason"] = ((_b.get("reason") or "")
+                                + "｜W-26 真值断言：正文未出现在最终 task，注入标记回写为假")
         report = {
             "blocks": blocks,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
@@ -1297,7 +1465,7 @@ class QDAgentService:
         }
         if not parts:
             return _user_q, report
-        return "\n\n".join(parts) + f"\n\n[用户问题]\n{_user_q}", report
+        return _final_task, report
 
     # 同步执行（worker 线程内跑）
     def _run_sync(self, message: str, session_id: str) -> str:
@@ -1420,10 +1588,9 @@ class QDAgentService:
             # ★★ skill 进预选：**预选先于 prefetch**。
             #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
             #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
-            #    reset+预选整体前移（`_run_inner` 经 `_plan_prerun_done()`
-            #    跳过重跑——它内部的 reset 会清掉预选刚激活的工具）。
-            #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ _run_inner 走原路径
-            #    （reset+预选照常，只是没有技能提示）⇒ 与改造前一致。
+            #    reset+预选整体前移（历史 `_run_inner` 曾经 `_plan_prerun_done()`
+            #    跳过重跑；外部规划退役后该消费点已不存在，见 qd_plan M1 注释）。
+            #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ 预选照常只是没有技能提示。
             skill_hint = ""
             _run_message = message
             try:

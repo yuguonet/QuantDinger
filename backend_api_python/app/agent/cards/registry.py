@@ -25,6 +25,20 @@ _STATUS = {"active", "shadow", "disabled", "draft"}
 _OVERRIDE_NAME = "judge.override.json"
 
 
+def _switch_default(v: Any) -> str:
+    """`switch.default` 归一（2026-12-26）。
+
+    【为什么】YAML 1.1 会把**未加引号**的 `off/on/yes/no` 解析成布尔。旧写法
+    `str(sw.get("default") or "")` 遇到 `off→False` 会得到 `""`（默认值被静默丢弃），
+    `CardSpec.effective_status()` 随即回退到 manifest `status`——实测 web_ref 写
+    `default: off` 却被判成 `active`。布尔按语义映射（True→active / False→off），
+    其余原样 str；这是防"默认值静默失效"的根因修复，不依赖各卡记得加引号。
+    """
+    if isinstance(v, bool):
+        return "active" if v else "off"
+    return str(v or "")
+
+
 def _resolve_status(data: dict, cdir: Path) -> str:
     """status 装配：card.yaml 默认 ← `judge.override.json`（未过期才生效）。
 
@@ -126,7 +140,7 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             hooks=list(data.get("hooks") or []),
             metrics=list(data.get("metrics") or []),
             switch_env=str(sw.get("env") or ""),
-            switch_default=str(sw.get("default") or ""),
+            switch_default=_switch_default(sw.get("default")),
             path=str(card_yaml.parent),
             domains=[str(d).strip() for d in _doms if str(d).strip()],
         )

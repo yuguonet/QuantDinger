@@ -12,7 +12,7 @@ impl: app/agent/cards/self_check/module.py
 hooks: []
 depends: []
 metrics: [first_pass_rate]
-switch: {env: QD_CARD_SELFCHECK, default: off}
+switch: {env: QD_CARD_SELFCHECK, default: "off"}
 anti_pattern:
   strongest_objection: 自查清单是提示词，模型可能只走形式；必须用一次过门率验证
   kill_criteria: 上线 2 周一次过门率不升且 prompt token 明显增加 → 关闭

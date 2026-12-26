@@ -586,4 +586,14 @@ def search_resources(query: str, kind: str = "", count: int = 8,
     msg = (f"未找到匹配 '{q}' 的资源（kind='{kind or 'all'}'，"
            f"已按 {'→'.join(order)} 级联）。可 list_resources() 全量浏览，"
            "或换关键词/指定 kind 重试。")
+    # W-03（2026-12-26）：未命中留文本归因——此前只回一句文案、不落任何记录，
+    # 事后无法回答"是关键词不准，还是资源根本不存在"。
+    try:
+        from ..utils.miss_attrib import record_miss
+        record_miss(agent, "search_resources", q,
+                    "级联 skill→tool 均无命中",
+                    kind=kind or "all", cascade="→".join(order),
+                    notes="; ".join(notes) if notes else "")
+    except Exception:                       # noqa: BLE001 —— 观测旁路不可打断
+        pass
     return msg + ("".join("\n注：" + n for n in notes))

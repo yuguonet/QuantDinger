@@ -310,6 +310,22 @@ class ToolFaceService:
                 idx = 0                       # 回退：纯 FIFO（先激活的先淘汰）
             src.pop(self._host._activated[idx], None)
             self._host._activated.pop(idx)
+        # W-03（2026-12-26）：点名激活未命中（unknown=注册表无此工具 / disabled=被
+        # QD_TOOL_CONNECT 禁用）时留文本归因——否则 trace 只见"激活 0 个"看不出原因。
+        if unknown or disabled:
+            try:
+                from .utils.miss_attrib import record_miss
+                _why = []
+                if unknown:
+                    _why.append("注册表无此工具: " + ",".join(unknown))
+                if disabled:
+                    _why.append("已禁用(QD_TOOL_CONNECT): " + ",".join(disabled))
+                record_miss(self._host, "activate_tools",
+                            ",".join(str(n) for n in (names or [])),
+                            "；".join(_why), source=source,
+                            unknown=unknown, disabled=disabled)
+            except Exception:                   # noqa: BLE001 —— 观测旁路不可打断
+                pass
         return {
             "activated": activated, "already": already, "unknown": unknown,
             "disabled": disabled,

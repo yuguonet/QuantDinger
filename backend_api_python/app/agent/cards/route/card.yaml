@@ -9,7 +9,7 @@ status: shadow
 idea: 任务指纹命中已锻造技能形状时，提示复用而非重新规划
 purpose: 省算力、防简单任务被过度推理
 impl: app/agent/cards/route/module.py
-hooks: [plan_lint]
+hooks: [pre_plan]
 depends: []
 metrics: [route_hit_rate]
 switch: {env: QD_CARD_ROUTE, default: shadow}

@@ -317,13 +317,17 @@ class GroundingService:
         就无法区分"哪条工具"了 —— 这正是旧实现只看得到第一条的原因。
         """
         parts = []
+        from .kernel.context import is_retained_tool_message
         for msg in self._scoped_messages():
-            if msg.get("role") != "tool":
+            # 2026-12-26：压缩后工具原文改存为单条 user 只读快照（RETAINED_TOOL_PREFIX），
+            # 这里一并计入语料——否则压缩后语料为空 ⇒ W-05（grounding 防误拦）失效。
+            _retained = is_retained_tool_message(msg)
+            if msg.get("role") != "tool" and not _retained:
                 continue
             content = msg.get("content")
             if not isinstance(content, str):
                 continue
-            if "<content>" in content and "</content>" in content:
+            if not _retained and "<content>" in content and "</content>" in content:
                 content = content.split("<content>", 1)[1].split("</content>", 1)[0]
             kept = []
             for ln in content.splitlines():
@@ -379,8 +383,9 @@ class GroundingService:
         用，只能减少误杀，不会新增误杀。
         """
         out = []
+        from .kernel.context import is_retained_tool_message
         for msg in self._scoped_messages():
-            if msg.get("role") != "tool":
+            if msg.get("role") != "tool" and not is_retained_tool_message(msg):
                 continue
             content = msg.get("content")
             if not isinstance(content, str):

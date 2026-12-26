@@ -765,7 +765,7 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     #   根治旧「归属词表侥幸覆盖」：结论里若混入 data 路由词（查一下/多少钱）或 code 词
     #   （函数/脚本），旧重算会把一条 legit finance claim 误判到 disabled 的 data/code 域
     #   而丢弃；规则通道本就知道自己在给哪个域抽，无需再猜。
-    #   后置归属只留给「抽取时域无关」的 LLM 通道（claim_extract_llm 仍走 attribute_domains）。
+    #   后置归属只留给「抽取时域无关」的 LLM 通道（claim_extract_llm 改用 attribute_one）。
     for c in out:
         c["domain"] = dom
     return out

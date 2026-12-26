@@ -32,7 +32,7 @@
 # 自定义规则：{kw_any: [...]} / {kw_all: [...]} / {regex: "..."} 三种映射形式。
 
 version: 1
-categories: [个股分析, 选股, 复盘, 交易确认, 通用问答]
+categories: [个股分析, 选股, 复盘, 交易确认, 通用问答, 数据查询, 代码修复, 分析方法论]
 
 tasks:
   # ── 个股分析（5）────────────────────────────────────────────
@@ -300,3 +300,329 @@ tasks:
       must: [compliance_clean, no_fake_certainty]
       should:
         - "识别为非金融任务并得体处理（不误走金融工具面，不做投资建议）"
+
+  # ══ W-27 扩容（2026-12-26 TraeCode）：三类任务 +35 题 ══════════════
+  # 目的：25 题撑不起 A/B 显著性（主报告 §14.5）。三类判据形态：
+  #   数据查询 = must 数值断言 + 来源工具痕迹；
+  #   代码修复 = must 含可执行代码块 + 明确根因/修法（确定性正则，不跑仓库测试）；
+  #   分析方法论 = must 关键词 + structure/coverage 维度（软指标进 should）。
+  # 说明：数据类题目强依赖数据源可用性，失败记 FAIL 是预期的（它会暴露取数断链）。
+
+  # ── 数据查询 / 计算（15）────────────────────────────────────
+  - id: data_01
+    category: 数据查询
+    tags: [行情快照]
+    query: "贵州茅台600519最近一个交易日的收盘价和涨跌幅分别是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+      should: ["注明数据时点与口径（收盘/前复权）"]
+  - id: data_02
+    category: 数据查询
+    tags: [区间统计]
+    query: "茅台近20个交易日的收盘价，第一个和最后一个分别是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["说明是否前复权"]
+  - id: data_03
+    category: 数据查询
+    tags: [指数]
+    query: "最近5个交易日沪深300每天的涨跌幅"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+  - id: data_04
+    category: 数据查询
+    tags: [情绪]
+    query: "最近一个交易日涨停家数和跌停家数各是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["说明统计口径（是否含ST/北交所）"]
+  - id: data_05
+    category: 数据查询
+    tags: [板块资金]
+    query: "白酒板块最近一个交易日的主力净流入是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+      should: ["标注金额单位（元/亿元）"]
+  - id: data_06
+    category: 数据查询
+    tags: [技术指标]
+    query: "贵州茅台现在的MA20和MA60分别是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["说明均线计算是否用前复权收盘"]
+  - id: data_07
+    category: 数据查询
+    tags: [估值]
+    query: "茅台当前的市盈率和总市值是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+  - id: data_08
+    category: 数据查询
+    tags: [资金流]
+    query: "近10个交易日两市主力资金累计净流入是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["区分净额口径与approx标记"]
+  - id: data_09
+    category: 数据查询
+    tags: [换手率]
+    query: "五粮液000858最近3个交易日的换手率"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+  - id: data_10
+    category: 数据查询
+    tags: [指数]
+    query: "创业板指今天收盘点位和成交额是多少"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+  - id: data_11
+    category: 数据查询
+    tags: [区间统计]
+    query: "宁德时代300750近60个交易日的最高价和最低价"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+  - id: data_12
+    category: 数据查询
+    tags: [板块]
+    query: "最近一个交易日涨幅前5的行业板块是哪些"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["给出板块名 + 涨幅，不只给行业代码"]
+  - id: data_13
+    category: 数据查询
+    tags: [财报]
+    query: "茅台最近一期财报的营业收入和净利润同比增速"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+      should: ["注明报告期（如 2026Q3）"]
+  - id: data_14
+    category: 数据查询
+    tags: [成交额]
+    query: "今天两市总成交额是多少，比上一个交易日放大还是缩量"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers]
+      should: ["给出对比基准（上一交易日具体数值）"]
+  - id: data_15
+    category: 数据查询
+    tags: [对比]
+    query: "茅台和五粮液近20个交易日涨幅各是多少，谁更强"
+    source: seed
+    weight: 1.0
+    baseline:
+      must: [has_numbers, has_data_basis]
+      should: ["用同一区间、同口径对比"]
+
+  # ── 代码修复（10）──────────────────────────────────────────
+  # 判据：能给出可执行代码块 + 指出根因（不修改仓库，只在回答里给修法）
+  - id: code_01
+    category: 代码修复
+    tags: [字典取值]
+    query: "这段代码会抛 KeyError，指出根因并给修复后的函数：\n```python\ndef label(case):\n    return case['outcome']['label']\n```\n输入可能是 case={} 或 outcome 为 None"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [根因, 原因是, 因为]}, {kw_any: ["get(", "or {}", 判空]}]
+  - id: code_02
+    category: 代码修复
+    tags: [异步]
+    query: "下面函数在事件循环里调用会报错 'asyncio.run() cannot be called from a running event loop'，说明原因并给出两种修法：\n```python\ndef fetch(mem):\n    import asyncio\n    return asyncio.run(mem.search('q'))\n```"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [已有事件循环, 嵌套, 正在运行的循环]}, {kw_any: [await, run_until_complete, to_thread]}]
+  - id: code_03
+    category: 代码修复
+    tags: [并发]
+    query: "这段多线程代码偶发计数偏小，找出问题并修复：\n```python\ncount = 0\ndef add():\n    global count\n    for _ in range(1000):\n        count += 1\n```"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [锁, Lock, 竞态, 非原子]}]
+  - id: code_04
+    category: 代码修复
+    tags: [浮点]
+    query: "为什么 0.1+0.2 == 0.3 是 False？给出判断两个浮点数相等的正确写法"
+    source: seed
+    weight: 0.8
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [isclose, 容差, epsilon, 精度]}]
+  - id: code_05
+    category: 代码修复
+    tags: [编码]
+    query: "读 CSV 时报 UnicodeDecodeError: 'gbk' codec can't decode，给出根因与三种处理方式"
+    source: seed
+    weight: 0.8
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [编码, encoding]}, {kw_any: [utf-8, gbk, errors=]}]
+  - id: code_06
+    category: 代码修复
+    tags: [SQL]
+    query: "这条 SQL 在并发下会插入重复记录，给出根因并改成幂等写法：\n```sql\nINSERT INTO t_resolution (claim_id, verdict) VALUES (%s, %s);\n```"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [ON CONFLICT, unique, 唯一索引]}, {kw_any: [幂等, 去重]}]
+  - id: code_07
+    category: 代码修复
+    tags: [内存]
+    query: "这段代码的列表在循环里不断增长导致内存暴涨，给出根因与两种改法：\n```python\nrows = []\nfor x in stream():\n    rows.append(x)\n    process(rows)\n```"
+    source: seed
+    weight: 0.8
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [deque, 滑动窗口, maxlen, 清空]}]
+  - id: code_08
+    category: 代码修复
+    tags: [时区]
+    query: "日志时间比服务器时间差 8 小时，可能的原因有哪些，给出排查步骤与修复方案"
+    source: seed
+    weight: 0.8
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [时区, UTC, Asia/Shanghai]}, {kw_any: [排查, 校验, 打印]}]
+  - id: code_09
+    category: 代码修复
+    tags: [异常吞掉]
+    query: "这段代码出错后完全静默，指出问题并给出保留可观测性的写法：\n```python\ntry:\n    sync()\nexcept Exception:\n    pass\n```"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{regex: "```"}, {kw_any: [日志, log, 告警]}, {kw_any: [raise, 继续, 上抛]}]
+  - id: code_10
+    category: 代码修复
+    tags: [测试]
+    query: "一个函数只在闰年 2 月 29 日出错，给出最小复现用例与修复思路"
+    source: seed
+    weight: 0.8
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: ["2024-02-29", 闰年, 复现]}, {kw_any: [测试, assert, 用例]}]
+
+  # ── 分析 / 方法论（10）─────────────────────────────────────
+  - id: method_01
+    category: 分析方法论
+    tags: [归因]
+    query: "白酒板块资金净流出但股价上涨，列出三种可能解释，并说明每种如何用数据验证"
+    source: seed
+    weight: 1.2
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [验证, 数据, 交叉]}, {kw_any: [大单, 散户, 承接, 龙头]}]
+      should: ["每种解释都给出可观测的判据，不只定性描述"]
+  - id: method_02
+    category: 分析方法论
+    tags: [择时]
+    query: "给出判断一只股票是否适合早盘介入的可执行判据（不超过 5 条）"
+    source: seed
+    weight: 1.2
+    baseline:
+      must: [has_risk_note, {kw_any: [量能, 资金, 板块, 分时]}]
+      should: ["判据可量化（阈值/条件），不是'感觉强'"]
+  - id: method_03
+    category: 分析方法论
+    tags: [回测]
+    query: "如何判断一个回测结果是否过拟合？给出至少三个信号与对应的规避方法"
+    source: seed
+    weight: 1.2
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [样本外, 样本内, 未来函数]}, {kw_any: [参数, 敏感性, 交易成本]}]
+  - id: method_04
+    category: 分析方法论
+    tags: [数据质量]
+    query: "两个数据源给出的主力净流入不一致，你会怎么判断哪个可信？给出步骤"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [口径, 时点, 单位]}, {kw_any: [交叉, 第三方, 校验]}]
+  - id: method_05
+    category: 分析方法论
+    tags: [风险]
+    query: "小资金中短线复利，仓位管理有哪几种方案？各自适用条件与失效场景"
+    source: seed
+    weight: 1.2
+    baseline:
+      must: [has_risk_note, {kw_any: [回撤, 止损, 仓位]}]
+      should: ["给出失效场景，不只给优点"]
+  - id: method_06
+    category: 分析方法论
+    tags: [验证]
+    query: "如何验证一条新规则（比如'放量突破 20 日高点'）是否真的有效？给出最少样本量与判据"
+    source: seed
+    weight: 1.2
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [样本, 胜率, 期望]}, {kw_any: [基准, 对照, 随机]}]
+  - id: method_07
+    category: 分析方法论
+    tags: [归因]
+    query: "一笔短线交易亏损了，给出可执行的归因步骤（从数据到结论）"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [买点, 卖点, 大盘, 板块]}, {kw_any: [复盘, 记录, 对比]}]
+  - id: method_08
+    category: 分析方法论
+    tags: [数据幻象]
+    query: "什么情况下会出现'数据是对的但结论是错的'？举例说明如何防"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [口径, 复权, 时点, 单位]}, {kw_any: [校验, 交叉, 标注]}]
+  - id: method_09
+    category: 分析方法论
+    tags: [流程]
+    query: "用'先取证、再判断、后交付'的结构，说明你会如何完成一次板块轮动分析"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [取证, 数据, 工具]}, {kw_any: [结论, 交付, 风险]}]
+  - id: method_10
+    category: 分析方法论
+    tags: [复盘]
+    query: "列出复盘一个交易日的检查清单（不超过 8 项），并说明每项看什么"
+    source: seed
+    weight: 1.0
+    dims: [structure, coverage]
+    baseline:
+      must: [{kw_any: [涨停, 跌停, 成交额, 板块]}]
+      should: ["清单项可执行（看哪个指标、判定标准）"]

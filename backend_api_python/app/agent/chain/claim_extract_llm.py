@@ -46,7 +46,7 @@ LLM 调用，因此不能并入；规则抽取器保留为解析失败时的兜�
     `prompts["extract"]` 段 **append** 拼接（只此一种 merge 语义，不做整体替换）；
   · 多域粒度（设计 §4.1 拍板）：**一次 LLM 调用**，prompt = 骨架 + 所有命中且
     enabled 域的非空 extract 段按执行优先序 append；claim 归属在后置校验阶段
-    按词表逐 claim 判（`claims.attribute_domains`，成本恒 1 次调用）；
+    按词表逐 claim 判（`claims.attribute_one`，成本恒 1 次调用）；
   · 可观测性：trace 记录本次拼接用了哪个域的哪个 prompt 段（决策依据可回看）；
   · 超预算域降级为不跑抽取但 trace 记录（阈值 env `QD_MULTIDOMAIN_EXEC_BUDGET`，
     默认 3；不裁掉归属，只降级执行）。

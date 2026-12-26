@@ -137,8 +137,10 @@ def fit_score_map(skill_name: str) -> Dict:
         return {"skill": skill_name, "samples": len(rows), "buckets": 0,
                 "status": "insufficient"}
 
-    scores = [float(r[0]) for r in rows]
-    corrects = [1.0 if r[1] else 0.0 for r in rows]
+    # 行是 RealDictRow（app.utils.db 游标 = RealDictCursor），按列名取（同 get()；
+    # M10 修复 2026-12-26：按位置 r[0] 拿到列名字符串必 KeyError）。
+    scores = [float(r["score"]) for r in rows]
+    corrects = [1.0 if r["correct"] else 0.0 for r in rows]
 
     # IsotonicRegression 保证 score→hit_rate 单调不降（金融评分的基本假设）
     iso = IsotonicRegression(out_of_bounds="clip")

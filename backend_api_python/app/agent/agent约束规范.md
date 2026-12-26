@@ -1,7 +1,7 @@
 # app/agent 约束规范 v2（完善版）
 
 - 适用对象：`backend_api_python/app/agent/` 的一切代码/配置/文档修改者（人类与 AI 同权同责）
-- 生效范围：文件新增、修改、删除、重构；不溯及既有存量（存量按 `app_agent改进方案_20261214.md` 渐进收敛）
+- 生效范围：文件新增、修改、删除、重构；不溯及既有存量（存量渐进收敛；原引用的 `app_agent改进方案_20261214.md` 不在仓库内，已移除悬挂引用）
 - 与设计文档关系：详细设计优先于本规范的"做法"，本规范优先于一切的"边界"；冲突时先停手、在 PR/文档中声明后再动
 - 版本：2026-12-14，由审计（`app_agent审计报告_20261214.md`）暴露的 33 项架构违例反推完善
 
@@ -16,7 +16,7 @@
 | 框架核心 | CORE | agent.py、llm*.py、message_queue.py、flask_app.py、cli.py、mimo_boot.py、modpath.py、paths.py、log.py、constants.py、session_names.py、qd_*（骨架：hooks/budgeting/config/plan/tool_face/upstream_compat）、capabilities/、plan/、tools/ 框架件（_base/_provider/_runner/_schema_gen/_fn_adapter/_availability/_observe/_serialize/mcp_client/resource_catalog）、chain/ 通用内核（schema/store/label_spec/condition_eval/applicability/aggregator/evidence/prediction_contract/intake/account_store/claims 契约区机制）、cards/ 框架件（registry/runtime）、memory/、rag/ 框架件、resolvers/ 框架件、utils/、exec/、audit/、prompts/ 通用件 | **零容忍** | **零容忍**（标准库 + 明确列名的三方库除外） | 零容忍 |
 | 域插件位 | PLUGIN | tools/<domain>/、skills/<domain>/、cards/ 域卡（generic:false）、domain_profiles/、resolvers/domain_resolvers/、prompts/ 域件、以及规划中的 domain_packs/<domain>/ | 允许（这是它们的职责） | 允许依赖"域基础设施"（本项目数据层/领域服务）；**禁止**依赖 CORE 私有符号 | 允许"域常量"（见 C10 分级） |
 | 装配层 | WIRING | agent.py 的装配段、flask_app.py 的启动段、mimo_boot.py | 允许出现域装配（实例化域插件） | 允许（装配就是接线的职责） | 允许配置默认值 |
-| 豁免区 | EXEMPT | `tmp*`/`test*`/`del*` 目录及文件、`cards/tests/`、各 `__main__`/CLI main、scripts/ 一次性探针 | 允许 | 允许 | 允许（但建议同样自律） |
+| 豁免区 | EXEMPT | `tmp*`/`test*`/`del*` 目录及文件、`cards/tests/`、各 `__main__`/CLI main、scripts/ 一次性探针（**仅探针**；scripts/ 下常驻/生产入口仍按 CORE 口径审） | 允许 | 允许 | 允许（但建议同样自律） |
 
 判定方法：新文件落地前先归区；归区有争议 → 按更严的一档执行。
 
@@ -216,4 +216,6 @@ Review 清单（PR 自查 5 问）：① 改动落在哪个分区，适用哪档
 
 ## 6. 附录 B：例外登记
 
-（暂无。首次例外时在此登记：触点/约束条目/原因/期限。）
+| 触点 | 约束条目 | 原因 | 期限 |
+|---|---|---|---|
+| `routing.py::_ROUTING_KEYWORDS` | C2 | 词面路由基础设施（设计坑 2）；`code`/`data` 以 enabled=False 预留、暂无卡片，待补 data 卡片后迁 `domain_keywords` | 随 data 域卡片建设收口 |

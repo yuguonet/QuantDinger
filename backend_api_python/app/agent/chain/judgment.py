@@ -9,12 +9,12 @@ EvalWorker 的回评条件只有三条：**根节点 + `stock_code` 非空 + `ti
 "有没有装那个技能"——判定是内核概念（任何来源的结论都该能被回测），
 不该由某个技能的存亡决定，故上移到这里。
 
-## 两个来源，同一入口
+## 两个来源（互斥）
 
 · **技能批量**：`record_judgments(items, ..., source="market-screener")`
-· **主链路单次**：先把最终 answer 用**一次 LLM** 转成标准 JSON
-  （`extract_from_answer`），再进同一个 `record_judgments`。
-  这样"用户要求不用技能"时仍能产出可回评样本——闭环不再依赖 skills/tools。
+· **对话批量**：`EvalWorker → chain/judgment.extract_pending` 把未被技能逐票行
+  覆盖的根节点回答抽成标准 JSON 判定（一次 LLM 可合并多条，不增主链延迟）。
+  （旧单条入口 `extract_from_answer` 已无调用方，M9 2026-12-26 删除。）
 
 ## 红线
 
@@ -181,38 +181,6 @@ def _sanitize_picks(raw: Any) -> List[dict]:
                     "direction": {"up": "看多", "down": "看空"}.get(exp, "证据不足"),
                     "analysis": str(p.get("reason") or "")[:200]})
     return out
-
-
-def extract_from_answer(message: str, query: str = "") -> List[dict]:
-    """用一次 LLM 把最终回答转成标准判定列表（预筛无代码则不调 LLM）。
-
-    fail-soft：LLM 不可用/输出非法 ⇒ 返回空列表（交付已完成，绝不能因此报错）。
-
-    ★ 主链路已不再调用本函数（2026-12-21 用户裁定）：解析移到盘后
-      `extract_pending`，多条对话可合并成一次 LLM，且不增加实时延迟。
-      保留它是为了单条即时解析（脚本/调试/未来按需触发）。
-    """
-    if not looks_like_holds(message):
-        return []
-    try:
-        from ..llm import complete
-        resp = complete([
-            {"role": "system", "content": _SYS},
-            {"role": "user", "content":
-                f"用户问题：{str(query or '')[:400]}\n\n回答正文：\n{str(message or '')[:12000]}"},
-        ])
-        text = (resp.content or "").strip()
-    except Exception as e:
-        logger.debug("[judgment] 抽取 LLM 失败（不影响交付）: %s: %s",
-                     type(e).__name__, e)
-        return []
-    text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
-    text = re.sub(r"\s*```$", "", text).strip()
-    try:
-        return _sanitize_picks(json.loads(text))
-    except Exception:
-        logger.debug("[judgment] 抽取输出非 JSON，已丢弃: %s", text[:200])
-        return []
 
 
 # ── 盘后批量解析（EvalWorker 调用；多条对话合并成一次 LLM）────────────────

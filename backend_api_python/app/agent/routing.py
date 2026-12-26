@@ -25,10 +25,12 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-from .domain_profiles import ProfileCoverageError, load_profile, registered_domains
+from .domain_profiles import load_profile, registered_domains
 
 # 域判定路由词（设计坑 2：跨域路由词留框架作路由基础设施，不进单卡）。
 # 本表只留无卡片域的路由行（code/data 以 enabled=False 预留，翻开关时补卡片即可）。
+# CONSTRAINT-EXCEPTION: C2 —— 词面路由基础设施；code/data 暂无卡片以 enabled=False
+# 预留，待补 data 卡片后迁 domain_keywords（已登记 agent约束规范.md 附录 B）。
 _ROUTING_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "code": ("写代码", "写个", "函数", "脚本", "跑马灯", "报错", "bug", "实现一下",
              "python", "javascript", "vue", "组件", "接口", "重构"),
@@ -54,10 +56,9 @@ def _hit_scores(text: str) -> Dict[str, int]:
     # （P2-8，2026-12-20）。
     words: Dict[str, set] = {}
     for dom in registered_domains():
-        try:
-            kws = load_profile(dom).domain_keywords
-        except ProfileCoverageError:
-            continue
+        # H8 修复 2026-12-26：不再吞 ProfileCoverageError——已装配域名读不到卡片属
+        # 注册表损坏（fail-loud）；静默跳过会让词面路由塌缩而无人知情。
+        kws = load_profile(dom).domain_keywords
         if kws:
             words.setdefault(dom, set()).update(kws)
     for dom, kws in _ROUTING_KEYWORDS.items():

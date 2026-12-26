@@ -4,7 +4,8 @@
 **平移契约**：由 `chain/adapters.py` 原地迁来（取数逻辑一字不改）——
 evaluator._get_actual_return 与 kline_feed.daily_bars 的 CNStockDataSource 直连
 收口于此；universe_stats._years_tables 的 kline_1D_%d 表名同理。
-chain/adapter.py 的 `finance_adapter()` 改指本模块（消费方零改动，行为冻结）。
+`PACK_BINDINGS["finance"]["adapter"]` 声明本类；consumers 经 `chain/adapter.py`
+的 `domain_adapter()`（组合根）取用。
 """
 from __future__ import annotations
 

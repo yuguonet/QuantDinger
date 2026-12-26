@@ -53,8 +53,21 @@ def outcome_policy_version_of(resolver_ver: Any = "") -> str:
     return OUTCOME_POLICY_VERSION if not suffix else "%s+%s" % (
         OUTCOME_POLICY_VERSION, suffix[:16])
 
-_FINANCE_ONLY_KEYS = ("entry_fill", "exit_fill", "net_return",
-                      "benchmark_return", "excess_return", "max_drawdown")
+# B4（2026-12-26）：原 `_FINANCE_ONLY_KEYS` 常量迁 finance pack（wiring 绑定）；
+# 这里只保留通用取用函数（遍历组合根声明的各域 outcome 扩展键，缓存一次）。
+_OUTCOME_EXTRA_KEYS_CACHE: Optional[tuple] = None
+
+
+def _outcome_extra_keys() -> tuple:
+    """outcome 扩展字段键（缺席/组合根异常 ⇒ ()，fail-open 不阻断写库）。"""
+    global _OUTCOME_EXTRA_KEYS_CACHE
+    if _OUTCOME_EXTRA_KEYS_CACHE is None:
+        try:
+            from ..domain_packs import wiring as _wiring
+            _OUTCOME_EXTRA_KEYS_CACHE = tuple(_wiring.outcome_extra_keys())
+        except Exception:
+            _OUTCOME_EXTRA_KEYS_CACHE = ()
+    return _OUTCOME_EXTRA_KEYS_CACHE
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS qd_agent_experiences (
@@ -758,7 +771,8 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                            horizon=horizon)
     oid = fingerprint(pid + "|" + str(outcome_policy_version or ""))
     ext = dict(adapter_data or {})
-    ext = {k: v for k, v in ext.items() if k in _FINANCE_ONLY_KEYS}
+    _ext_keys = _outcome_extra_keys()
+    ext = {k: v for k, v in ext.items() if k in _ext_keys}
     try:
         with _db() as conn:
             cur = conn.cursor()
@@ -818,9 +832,21 @@ def upsert_outcome(*, decision_id: Any = None, claim_id: Any = None,
                   brier_score, _s(execution_status, 24), _s(data_quality, 24),
                   _j(actual_windows or {}), _j(deviation_windows or {}),
                   _j(ext), bool(canonical), list(COUNTED_VERDICTS)))
+            _row = cur.fetchone()
             conn.commit()
             cur.close()
-        return oid
+        # M9 修复 2026-12-26：ON CONFLICT DO UPDATE ... WHERE 不满足（已有更高优先
+        # 判定）时 RETURNING 无行——旧实现仍 return oid 造成「未落库却假成功」的
+        # id 被调用方 link。无返回行 ⇒ None（调用方跳过 link）。
+        if _row is None:
+            return None
+        try:
+            return _row["outcome_id"]
+        except Exception:
+            try:
+                return _row[0]
+            except Exception:
+                return oid
     except Exception as e:
         _debug("outcome 写入跳过（fail-soft）: %s: %s", type(e).__name__, e)
         return None
@@ -978,7 +1004,7 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
         if not isinstance(predicted, dict):
             predicted = {}
         fw = dict(actual or {}) if isinstance(actual, dict) else {}
-        finance = {k: fw[k] for k in _FINANCE_ONLY_KEYS if k in fw}
+        finance = {k: fw[k] for k in _outcome_extra_keys() if k in fw}
         coverage = []
         if str(verdict or "") in ("undecidable", "data_missing"):
             coverage.append(str(verdict))

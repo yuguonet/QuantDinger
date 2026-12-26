@@ -28,7 +28,7 @@ Python 技能加载期破损登记（`SKILL_LOAD_FAILURES`，与 tools/_provider
 """
 from __future__ import annotations
 import importlib
-from .modpath import import_module
+from .modpath import PKG, import_module
 import inspect
 import logging
 import math
@@ -557,12 +557,12 @@ class QDSkillAdapter:
             # 只认 scripts/ 会让根级 run.py 的技能静默不进执行层注册表——
             # agent 拿到 list_resources 可见却调不动的技能，空转烧预算。
             run_py = Path(info.dir_path) / "scripts" / "run.py"
-            mod_pkg = f"app.agent.skills.{name}.scripts.run"
+            mod_pkg = f"{PKG}.skills.{name}.scripts.run"
             if not run_py.exists():
                 run_py = Path(info.dir_path) / "run.py"
                 if not run_py.exists():
                     continue
-                mod_pkg = f"app.agent.skills.{name}.run"
+                mod_pkg = f"{PKG}.skills.{name}.run"
             try:
                 # 导入模块检查导出函数（包路径按实际落点）
                 mod = import_module(mod_pkg)
@@ -608,7 +608,7 @@ class QDSkillAdapter:
                     default_fn = default_attr if default_attr in exported \
                         else ("run" if "run" in exported else exported[0])
                     executable[name] = (
-                        mod_pkg.removeprefix("app.agent."),  # 裸名：契约测试要求
+                        mod_pkg.removeprefix(PKG + "."),  # 裸名：契约测试要求
                         tuple(sorted(exported)),
                         default_fn
                     )
@@ -742,8 +742,12 @@ class QDSkillAdapter:
         return info.body if info else None
 
     def get_catalog_text(self) -> str:
+        """生成技能目录 XML，注入 system prompt。
+
+        M15 修复 2026-12-26：docstring 移到首条语句前（旧实现 docstring 写在
+        `_refresh_contract_if_registry_changed()` 之后 ⇒ 方法 `__doc__` 为 None）。
+        """
         self._refresh_contract_if_registry_changed()
-        """生成技能目录 XML，注入 system prompt。"""
         if not self._skills:
             return ""
         lines = ["<available_skills>"]
@@ -762,7 +766,6 @@ class QDSkillAdapter:
         return "\n".join(lines)
 
     def list_skills(self) -> List[Dict[str, Any]]:
-        self._refresh_contract_if_registry_changed()
         """技能清单（按 priority 降序）。
 
         ★ `tools`（2026-10-17 补暴露）：frontmatter 声明的工具**早已加载进
@@ -774,6 +777,7 @@ class QDSkillAdapter:
         【兼容性】已有消费方（服务侧技能打分 / CLI / flask API / skill_tools /
         evaluator）只读 name/description/tags/type ⇒ 加键无回归。
         """
+        self._refresh_contract_if_registry_changed()
         return [
             {
                 "name": info.display_name,

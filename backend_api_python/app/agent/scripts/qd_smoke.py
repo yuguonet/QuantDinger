@@ -836,6 +836,11 @@ def test_20_prefetch_trace():
         async def add(self, sid, role, content):
             return True
 
+        # W-25（2026-12-26）：长期记忆走 `search(session_id="long_term_memory")`，
+        # 不再取会话近史；返回一条与问句高相关的内容（二元组命中 ≥2 才注入）。
+        async def search(self, query, limit=3, session_id="long_term_memory"):
+            return [{"content": "用户偏好茅台，现在关注价位与防守"}]
+
         # 相关度闸门阈值=2（中文二元组命中数），这里要**够 2 个**才会被注入：
         # "茅台"+"现在" 命中 ⇒ injected；否则本用例测的就是丢弃路径。
         async def get_history(self, sid, limit=10):
@@ -848,13 +853,60 @@ def test_20_prefetch_trace():
     agent = svc._get_agent("s20")
     rep = getattr(agent, "last_prefetch_report", {}) or {}
     check("留痕报告含 blocks", bool(rep.get("blocks")), str(rep)[:200])
-    check("记忆块被标记注入", "memory" in (rep.get("injected_kinds") or []), str(rep)[:200])
+    # W-25/W-26：长期记忆块（kind=long_term_memory）取代旧 memory 块；
+    # 且 injected 为真值时正文必须真在 task 里（_prefetch 尾部已做真值断言，
+    # 这里再从"留痕 kinds 与注入真值一致"侧做一遍组合校验）。
+    check("长期记忆块被标记注入", "long_term_memory" in (rep.get("injected_kinds") or []), str(rep)[:200])
     check("报告含字符数", isinstance(rep.get("chars_total"), int) and rep["chars_total"] > 0)
     events = [__import__("json").loads(x)
               for x in agent.trace.path.read_text(encoding="utf-8").splitlines() if x.strip()]
     mine = [e for e in events if e.get("run_id") == agent.trace.run_id]
     check("prefetch 事件已落盘", any(e.get("event") == "prefetch" for e in mine),
           str({e.get("event") for e in mine}))
+
+
+def test_20b_prefetch_injected_truth():
+    """W-26（2026-12-26）：trace 的 `injected` 必须是真值。
+
+    契约：块标 `injected=True` ⇒ 其正文必须真出现在最终 task 文本里。
+    `_prefetch` 尾部已用 `_probe` 做子串断言、不成立即回写 False；本用例从
+    "留痕 kinds 与返回文本一致"一侧再独立验一遍（rag / long_term_memory 两块
+    最易谎报——块 injected=True 但对应正文为空、parts 未 append 的历史形态）。
+    """
+    print("test 20b: prefetch injected 真值断言（W-26）")
+    from app.agent.qd_service import QDAgentService
+    from types import SimpleNamespace
+
+    class _Mem:
+        async def add(self, sid, role, content):
+            return True
+
+        async def search(self, query, limit=3, session_id="long_term_memory"):
+            return [{"content": "用户偏好茅台，现在关注价位与防守"}]
+
+        async def get_history(self, sid, limit=10):
+            return []
+
+    class _Retr:
+        async def retrieve(self, query, top_k=None, filter=None, intent=""):
+            return [{"content": "贵州茅台现在价格维持震荡，注意防守位",
+                     "metadata": {}}]
+
+    svc = QDAgentService(model=ScriptedModel([{"content": "ok"}]), memory=_Mem(),
+                         retriever=_Retr(),
+                         agent_config={"tools": [], "tool_functions": [get_demo_quotes]})
+    task, rep = svc._prefetch("茅台现在什么价", "s20b")
+    inj = set(rep.get("injected_kinds") or [])
+    # ① injected 为真 ⇒ 正文真在 task（kind→marker）
+    _marker = {"rag": "[参考资料]", "long_term_memory": "[长期记忆"}
+    for _k, _mk in _marker.items():
+        if _k in inj:
+            check(f"injected 真值：{_k} 正文真在 task", _mk in task, task[:200])
+        else:
+            check(f"injected 真值：{_k} 未注入则正文不在 task", _mk not in task, task[:200])
+    # ② 无残留 _probe 泄露进 report（校验后应已 pop）
+    _has_probe = any("_probe" in (b or {}) for b in (rep.get("blocks") or []))
+    check("report.blocks 无 _probe 字段残留", not _has_probe, str(rep.get("blocks"))[:200])
 
 
 def test_21_tool_preselect():
@@ -879,8 +931,8 @@ def test_21_tool_preselect():
         check("reason 标明模型自选", report["reason"] == "模型自选工具", report["reason"])
         check("plan_text 为空串", report["plan_text"] == "", str(report["plan_text"]))
         check("skill 为空串", report["skill"] == "", str(report["skill"]))
-        check("PlanService 上无 _run_external_plan（预选实现已删）",
-              hasattr(agent._plan, "_run_external_plan") is False, "")
+        check("QDAgent 上无 _run_external_plan（预选空桩已删）",
+              hasattr(agent, "_run_external_plan") is False, "")
         check("报告已落宿主（下游读同一份）",
               agent.last_plan_report is report, "")
     finally:
@@ -1812,8 +1864,13 @@ def test_34_case_memory_wiring():
     _after_py = os.path.join(str(AGENT_DIR), "qd_aftercare.py")
     check("写入侧已接线：_spawn_tail 后置调 _record_case → record_case",
           _wired(_after_py, "tail_service._record_case(", "case_memory.record_case("), "")
-    check("注入侧已接线：_prefetch 调 format_case_injection",
-          _wired(_svc_py, "format_case_injection(", "retrieve_cases("), "")
+    # 注入侧：2026-12-26 三分区后案例不再走 `_prefetch`（planner-only 块已删），
+    # 改由 `cards/fewshot` 在 pre_plan 注入——断言真实承载方，防止再断线。
+    check("注入侧已接线：cards/fewshot 调 retrieve_cases → format_case_injection",
+          _wired(os.path.join(str(AGENT_DIR), "cards", "fewshot", "module.py"),
+                 "retrieve_cases(", "format_case_injection("), "")
+    check("注入侧不再残留 _prefetch 案例块（三分区：案例归卡片）",
+          "format_case_injection(" not in open(_svc_py, encoding="utf-8").read(), "")
 
     try:
         from app.agent.utils import case_memory as _cm
@@ -1889,8 +1946,12 @@ def test_34_case_memory_wiring():
         _svc34._get_agent("s34").wait_tail()
         _ag34 = _svc34._get_agent("s34")
         _rep = getattr(_ag34, "last_prefetch_report", {}) or {}
-        check("案例块进入注入留痕（kind=case）", "case" in (_rep.get("injected_kinds") or []),
-              str(_rep)[:200])
+        # 三分区（2026-12-26）：案例块随 planner-only 链路删除，`injected_kinds`
+        # 里**不该**再有 "case"；域块 discipline 仍在（它是不带标记的常驻块）。
+        check("案例不再进 prefetch 留痕（kind=case 已退役）",
+              "case" not in (_rep.get("injected_kinds") or []), str(_rep)[:200])
+        check("域纪律块进入注入留痕（kind=discipline）",
+              "discipline" in (_rep.get("injected_kinds") or []), str(_rep)[:200])
         _msgs = "\n".join(str(m.get("content", "")) for m in _ag34.messages)
         check("金例注入进 task 文本（模型可见历史相似案例）",
               "历史相似案例" in _msgs, _msgs[:200])
@@ -2039,7 +2100,10 @@ def test_36_capability_bench():
         tasks = B.load_tasks()
         ok, errs = B.validate_tasks(tasks)
         check("任务集体检通过（≥20 条/五类覆盖/检查项已知）", ok, str(errs[:3]))
-        check("任务集规模在 20~50 区间", 20 <= len(tasks) <= 50, str(len(tasks)))
+        # W-27（2026-12-26）：题量上限改由 QD_BENCH_MAX_TASKS 控制（默认 80），
+        # 扩到 60 题后固定 50 的断言必然误红。
+        _cap36 = int(os.getenv("QD_BENCH_MAX_TASKS", "80") or "80")
+        check(f"任务集规模在 20~{_cap36} 区间", 20 <= len(tasks) <= _cap36, str(len(tasks)))
     except Exception as e:
         check("任务集可加载", False, f"{type(e).__name__}: {e}")
         return
@@ -3236,7 +3300,7 @@ if __name__ == "__main__":
               test_14_demo_task_discipline, test_15_realtime_info_must_search,
               test_16_web_search_registered_as_common, test_17_tool_tiering,
               test_18_activate_and_auto_activate, test_19_availability_probe,
-              test_20_prefetch_trace, test_21_tool_preselect,
+              test_20_prefetch_trace, test_20b_prefetch_injected_truth, test_21_tool_preselect,
               test_22_context_window_single_source,
               test_24_tool_grading, test_25_toolface_preload,
               test_26_accountability_v11, test_27_reset_wiring_observation,

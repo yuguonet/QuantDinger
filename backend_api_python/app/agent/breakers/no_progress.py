@@ -26,8 +26,16 @@ def check(action: dict, ctx: RunContext) -> Optional[dict]:
 
     Returns: None=放行（计数已更新）；dict=短路体（output/success/metadata，
     调用方直接 return 不再执行 super）。
+
+    【compact 豁免（2026-12-26）】`compact` 的参数恒为 `{}`，但它不是"无进展重复"：
+    每次成功压缩后历史已变。实测 2026-12-26 13:18 run：第 3 次起被本断路器短路
+    ⇒ `CompactTool.execute` 不执行 ⇒ `agent._compact_requested` 永不置位
+    ⇒ 模型只能空转调 compact 到步数耗尽（`step_wrapped`）。故 `compact` 不计数、
+    不短路（连发失控由步数上限兜底）。
     """
     name = str(action.get("tool") or "")
+    if name == "compact":
+        return None
     try:
         sha = hashlib.sha1(json.dumps(action.get("params", {}),
                                      sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]

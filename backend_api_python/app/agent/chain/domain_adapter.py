@@ -1,9 +1,16 @@
-"""chain/domain_adapter.py — §10.3 领域适配器注册表（纯函数层）。
+"""chain/domain_adapter.py — §10.3 领域能力/快照校验注册表（纯函数层）。
 
 共享层只按 domain/schema_version 查注册表，不写领域分支。首期只注册 finance，
 其金融专属字段仍只进 outcome.adapter_data；adapter 缺失或 schema 不兼容时返回
 unsupported_domain / schema_incompatible 并记为 coverage/exclusion，不用默认
-resolver 兜底、不当负面 outcome。阈值与能力声明全在版本化配置，零生产调用方。
+resolver 兜底、不当负面 outcome。阈值与能力声明全在版本化配置。
+
+【生产调用方（2026-12-26 更正：旧文档称「零生产调用方」失实）】
+  `evaluation_store.sync_outcome_from_resolution` → `load_config` + `validate`；
+  `validate` 的「是否内建 adapter」判定走 `domain_packs.wiring.resolve(domain,"adapter")`。
+  `retrieval_policy()` 无消费者已删（M6/M9 2026-12-26）。
+【与 `chain/adapter.py` 区别】本模块 = 能力/快照校验配置注册表（可选 JSON 声明）；
+`chain/adapter.py` = T+N 取数适配器实例入口（`domain_adapter()`）。
 """
 from __future__ import annotations
 
@@ -89,11 +96,3 @@ def validate(domain: str, schema_version: Any, cfg: Dict[str, Any], *,
             "retrieval_policy": copy.deepcopy(spec.get("retrieval_policy") or {}),
             "capabilities": [k for k in spec if isinstance(spec[k], dict)],
             "coverage_gap": []}
-
-
-def retrieval_policy(domain: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    spec = (cfg.get("adapters") or {}).get(str(domain or ""))
-    if not isinstance(spec, dict):
-        return {"ok": False, "reason": UNSUPPORTED, "policy": {}}
-    return {"ok": True, "reason": "ok",
-            "policy": copy.deepcopy(spec.get("retrieval_policy") or {})}

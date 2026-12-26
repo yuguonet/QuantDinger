@@ -52,10 +52,11 @@ _MARKET_RULES_TEXT = _load_market_rules_text()
 def _pup_inject_block(entity_code: str) -> str:
     """冻结基线 P(T+N涨) 三档注入块（T+1/T+3/T+5）；env 关或取不到均返回空串。
 
-    概率源固定 `app.watchlist.predict`（C3P `p_base_of(code, horizon)`）——**全部用
-    冻结 T+1 标定系数**（horizon≠1 重标实测过拟合：训练 0.65/验证 0.44；冻结系数跨 horizon
-    泛化可信：T+3 验证 AUC 0.68，同窗对比实测）。horizon≠1 的 horizon_N 系数键不存在时
-    predict_next_day 自动回退冻结系数（miss 静默用 T+1——正是验证有效的路径）。
+    概率源固定 `app.watchlist.predict`（C3P `p_base_of(code, horizon)`）——当前
+    pred_weights.json 无 horizon_N 键 ⇒ **全部用冻结 T+1 标定系数**（horizon≠1 重标
+    实测过拟合：训练 0.65/验证 0.44；冻结系数跨 horizon 泛化可信：T+3 验证 AUC 0.68，
+    同窗对比实测）。若未来重标写入 horizon_N 键，predict_next_day 会按其覆盖（持锁 +
+    try/finally 还原）——但那已不是当前验证口径。
     只认单标的（多标的会触发抽取器的 P() 全文唯一约束）。
     """
     if (os.getenv("QD_INJECT_P_UP") or "").strip() not in ("1", "true", "True"):

@@ -544,19 +544,13 @@ def _resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
 # resolver 分派注册表（方案 P2-6，2026-12-15）
 # ═══════════════════════════════════════════════════════════════
 # **finance 域居住点**：`_resolve_finance`（上方 410 行）是 A 股 outcome 判定实现，
-# 注册于此。新域注册 = `register_resolver(dom, fn)` 一步（结构已注册化，非硬编码
-# 分派 if-else）；pack 化（P2-5 adapter 协议就位后）整体迁 finance/adapter.py，
-# 本表退化为 pack 注册壳。域策略表（account_store.load_domain_policy）的
-# enabled 门控不变——注册≠启用。
+# 注册于此（B4 分批迁移：本表整体迁 pack 属大改动，范围待定）。域策略表
+# （account_store.load_domain_policy）的 enabled 门控不变——注册≠启用。
+# M9（2026-12-26）：删除零调用方的 `register_resolver()`（新域接入按约定直接改表，
+# 不再保留无消费者的注册口）。
 _RESOLVERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "finance": _resolve_finance,
 }
-
-
-def register_resolver(domain: str, fn: Callable[..., Dict[str, Any]]) -> None:
-    """P2-6 官方注册口：新域 outcome 判定器一步注册（替代直接写 _RESOLVERS）。
-    注册≠启用——启用仍由 domain_policy.enabled 门控。"""
-    _RESOLVERS[str(domain)] = fn
 
 
 def resolve_claim(claim: Dict[str, Any], exec_date: Optional[date] = None,

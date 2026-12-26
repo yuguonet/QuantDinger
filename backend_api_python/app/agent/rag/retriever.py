@@ -61,16 +61,17 @@ class Retriever:
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         embedding=None,
-        non_finance_intents: frozenset = frozenset(),
+        non_finance_intents: Optional[frozenset] = None,
     ):
         self.vector_store = vector_store
         self.top_k = top_k
         self.score_threshold = score_threshold
         self.embedding = embedding
-        # 空集合 = 不过滤（域中性默认）；装配层显式传金融意图集即保原行为
+        # M11 修复 2026-12-26：None=默认集合；显式空集合=不过滤（域中性/关门控）。
         self.NON_FINANCE_INTENTS = (
-            non_finance_intents if non_finance_intents
-            else self.DEFAULT_NON_FINANCE_INTENTS)
+            frozenset(self.DEFAULT_NON_FINANCE_INTENTS)
+            if non_finance_intents is None
+            else frozenset(non_finance_intents))
 
     async def retrieve(
         self,
@@ -438,6 +439,7 @@ class MultiRouteRetriever:
         query_variants: Optional[list[str]] = None,
         reranker: Optional[object] = None,
         rerank_top_k: int = 20,
+        non_finance_intents: Optional[frozenset] = None,
     ):
         if not routes:
             raise ValueError("MultiRouteRetriever 至少需要一条检索路线")
@@ -447,9 +449,23 @@ class MultiRouteRetriever:
         self.query_variants = query_variants or []
         self.reranker = reranker
         self.rerank_top_k = rerank_top_k  # RRF 后送入 reranker 的数量
-        # P2-7（2026-12-14）：组合器同步非金融意图集合（与 Retriever 默认同清单；
-        # Retriever 改实例属性后此处构造期同步，保意图×语料域过滤口径一致）。）
-        self.NON_FINANCE_INTENTS = Retriever.DEFAULT_NON_FINANCE_INTENTS
+        # M11 修复 2026-12-26：显式传入优先；否则取各路线的交集（只有每条路线
+        # 都判该意图不匹配才整组跳过——任一可处理路线存在就不会被门控误杀）；
+        # 路线都无声明时回落 Retriever 默认。
+        if non_finance_intents is not None:
+            self.NON_FINANCE_INTENTS = frozenset(non_finance_intents)
+        else:
+            _sets = []
+            for _r in routes:
+                _rt = getattr(_r, "retriever", None)
+                _s = getattr(_rt, "NON_FINANCE_INTENTS", None)
+                if _s is not None:
+                    _sets.append(frozenset(_s))
+            if _sets:
+                self.NON_FINANCE_INTENTS = frozenset.intersection(*_sets)
+            else:
+                self.NON_FINANCE_INTENTS = frozenset(
+                    Retriever.DEFAULT_NON_FINANCE_INTENTS)
 
     async def retrieve(
         self,

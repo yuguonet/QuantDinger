@@ -11,7 +11,9 @@
   4. 案例命中率：案例记忆注入 run 占比（无 case 事件显式 0，不冒充）；
   5. claim 抽取丢弃率：intake claims>0 段丢弃/抽出（无 claim 事件显式 None）；
   6. code_call 成功率：code_call_result.success / 执行次数；
-  7. code_call 估算省步率：1 - 父 code_call 数 / 嵌套工具调用数（非实测 A/B）。
+  7. code_call 估算省步率：1 - 父 code_call 数 / 嵌套工具调用数（非实测 A/B）；
+  8. prompt 缓存命中率（W-09，2026-12-26）：run_finish 的 cached/total（下界口径，
+     分母为 0 显式 null；日更 JSONL 同步落 tokens/cached_tokens/cache_hit_rate）。
 
 token=0 输出（fail-open：trace/DB 不可用时退出码 0 但 metrics 全 null+note）。
 
@@ -245,10 +247,14 @@ def compute(days: int) -> dict:
               "claim_dropped": 0, "claim_extracted": 0,
               "candidate_cover_hit": 0, "candidate_cover_total": 0,
               "final_tool_seen": 0, "code_calls": 0, "code_call_successes": 0,
-              "code_call_nested": 0, "code_call_nested_failed": 0}
+              "code_call_nested": 0, "code_call_nested_failed": 0,
+              # W-09（2026-12-26）：prompt 前缀缓存读数（run_finish 已落 cached/total）
+              "cache_cached": 0, "cache_total": 0}
     for seg in segs:
         finish = next((e for e in seg if e.get("event") == "run_finish"), {})
         st = str(finish.get("status") or "")
+        fields["cache_cached"] += int(finish.get("cached_tokens") or 0)
+        fields["cache_total"] += int(finish.get("total_tokens") or 0)
         if st == "grounding_failed":
             fields["status_grounding_failed"] += 1
         plan = next((e for e in seg if e.get("event") == "tool_plan"), {})
@@ -384,6 +390,13 @@ def compute(days: int) -> dict:
                 1 - fields["code_calls"] / fields["code_call_nested"], 4)
                 if fields["code_call_nested"] else None,
             "brier_by_horizon": brier_by_h,
+            # W-09：cached / total（分母缺/为 0 显式 None，不冒充 0）。
+            # 口径是**下界**：total 含输出 token，命中只会发生在 input 前缀。
+            "prompt_cache_hit_rate": round(
+                fields["cache_cached"] / fields["cache_total"], 4)
+                if fields["cache_total"] else None,
+            "cache_cached_tokens": fields["cache_cached"],
+            "cache_total_tokens": fields["cache_total"],
         },
         "raw": {k: v for k, v in fields.items()},
         "daily_rows": len(daily),

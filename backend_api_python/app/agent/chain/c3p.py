@@ -48,7 +48,8 @@ v3 附录 F 的偏差核对结论：C3P 的第 ②③ 段**没接线** ——
   不要去 patch `app.agent.chain.evidence.*` —— 打不到，且会**误触真源网络**。
 · 情境键由 `evidence.condition_key()` **确定性**算出，取不到情境标 `unknown`
   （**不猜** —— 猜出来的键会把样本分进错误的格子，且事后无法识别）。
-· 证据提取是**一次额外 LLM 调用**，必须带超时 + fail-open，不能因为它挂了让用户收不到答复。
+· 证据提取是**每条 claim 一次额外 LLM 调用**（受 QD_C3P_MAX_CLAIMS 限流，默认 2），
+  必须带超时 + fail-open，不能因为它挂了让用户收不到答复。
 """
 from __future__ import annotations
 
@@ -66,6 +67,7 @@ from . import calib_feed as _cfd
 from . import context_frame as _cf
 from . import evidence as _evidence
 from . import kline_feed as _kf
+from . import label_spec as _label_spec
 
 SCHEMA_VER = "c3p1"
 
@@ -183,6 +185,33 @@ def p_base_of(code: str, horizon: int = 1) -> Optional[float]:
     except Exception as e:
         logger.debug("[C3P] p_base 取不到(fail-open): %s: %s", type(e).__name__, e)
         return None
+
+
+def _claim_horizon_days(claim: Optional[Dict[str, Any]]) -> int:
+    """claim 的 horizon 标签 → 持有交易日数（H5 修复 2026-12-26）。
+
+    缺失/不可识别按 T+1（基线默认）。不静默兜底成 T+3 等——`hold_days` 严格查表。
+    """
+    label = str((claim or {}).get("horizon") or "").strip()
+    if not label:
+        return 1
+    try:
+        d = _label_spec.hold_days(label)
+        return int(d) if d and d > 0 else 1
+    except Exception:
+        return 1
+
+
+def _p_base_with_horizon(code: str, days: int) -> Optional[float]:
+    """按 claim 视界取对照臂基线。
+
+    `p_base_of` 内部 fail-open 吞所有异常（不会漏出 TypeError）；这里外层
+    TypeError 只可能来自旧的单参测试桩（`lambda code: ...`）——回退单参调用。
+    """
+    try:
+        return p_base_of(code, horizon=days)
+    except TypeError:
+        return p_base_of(code)
 
 
 #  路段：证据提取（一次轻量 LLM）
@@ -365,24 +394,30 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
             return out
 
         frame = current_frame(as_of or None)
-        ev: Optional[Dict[str, Any]] = None
-        try:
-            ev = extract_evidence(user_query=user_query, answer=answer,
-                                  subject=works[0][2], frame=frame,
-                                  claim=works[0][1])
-        except Exception as e:                       # ★ 证据挂在结尾，绝不能带崩主链
-            logger.debug("[C3P] 证据提取异常(降级): %s: %s", type(e).__name__, e)
-            ev = None
-        out["evidence"] = ev
-        #  §19.1：没有证伪条件 ⇒ 本次降级（有对照臂，但不给经验加成）
-        degraded = not bool((ev or {}).get("falsifiers"))
-        out["degraded"] = degraded
+        out["evidence"] = None
+        out["degraded"] = False
+        _ev_first: Optional[Dict[str, Any]] = None
 
         for cid, c, code in works:
-            ck = str((ev or {}).get("condition_key")
+            # H5 修复 2026-12-26：证据 / 对照臂必须**逐 claim**——旧实现只在
+            # works[0] 上做一次抽取并复用给所有 claim，且 p_base 恒按 T+1 取。
+            ev_i: Optional[Dict[str, Any]] = None
+            try:
+                ev_i = extract_evidence(user_query=user_query, answer=answer,
+                                        subject=code, frame=frame, claim=c)
+            except Exception as e:                   # 单条证据挂不拖累其它 claim
+                logger.debug("[C3P] 证据提取异常(降级): %s: %s", type(e).__name__, e)
+                ev_i = None
+            if _ev_first is None and ev_i is not None:
+                _ev_first = ev_i
+            # §19.1：没有证伪条件 ⇒ 本条降级（有对照臂，但不给经验加成）
+            degraded = not bool((ev_i or {}).get("falsifiers"))
+            out["degraded"] = bool(out["degraded"] or degraded)
+            ck = str((ev_i or {}).get("condition_key")
                      or _evidence.condition_key(code, frame) or "")
             out["condition_key"] = ck
-            pb = p_base_of(code)
+            # 对照臂按 claim 自身 horizon 取（T+3/T+5 用各自标定/回退口径）
+            pb = _p_base_with_horizon(code, _claim_horizon_days(c))
             if pb is None:
                 continue                            # ★ 没有对照臂 ⇒ 不记（记了是假数据）
             # ★  接线：系数来自「攒下来的 pair × 判定」的条件校准。
@@ -414,7 +449,7 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
                 pf = pb
                 _calib_meta = "degraded"
             else:
-                r = _agg.aggregate(pb, ev, ck, coefs=coefs)
+                r = _agg.aggregate(pb, ev_i, ck, coefs=coefs)
                 pf = r.get("p_final")
                 pf = float(pf) if isinstance(pf, (int, float)) else pb
             try:
@@ -424,7 +459,7 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
                            "degrade_reason": ("" if degraded else ""),
                            "subject": code,
                            "horizon": str(c.get("horizon") or ""),
-                           "ev_ver": (ev or {}).get("ev_ver", ""),
+                           "ev_ver": (ev_i or {}).get("ev_ver", ""),
                            "schema_ver": SCHEMA_VER,
                            "decision_id": decision_id,
                            "clipped": bool(r.get("clipped")),
@@ -449,6 +484,7 @@ def run_for_decision(*, user_query: str = "", answer: str = "",
                                     (coefs or {}).get("pooled_n_clusters") or 0)}
             out["n_pairs"] += 1
 
+        out["evidence"] = _ev_first
         out["ran"] = True
         if out["n_pairs"] == 0:
             out["reason"] = "no_p_base"

@@ -403,14 +403,21 @@ def _sweep_once() -> None:
         # M1：qd_agent_runs.jsonl 只追加、无界 → 超阈值按天归档轮转（离线审计文件；
         # append_jsonl 下次会重建当前文件）。★ final_answers 不在此轮转——它被 N9
         # 引用保护（_protected_run_segs）读取，须与读取端协同，留待单独处理。
+        # M12 修复 2026-12-26：轮转与 append_jsonl 共用同一把跨进程文件锁
+        # （锁内二次确认大小，防并发 append 与 replace 交错丢行；append_jsonl
+        # 下次会重建当前文件）。
         try:
             _trc = Path(_ARTIFACT_BASE) / "traces" / "qd_agent_runs.jsonl"
             _cap = int(os.getenv("QD_TRACE_MAX_BYTES", "20000000"))
             if _trc.is_file() and _trc.stat().st_size > _cap:
-                _arc = _trc.with_name(f"qd_agent_runs.{today}.jsonl")
-                if _arc.exists():
-                    _arc = _trc.with_name(f"qd_agent_runs.{today}.{int(now)}.jsonl")
-                _trc.replace(_arc)
+                from ..utils.jsonl_io import file_lock
+                with file_lock(_trc):
+                    if _trc.is_file() and _trc.stat().st_size > _cap:
+                        _arc = _trc.with_name(f"qd_agent_runs.{today}.jsonl")
+                        if _arc.exists():
+                            _arc = _trc.with_name(
+                                f"qd_agent_runs.{today}.{int(now)}.jsonl")
+                        _trc.replace(_arc)
         except Exception:
             pass
         # P1-9（2026-12-14）：marker 写改原子——并发 sweep（多 worker 同时 lazy
@@ -424,11 +431,13 @@ def _sweep_once() -> None:
 
 
 def _ledger_append(ledger_dir: Path, run_id: str, row: dict) -> None:
-    """台账逐调用追加（每 run 一份文件，Windows 下结构上无跨进程冲突）。"""
+    """台账逐调用追加（M12 修复 2026-12-26：走 `utils.jsonl_io.append_jsonl`
+    的跨进程锁 + fsync + 原子追加，不再裸 open("a")——run_id 在无 run 上下文时
+    可回落 session id，多进程写同一台账文件需与观测层其余写盘同一锁契约）。"""
     try:
         ledger_dir.mkdir(parents=True, exist_ok=True)
-        with (ledger_dir / f"{_safe_seg(run_id)}.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        from ..utils.jsonl_io import append_jsonl
+        append_jsonl(ledger_dir / f"{_safe_seg(run_id)}.jsonl", [row])
     except Exception:
         pass  # 台账失败不阻塞主链（fail-open）
 

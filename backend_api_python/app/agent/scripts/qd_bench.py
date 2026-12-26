@@ -181,10 +181,14 @@ def load_tasks(path: Path = TASKS_FILE) -> List[dict]:
 def validate_tasks(tasks: List[dict]) -> Tuple[bool, List[str]]:
     """任务集体检：数量/分类覆盖/唯一 id/检查项已知/权重有效。"""
     errs: List[str] = []
+    # W-27（2026-12-26）：题量上限从固定 50 改为可配（默认 80）。
+    # 原因：25 题撑不起 A/B 显著性，扩到 60 题（数据 15 / 代码 10 / 方法论 10）；
+    # 上限仍保留——它是**跑批成本护栏**（一次全量 = N 次真实模型调用）。
+    _cap = int(os.getenv("QD_BENCH_MAX_TASKS", "80") or "80")
     if len(tasks) < 20:
-        errs.append(f"任务数 {len(tasks)} < 20（路线 C 要求 20~50）")
-    if len(tasks) > 50:
-        errs.append(f"任务数 {len(tasks)} > 50（跑批成本上限）")
+        errs.append(f"任务数 {len(tasks)} < 20（路线 C 要求 ≥20）")
+    if len(tasks) > _cap:
+        errs.append(f"任务数 {len(tasks)} > {_cap}（跑批成本上限，QD_BENCH_MAX_TASKS 可调）")
     seen = set()
     cats = set()
     for t in tasks:

@@ -125,11 +125,25 @@ PROFILE = DomainProfile(
     policy={
         "horizon_default": "T+3",
         # A9（2026-12-19 域策略下沉）：证据审查适用性由卡片声明，框架不再写域名
-        # （qd_grounding._review_domain 读本键；无卡片域按事实类默认审）。
+        # （qd_grounding._review_domain 读本键；未声明域 2026-12-24 起不审）。
         "evidence_review": True,
         # 技能匹配域闸门（qd_service._skill_gate_re 读本键）：声明后本卡
         # domain_keywords 参与"范围/意图加分只在域语境下生效"的并集词表。
         "skill_gate": True,
+        # B2（2026-12-26 域策略下沉）：追问补码放行（qd_service._followup_allows_code
+        # 读本键）——仅声明的域允许"带标的的追问"补上一轮标的码。
+        "followup_code_patch": True,
+        # B2：技能匹配范围/意图信号（qd_service._skill_signals 跨卡聚合读本键；
+        # 框架只做通用合并，不写领域词）。
+        "skill_scope_terms": {
+            "single": ("单只", "个股", "目标股票"),
+            "screen": ("全市场", "筛选"),
+        },
+        "skill_intent_rules": (
+            (r"分析|诊断|研判|怎么样|怎么看|能不能买|走势", r"分析|诊断|研判", 1),
+            (r"查询|查一下|查查|多少|现价|最新价|行情|报价|多少钱", r"查询|行情|最新|涨跌幅", 1),
+            (r"策略|不出信号|为什么不出|卡在哪|参数|调参", r"策略|调试", 1),
+        ),
         # 域路由声明（domain_router 读）：语义样例 + 强信号正则。
         # A 股代码形态也在此（与 subject.code_pattern 同域，但不复用它——
         # 路由是"消息级"判定，subject 是"实体抽取"契约，两者生命周期不同）。
