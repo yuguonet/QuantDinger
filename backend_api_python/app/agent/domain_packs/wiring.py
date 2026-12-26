@@ -73,6 +73,8 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         "summary_projectors": "finance.observe_projection:PROJECTORS",
         # 面向单标的（个股）分析的域标记（A4：原 _SINGLE_STOCK_DOMAINS 字面量）
         "single_target": True,
+        # 工具契约提示（工具名 → 一句契约；真实调用后由框架注入一次，见 tool_hint）
+        "tool_hints": "finance.tool_hints:TOOL_HINTS",
     },
 }
 
@@ -170,6 +172,25 @@ def summary_projector(tool_name: Any) -> Any:
             fn = table.get(name)
             if callable(fn):
                 return fn
+    return None
+
+
+def tool_hint(tool_name: Any) -> Optional[str]:
+    """按工具名取「域工具契约提示」（缺席/解析失败返回 None，不抛）。
+
+    消费者 = `qd_agent._notify_tool_called`：某工具**真实调用成功一次**后，把该域声明
+    的一句话契约注入一次（每轮每工具至多一次）。框架不认识工具名与域名——遍历各域
+    声明的 `tool_hints` 表即可（工具名全局唯一，跨域同名先到先得，与 summary_projector 同口径）。
+    """
+    name = str(tool_name or "")
+    if not name:
+        return None
+    for domain in PACK_BINDINGS:
+        table = resolve(domain, "tool_hints")
+        if isinstance(table, dict):
+            hint = table.get(name)
+            if isinstance(hint, str) and hint:
+                return hint
     return None
 
 

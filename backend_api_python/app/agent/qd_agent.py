@@ -773,6 +773,25 @@ class QDAgent(MimocodeAgent):
         """在工具返回/抛错原位置发通知；具体旁路由统一注册表订阅。"""
         self._card_dispatch("on_tool_call", action=action, result=result,
                             elapsed_ms=(_time.perf_counter() - started) * 1000, error=error)
+        # 域工具契约提示（2026-12-26）：某工具**真实成功调用一次**后，注入该域声明的
+        # 一句话契约（每轮每工具至多一次）。原先这些口径常驻在域纪律散文里，只有真
+        # 用到该工具时才有意义 ⇒ 改成按需。框架只经 wiring 查表，不认工具名/域名。
+        try:
+            name = str((action or {}).get("tool") or "")
+            if error or not name:
+                return
+            seen = getattr(self, "_qd_tool_hints", None)
+            if seen is None:
+                seen = self._qd_tool_hints = set()
+            if name in seen:
+                return
+            from .domain_packs import wiring as _wiring
+            hint = _wiring.tool_hint(name)
+            if hint:
+                seen.add(name)
+                self.add_message("user", hint)
+        except Exception:  # noqa: BLE001 —— 提示面 fail-open，不影响主链
+            pass
 
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
@@ -1405,7 +1424,16 @@ class QDAgent(MimocodeAgent):
             # CR-3 修复（2026-12-17 审计）：pre_deliver 的 inject（如 ledger 台账摘要）
             # 追加交付文本——此前 inject_context 全丢弃。
             if _dblock:
-                message = (str(_dblock) + "\n\n" + (message or ""))
+                # 2026-12-26：block 的契约是 dict({"message"|"output": ...})（见 _card_apply）；
+                # 原先 str(_dblock) 会把 dict 字面量拼进交付文本。这里按契约取文案，
+                # 使 active 卡（num_linter）的交付前拦截横幅能正常显示。
+                _btxt = ""
+                if isinstance(_dblock, dict):
+                    _btxt = str(_dblock.get("message") or _dblock.get("output") or "")
+                else:
+                    _btxt = str(_dblock or "")
+                if _btxt.strip():
+                    message = _btxt + "\n\n" + (message or "")
             if dinj:
                 # P2（2026-12-20）：卡片注入在 `_run_inner` 的三道硬约束**之后**发生，
                 # 追加前必须对追加段做确定性终审（字数/禁用承诺/数字溯源），否则
@@ -1557,6 +1585,7 @@ class QDAgent(MimocodeAgent):
         self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
         self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
         self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
+        self._qd_tool_hints = set()     # 本轮已注入契约提示的工具（域包 tool_hints，每轮重置）
         self._qd_run_ctx.tool_fail_streak = {}     # 同工具连续失败计数（每轮重置）
         self._qd_run_ctx.tool_fail_notified = {}    # 本轮已提示过的工具（防反复骚扰）
         self._qd_run_ctx.bash_streak = 0                  # bash 螺旋断路器（每轮重置）

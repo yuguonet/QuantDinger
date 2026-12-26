@@ -471,11 +471,12 @@ def test_7_service_facade():
     check("记忆落史", any("贵州茅台现价" in c for _, c in mem.items))
     agent = svc._get_agent("s1")
     user_msg = next(m["content"] for m in agent.messages if m.get("role") == "user")
-    # ★ 2026-12-17 契约变更：记忆/RAG/案例 → `[PLANNER_ONLY]`（只进预选规划器上下文，
-    #   不进执行器 task——防历史记忆污染执行判断；见 qd_service._planner_only_blocks）
-    _pctx = str(getattr(agent, "_planner_context", "") or "")
-    check("预取记忆近史进规划器上下文（执行器不注入）",
-          "会话记忆近史" in _pctx and "之前聊过茅台" in _pctx, _pctx[:200])
+    # ★ 2026-12-26 契约变更：外部规划器退役 ⇒ [PLANNER_ONLY] 链路整体删除。
+    #   现口径：记忆/案例**不进**执行器任务（改由 fewshot / memory_loop 卡片在
+    #   pre_plan 注入）；RAG 命中作为普通[参考资料]块留在任务里（见 qd_service._prefetch）。
+    check("预取不再注入会话记忆（只走 postgres 历史）",
+          "会话记忆近史" not in user_msg and "之前聊过茅台" not in user_msg,
+          user_msg[:300])
     check("预取保留用户问题", "[用户问题]" in user_msg)
 
     # 技能自动加载（提智点 A）
@@ -2577,7 +2578,8 @@ def test_43_prefetch_blocks_externalized():
     """v9 P1-A1 守卫(2026-12-03):_prefetch 四块外置为模块函数,可独立重试/单测。
 
     守卫五件事(都是"静态可证"的接线事实,不依赖网络与 DB):
-      ① _prob_contract_block / _memory_block / _rag_block / _case_block 四个函数存在
+      ① _prob_contract_block（pack）/ _rag_block 函数存在
+        （2026-12-26：_memory_block / _case_block 已随 [PLANNER_ONLY] 链路删除）
       ② 每块返回 (text, block_dict) 或 (text, block_dict, capture_item)
       ③ 主流程调用处:四个调用点全部出现
       ④ _prefetch 主流程不再内联 prob_contract 字面量(_PROB_CONTRACT_TEXT 唯一住源)
@@ -2593,16 +2595,17 @@ def test_43_prefetch_blocks_externalized():
     _pack_src = (_agent / "domain_packs" / "finance" / "context_blocks.py").read_text(
         encoding="utf-8")
 
-    # ① 四块模块函数定义存在
-    for _fn in ("memory_block", "rag_block", "case_block"):
-        check(f"① _prefetch 四块外置:{_fn} 函数存在",
+    # ① 模块函数定义存在（2026-12-26：memory_block / case_block 已随 [PLANNER_ONLY]
+    #   链路删除——它们构造后会被剥离，任何 LLM 都读不到）
+    for _fn in ("rag_block",):
+        check(f"① _prefetch 块外置:{_fn} 函数存在",
               f"def _{_fn}" in _src, "")
     check("① _prefetch 四块外置:prob_contract_block 函数存在(pack)",
           "def _prob_contract_block" in _pack_src, "")
     # ② 返回契约:每块返回 tuple 一块(_prob_contract_block 单出,其他三出)
     check("② _prob_contract_block 单入两出 (text, block_dict)",
           "def _prob_contract_block() -> Tuple[str, dict]:" in _pack_src, "")
-    for _fn in ("memory_block", "rag_block", "case_block"):
+    for _fn in ("rag_block",):
         check(f"② _{_fn} 三出 (text, block_dict, capture_item)",
               f"def _{_fn}" in _src and "->" in _src.split(f"def _{_fn}")[1][:200],
               _src.split(f"def _{_fn}")[1][:120] if _fn in _src else "missing")
@@ -2613,10 +2616,8 @@ def test_43_prefetch_blocks_externalized():
     #     供同源去重）；`_pup_inject_block` 的实参名随上下文变量重命名为 `_c`。
     #   ★ 2026-12-20：`_rag_block` 末尾新增续行参数（`_rag_block(..., ..., ..., ...,`
     #     换行）⇒ 断言改为**前缀匹配**，不再要求紧跟右括号（否则参数一增就假红）。
-    for _call in ("_market_rules_block(_dom)", "_prob_contract_block()",
-                  "_pup_inject_block(_c)",
-                  "_memory_block(memory, message, session_id)",
-                  "_rag_block(retriever, message, session_id, memory", "_case_block(message)"):
+    for _call in ("_market_rules_block(_dom)", "_discipline_block(_dom)",
+                  "_prob_contract_block()", "_pup_inject_block(_c)", "_rag_block("):
         check(f"③ 主流程调用:{_call}",
               _call in _src, "")
 

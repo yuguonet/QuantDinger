@@ -52,6 +52,49 @@ def _table_labels(text: str) -> Dict[str, List[float]]:
     return labels
 
 
+_DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
+# 期间标记：行内出现任一即视为"分位带期间"（近5日 / 20日 / 区间 / T+3 …）
+_PERIOD_MARKERS = ("近", "期间", "区间", "日", "周", "月", "T+", "分钟")
+
+
+def lint_future_dates(text: str, today=None) -> List[Dict[str, Any]]:
+    """答案里出现**晚于 today** 的 ISO 日期 ⇒ issue（金融"数据幻象"最重项之一）。
+
+    只认 `20xx-xx-xx`；today 缺省取本机日期，解析失败的日期直接跳过（fail-open）。
+    返回 [{kind, date, line}]。
+    """
+    from datetime import date as _date
+    today = today or _date.today()
+    out: List[Dict[str, Any]] = []
+    for i, line in enumerate(str(text or "").splitlines(), 1):
+        for m in _DATE_RE.finditer(line):
+            try:
+                d = _date.fromisoformat(m.group(1))
+            except ValueError:
+                continue
+            if d > today:
+                out.append({"kind": "future_date", "date": m.group(1), "line": i})
+    return out
+
+
+def lint_percentile_without_period(text: str) -> List[Dict[str, Any]]:
+    """分位/名次没带期间 ⇒ issue（「近5日 p75」≠「近30日 p75」，跨期间拼分位=口径违规）。
+
+    只扫非表格行（表格有列头承载期间）；行内含任一期间标记即放行。
+    返回 [{kind, line}]。
+    """
+    out: List[Dict[str, Any]] = []
+    for i, line in enumerate(str(text or "").splitlines(), 1):
+        if "|" in line:
+            continue
+        if not re.search(r"(?<![A-Za-z])p\d{1,2}(?![\d%])|分位", line):
+            continue
+        if any(w in line for w in _PERIOD_MARKERS):
+            continue
+        out.append({"kind": "percentile_no_period", "line": i})
+    return out
+
+
 def lint_consistency(text: str) -> List[Dict[str, Any]]:
     """返回 [{label, prose, table, line}]；空/无表格返回 []。"""
     text = str(text or "")
@@ -86,12 +129,42 @@ def lint_consistency(text: str) -> List[Dict[str, Any]]:
 def _on_pre_deliver(ctx: dict) -> List[Effect]:
     text = str((ctx or {}).get("message") or "")
     issues = lint_consistency(text)
+    # A 类规则下沉（2026-12-26）：原常驻在域纪律散文里的两条**可机判**规则，
+    # 改为确定性 lint（散文删掉、规则留在这里）：
+    #   · 日期晚于当前数据日 = 编造（「数据幻象」最重事故之一）；
+    #   · 分位/名次不带期间 = 口径违规（「近5日 p75」≠「近30日 p75」）。
+    rule_hits = lint_future_dates(text) + lint_percentile_without_period(text)
     effs = [Effect("metric", {"metric": "num_linter_mismatch_rate",
                               "value": 1.0 if issues else 0.0,
                               "window": "run", "card_id": "num_linter",
-                              "card_version": 1})]
+                              "card_version": 3}),
+            Effect("metric", {"metric": "num_linter_rule_hit_rate",
+                              "value": 1.0 if rule_hits else 0.0,
+                              "window": "run", "card_id": "num_linter",
+                              "card_version": 3})]
     if issues:
         effs.append(Effect("annotate", {"issues": issues[:6]}))
+    if rule_hits:
+        effs.append(Effect("annotate", {"issues": rule_hits[:6]}))
+    # active 拦截（2026-12-26）：命中即 block，交付文本**前置**一段校验横幅。
+    # 沿用 grounding hold 的"标注不隐藏"教训（2026-12-18：二次重写曾让 97 次
+    # 用户拿不到答案）⇒ 不吞答案、不改原文，只让违规条目在交付时显式可问责。
+    if issues or rule_hits:
+        lines: List[str] = []
+        for it in issues[:3]:
+            lines.append(f"- 第{it.get('line')}行「{it.get('label')}」："
+                         f"散文 {it.get('prose')} ≠ 表格 {it.get('table')}")
+        for it in rule_hits[:3]:
+            if it.get("kind") == "future_date":
+                lines.append(f"- 第{it.get('line')}行日期 {it.get('date')} 晚于当前数据日"
+                             "（疑似超前/编造日期）")
+            else:
+                lines.append(f"- 第{it.get('line')}行分位/名次未标期间"
+                             "（近N日口径不明，跨期间不可比）")
+        effs.append(Effect("block", {
+            "message": "【交付前校验·拦截】\n" + "\n".join(lines)
+                       + "\n以上条目与原文不一致或口径不明，不得直接采信；原文保留供核对。",
+        }, terminal=True))
     return effs
 
 

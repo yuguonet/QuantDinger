@@ -10,7 +10,7 @@
 |---|---|---|
 | `ledger` | online / shadow | 只读现役 `traces/tool_io/<run_id>.jsonl`，补记失败/非数据调用；输出 `ledger_coverage_data` + `tool_call_total` |
 | `anti_pattern` | online / shadow | 通用 5 条 + A股 2 条规则影子评估；`StreakStore` 新建；不改变主链行为 |
-| `num_linter` | online / shadow | 散文数字 vs Markdown 表格数字确定性交叉检查；仅 annotate/指标 |
+| `num_linter` | online / active | 散文数字 vs Markdown 表格数字确定性交叉检查 + A 类域规则（日期超前 / 分位无期间）；命中 ⇒ 交付前置拦截横幅 |
 | `self_check` | prompt / shadow(off) | 自检清单已实现；**A2 prompt A/B 实测回归，默认 off** |
 
 ## Phase B 第一批
@@ -39,7 +39,7 @@
 | anti_pattern | `execute_action` 现有断路器 | 工程整理：DSL 影子，Phase B 再迁移 |
 | num_linter | 无 | 新建（已落） |
 | self_check | `prompts/qd_system.txt` 输出格式段 | prompt 卡（默认 off 待 A/B） |
-| memory_loop | `qd_service._case_block` + `case_memory.format_case_injection` | 增量：planner→main + 近期教训 |
+| memory_loop | `case_memory.format_case_injection` + trace 近期教训 | 增量：planner→main + 近期教训 |
 | eval_trio | `qd_bench` / `qd_prompt_eval` / `qd_smoke` | 包装/命名统一 |
 | grounding | `qd_grounding` + `utils/grounding` | adapter |
 | prediction / calibration | `chain/evaluator` / `chain/calib_feed` / claims | 包装 |

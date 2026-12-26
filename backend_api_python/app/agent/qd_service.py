@@ -94,79 +94,6 @@ def _mask_excerpt(text: str) -> str:
     return mask_text(str(text or ""))[:limit]
 
 
-def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dict]:
-    """会话记忆近史块。
-
-    相关度闸门：无关历史不注入（2026-10-01 文不对题回归:问跑马灯被旧股票记忆
-    带偏成行情跑马灯）。单一入三出：(text, block_dict, capture_item)。
-    fail-open 任何异常返回 ("",{},None)。
-    """
-    if memory is None:
-        return "", {"kind": "memory", "injected": False, "chars": 0,
-                    "reason": "memory 未构造"}, None
-    try:
-        # P0-5（2026-12-13）：长期记忆独立检索——不依赖会话近史 hist（hist 空也召回）。
-        _lt_lines = []
-        try:
-            _lt = _mem_read("lt_search",
-                          memory.search(message, limit=3,
-                                       session_id="long_term_memory"), [])
-            for _r in _lt[:3]:
-                _c = str(_r.get("content", ""))
-                if _c and _relevance(message, _c) >= 2:
-                    _lt_lines.append("- " + _clip(_c, 200))
-        except Exception:
-            pass
-        hist = _mem_read("hist", memory.get_history(session_id, limit=6))
-        if not hist and not _lt_lines:
-            return "", {"kind": "memory", "injected": False, "chars": 0,
-                       "reason": "会话近史与长期记忆均为空"}, None
-        # P0-5 修复（2026-12-13）：近史 block 与长期记忆**拆开过闸**。
-        # 旧实现把长期记忆挂在 hist 相关度闸门之后：hist 为空时 block="" →
-        # score=0 → 提前 return，_lt_lines 永远到不了注入段（新会话/首轮失效）。
-        # 现在：近史自己过 _relevance>=2；_lt_lines 已在顶部逐条过闸，独立放行。
-        lines = []
-        for m in hist:
-            _role = getattr(m, "role", "user")
-            _content = str(getattr(m, "content", ""))
-            if _role == "assistant":
-                lines.append(f"- {_role}: {_history_headline(_content)}")
-            else:
-                lines.append(f"- {_role}: {_clip(_content, 200)}")
-        hist_block = "\n".join(lines)
-        hist_score = _relevance(message, hist_block) if hist_block else 0
-        hist_ok = bool(hist_block) and hist_score >= 2
-        if not hist_ok and not _lt_lines:
-            return "", {"kind": "memory", "injected": False, "chars": len(hist_block),
-                        "relevance": hist_score,
-                        "reason": f"近史相关度 {hist_score} < 2 且无长期记忆命中"}, None
-        out_parts = []
-        blocks_info = []
-        if hist_ok:
-            out_parts.append("[会话记忆近史]\n" + hist_block)
-            blocks_info.append({"kind": "memory", "injected": True,
-                                "chars": len(hist_block), "reason": "近史相关度达标"})
-        if _lt_lines:
-            _lt_text = "\n".join(_lt_lines)
-            out_parts.append("[长期记忆·需本轮复核]\n" + _lt_text)
-            blocks_info.append({"kind": "long_term_memory", "injected": True,
-                                "chars": len(_lt_text),
-                                "reason": "长期记忆独立命中（已逐条过相关度闸）"})
-        out_text = "\n".join(out_parts)
-        cap = {"kind": "memory", "text": out_text, "chars": len(out_text),
-               "source_ref": (f"session:{session_id}" if hist_ok
-                              else "long_term_memory")}
-        return out_text, {"kind": "memory", "injected": True,
-                          "chars": sum(b["chars"] for b in blocks_info),
-                          "relevance": hist_score,
-                          "reason": ("近史+长期记忆均命中" if hist_ok and _lt_lines
-                                     else ("近史相关度达标" if hist_ok
-                                           else "仅长期记忆命中（近史为空/不相关）"))}, cap
-    except Exception as e:
-        return "", {"kind": "memory", "injected": False, "chars": 0,
-                    "reason": f"召回异常（fail-open）: {e}"}, None
-
-
 # 指代/追问词面（T3① 补码闸门）：只有这类问句才允许把上一轮标的码拼进检索 query。
 # 【2026-12-24 用户实证】`写一段跑马灯代码并运行` 被拼成 `…（标的 002292）`
 #   ⇒ RAG/FTS 与记忆检索按股票口径召回，整轮被跨域污染。根因：旧判据只有
@@ -290,38 +217,6 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None,
                     "reason": f"检索异常（fail-open）: {e}"}, None
 
 
-def _case_block(message: str) -> tuple[str, dict, dict]:
-    """few-shot 金例注入块（case_memory 机制）。
-
-    选例按任务类型标签加权；incorrect 硬排除、pending 降权，由 case_memory 模块保证。
-    fail-open 任何异常返回 ("",{},None)。
-    """
-    try:
-        from .utils import case_memory as _cm
-        if not _cm.case_memory_enabled():
-            return "", {"kind": "case", "injected": False, "chars": 0,
-                       "reason": "CASE_MEMORY_ENABLED=0 关闭"}, None
-        tags = _cm.classify_case_tags(message)
-        cases = _cm.retrieve_cases(message, top_k=_cm.CASE_INJECT_TOP_K,
-                                    tags=tags or None)
-        blk = _cm.format_case_injection(cases)
-        if not blk:
-            return "", {"kind": "case", "injected": False, "chars": 0,
-                       "relevance": len(cases),
-                       "reason": (f"无达标案例（相似度<阈值，宁缺毋滥；"
-                                 f"标签：{'/'.join(tags) or '未分类'}）")}, None
-        cap = {"kind": "case", "text": blk, "chars": len(blk),
-               "source_ref": f"case:n{len(cases)}"}
-        return blk, {
-            "kind": "case", "injected": True, "chars": len(blk),
-            "relevance": len(cases),
-            "reason": f"命中 {len(cases)} 条相似案例（标签：{'/'.join(tags) or '未分类'}）",
-        }, cap
-    except Exception as e:
-        return "", {"kind": "case", "injected": False, "chars": 0,
-                    "reason": f"注入异常（fail-open）: {e}"}, None
-
-
 def _domain_blocks(dom: str, resolve_info: Optional[dict]) -> tuple[str, dict]:
     """归一"注入块所属域"并取组合根块表（A1/A2 消 `if _dom == "finance"`）。
 
@@ -380,95 +275,6 @@ def _entity_codes(text: str, dom: str) -> list:
         return []
 
 
-def _planner_only_blocks(message: str, resolve_info: Optional[dict], session_id: str,
-                         retriever=None, memory=None) -> tuple[str, dict]:
-    """构造全部 [PLANNER_ONLY] 块（resolve / finance_discipline / memory / rag / case）。
-
-    单一入口：预选前（规划器）与 _prefetch（主 agent 任务）共用同一份构造结果，
-    解决"规划器读上下文但上下文由 prefetch 产出"的时序错位（prefetch 又依赖
-    预选产出的 skill_hint ⇒ 不能简单换序）。块函数均为纯读 + fail-open，重复
-    构造会二次查 memory/retriever ⇒ 这里构造一次，两处复用。
-
-    Returns:
-        (正文, kinds 映射)。正文各段以 [PLANNER_ONLY] 标记开头，与 _prefetch
-        原拼装格式逐字一致；kinds 供调用方按 kind 拼接/剔除。
-        注（P3-6，2026-12-19）：原返回 `(正文, blocks, capture_items, kinds)` 的
-        中间两项无任何消费方（blocks 由 _prefetch 自建、capture 从 kinds 取），
-        已瘦身为两元组。
-    """
-    parts: list[str] = []
-    kinds: dict[str, dict] = {}
-
-    if resolve_info and resolve_info.get("ran"):
-        try:
-            from .resolvers.bridge import context_block
-            _rb = context_block(resolve_info)
-        except Exception:
-            _rb = ""
-        if _rb:
-            parts.append("[PLANNER_ONLY]\n" + _rb)
-            _blk = {"kind": "resolve", "injected": True, "chars": len(_rb),
-                    "reason": "已识别实体/领域"}
-            kinds["resolve"] = {"text": _rb, "block": _blk, "cap": None}
-
-    # 多域（2026-12-19）：resolve 给单域，再用词面 hit_domains 补齐其余域；
-    # 逐个注入 discipline 块。旧实现用 classify_domain 只取一个值，code+finance
-    # 混合任务只会注入其中一个域的纪律。
-    _doms: list[str] = []
-    _d0 = str((resolve_info or {}).get("domain") or "").strip().lower()
-    if _d0:
-        _doms.append(_d0)
-    try:
-        from .routing import hit_domains
-        for _d in hit_domains(message):
-            _d = str(_d or "").strip().lower()
-            if _d and _d not in _doms:
-                _doms.append(_d)
-    except Exception:  # noqa: BLE001 —— 词面失败不影响其它块
-        pass
-    _disc: list[str] = []
-    for _dom in _doms:
-        _name, _blocks = _domain_blocks(_dom, resolve_info)
-        _fn = _blocks.get("discipline")
-        if not _fn:
-            continue
-        _txt = _fn(_name)
-        if _txt and _txt not in _disc:
-            _disc.append(_txt)
-    if _disc:
-        _fd = "\n\n".join(_disc)
-        parts.append("[PLANNER_ONLY]\n" + _fd)
-        _blk = {"kind": "finance_discipline", "injected": True, "chars": len(_fd),
-                "reason": "域纪律(多域合并,P1-A2外挂)"}
-        kinds["finance_discipline"] = {"text": _fd, "block": _blk, "cap": None}
-
-    _mem_txt, _mem_blk, _mem_cap = _memory_block(memory, message, session_id)
-    if _mem_txt:
-        parts.append("[PLANNER_ONLY]\n" + _mem_txt)
-    kinds["memory"] = {"text": _mem_txt, "block": _mem_blk, "cap": _mem_cap}
-
-    _rag_txt, _rag_blk, _rag_cap = _rag_block(retriever, message, session_id, memory,
-                                              resolve_info)
-    if _rag_txt:
-        parts.append("[PLANNER_ONLY]\n" + _rag_txt)
-    kinds["rag"] = {"text": _rag_txt, "block": _rag_blk, "cap": _rag_cap}
-
-    _case_txt, _case_blk, _case_cap = _case_block(message)
-    if _case_txt:
-        parts.append("[PLANNER_ONLY]\n" + _case_txt)
-    kinds["case"] = {"text": _case_txt, "block": _case_blk, "cap": _case_cap}
-
-    if not parts:
-        return "", kinds
-    return "\n\n".join(parts), kinds
-
-
-def _planner_context_text(planner_text: str) -> str:
-    """把 [PLANNER_ONLY] 标记正文转成注入规划器的纯上下文（去标记、保留正文）。"""
-    import re as _re
-    return _re.sub(r"\[PLANNER_ONLY\]\n", "", planner_text or "").strip()
-
-
 def _capture_sha(text: str) -> str:
     """前端经验捕获：对**脱敏前全文**算 hash —— 截断后的 hash 会随截断位漂移。"""
     import hashlib
@@ -507,64 +313,6 @@ def _first_paragraph(text: str, limit: int = 600) -> str:
     para = re.split(r"\n\s*\n", s, maxsplit=1)[0].strip()
     para = re.sub(r"\s+", " ", para)
     return para[:limit]
-
-
-def _history_headline(text: str, limit: int = 120) -> str:
-    """把旧 assistant 答案**降级成一行标题**（记忆近史专用，2026-10-21）。
-
-    【为什么降级而不是原样注入】记忆近史里的 assistant 段是**上一轮的完整
-    诊断**（Markdown 标题 + 结论表格 + 关键位）。原样注入有两个实测问题：
-
-      ① **过时数字混入**：实测捕获（tmp/llm_capture_step2_20261021.jsonl 步 2
-         user 第 125 行）注入的是半截表格
-         `| **今日表现** | 跌停收盘（-9.96%），光头光脚大阴线 |`——
-         而本轮实际是 **+2.83%**。system 自己的数字纪律明写「价格、前高/前低、
-         均线、涨跌停等关键锚点**必须本轮复核**」，输入里却摆着上次的涨跌停。
-      ② **身份不可辨**：旧答案与模型自己刚产出的最终答案**格式完全同构**
-         （`## 标题` + `| 表格 |`）⇒ 模型无法快速判断这段是"历史"还是"本轮事实"。
-
-    【保留什么、丢弃什么】**留标题行（含标的/周期/时点）、丢正文**：
-      · 标题行承载了"上次分析过什么标的、什么周期"——这是续接（同一标的追问、
-        周期变化）真正需要的上下文；
-      · **时点**额外抽一次（`MemoryMessage` 只有 role/content、**无时间戳字段**，
-        只能从旧答案正文的「分析时点/诊断日期」里正则捞）——模型据此判断这条
-        历史有多旧，是否还值得参考；
-      · 正文里的价格/涨跌幅/关键位**全部是旧时点的**，留着比不留更危险
-        （模型会当锚点用），故一律不进上下文。
-      · 2026-10-21 用户裁定：**只做降级，不加警示头尾**（保持注入块形态不变）。
-
-    【无标题时怎么办】取首个非空行（并按 limit 截断）——旧答案没有 `##`
-    标题时也不至于退化成空串（空串会让 `- assistant:` 成为无信息的空行）。
-    """
-    s = str(text or "").strip()
-    if not s:
-        return ""
-    title = ""
-    for line in s.split("\n"):
-        ln = line.strip()
-        if not ln:
-            continue
-        if ln.startswith("#"):
-            ln = ln.lstrip("#").strip()
-            if ln:
-                title = _clip(ln, limit)
-                break
-        # 非标题行：首个非空行就是标题（模型答案通常第一行就是 ## 标题）
-        title = _clip(ln, limit)
-        break
-    if not title:
-        return ""
-    # 时点抽取：优先「分析时点 / 诊断日期 / 时点」后的日期时间，其次任意日期
-    stamp = ""
-    m = re.search(r"(?:分析时点|诊断日期|时点)\s*[:：]?\s*"
-                  r"(\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?)", s)
-    if not m:
-        m = re.search(r"(\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?)", s)
-    if m:
-        stamp = m.group(1)
-    if stamp and stamp not in title:
-        title = f"{title}（{stamp}）"
-    return title
 
 
 def _should_store_assistant(text: str) -> bool:
@@ -1134,8 +882,7 @@ class QDAgentService:
     def _prefetch(self, message: str, session_id: str,
                   resolve_info: Optional[dict] = None,
                   skill_hint: str = "",
-                  forge_refs=None,
-                  planner_prebuilt: Optional[tuple] = None) -> tuple[str, dict]:
+                  forge_refs=None) -> tuple[str, dict]:
         """拼装上下文并返回 (注入后任务文本, 留痕报告)。
 
         留痕报告（2026-10-01）记录每个候选块：注入/丢弃 + 字符数 + 原因，
@@ -1149,21 +896,9 @@ class QDAgentService:
         skill_hint（2026-10-17 新增，skill 进预选）：预选器 LLM 从**技能目录**
         里点名的技能名，作强提示覆盖 `_rank_skills` 的关键词 top-1。空串 =
         没有提示 ⇒ 与改造前完全一致（关键词选择仍是唯一路径）。
-
-        planner_prebuilt（2026-12-06 新增）：预选前 `_planner_only_blocks` 的
-        构造结果 (正文, kinds)。给出则复用（不二次查 memory/rag），
-        None 则本函数自构造——直调入口（smoke）行为不变。
         """
         import time as _time
         _t0 = _time.perf_counter()
-        # 规划器块：预选前已构造则复用，否则自构造（直调兼容）
-        if planner_prebuilt is None:
-            _, _pp_kinds = _planner_only_blocks(
-                message, resolve_info, session_id,
-                retriever=getattr(self, "retriever", None),
-                memory=getattr(self, "memory", None))
-        else:
-            _, _pp_kinds = planner_prebuilt
         parts: list[str] = []
         blocks: list[dict] = []
         # LLM 输入前端经验捕获（1118）：与 parts 同步记「实际注入块」的
@@ -1178,9 +913,8 @@ class QDAgentService:
         force_tools: list[str] = []
         # 实体解析结果：标的/领域/时间口径进上下文。
         # 澄清（clarify）不在这里处理——它在 _run_sync 里**短路反问**，不进执行。
-        if "resolve" in _pp_kinds:
-            parts.append("[PLANNER_ONLY]\n" + _pp_kinds["resolve"]["text"])
-            blocks.append(_pp_kinds["resolve"]["block"])
+        # ★ 2026-12-26：原 [PLANNER_ONLY] resolve 块随外部规划器退役一并无消费者，
+        #   已删除；实体/时间口径改由 effective_input（下方 _user_q）承载。
         _dom = str((resolve_info or {}).get("domain") or "").strip().lower()
         if not _dom:
             try:
@@ -1194,6 +928,7 @@ class QDAgentService:
         # "取绑定 + 调用 + append + 记录"的薄编排，可独立重试/单测。
         _dom, _blocks = _domain_blocks(_dom, resolve_info)
         _market_rules_block = _blocks.get("market_rules")
+        _discipline_block = _blocks.get("discipline")
         _prob_contract_block = _blocks.get("prob_contract")
         _pup_inject_block = _blocks.get("pup_inject")
         if _blocks:
@@ -1203,9 +938,14 @@ class QDAgentService:
                     parts.append(_mr)
                     blocks.append({"kind": "market_rules", "injected": True, "chars": len(_mr),
                                    "reason": "A股制度硬约束(涨跌停/T+1/买不进判定)"})
-            if "finance_discipline" in _pp_kinds:
-                parts.append("[PLANNER_ONLY]\n" + _pp_kinds["finance_discipline"]["text"])
-                blocks.append(_pp_kinds["finance_discipline"]["block"])
+            # 域纪律（2026-12-26 恢复：外部规划器退役后它曾随 [PLANNER_ONLY] 一起被剥离，
+            # 实际从未进过主 agent；现文档已瘦身到判断/输出口径，故直接常驻主任务）。
+            if _discipline_block:
+                _dc = _discipline_block(_dom)
+                if _dc:
+                    parts.append(_dc)
+                    blocks.append({"kind": "discipline", "injected": True, "chars": len(_dc),
+                                   "reason": "域纪律(取证契约/数值口径/输出格式)"})
             if _prob_contract_block:
                 _pc, _pc_blk = _prob_contract_block()
                 if _pc:
@@ -1232,14 +972,9 @@ class QDAgentService:
         # 模型看到的用户问题下发——否则模型只拿原始问句自算相对日 ⇒ 幻觉（run10 H1）。
         # 原始 message 仅作各种匹配（技能/记忆相关度）与回落，避免被增强文本污染。
         _user_q = str((resolve_info or {}).get("effective_input") or "").strip() or message
-        # memory block(单一入三出,已外置 _memory_block;预选前构造复用)
-        _mem = _pp_kinds.get("memory") or {}
-        if _mem.get("text"):
-            parts.append("[PLANNER_ONLY]\n" + _mem["text"])
-        if _mem.get("block"):
-            blocks.append(_mem["block"])
-        if _mem.get("cap"):
-            capture_items.append(_mem["cap"])
+        # ★ 2026-12-26：原 [PLANNER_ONLY] memory 块随外部规划器退役删除——
+        #   记忆/案例已由 fewshot / memory_loop 卡片在主 agent 侧 pre_plan 注入，
+        #   旧块构造后被 _run_sync 剥离、任何 LLM 都读不到（纯检索浪费）。
         # skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
         #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/force_tools/
         #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
@@ -1533,22 +1268,18 @@ class QDAgentService:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
                                "reason": f"匹配异常（fail-open）: {e}"})
-        # rag block(单一入三出,已外置 _rag_block;预选前构造复用)
-        _rag = _pp_kinds.get("rag") or {}
-        if _rag.get("text"):
-            parts.append("[PLANNER_ONLY]\n" + _rag["text"])
-        if _rag.get("block"):
-            blocks.append(_rag["block"])
-        if _rag.get("cap"):
-            capture_items.append(_rag["cap"])
-        # case block(few-shot 金例,已外置 _case_block;预选前构造复用)
-        _case = _pp_kinds.get("case") or {}
-        if _case.get("text"):
-            parts.append("[PLANNER_ONLY]\n" + _case["text"])
-        if _case.get("block"):
-            blocks.append(_case["block"])
-        if _case.get("cap"):
-            capture_items.append(_case["cap"])
+        # RAG 命中（参考资料）——外部规划器退役后**唯一保留的自动注入块**：
+        # 知识库命中属"参考资料"，不构成"执行判断污染"（当初转 planner-only 的理由），
+        # 故回到主任务、不带 [PLANNER_ONLY] 标记（2026-12-26）。
+        _rag_txt, _rag_blk, _rag_cap = _rag_block(
+            getattr(self, "retriever", None), message, session_id,
+            getattr(self, "memory", None), resolve_info)
+        if _rag_txt:
+            parts.append(_rag_txt)
+        if _rag_blk:
+            blocks.append(_rag_blk)
+        if _rag_cap:
+            capture_items.append(_rag_cap)
         report = {
             "blocks": blocks,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
@@ -1682,22 +1413,10 @@ class QDAgentService:
                 agent.skills = self.skills
             except Exception:
                 pass
-            # [PLANNER_ONLY] 构造：**先于 run 前预跑**
-            # 规划器上下文（resolve/memory/RAG 块）在 prefetch 之前构造；
-            # 原实现从 prefetch 的 task 里抽上下文给规划器 ⇒ 时序错位，属性读到空/上轮残留。
-            # 这里独立构造一次，既挂给宿主，又传给 prefetch 复用（避免 memory/rag 二次检索）。
-            _planner_prebuilt = _planner_only_blocks(
-                message, resolve_info, session_id,
-                retriever=getattr(self, "retriever", None),
-                memory=getattr(self, "memory", None))
-            _planner_ctx = _planner_context_text(_planner_prebuilt[0])
-            # ★ 规划器 system 只喂「域纪律 + 动态上下文」，**不再拼 qd_system 原文**。
-            #   qd_system.txt 是执行器 system（含 {{ tool_availability }} 等未渲染
-            #   Jinja 槽 + "plan 是唯一执行依据 / 重活分发走 runner" 等执行器行为指令）：
-            #   原文拼进规划器 system 会 ①{{ }} 槽泄漏、②把执行器口径污染给规划器
-            #   ⇒ 规划器照执行器口径展开流水线（双管线根因）。规划器自身纪律由
-            #   PLAN_SYSTEM（task_plan.yaml）完整提供，无需再接执行器基座。
-            agent._planner_context = _planner_ctx
+            # ★ 2026-12-26：原「[PLANNER_ONLY] 先于 run 前预跑 + 挂 _planner_context」
+            #   随外部规划器退役整体删除——构造出的 5 类块会被下方剥离，任何 LLM 都
+            #   读不到（纯检索浪费 + trace 谎报 injected）。现只有 RAG 在 _prefetch 内
+            #   直接注入主任务（见 _prefetch 尾部的 _rag_block）。
             # ★★ skill 进预选：**预选先于 prefetch**。
             #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
             #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
@@ -1761,17 +1480,7 @@ class QDAgentService:
                            if _pf["f"] else [])
             task, prefetch_report = self._prefetch(_run_message, session_id, resolve_info,
                                                    skill_hint=skill_hint,
-                                                   forge_refs=_forge_refs,
-                                                   planner_prebuilt=_planner_prebuilt)
-            # [PLANNER_ONLY] 从主 agent 任务里剥离
-            # 只给规划器看，主 agent 照规划干即可。用构造阶段记录的正文明细
-            # **精确删除**，不用正则猜块边界：旧正则的 lookahead 只认
-            # [PLANNER_ONLY]/[用户问题]，遇到"记忆块→技能卡片→RAG 块"顺序会把
-            # 技能卡片连同 run_skill 提示、编排块一起误删，执行器因此不会派活。
-            for _pv in _planner_prebuilt[1].values():
-                _seg = _pv.get("text") or ""
-                if _seg:
-                    task = task.replace("[PLANNER_ONLY]\n" + _seg, "")
+                                                   forge_refs=_forge_refs)
             task = re.sub(r'\n{3,}', '\n\n', task).strip()
             # ★ 阶段4（续）：实际注入的技能（可能是关键词回落 top-1，非 planner
             #   点名）标记到事件——选中与注入是两个状态（§6.2 漏斗第③段）。
