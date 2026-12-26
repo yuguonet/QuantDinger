@@ -47,20 +47,3 @@
 # ─────────────────────────────────────────────────────────────────────────
 from . import domain_profiles as _domain_profiles      # noqa: F401,E402  (急切装配域卡片)
 from .resolvers import bridge as _resolver_bridge      # noqa: F401,E402  (急切装配 resolver 表)
-
-# ─────────────────────────────────────────────────────────────────────────
-# 事件装配（2026-12-19 P3 边界收口）：盘后 runner（chain）→ 周级共现重建（plan）。
-#
-# 订阅用**惰性 import**：包导入期不拉起 plan（否则工具表扫描被提前到启动）。
-# 注册点选在包 `__init__` = 宿主装配，`import app.agent.*` 即完成注册——盘后
-# worker 与聊天请求谁先到都能命中，发布方（chain/maintenance）不认识 plan。
-# ─────────────────────────────────────────────────────────────────────────
-def _weekly_plan_cooc(payload: dict) -> dict:
-    """post_market_weekly 订阅入口：调用 plan 的周级重建（自身 ISO 周幂等）。"""
-    from .plan.plan_cooc import weekly_rebuild
-    return weekly_rebuild(str((payload or {}).get("run_date") or ""))
-
-
-from .events import subscribe as _subscribe                # noqa: E402
-
-_subscribe("plan.plan_cooc", "post_market_weekly", _weekly_plan_cooc)

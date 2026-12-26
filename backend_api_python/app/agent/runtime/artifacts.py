@@ -268,8 +268,62 @@ def read_json_subtree(path: str, json_path: str, *, max_bytes: Optional[int] = N
     return view
 
 
+def json_block_paths(node, *, max_depth: int = 3, limit: int = 12) -> list:
+    """列出可整段取用的块路径（供摘要提示 read_artifact(json_path=...) 用）。
+
+    只收 dict / list 节点，不收标量叶子——标量在原文预览里已可见，模型真正需要的
+    是"哪些块能一次整段取"。有界（深度 + 条数 + 走访节点数），确定性、不读盘、
+    不猜业务字段。
+
+    选块规则（2026-12-26）：按紧凑序列化字节数**从大到小**取，不再按插入顺序
+    深度优先——旧规则会被浅层小容器（如 sector_focus 的父子块）占满 12 个名额，
+    把真正占体积的块挤出 `[json_paths]`（实测 screen_candidates 池结果：candidates
+    7,163B 从未入列，模型看不到路径，只能按 8KB 字节窗翻页读 3 次）。
+    「大块入选后跳过其子块」只在入选块本身 ≤ 读取硬上限（QD_OBS_READ_MAX_BYTES，
+    默认 8192）时生效：一次读就能连子块一起覆盖；超过硬上限的容器（如按码大 map）
+    仍保留子块，供模型按码下钻。
+    """
+    hard_cap = max(1, int(os.getenv("QD_OBS_READ_MAX_BYTES", "8192")))
+    max_nodes = 256
+    blocks: list = []          # [(path, compact_bytes)]
+
+    def _size(value) -> int:
+        try:
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return 0
+        return len(text.encode("utf-8"))
+
+    def walk(cur, prefix: str, depth: int) -> None:
+        if not isinstance(cur, dict) or depth >= max_depth or len(blocks) >= max_nodes:
+            return
+        for key, value in cur.items():
+            if len(blocks) >= max_nodes:
+                return
+            path = "%s.%s" % (prefix, key) if prefix else str(key)
+            if isinstance(value, (dict, list)):
+                blocks.append((path, _size(value)))
+                walk(value, path, depth + 1)
+
+    walk(node, "", 0)
+    ranked = sorted(blocks, key=lambda item: -item[1])   # 稳定排序 → 同体积保持插入序
+    picked: list = []                                     # [(path, size)]
+    for path, size in ranked:
+        if any(path.startswith(p + ".") and sz <= hard_cap for p, sz in picked):
+            continue
+        picked.append((path, size))
+        if len(picked) >= limit:
+            break
+    if len(picked) < 2 and len(ranked) >= 2:
+        # 单块（≤ 硬上限）把子块全吞掉时，摘要只在 ≥2 条才打印 [json_paths]
+        # （_shape_summary 的 len(hints) >= 2）⇒ 退回不抑制的排序列表，保证给出可照抄的路径。
+        picked = ranked[:limit]
+    return [p for p, _ in picked]
+
+
 __all__ = [
     "artifact_root", "safe_segment", "artifact_run_dir", "create_artifact_dir",
     "atomic_write_text", "write_artifact_text", "write_artifact_bytes",
     "resolve_artifact", "utf8_prefix", "read_artifact_text", "read_json_subtree",
+    "json_block_paths",
 ]

@@ -1,8 +1,12 @@
--- qd_agent_weights — 统一权重表（skill + factor）
+-- qd_agent_weights — 统一权重表（skill + tool + factor + chain + domain/domain_calib）
 -- 替代原 qd_skill_weights + qd_factor_weights
+-- ★ 2026-12-21：layer 由 VARCHAR(10) 扩到 VARCHAR(20)，与 chain_evaluation.sql 对齐
+--   （根因：`domain_calib` 12 字符写不进 10 宽列 ⇒ 域校准长期静默失效）。
+--   既有库需手工执行一次：
+--   ALTER TABLE qd_agent_weights ALTER COLUMN layer TYPE VARCHAR(20);
 
 CREATE TABLE IF NOT EXISTS qd_agent_weights (
-    layer           VARCHAR(10)   NOT NULL,  -- 'skill' / 'factor'
+    layer           VARCHAR(20)   NOT NULL,  -- 'skill'/'tool'/'factor'/'chain'/'domain'/'domain_calib'
     name            VARCHAR(100)  NOT NULL,  -- skill_name 或 factor_name
     skill_name      VARCHAR(100),           -- factor 所属 skill（skill 层为 NULL）
     weight          FLOAT         NOT NULL DEFAULT 1.0,

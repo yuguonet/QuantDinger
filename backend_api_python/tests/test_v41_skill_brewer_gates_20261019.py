@@ -59,7 +59,6 @@ def _patch_store(monkeypatch, candidates, digest):
     monkeypatch.setattr(st, "get_run_tree_digest", lambda root_id: digest)
     monkeypatch.setattr(st, "get_brew_states", lambda: [])
     monkeypatch.setattr(st, "set_brew_state", lambda *a, **kw: None)
-    monkeypatch.setattr(st, "get_tool_weights", lambda: {})
 
 
 def _patch_llm_provider(monkeypatch, docs):

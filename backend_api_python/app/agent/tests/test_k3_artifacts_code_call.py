@@ -94,13 +94,15 @@ def test_artifact_utf8_cursor_reconstruction_txt_lines_and_binary(artifact_env):
 def test_read_artifact_env_default_and_hard_cap(artifact_env, monkeypatch):
     run = artifact_env / "run_k3_test"
     write_artifact_text(run / "long.txt", "x" * 300)
+    write_artifact_text(run / "long2.txt", "x" * 300)
     # read_artifact 的默认窗口自 2026-12-21 起由 QD_ARTIFACT_READ_BYTES 控制
     # （QD_OBS_MAX_BYTES 只负责 observe 初显的 2KB 窗口，两处语义已分离）。
     monkeypatch.setenv("QD_ARTIFACT_READ_BYTES", "32")
     monkeypatch.setenv("QD_OBS_READ_MAX_BYTES", "8192")
     assert "byte_offset=32" in read_artifact(str(run / "long.txt"))
+    # 换文件：同文件同参的二次读会被 repeat 熔断（2026-12-24），这里只验硬上限夹取
     monkeypatch.setenv("QD_OBS_READ_MAX_BYTES", "16")
-    assert "byte_offset=16" in read_artifact(str(run / "long.txt"))
+    assert "byte_offset=16" in read_artifact(str(run / "long2.txt"))
 
 
 def test_large_result_summary_and_keys_are_bounded(artifact_env, monkeypatch):

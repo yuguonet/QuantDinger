@@ -102,7 +102,7 @@ def test_group_members_source_is_data_domain_tools():
     `.domain` 补进 DATA_DOMAIN_TOOLS（2026-12-18 去 coding 名字表）。
     """
     from app.agent.plan.tool_groups import group_members, GROUP_DESC
-    from app.agent.plan.tool_plan import DATA_DOMAIN_TOOLS
+    from app.agent.plan.domain_state import DATA_DOMAIN_TOOLS
 
     # 造一个"全注册"表：DATA_DOMAIN_TOOLS 里的全部工具（已含 code 域）
     # + 内核机制工具名（不在 DATA_DOMAIN_TOOLS，不应产生任何组）

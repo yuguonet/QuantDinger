@@ -6,23 +6,15 @@ r"""A-04：运行记录里的用户输入脱敏（2026-10-14，审计报告 A-04
 （用户输入会进 JSONL + `qd_agent_traces` 表 + 评测侧车）。
 
 契约：**用户输入只在 `utils.mask.mask_user_text` 这一个入口脱敏**，
-所有落盘 sink（现为 preselect；旧 tracing 链已于 2026-12-19 退役）共用它
-⇒ 不允许出现"半边脱敏"（漏一个出口 = 等于没脱）。口径开关
-`QD_TRACE_MASK_USER_INPUT`（默认开）。
+所有落盘 sink（现为 `qd_aftercare` 的终答落盘）共用它 ⇒ 不允许出现"半边脱敏"
+（漏一个出口 = 等于没脱）。口径开关 `QD_TRACE_MASK_USER_INPUT`（默认开）。
 
 ★ 反向对照不可省：只测"敏感串被抹"的话，一个 `return "***"` 的假实现也能全绿
-  ⇒ 必须同时证明**正常问句零改动**（脱敏不能毁掉 preselect 的离线共现原料）。
+  ⇒ 必须同时证明**正常问句零改动**。
 """
 from __future__ import annotations
 
-import json
-import os
-
-import pytest
-
-from app.agent.plan import plan_stats as ps_mod
 from app.agent.utils.mask import mask_user_text, user_input_mask_enabled
-
 
 PHONE = "13812345678"
 ID_CARD = "11010119900307123X"
@@ -47,7 +39,7 @@ def test_mask_user_text_masks_api_key_kv():
 
 
 def test_mask_user_text_keeps_normal_question():
-    """反向对照：正常问句必须原样保留（否则 preselect 共现权重原料被毁）。"""
+    """反向对照：正常问句必须原样保留。"""
     assert mask_user_text(NORMAL_Q) == NORMAL_Q
 
 
@@ -60,47 +52,25 @@ def test_mask_user_text_is_env_toggleable(monkeypatch):
     assert PHONE not in mask_user_text(f"电话 {PHONE}")
 
 
-# ── sink 一：tracing（已退役，2026-12-19）──
-# 旧 `utils/tracing.AgentTraceRecorder` 链路（JSONL user_input + DB user_query 两列）
-# 已归档到 `del/`，对应的两个用例随链删除；脱敏入口本身的覆盖见上方 mask 用例。
-
-
-# ── sink 二：preselect（pairs JSONL 的 query + 内存样本的 q）──
-
-def test_preselect_pairs_query_is_masked(monkeypatch, tmp_path):
-    target = tmp_path / "pairs.jsonl"
-    monkeypatch.setenv("QD_PLAN_PAIRS_FILE", str(target))
-    res = ps_mod.record_task_calls(f"电话 {PHONE} {NORMAL_Q}", ["get_realtime_quote"])
-    assert res is not None
-    line = target.read_text(encoding="utf-8").strip().splitlines()[-1]
-    rec = json.loads(line)
-    assert PHONE not in rec["query"]
-    assert NORMAL_Q in rec["query"]
-
-
-def test_preselect_empty_face_sample_is_masked():
-    ps_mod._SAMPLES.clear()
-    ps_mod.record_empty_face(query=f"身份证 {ID_CARD}", route="no_pick")
-    q = ps_mod._SAMPLES[-1]["q"]
-    assert ID_CARD not in q
-    ps_mod._SAMPLES.clear()
-
-
-# ── 结构守卫：两个 sink 必须共用同一个入口 ──
+# ── 结构守卫：落盘 sink 必须共用同一个入口 ──
 
 def test_sink_uses_the_shared_mask_entry():
-    """★ 脱敏入口唯一：preselect sink 必须直接用 `utils.mask.mask_user_text`，
-    不许自建一份（自建 = 开关对某一路失效，而两路都写 `traces/`）。
-
-    2026-12-19 旧 tracing sink 退役后只剩 preselect 一个落盘出口，本守卫仍有效。
+    """★ 脱敏入口唯一：终答落盘 sink 必须直接用 `utils.mask.mask_user_text`，
+    不许自建一份（自建 = 开关对那一路失效）。
     """
-    assert ps_mod._mask_user_text is mask_user_text
+    import os
+    src = open(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "app", "agent", "qd_aftercare.py"), encoding="utf-8").read()
+    assert "from .utils.mask import mask_user_text" in src
+    assert "_mask_user_text(answer)" in src
 
 
 def test_no_sink_calls_raw_mask_text_directly():
     """源码层守卫：sink 里不许出现绕过开关的裸 `mask_text(` 调用。"""
     import ast
-    for rel in ("app/agent/plan/plan_stats.py",):
+    import os
+    for rel in ("app/agent/qd_aftercare.py",):
         src = (os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/" + rel)
         with open(src, encoding="utf-8") as f:
             tree = ast.parse(f.read())

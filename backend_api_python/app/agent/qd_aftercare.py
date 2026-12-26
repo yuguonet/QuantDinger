@@ -431,18 +431,6 @@ class AftercareService:
             """落库 + 追责 + 增益收尾；调用次序是契约。"""
             if collector is None:
                 return None
-            try:
-                from .plan import record_task_calls
-                record_task_calls(str(getattr(collector, "user_query", "") or ""),
-                                  list(getattr(collector, "_all_tools_called", None) or []))
-            except Exception:
-                pass
-            # O-7（F23）：每 run 收口落一行观测快照（跨重启聚合看长期趋势）
-            try:
-                from .plan import snapshot
-                snapshot()
-            except Exception:
-                pass
             root_id = None
             try:
                 collector.on_agent_finish(

@@ -2,19 +2,15 @@
 """maintenance —— agent 盘后自维护「注册表 + 执行器」（2026-12-06）。
 
 定位：**被 EvalWorker 每次盘后调一次的 runner，不是定时器**。scheduler 只负责
-post_market_done 事件与派发 EvalWorker；agent 的周期维护（T+N 评估、共现权重周级
-重建…）集中在此登记与门控；job 的业务逻辑仍留在各自模块（evaluator / plan_cooc …）。
+post_market_done 事件与派发 EvalWorker；agent 的周期维护（T+N 评估、统计挖掘、
+技能酿造…）集中在此登记与门控；job 的业务逻辑仍留在各自模块（evaluator 等）。
 
 边界（约束#1 / 2026-12-19 P3 边界收口）：
   · 本文件不 import `app.market_cn`；
-  · 本文件**不 import plan**：周级共现重建改为发布 `post_market_weekly` 事件，
-    订阅方（plan）在宿主 `app/agent/__init__` 装配期注册；ISO 周幂等与 DOW
-    门控归 builder 自己（`plan.plan_cooc.weekly_rebuild`）。
+  · 本文件**不 import plan**。
 
 cadence：
   · daily  —— 每次 `_run_eval_cycle` 都跑（auto_evaluate 保持原语义，次数不减）。
-  · weekly —— 本 runner 只负责**发布事件**；是否真跑由订阅方按 ISO 周幂等判定
-              （事件口径见 `app/agent/events.py` 头注释）。
 
 fail-soft：每个 job 独立 try，互不影响；返回 {job_name: result}。job 失败不抛。
 """
@@ -84,19 +80,6 @@ def _job_card_judge(run_date: date) -> Any:
     return judge()
 
 
-def _job_plan_cooc(run_date: date) -> Any:
-    """weekly：发布 `post_market_weekly`（chain→plan 唯一通道是事件，零 import）。
-
-    幂等/DOW 门控在订阅方（plan）；这里只负责发。空结果 = 无订阅者（装配缺失），
-    按 skipped 返回而不是伪成功——宿主注册点见 `app/agent/__init__`。
-    """
-    from .. import events
-    res = events.emit("post_market_weekly", run_date=run_date.isoformat())
-    if not res:
-        return {"skipped": "no_subscriber"}
-    return res[0]
-
-
 # 注册表：(name, cadence, fn)
 _JOBS = (
     ("auto_evaluate", "daily", _job_auto_evaluate),
@@ -105,7 +88,6 @@ _JOBS = (
     ("skill_brew", "daily", _job_skill_brew),
     ("policy_brew", "daily", _job_policy_brew),
     ("card_judge", "daily", _job_card_judge),
-    ("plan_cooc", "weekly", _job_plan_cooc),
 )
 
 

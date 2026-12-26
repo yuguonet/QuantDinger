@@ -537,8 +537,8 @@ def _calc_skill_weight_from_trades(trades: List[Dict]) -> Dict[str, float]:
 def _sp(cur, name: str):
     """单层权重更新的 SAVEPOINT 护栏（S5 per-layer 隔离）。
 
-    update_weights 是**一个大事务**（共享读 + 四层 UPSERT）：Postgres 里任一条语句报错会
-    abort 整个事务 ⇒ 旧实现单层失败会静默冻结**全部四层**。本护栏让单层失败只回滚到该层
+    update_weights 是**一个大事务**（共享读 + 多层 UPSERT）：Postgres 里任一条语句报错会
+    abort 整个事务 ⇒ 旧实现单层失败会静默冻结**全部层**。本护栏让单层失败只回滚到该层
     保存点、记 warning、**其余层继续**（不再连坐）。
 
     用法：`with _sp(cur, "skillfactor"): <该层代码>` —— 该层抛错被吞+回滚，其余层照跑。
@@ -566,23 +566,25 @@ def _sp(cur, name: str):
 
 
 def update_weights(days: int = 90) -> Dict[str, Any]:
-    """更新 qd_agent_weights 表（统一 skill + factor + tool 三层，同表分层）。
+    """更新 qd_agent_weights 表（skill + factor + chain 三层，同表分层）。
 
     一次扫描 qd_agent_traces，同时产出：
       1. skill 层权重（按单位时间收益率）
       2. factor 层权重（带时间衰减的准确率）
-      3. tool 层权重（按工具参与链路的 correct 率，含失败样本）
-      4. chain 层权重（链路 correct 率，2026-09-24 P3/TODO-1 补全三层追责）
+      3. chain 层权重（链路 correct 率，2026-09-24 P3/TODO-1 补全三层追责）
+
+    ⚠ 2026-12-24 用户裁定「删除工具权重 + 惩罚问责闭环」：**tool 层已整体退役**——
+      本函数不再同步工具权重行（旧 ①c 段）也不再按工具 correct 率写 tool 层（旧 ⑥ 段）；
+      读侧 `store.get_tool_weights` / `weight_hints` 的 tool 快照同步删除。
 
     自动同步 registry（双向）：
-      - 新 Skill/新工具 → INSERT 工厂默认值（权重 1.0，sample_count=0）；
-      - 已删除的 Skill/工具 → DELETE 对应行（不再人工介入）。
+      - 新 Skill → INSERT 工厂默认值（权重 1.0，sample_count=0）；
+      - 已删除的 Skill → DELETE 对应行（不再人工介入）。
     """
     from app.utils.db import get_db_connection
 
     stats = {"synced": 0, "skill_updated": 0, "factor_updated": 0, "factor_cleaned": 0,
-             "tool_updated": 0, "tool_synced": 0, "tool_cleaned": 0, "skill_cleaned": 0,
-             "chain_updated": 0}
+             "skill_cleaned": 0, "chain_updated": 0}
     since = date.today() - timedelta(days=days)
     today = date.today()
 
@@ -601,7 +603,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     name = skill_info["name"]
                     if name not in existing_skills:
                         info = adapter.get(name)
-                        # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0，与下方 tool 行 INSERT 口径一致。
+                        # SkillInfo 无 default_weight 字段（B1）：新技能默认 1.0。
                         default_w = 1.0
                         store.upsert_weight(
                             cur,
@@ -622,49 +624,13 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     stats["skill_cleaned"] += 1
                     logger.info("[Evaluator] 已删除 Skill，权重行清理: %s", name)
     
-                # ①c 同步 tools：新工具 → INSERT 默认；已删除工具 → DELETE（与 skill 同一张表，layer='tool'）
-                # ★  修：原实现自建 provider 并硬编码 package_prefix 为 "tools"
-                #   （sys.path 时代写法）。 起生产/CLI 都以 backend_api_python 为根、统一
-                #   app.agent.* 口径（cli.py 只挂项目根，app/agent 不进 sys.path），顶层没有
-                #   tools 模块 ⇒ 24 个工具模块 + 2 个元工具全部 ModuleNotFoundError、live_tools
-                #   恒空 ⇒ tool 层同步静默失效（每次盘后评估刷一片 ERROR/WARNING）。
-                #   改走 get_or_build()：前缀从 __module__ 推导（app.agent.tools），且与主
-                #   工具面（qd_tool_face 预热）共用同一份缓存，不再另扫一遍目录。
-                live_tools: set = set()
-                try:
-                    from ..tools._base import ToolProvider as _TP
-                    live_tools = set(_TP.get_or_build().get_tool_names())
-                except Exception as e:
-                    logger.warning("[Evaluator] 工具目录扫描失败，跳过 tool 层同步: %s", e)
-                if live_tools:
-                    cur.execute("SELECT name FROM qd_agent_weights WHERE layer = 'tool'")
-                    existing_tools = {row["name"] for row in cur.fetchall()}
-                    for name in sorted(live_tools - existing_tools):
-                        store.upsert_weight(
-                            cur,
-                            """
-                            INSERT INTO qd_agent_weights (layer, name, skill_name, weight, sample_count)
-                            VALUES ('tool', %s, NULL, 1.0, 0)
-                            ON CONFLICT (layer, name, COALESCE(skill_name, '')) DO NOTHING
-                            RETURNING name
-                        """, (name,))
-                        stats["tool_synced"] += 1
-                    for name in sorted(existing_tools - live_tools):
-                        # ★  用户裁定：工具归并的权重迁移表（TOOL_ALIAS /
-                        #   TOOL_WEIGHT_MIGRATION）已整体删除。数据库实测旧工具名行 = 0，
-                        #   映射表空转从未命中；对「工具面已消失的旧名行」直接 DELETE。
-                        #   未来工具归并时，旧名权重行由人工一次性 UPDATE 改名。
-                        cur.execute("DELETE FROM qd_agent_weights WHERE layer = 'tool' AND name = %s", (name,))
-                        stats["tool_cleaned"] += 1
-                        logger.info("[Evaluator] 已删除工具，权重行清理: %s", name)
-
             with _sp(cur, "skillfactor"):
                 # ② 一次扫描 qd_agent_traces，同时聚合 skill 和 factor 数据
                 # ⚠️ pnl_pct / hold_days 必须取**根节点** r（修 E1）：
                 # store.update_verify_results 的 UPDATE 带 `AND parent_id IS NULL`，只写根行；
                 # skill 行的 pnl_pct 恒为 NULL。旧实现取 t.pnl_pct → _calc_weight 里
                 # sum(None) 抛 TypeError → 被外层 except 吞掉 → commit 永远到不了，
-                # skill/factor/tool/chain 四层权重全部冻结。correct 仍是 skill 行口径
+                # skill/factor/chain 三层权重全部冻结。correct 仍是 skill 行口径
                 # （update_skill_verify 写子节点），保持 t.correct。
                 cur.execute("""
                     SELECT t.name as skill_name, t.factors, r.pnl_pct,
@@ -828,48 +794,12 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     """, params)
                     stats["factor_cleaned"] = cur.rowcount
 
-            with _sp(cur, "tool"):
-                # ⑥ tool 层权重（同表 layer='tool'）：按工具参与链路的 correct 率统计。
-                # 样本含失败链路（工具坏了也是权重信号）；sample_count < 最小样本时不动（防误判）。
-                cur.execute("""
-                    SELECT child.name AS tool_name,
-                           COUNT(*) AS n,
-                           AVG(CASE WHEN root.correct THEN 1.0 ELSE 0.0 END) AS win_rate
-                    FROM qd_agent_traces child
-                    JOIN qd_agent_traces root ON child.root_id = root.id
-                    WHERE child.layer = 'tool'
-                      AND root.layer = 'chain'
-                      AND root.correct IS NOT NULL
-                      AND root.exec_date >= %s
-                    GROUP BY child.name
-                """, (since,))
-                for row in cur.fetchall():
-                    tname, n, wr = row["tool_name"], int(row["n"]), float(row["win_rate"])
-                    # 权重：0.5~2.0 夹紧（与 factor 层同幅度）；低样本不改权重
-                    weight = 1.0 if n < 10 else round(max(0.5, min(2.0, 1.0 + (wr - 0.5) * 2.0)), 4)
-                    store.upsert_weight(
-                    cur,
-                    """
-                        INSERT INTO qd_agent_weights
-                            (layer, name, skill_name, weight, win_rate, sample_count, last_updated)
-                        VALUES ('tool', %s, NULL, %s, %s, %s, NOW())
-                        ON CONFLICT (layer, name, COALESCE(skill_name, ''))
-                        DO UPDATE SET
-                            weight = EXCLUDED.weight,
-                            win_rate = EXCLUDED.win_rate,
-                            sample_count = EXCLUDED.sample_count,
-                            last_updated = NOW()
-                        RETURNING name
-                    """, (tname, weight, wr, n))
-                    stats["tool_updated"] += 1
-
             with _sp(cur, "chain"):
                 # ⑦ chain 层权重（同表 layer='chain'， 提智 /TODO-1）：
                 # 三层追责（Layer.CHAIN/SKILL/TOOL）此前只记账不加权（已知局限 G1）——
-                # 本段把链路（root 层 name=domain+verb+noun）的 correct 率折成权重，
-                # planner 侧消费点 = task_agent._plan 的【链路权重提示】（与工具权重同款）。
+                # 本段把链路（root 层 name=domain+verb+noun）的 correct 率折成权重。
                 # 同步口径：只算有定论（correct IS NOT NULL）的链；含失败链路（链坏了
-                # 也是权重信号，与 tool 层同款）；低样本不改权重（防误判）。
+                # 也是权重信号）；低样本不改权重（防误判）。
                 # name 含 'unknown' 的不可归类链不产权重行（与酿造候选同口径排除）。
                 from .store import _sql_chain_norm
                 _nk = _sql_chain_norm("t.name")
@@ -908,16 +838,15 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
     except Exception as e:
         logger.error("[Evaluator] 更新权重失败: %s", e, exc_info=True)
 
-    logger.info("[Evaluator] 权重更新: skill 同步%d/更新%d/清理%d, tool 同步%d/更新%d/清理%d, "
+    logger.info("[Evaluator] 权重更新: skill 同步%d/更新%d/清理%d, "
                 "factor %d/清理 %d, chain %d",
                 stats["synced"], stats["skill_updated"], stats["skill_cleaned"],
-                stats["tool_synced"], stats["tool_updated"], stats["tool_cleaned"],
                 stats["factor_updated"], stats["factor_cleaned"],
                 stats.get("chain_updated", 0))
     # 迭代旁支调度（重设计 §2.6）：链式门控 ·第 2 级——仅当权重确有更新
-    # （skill/factor/tool 任一 *_updated>0）才把低于阈值的 auto_ 技能交给修订器。
+    # （skill/factor 任一 *_updated>0）才把低于阈值的 auto_ 技能交给修订器。
     # 护栏/队列全在 skill_brewer 侧；本处只一行调度（模块边界 §11.1）。
-    _updated = stats["skill_updated"] + stats["factor_updated"] + stats["tool_updated"]
+    _updated = stats["skill_updated"] + stats["factor_updated"]
     if _updated > 0:
         try:
             from .skill_brewer import maybe_revise
@@ -1413,7 +1342,7 @@ def _eval_pipeline_enabled() -> bool:
 
 
 def _run_eval_cycle(mode: str = "normal") -> dict:
-    """跑一次完整评估闭环：盘后维护入口(auto_evaluate + stat_mining + v5采集 + 技能酿造 + plan_cooc) → 健康落盘。
+    """跑一次完整评估闭环：盘后维护入口(auto_evaluate + stat_mining + v5采集 + 技能酿造) → 健康落盘。
 
     旧常驻 worker 与一次性 dispatch worker 共用此执行体（避免两处重复）。
     v5 采集 / 技能酿造自 2026-12-06 起由 chain/maintenance.py 的 daily job 驱动（本函数只管触发维护入口）。
@@ -1423,7 +1352,7 @@ def _run_eval_cycle(mode: str = "normal") -> dict:
     _worker_health["total_runs"] += 1
     _worker_health["last_run_at"] = _time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-        # 总维护入口：auto_evaluate(daily) + plan_cooc(weekly,ISO周幂等) + 未来周期 job。
+        # 总维护入口：auto_evaluate(daily) + 各 daily job + 未来周期 job。
         # 逐 job fail-soft（在 maintenance 内）——此处的 except 仅兜维护器自身异常/评估失败。
         from .maintenance import run_post_market_maintenance
         _maint = run_post_market_maintenance()

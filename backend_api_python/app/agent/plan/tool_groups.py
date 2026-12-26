@@ -7,8 +7,8 @@ group 单位此前**没有注册表**——`tool_connect("finance")` 恒 residen
 组级开关是空话。且 O2 锤实的病根正是两套域口径：`_tool_domain` 返回粗粒度
 （finance），`DATA_DOMAIN_TOOLS` 用细粒度（quote/kline…）⇒ 对不上。
 
-【单一事实源纪律】本表的 data 组成员**从 `tool_plan.DATA_DOMAIN_TOOLS`
-派生**（不另维护名单——那正是 shrink_catalog 白写一年的漂移形态）；
+【单一事实源纪律】本表的 data 组成员**从 `domain_state.DATA_DOMAIN_TOOLS`
+派生**（不另维护名单——那正是历史白写一年的漂移形态）；
 组描述（检索面）与 `qd_tool_face._DEFERRED_DOMAIN_HINTS` 语义同向
 （地图侧按 domain 查描述，组表侧按组名查；两侧文案若漂移由守卫测试发现）。
 
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from .tool_plan import DATA_DOMAIN_TOOLS
+from .domain_state import DATA_DOMAIN_TOOLS
 
 # 组描述（检索面）：模型主要靠它决定"要不要这一组" ⇒ 写用途，不罗列工具名
 # （口径对齐 OpenAI namespace 的 description）。

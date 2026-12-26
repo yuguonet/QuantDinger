@@ -167,6 +167,39 @@ def _memory_block(memory, message: str, session_id: str) -> tuple[str, dict, dic
                     "reason": f"召回异常（fail-open）: {e}"}, None
 
 
+# 指代/追问词面（T3① 补码闸门）：只有这类问句才允许把上一轮标的码拼进检索 query。
+# 【2026-12-24 用户实证】`写一段跑马灯代码并运行` 被拼成 `…（标的 002292）`
+#   ⇒ RAG/FTS 与记忆检索按股票口径召回，整轮被跨域污染。根因：旧判据只有
+#   「无 6 位码 ∧ resolver 未解析」，把**与股票无关的新问句**也当成指代追问。
+_FOLLOWUP_RE = re.compile(
+    r"它|该股|该票|这只|那只|这支|那支|这个股|那个股|上面|刚才|之前|上轮|"
+    r"再|继续|接着|还有呢|怎么样|如何|还能|还会|能否"
+)
+
+
+def _followup_allows_code(message: str) -> bool:
+    """本问句是否「指代/追问」——是才允许补上一轮标的码。
+
+    两道闸（缺一不可）：
+      ① 域闸：分类器判出的域必须是 `NO_DOMAIN`（general）或 finance。判成 code /
+         data 等其它具体域 ⇒ 与股票无关，直接拒绝（跑马灯类代码任务在这里被挡）。
+      ② 词面闸：问句须含指代/追问词（"它/那只/再分析/继续…"）。新问句即使属于
+         finance（"明天买什么股?"）也不补码——那是全市场筛选，不是问上一只票。
+    分类器异常按"不放行"处理（宁可不补，也不能跨标的污染检索）。
+    """
+    if not message:
+        return False
+    try:
+        from .routing import NO_DOMAIN
+        from .chain.claims import classify_domain
+        dom = str(classify_domain(str(message), "") or "")
+    except Exception:
+        return False
+    if dom and dom not in (NO_DOMAIN, "finance"):
+        return False
+    return bool(_FOLLOWUP_RE.search(message))
+
+
 def _rag_block(retriever, message: str, session_id: str = "", memory=None,
                resolve_info: Optional[dict] = None) -> tuple[str, dict, dict]:
     """RAG 命中块（intent 信号沿用 RAG 层过滤决策，不替 RAG 做判断）。
@@ -189,13 +222,16 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None,
                     "reason": "retriever 未构造"}, None
     # T3①（2026-12-15 指代追问检索改写）：**仅指代追问**才补会话历史最近标的码
     # （"那只股票"/"再分析"），否则补码会跨标的污染检索。
-    # 判据 = 无 6 位标的码 **且** resolver 未解析出实体（具名标的交给 resolver 取数，
-    # RAG 保持原问句）。实测 2026-12-20："分析惠威科技"已被解析成 002888，旧实现
-    # 只判"无 6 位码"，仍从历史取到上一标的 600376 拼进查询 ⇒ 3 条召回全部跑偏。
+    # 判据 = 无 6 位标的码 **且** resolver 未解析出实体 **且** `_followup_allows_code`
+    # （域闸 + 指代词面闸，2026-12-24 补：旧判据漏掉"新问句"这一种，跑马灯问句被
+    # 拼上上一轮标的码 ⇒ 检索按股票口径跑偏）。
+    # 实测 2026-12-20："分析惠威科技"已被解析成 002888，旧实现只判"无 6 位码"，
+    # 仍从历史取到上一标的 600376 拼进查询 ⇒ 3 条召回全部跑偏。
     _rag_query = message
     _has_code = bool(re.search(r"(?<!\d)\d{6}(?!\d)", message or ""))
     _resolved_code = str((resolve_info or {}).get("entity_code") or "").strip()
-    if memory is not None and not _has_code and not _resolved_code:
+    if (memory is not None and not _has_code and not _resolved_code
+            and _followup_allows_code(message)):
         try:
             _hist = _mem_read("hist", memory.get_history(session_id, limit=6)) or []
             _codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", " ".join(
@@ -559,7 +595,8 @@ def _should_store_assistant(text: str) -> bool:
 #      （qd_skill_feedback，版本隔离 + 样本门槛 + 限幅 [0.9,1.1]），由预选
 #      Top-K 池消费（`candidate_index.apply_feedback_rerank`，final = base ×
 #      weight，只调序不过滤）——避免排序双账本。旧治理链（evaluator 写入 /
-#      skill_brewer.maybe_revise / weight_hints 其余三层）保留不动。
+#      skill_brewer.maybe_revise / weight_hints 其余层）保留不动
+#      （tool 层已于 2026-12-24 退役，weight_hints 现存 skill/chain/domain/domain_calib）。
 #      本函数（关键词回落路径）回归纯确定性：注入阈值看本函数的原始分。
 _SCOPE_SINGLE = ("单只", "个股", "目标股票")     # 个股类技能
 _SCOPE_SCREEN = ("全市场", "筛选")              # 选股/全市场类
@@ -901,7 +938,8 @@ def _rank_skills(cands: list, keys, msg_l: str, has_entity: bool) -> list:
     消费：final = base × weight，只调序不过滤、冷启动恒等、限幅 [0.9,1.1]）。
     本函数是**预选不可用时的关键词回落路径**，保持纯确定性基线：排序稳定、
     可复现，也是反馈重排出问题时的对照基准。旧治理链（evaluator 写入 /
-    skill_brewer.maybe_revise / weight_hints 其余三层）保留不动。
+    skill_brewer.maybe_revise / weight_hints 其余层）保留不动
+    （tool 层已于 2026-12-24 退役）。
 
     返回 [(分, name), ...] 按分降序、同名按 name；注入阈值
     （_SKILL_INJECT_MIN）消费本函数的原始分。
@@ -1301,7 +1339,7 @@ class QDAgentService:
                 #       持仓"不因任何语境而不给技能）。
                 #    ③ BM25 其余 auto 段候选（金融闸门内，语义信号弱于点名）。
                 #    MAX_AUTOLOAD（默认 3，env QD_SKILL_MAX_AUTOLOAD）预算封顶，
-                #    溢出技能并入一行名单（不注正文）。≥2 个实际注入 ⇒ 追加
+                #    溢出技能并入 [技能目录]（不注正文）。≥2 个实际注入 ⇒ 追加
                 #    多技能编排提醒（MiMo-Code: orchestration reminder）。
                 _MENTION_BOUND = r"(?<![a-z0-9_-])%s(?![a-z0-9_-])"
                 _inject_list: list = []
@@ -1338,7 +1376,8 @@ class QDAgentService:
                     _max_autoload = max(1, _safe_env_int("QD_SKILL_MAX_AUTOLOAD", 3))
                 except (TypeError, ValueError):
                     _max_autoload = 3
-                _overflow = _inject_list[_max_autoload:]
+                # 溢出技能不再单独记名单：现在由下方 [技能目录]（L1 常驻）统一列出
+                # （未注入的全部技能都进目录，含溢出的那些）。
                 _inject_list = _inject_list[:_max_autoload]
 
                 _injected_names: list = []
@@ -1422,48 +1461,50 @@ class QDAgentService:
                                           "chars": len(_orch),
                                           "source_ref": "skill:orchestration"})
 
-                # rank 段一行名单：MiMo-Code「uncertain matches
-                #    ranked for the agent to assess」语义收尾。中置信候选不注
-                #    正文（防误注入），只给一行名单 + read_skill 按需路标，成本
-                #    ~几十 token；与 auto 路径同门同闸（金融语境才有），已注入过
-                #    的技能不重复列（会话内已有指针）；多技能溢出名单并入这里。
-                _rank_hint = ""
-                _rank_names: list = []
-                _rank_pool = list(_overflow)
-                # G 模式下"名单提示"不受域闸门限制：正文都没注入，名单只是发现入口
-                # （12-23：否则无标的的 G 任务看得到 plan_text、却看不到任何技能名）。
-                if not hit and _bm25_used and (_domain_ctx or _g):
-                    for m in _bm25:
-                        _rank_pool.append(str(m.get("name") or ""))
-                for _n in _rank_pool:
-                    if (not _n or _n in seen or _n in _rank_names
-                            or _n in _inject_list):
+                # [技能目录]（L1 常驻，2026-12-24 用户裁定「技能好像无法加载」+「学
+                #   Claude」）：**无条件**给出所有未注入技能的名字 + 一句话适用场景。
+                # 【根因】此前技能可见性 = BM25 命中 ∧ 金融闸门 ∧ 非 G 模式，三者任一
+                #   不成立模型就看不到任何技能名——实测「帮我看看贵州茅台明天走势」BM25
+                #   全 drop（最该用的 auto-agent 一个字都没露出）、「写个跑马灯」同理 ⇒
+                #   技能事实上"无法加载"（模型不知道存在，就不可能 read_skill）。
+                # 【口径】对齐 Claude Code 渐进披露：L1 目录（名 + 描述，约 60 字/技能）
+                #   常驻本轮 task；L2 正文仍按需 read_skill。只给能力清单，**不给推理
+                #   脚手架**（cards/README.md T1 教训：无条件推理段会让 token 暴涨）。
+                # 【排序】BM25 已排序的候选在前（相关性信号），其余按目录序补齐。
+                _dir_names: list = []
+                for _m in (_bm25 or []):
+                    _n = str(_m.get("name") or "").strip()
+                    if _n and _n not in _dir_names:
+                        _dir_names.append(_n)
+                _desc_of = {str(c.get("name") or ""): str(c.get("description") or "")
+                            for c in (cands or []) if isinstance(c, dict)}
+                for _c in (cands or []):
+                    if not isinstance(_c, dict):
                         continue
-                    _rank_names.append(_n)
-                _rank_names = _rank_names[:3]
+                    _n = str(_c.get("name") or "").strip()
+                    if _n and _n not in _dir_names and _c.get("available", True):
+                        _dir_names.append(_n)
+                _rank_names = [n for n in _dir_names
+                               if n not in seen and n not in _injected_names
+                               and n not in _inject_list][:8]
+                _rank_hint = ""
                 if _rank_names:
-                    # 路线1（2026-12-24 用户裁定，对齐 Claude Code 渐进披露 Layer 1）：
-                    #   名单不能只给裸名字——模型看 "market-screener" 猜不出它干什么，
-                    #   也就无从判断"该不该 read_skill"。这里补上 description（截断 60 字），
-                    #   把"选择权交回模型"：描述可见 → 模型自判 → 需要时 read_skill 取正文。
-                    _desc_of = {str(c.get("name") or ""): str(c.get("description") or "")
-                                for c in (cands or []) if isinstance(c, dict)}
                     _labelled = []
                     for _n in _rank_names:
                         _d = (_desc_of.get(_n) or "").strip()
-                        _labelled.append(f"{_n}（{_d[:60]}）" if _d else _n)
+                        _labelled.append(f"- {_n}：{_d[:60]}" if _d else f"- {_n}")
                     _rank_hint = (
-                        "[技能提示] 本题可能还与以下技能相关："
-                        + "；".join(_labelled)
-                        + "。若判定本题确属该技能的适用领域，"
-                          "**应先 `read_skill(name=…)` 取正文再作答**，"
-                          "并按技能规定的口径与输出结构交付，"
-                          "不要用其它工具自行拼装替代（那会绕过技能内规定的判断与准入规则）；"
-                          "判定无关则忽略本提示。")
+                        "[技能目录] 本轮未注入正文的技能（按需 `read_skill(name=…)` 取"
+                        "正文，`read_skill(name, heading=…)` 取单节）：\n"
+                        + "\n".join(_labelled)
+                        + "\n判定本题**正是**某技能声明的适用场景时，应先 read_skill 取正文"
+                          "再作答，并按其规定的口径与输出结构交付，不要用其它工具自行"
+                          "拼装替代（那会绕过技能内规定的判断与准入规则）；"
+                          "不适用则忽略本目录，不要为了用技能而改题。")
                     parts.append(_rank_hint)
-                    capture_items.append({"kind": "skill_rank", "text": _rank_hint,
+                    capture_items.append({"kind": "skill_directory", "text": _rank_hint,
                                           "chars": len(_rank_hint),
-                                          "source_ref": "skill:rank_list"})
+                                          "source_ref": "skill:directory"})
                 _skill_resolved = best if hit else ""
                 blocks.append({"kind": "skill", "injected": hit,
                                "chars": _skill_chars if hit else 0,
@@ -1483,11 +1524,11 @@ class QDAgentService:
                                           if (hit and _bm25_used)
                                           else (f"命中技能 {best}（词典分 {best_score}"
                                                 f"，有标的={has_entity}）" if hit
-                                          else (f"最佳候选 {best} rank 段得分 {best_score:.1f}"
-                                                f"（一行名单注入：{'、'.join(_rank_names) or '无'}）"
-                                                if (not hit and _bm25_used and tier_of_best == "rank")
-                                                else f"最佳候选 {best} 得分 {best_score} "
-                                                     f"< {_SKILL_INJECT_MIN}，未注入")))))})
+                                          else (f"未注入正文（最佳候选 {best or '无'} "
+                                                f"{tier_of_best or '-'} 段得分 "
+                                                f"{float(best_score or 0):.1f}）；"
+                                                f"[技能目录] 已列 "
+                                                f"{len(_rank_names)} 个可 read_skill 的技能")))))})
             except Exception as e:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
@@ -1641,11 +1682,10 @@ class QDAgentService:
                 agent.skills = self.skills
             except Exception:
                 pass
-            # [PLANNER_ONLY] 构造：**先于预选**
-            # 规划器 = 预选器（_run_external_plan 产 plan_text 供执行器），
-            # 它在 prefetch 之前跑；原实现从 prefetch 的 task 里抽上下文给
-            # 规划器 ⇒ 时序错位，属性读到空/上轮残留。这里独立构造一次，
-            # 既注入规划器，又传给 prefetch 复用（避免 memory/rag 二次检索）。
+            # [PLANNER_ONLY] 构造：**先于 run 前预跑**
+            # 规划器上下文（resolve/memory/RAG 块）在 prefetch 之前构造；
+            # 原实现从 prefetch 的 task 里抽上下文给规划器 ⇒ 时序错位，属性读到空/上轮残留。
+            # 这里独立构造一次，既挂给宿主，又传给 prefetch 复用（避免 memory/rag 二次检索）。
             _planner_prebuilt = _planner_only_blocks(
                 message, resolve_info, session_id,
                 retriever=getattr(self, "retriever", None),

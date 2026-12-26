@@ -7,9 +7,12 @@
 随 nodes/task_agent 退役整体消失）⇒ 权重表 57 行 `sample_count` 全 0、weight 恒 1.0
 也无人察觉。追责系统因此只是"审计账本"，不是"学习回路"。
 
-本模块把"读权重"收敛成一个进程内缓存的快照函数，供两处消费：
-  1. 技能选择（`qd_service._prefetch`）—— 词典分打平时用历史权重打破平局；
-  2. 工具预选（`qd_agent._run_external_plan`）—— 低权重工具/链路进提示段。
+本模块把"读权重"收敛成一个进程内缓存的快照函数，供技能选择
+（`qd_service._prefetch`）消费：词典分打平时用历史权重打破平局。
+
+★ 2026-12-24 用户裁定「删除工具权重 + 惩罚问责闭环」：`qd_agent_weights` 的 **tool 层已退役**，
+  本模块不再读取/播报 tool 层（旧「低权重工具」提示段一并删除）；其余四层
+  （skill / chain / domain / domain_calib）照旧。
 
 【为什么必须缓存】消费点在**每条用户消息**的路径上。权重一夜才变一次，
 每轮查库是纯浪费；缓存在进程内、TTL 到期才回源，查库失败沿用旧值（fail-open）。
@@ -31,7 +34,7 @@ logger = logging.getLogger(__name__)
 # 快照 TTL（秒）。一夜一变的量，10 分钟足够新鲜；调 0 可强制每次回源（测试用）。
 _SNAPSHOT_TTL = float(os.getenv("QD_WEIGHT_TTL", "600") or 600)
 
-_cache: dict = {"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {},
+_cache: dict = {"ts": 0.0, "skill": {}, "chain": {}, "domain": {},
                 "domain_calib": {}}
 _cache_bad = {"ts": 0.0}   # 上次回源失败时间（避免故障时每轮都打库）
 
@@ -48,16 +51,16 @@ def _threshold() -> float:
 
 
 def _fetch() -> Optional[dict]:
-    """一次性取回 skill/tool/chain/domain/domain_calib 五层权重（一次连接，逐层查询）。"""
+    """一次性取回 skill/chain/domain/domain_calib 四层权重（一次连接，逐层查询）。"""
     try:
         from app.utils.db import get_db_connection
     except ImportError:
         return None
-    out = {"skill": {}, "tool": {}, "chain": {}, "domain": {}, "domain_calib": {}}
+    out = {"skill": {}, "chain": {}, "domain": {}, "domain_calib": {}}
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()          # ★ 行是 RealDictRow：必须 row['k']
-            for layer in ("skill", "tool", "chain", "domain", "domain_calib"):
+            for layer in ("skill", "chain", "domain", "domain_calib"):
                 cur.execute(
                     "SELECT name, weight FROM qd_agent_weights WHERE layer = %s",
                     (layer,))
@@ -72,7 +75,7 @@ def _fetch() -> Optional[dict]:
 
 
 def snapshot(force: bool = False) -> dict:
-    """返回权重快照 {"skill":{..},"tool":{..},"chain":{..},"domain":{..},"ts":..}。
+    """返回权重快照 {"skill":{..},"chain":{..},"domain":{..},"ts":..}。
 
     fail-open：回源失败时**保留上一次成功的值**（首轮失败则为空字典，
     消费方按"无历史信号"处理，不改变任何选择行为）。
@@ -117,8 +120,11 @@ def hint_text(available_tools: Optional[List[str]] = None,
               query: str = "") -> str:
     """给**外部规划器**看的「历史表现提示」段（确定性候选管线消费的排序信号，0-0 口径）（没有异常就返回空串，不占位）。
 
-    只做**提示**不做**过滤**：低权重工具仍可被点名——历史胜率低不等于这次不需要，
-    硬过滤会让模型在确实需要该工具时拿不到它（fail-open 一致性）。
+    `available_tools`：本轮候选工具名。**tool 层退役后（2026-12-24）不再参与提示生成**，
+    仅保留形参以维持既有调用方签名（`qd_plan` 与若干验收用例按位置传入）。
+
+    只做**提示**不做**过滤**：低权重链路仍可被点名——历史胜率低不等于这次不需要，
+    硬过滤会让模型在确实需要时拿不到它（fail-open 一致性）。
 
     ★ `query`（2026-10-17，run8 §2.6）：领域命中率提示此前**无视本轮问什么**，
     把快照里所有低命中域一并倒给每轮——run8 实测一轮普通个股分析也收到
@@ -129,10 +135,6 @@ def hint_text(available_tools: Optional[List[str]] = None,
     `classify_domain`——此前该段是静默死链，域提示一条都发不出来。
     """
     parts = []
-    low_tools = low_weight("tool", available_tools)
-    if low_tools:
-        parts.append("以下工具近期参与链路的验证胜率偏低，点名前请确认确有必要："
-                     + "、".join(low_tools))
     low_chains = low_weight("chain", limit=8)
     if low_chains:
         parts.append("以下历史工具组合胜率偏低，规划时避免原样沿用："
@@ -205,15 +207,15 @@ def report() -> dict:
         "ts": s.get("ts", 0),
         "age_sec": round(time.time() - float(s.get("ts", 0) or 0), 1),
         "counts": {k: len(s.get(k, {}) or {}) for k in
-                   ("skill", "tool", "chain", "domain", "domain_calib")},
+                   ("skill", "chain", "domain", "domain_calib")},
         "low": {k: low_weight(k) for k in
-                ("skill", "tool", "chain", "domain", "domain_calib")},
+                ("skill", "chain", "domain", "domain_calib")},
         "threshold": _threshold(),
     }
 
 
 def reset() -> None:
     """清空缓存（测试用）。"""
-    _cache.update({"ts": 0.0, "skill": {}, "tool": {}, "chain": {}, "domain": {},
+    _cache.update({"ts": 0.0, "skill": {}, "chain": {}, "domain": {},
                    "domain_calib": {}})
     _cache_bad["ts"] = 0.0

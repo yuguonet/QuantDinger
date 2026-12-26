@@ -67,8 +67,6 @@ def _isolate_tail(monkeypatch, async_mode, metric_calls, isolate_case=True):
     if isolate_case:
         monkeypatch.setattr(AftercareService, "_record_case", lambda *args: None)
     monkeypatch.setattr(aftercare, "_dump_final_answer", lambda *args: None)
-    monkeypatch.setattr("app.agent.plan.record_task_calls", lambda *args: None)
-    monkeypatch.setattr("app.agent.plan.snapshot", lambda: None)
     monkeypatch.setattr("app.agent.chain.metrics.capture_run_metrics",
                         lambda *args: metric_calls.append(args))
 

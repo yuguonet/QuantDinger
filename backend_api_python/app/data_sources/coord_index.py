@@ -99,6 +99,20 @@ CAPS: Dict[str, CapSpec] = {
     # 与 emotion_cycle（stockapi 情绪周期表）是两个数据集、列名语义互不通用，故单列 kind 不混用。
     "sentiment_kline": CapSpec("sentiment_kline", "sequential", ("start_date", "end_date"),
                                 "QD_EXT_TIMEOUT_SENTIMENT_KLINE", is_rows, timeout=20.0),
+    # market_flow_min: 当日分钟累计主力净流入（九方智投 jfzt，市场级 all/sh/sz/cy/kc）。
+    "market_flow_min": CapSpec("market_flow_min", "sequential", ("market", "limit"),
+                               "QD_EXT_TIMEOUT_MARKET_FLOW_MIN", is_rows, timeout=15.0),
+    # stock_flow_ranking: 个股资金流排行（九方智投 jfzt，period: one/three/five/ten 窗口累计）。
+    "stock_flow_ranking": CapSpec("stock_flow_ranking", "sequential",
+                                  ("code", "period", "sort_field", "sort_dir", "limit"),
+                                  "QD_EXT_TIMEOUT_STOCK_FLOW_RANKING", is_rows, timeout=30.0),
+    # plate_anomaly: 板块异动信号流（九方智投 jfzt，当日事件时间线；HY/GN/DY 三类）。
+    "plate_anomaly": CapSpec("plate_anomaly", "sequential", ("page", "page_size"),
+                             "QD_EXT_TIMEOUT_PLATE_ANOMALY", is_rows, timeout=20.0),
+    # stock_anomaly: 个股异动流（九方智投 jfzt，startTime/endTime 支持历史分时回看）。
+    "stock_anomaly": CapSpec("stock_anomaly", "sequential",
+                             ("start_time", "end_time", "asc", "limit", "codes", "categories"),
+                             "QD_EXT_TIMEOUT_STOCK_ANOMALY", is_rows, timeout=20.0),
 
 }
 

@@ -103,19 +103,17 @@ def test_brew_prompt_and_revise_template_encode_anthropic_frontmatter_contract()
 
 # ── 提示词外置：模块内不再硬编码长 prompt ─────────────────────────
 def test_hardcoded_prompts_are_externalized_to_prompts_dir():
-    """task_plan / wrapup / evidence / judge / skill_engineer
+    """wrapup / evidence / judge / skill_engineer
     的提示词必须来自 prompts/，禁止写回 .py 常量字面量。
     """
     from app.agent.prompts import load_prompt, load_prompt_doc
     # 可加载（2026-12 prompt 收编：wrapup_summary/wrapup_budget_hint 合并为
-    # wrapup.yaml 的 summary/budget_hint 两键；tool_plan 改名 task_plan）。
+    # wrapup.yaml 的 summary/budget_hint 两键）。
     wrapup = load_prompt_doc("wrapup")
     assert len(wrapup["summary"]) > 50
     assert len(load_prompt("evidence_extract")) > 50
     assert len(load_prompt("verdict_judge")) > 50
     assert len(load_prompt("skill_revise")) > 50
-    pre = load_prompt_doc("task_plan")
-    assert "外部规划器" in pre["system"] and "{query}" in pre["user"]
     eng = load_prompt_doc("skill_engineer")
     assert "技能工程师" in eng["brew_system"]
     assert "generic_retry_suffix" in eng and "目标股票" in eng["generic_retry_suffix"]
@@ -124,7 +122,6 @@ def test_hardcoded_prompts_are_externalized_to_prompts_dir():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1] / "app" / "agent"
     anchors = {
-        root / "plan" / "tool_plan.py": "工具面标准（两条同时成立",
         root / "qd_agent.py": "请**只依据上面已经拿到的工具输出**",
         root / "chain" / "c3p.py": "禁止输出任何概率、胜率、置信度字段",
         root / "chain" / "resolver.py": "宁可判宽不判严",

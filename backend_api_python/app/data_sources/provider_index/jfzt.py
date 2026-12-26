@@ -7,8 +7,14 @@
   · sector_flow        板块资金流排行（复用 kind，行业/概念/地域 × 今日/3/5/10 日）
   · index_quote        指数实时快照（复用 kind，行口径对齐 tencent；v30v2 当日K线 + hisquote 前收）
   · index_kline        指数日K线（复用 kind，行口径对齐 tencent；hisquote KLINEB，volume=股）
+  · stock_boards       个股→所属板块反查（复用 kind，对齐 em_board；九方仅行业 1 个 + 领涨股推导）
+  · index_fflow        指数当日分钟资金流（复用 kind，对齐 fflow_em；仅主力净额，分项 None）
+  · sector_list        板块行情排行（复用 kind，对齐 em_board；N+1 请求链路）
+  · sector_stocks       板块成分股行情（复用 kind，对齐 em_board；board_code 自动推板块类型）
   · market_flow_min    【新 kind】当日分钟累计主力净流入（需 coord_index.CAPS 补声明）
   · stock_flow_ranking 【新 kind】个股资金流排行（需 coord_index.CAPS 补声明）
+  · stock_anomaly      【新 kind】个股异动流（支持 startTime/endTime 历史分时回看）
+  · plate_anomaly      【新 kind】板块异动信号流（当日事件时间线）
 
 API（2026-12-24 逆向实证，网页 stock.9fzt.com/cashFlow/* 的 XHR 网关）:
   网关 https://api.9fzt.com/gw
@@ -34,6 +40,15 @@ API（2026-12-24 逆向实证，网页 stock.9fzt.com/cashFlow/* 的 XHR 网关�
   · 板块 px_change_ratio 是百分比×100（246 → 2.46%）；窗口期字段为窗口累计值。
   · 市场码: all/000000(全市场) sh/111111 sz/222222 cy/333333 kc/444444。
 
+⚠ 指数成交量口径（2026-12-25 三方实证，**九方值可信，勿置 None**）:
+  · 九方指数量 = 该市场**逐股求和**（shszstocksort 逐股加总精确相等，1.000000）；
+  · 对照表（当日，股）：000001 三家≈全市(1.0004 时点差)；399001 三家≈全市(1.0003)；
+    399006 九方=全市(155.4亿) vs 腾讯/新浪=145.97亿(0.9393) —— **行业口径分歧**：
+    新浪 399102 创业板综（官方应=全部）也给 145.97亿，证明腾讯/新浪的创业板指数族
+    量本身是截断口径；九方与逐股数据精确自洽，**更可信**。
+  · 个股成交量无聚合歧义（4 市场逐日对拍精确一致）。
+  · 指数名称以腾讯/现行官方名为准（399005="中小100"，旧名"中小板指"已废）。
+
 ⚠ 行情协议（2026-12-24 实测，两套并用）:
   · go-gmg-quote-server `/api/1/stock/quote/v30v2` —— 参数要**大写**
     {Market, Inst, ServiceType, Period}；ServiceType 仅 KLINE/MIN/TICK 合法，
@@ -45,6 +60,13 @@ API（2026-12-24 逆向实证，网页 stock.9fzt.com/cashFlow/* 的 XHR 网关�
     （游客 token，POST tokenConfig 原文，Expire=86400，已缓存）。
   · 单位：K线/分时的 Volume 是**股**；index_kline 口径 volume=股（与 tencent
     ×100 后一致）；index_quote 口径 volume=**手**（故 ÷100）；Amount 全部为元。
+
+⚠ 板块/概念数据边界（2026-12-24 实测，对接 stock_boards/概念需求时必读）:
+  · `plate/related/stock/hy/list` {symbol, market} → 个股的**行业板块** 1 个
+    + 同板块成分股（字段: symbol/name/market/lastPrice/updown/pxChange...）。
+  · **个股→概念上游库为空**：stock/conception/list（rjhy-finance 域，前端有 typeCode
+    GN/HY 消费逻辑）7 只样本股 × 8 种参数组合全部空 —— 九方暂不能当概念数据源。
+  · hy/list 的 updown 是**小数比率**（-0.0025 = -0.25%）；pxChange 是涨跌额×100。
 
 新 kind 的 coord_index.CAPS 补声明（连同本文件放入 provider_index/ 即生效）:
     "market_flow_min": CapSpec("market_flow_min", "sequential", ("market", "limit"),
@@ -69,6 +91,7 @@ logger = get_logger(__name__)
 
 _CAP_SVC = "https://api.9fzt.com/gw/rjhy-capital-index"
 _SECTOR_SVC = "https://api.9fzt.com/gw/rjhy-quote-sector"
+_WATCH = "https://api.9fzt.com/gw/rjhy-stock-watching"
 _GMG_SVC = "https://api.9fzt.com/gw/go-gmg-quote-server"
 _INFO_SVC = "https://infocenter.9fzt.com"
 _TOKEN_URL = "https://hqpassport.sylapp.cn/api/v2/AuthGetToken"
@@ -79,13 +102,12 @@ _TOKEN_CACHE = {"token": "", "expire_at": 0.0}
 
 #: 东八区（上游时间为北京时间零点整，勿用服务器本地时区）
 _TZ_CN = timezone(timedelta(hours=8))
-
 #: 指数名称（上游快照不带 name，仅补常用指数；未知留空串）
 _INDEX_NAMES = {
     "000001": "上证指数", "399001": "深证成指", "399006": "创业板指",
     "000300": "沪深300", "000905": "中证500", "000852": "中证1000",
     "000016": "上证50", "000688": "科创50", "899050": "北证50",
-    "399303": "国证2000", "399005": "中小板指",
+    "399303": "国证2000", "399005": "中小100",
 }
 
 #: 签名密钥（前端网关 chunk 提取）
@@ -420,8 +442,11 @@ def _kline_row(bar: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _hisquote_kline(market: str, inst: str, limit: int = 250) -> List[Dict[str, Any]]:
-    """hisquote KLINEB 日线历史（升序）。
+    """hisquote 日线历史（升序）。
 
+    ⚠ 复权口径（2026-12-25 实测）：servicetype 就是复权开关 —— `KLINE`=不复权、
+    `KLINEB`=前复权、`KLINEA`=后复权。本层契约默认**不复权**（tencent/新浪同口径）
+    ⇒ 固定 `KLINE`（早期用 KLINEB 在无除权窗口被掩盖，601800 XD 日对拍揪出）。
     limit 仅接受固定档位（50/100/200/250/300/500/1000）：取 ≥ n 的最小档位，
     返回时自行切片到最后 n 根。
     """
@@ -429,7 +454,7 @@ def _hisquote_kline(market: str, inst: str, limit: int = 250) -> List[Dict[str, 
     n_req = next((L for L in _HIS_LIMITS if L >= n), 1000)
     params = {"market": market, "inst": inst, "period": "DAY", "starttime": 0,
               "endtime": 2524579200, "limit": -n_req,
-              "servicetype": "KLINEB"}
+              "servicetype": "KLINE"}  # 不复权
     url = _INFO_SVC + "/infoapi/v2/hisquote/v2?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"token": _get_token(),
                                                "User-Agent": _HEADERS["User-Agent"],
@@ -525,13 +550,315 @@ def fetch_index_kline(code: str, timeframe: str = "1D", limit: int = 250) -> Dic
     return {"rows": rows[-n:]}
 
 
+def fetch_stock_boards(code: str = "") -> Dict[str, Any]:
+    """个股所属板块（行口径对齐 em_board.fetch_stock_boards）。
+
+    九方 hy/list 仅给**行业板块 1 个**（概念/地域无——上游个股概念库为空，
+    2026-12-24 实测）；change_pct 上游不给板块涨跌 ⇒ None（宁缺勿假）；
+    lead_stock 取同板块成分股中 updown（小数比率）最高者 —— 与东财 f128
+    「领涨股」同语义。行字段 {name, code, change_pct, lead_stock} 不变。
+    """
+    code = str(code or "").strip()
+    if not code:
+        raise ValueError("stock_boards 需要 code")
+    mkt = "sh" if code.startswith(("6", "9")) else "sz"
+    d = _signed_get(_SECTOR_SVC, "/api/1/plate/related/stock/hy/list",
+                    {"symbol": code, "market": mkt})
+    plate_name = (d or {}).get("plateName")
+    if not plate_name:
+        raise RuntimeError("九方个股板块归属返回空（%s）" % code)
+    lead = ""
+    best: Optional[float] = None
+    for m in (d or {}).get("stockList") or []:
+        try:
+            r = float(m.get("updown") or 0)
+        except (TypeError, ValueError):
+            continue
+        if best is None or r > best:
+            best, lead = r, str(m.get("name") or "")
+    return {"rows": [{
+        "name": plate_name,
+        "code": str((d or {}).get("plateCode") or ""),
+        "change_pct": None,
+        "lead_stock": lead,
+    }]}
+
+
+def fetch_index_fflow(code: str, limit: int = 240) -> Dict[str, Any]:
+    """指数当日分钟资金流（行契约对齐 fflow_em.fetch_index_fflow）。
+
+    ⚠ 与本文件 market_flow_min 同源不同口径：**index_fflow 用 big_net 键系**
+    （fflow_em 先例），market_flow_min 用 large_net 键系（em_board 分钟行先例）。
+    实测 flow/min 对指数码**逐指数返回**（沪深300 -164亿 ≠ 全沪市 -182亿）✓；
+    九方只有主力净额 ⇒ small/mid/big/super 留 None（宁缺勿假）。
+    返回 {"rows": [{time, main_net, small_net, mid_net, big_net, super_net}]}，
+    main_net=当日**累计**（元，与 em fflow 同口径，用时需差分）。
+    """
+    mkt, inst = _index_market_inst(code)
+    data = _signed_get(_CAP_SVC, "/api/1/index/flow/min/info",
+                       {"code": inst, "market": mkt}) or []
+    rows: List[Dict[str, Any]] = []
+    for p in data:
+        try:
+            rows.append({
+                "time": datetime.fromtimestamp(p["minTime"] / 1000, tz=_TZ_CN).strftime("%Y-%m-%d %H:%M"),
+                "main_net": float(p["netFlow"]),
+                "small_net": None,
+                "mid_net": None,
+                "big_net": None,
+                "super_net": None,
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not rows:
+        raise RuntimeError("九方智投指数分钟资金流为空（%s）" % code)
+    return {"rows": rows[-max(1, int(limit)): ]}
+
+
+def fetch_sector_list(board_type: str = "industry", limit: int = 30,
+                      sort_by: str = "f3", sort_dir: str = "desc") -> Dict[str, Any]:
+    """板块行情排名（行契约对齐 em_board.fetch_sector_list）。
+
+    链路：`plate/block/sort/fund/flow/list {prodType}` 取前 N 板块 → 逐板
+    `block/stock/group` 的 `plate` 对象取行情全字段 → 本地按 sort_by 排序。
+    ⚠ 集合口径："前 N" 按上游榜单默认序（主力净流入）取，sort_by/sort_dir 只在这
+    N 个内本地排（要全量排序得打 400+ 板块行情，兜底源不值得）。
+    单位：price=LastPx/1000（板块价千分位）、change_pct=PxChangeRate/100、
+    volume=BusinessAmount/100（上游股→契约手，对齐 em f5）、amount=元；
+    limit_up_count/total_mv 上游板块对象无 ⇒ None（宁缺勿假）。
+    """
+    pt = {"industry": "HY", "concept": "GN", "area": "DY"}.get(
+        str(board_type or "industry").lower())
+    if not pt:
+        raise ValueError("不支持的板块类型: %s" % board_type)
+    boards = _signed_get(_SECTOR_SVC, "/api/1/pc/plate/block/sort/fund/flow/list",
+                         {"prodType": pt, "pageNum": 1,
+                          "pageSize": max(1, int(limit or 30)),
+                          "sortField": "pure_in"}) or {}
+    rows: List[Dict[str, Any]] = []
+    for b in boards.get("list") or []:
+        pc = str(b.get("prodCode") or "")
+        if not pc:
+            continue
+        d = _signed_get(_SECTOR_SVC, "/api/1/pc/plate/block/stock/group",
+                        {"hqTypeCode": pt, "prodCode": pc, "sortFlag": "true",
+                         "sortFields": "pxChangeRate", "simPageSize": "yes",
+                         "pageSize": 1, "pageNum": 1}) or {}
+        p = d.get("plate") or {}
+        if not p.get("ProdName"):
+            continue
+        lead = (p.get("RiseFirstGrp") or [{}])[0]
+        ratio = _num(p.get("TurnoverRatio"))
+        rows.append({
+            "name": str(p.get("ProdName") or ""),
+            "code": str(p.get("ProdCode") or ""),
+            "change_pct": round(_num(p.get("PxChangeRate")) / 100, 2),
+            "price": _num(p.get("LastPx")) / 1000,
+            "volume": round(_num(p.get("BusinessAmount")) / 100, 2),   # 股→手
+            "amount": _num(p.get("BusinessBalance")),
+            "turnover": round(ratio / 100, 2) if ratio > 0 else None,
+            "up_count": _num(p.get("RiseCount")),
+            "down_count": _num(p.get("FallCount")),
+            "lead_stock": str(lead.get("name") or lead.get("ProdName") or ""),
+            "lead_stock_code": str(lead.get("prodCode") or lead.get("ProdCode") or ""),
+            "lead_stock_pct": round(_num(lead.get("pxChangeRate") or lead.get("PxChangeRate")) / 100, 2),
+            "limit_up_count": None,
+            "total_mv": None,
+            "pe_ratio": _num(p.get("PeRate")) or None,  # 上游恒 0 ⇒ None（宁缺勿假）
+        })
+    if not rows:
+        raise RuntimeError("九方板块行情排行返回空（%s）" % board_type)
+    reverse = str(sort_dir).lower() != "asc"
+    keymap = {"f3": "change_pct", "f2": "price", "f5": "volume",
+              "f6": "amount", "f9": "pe_ratio", "f20": "total_mv"}
+    rows.sort(key=lambda r: (r.get(keymap.get(sort_by, "change_pct")) is None,
+                             r.get(keymap.get(sort_by, "change_pct")) or 0),
+              reverse=reverse)
+    return {"rows": rows}
+
+
+def fetch_sector_stocks(board_code: str = "", limit: int = 10) -> Dict[str, Any]:
+    """板块成分股行情（行契约对齐 em_board.fetch_sector_stocks）。
+
+    board_code 为九方板块码；hqTypeCode 自动推断：GN* → GN（概念）、CN* → DY
+    （地域）、纯数字 → HY（行业）。行字段 {code, name, price, change_pct, amount,
+    turnover, is_limit_up}；is_limit_up = 现价≥涨停价（lastPx≥upPx，同千分位刻度）。
+    单位：price=lastPx/1000、change_pct=pxChangeRate/100、amount=businessBalance(元)、
+    turnover=turnoverRatio/100（上游同 PxChangeRate 的×100 刻度）。
+    """
+    board_code = str(board_code or "").strip()
+    if not board_code:
+        raise ValueError("sector_stocks 需要 board_code")
+    if board_code.upper().startswith("GN"):
+        hq = "GN"
+    elif board_code.upper().startswith("CN"):
+        hq = "DY"
+    else:
+        hq = "HY"
+    d = _signed_get(_SECTOR_SVC, "/api/1/pc/plate/block/stock/group",
+                    {"hqTypeCode": hq, "prodCode": board_code, "sortFlag": "true",
+                     "sortFields": "pxChangeRate", "simPageSize": "yes",
+                     "pageSize": max(1, int(limit or 10)), "pageNum": 1}) or {}
+    rows: List[Dict[str, Any]] = []
+    for m in d.get("sortProdGrp") or []:
+        px = _num(m.get("lastPx"))
+        up = _num(m.get("upPx"))
+        rows.append({
+            "code": str(m.get("prodCode") or ""),
+            "name": str(m.get("prodName") or ""),
+            "price": px / 1000,
+            "change_pct": round(_num(m.get("pxChangeRate")) / 100, 2),
+            "amount": _num(m.get("businessBalance")),
+            "turnover": round(_num(m.get("turnoverRatio")) / 100, 2),
+            "is_limit_up": bool(up and px >= up),
+        })
+    if not rows:
+        raise RuntimeError("九方板块成分股返回空（%s）" % board_code)
+    return {"rows": rows}
+
+
+def _signed_post_json(path: str, body: Dict[str, Any],
+                      base: str = _CAP_SVC, timeout: float = 10) -> Any:
+    """POST + JSON body；⚠ 签名对 **JSON.stringify 等价串**（紧凑分隔符）而非排序值！
+    （`list/stock/abnormal` 一族专用；def 写 method:"get" 是幌子，实测必须 POST）"""
+    ts = str(int(time.time() * 1000))
+    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    sign = hashlib.md5((_SIGN_KEY + payload + ts).encode()).hexdigest()
+    headers = dict(_HEADERS)
+    headers.update({"signature": sign, "timestamp": ts,
+                    "Content-Type": "application/json"})
+    req = urllib.request.Request(base + path, data=payload.encode("utf-8"),
+                                 method="POST", headers=headers)
+    resp = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    if not isinstance(resp, dict) or resp.get("code") != 1:
+        raise RuntimeError("九方智投接口报错(%s): %s" % (path, (resp or {}).get("message")))
+    return resp.get("data")
+
+
+def _dt_str(ms: Any) -> str:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, tz=_TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _to_ms(v: Any) -> int:
+    """参数时间：int(ms) 直通；"YYYY-MM-DD[ HH:MM[:SS]]" 按东八区解析。"""
+    if v in (None, "", 0, "0"):
+        return 0
+    if isinstance(v, (int, float)):
+        return int(v)
+    s = str(v).strip().replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(s, fmt).replace(tzinfo=_TZ_CN).timestamp() * 1000)
+        except ValueError:
+            continue
+    raise ValueError("无法解析时间: %r" % v)
+
+
+def fetch_plate_anomaly(page: int = 1, page_size: int = 0) -> Dict[str, Any]:
+    """【新 kind plate_anomaly】板块异动信号流（当日事件时间线）。
+
+    上游 `anomaly/signal/list/current {page, pageSize:-1=全量}`（rjhy-quote-sector）。
+    行：{time, code, name, category, direction, state, state_code, price,
+    change_pct, change_pct_snapshot, min5_chgpct, net_fund_flow, rise_first,
+    fall_first, related_count}。单位：price=板块价（原始浮点元）、change_pct=小数×100(%),
+    min5_chgpct=上游×100 刻度÷100(%)、net_fund_flow=元；category=HY/GN/DY
+    （去上游 XBHS. 前缀）。⚠ 上游仅“当前”维度（无历史分时）；历史回看见 stock_anomaly。
+    """
+    data = _signed_get(_SECTOR_SVC, "/api/1/anomaly/signal/list/current",
+                       {"page": max(1, int(page or 1)),
+                        "pageSize": int(page_size) if page_size else -1}) or []
+    rows: List[Dict[str, Any]] = []
+    for r in data:
+        rise = (r.get("riseFirstGrp") or [{}])[0]
+        fall = (r.get("fallFirstGrp") or [{}])[0]
+        rows.append({
+            "time": _dt_str(r.get("datetime")),
+            "code": str(r.get("prodCode") or ""),
+            "name": str(r.get("prodName") or ""),
+            "category": str(r.get("plateCategory") or "").replace("XBHS.", ""),
+            "direction": str(r.get("typeDirection") or ""),
+            "state": str(r.get("state") or ""),
+            "state_code": str(r.get("stateCode") or ""),
+            "price": _num(r.get("lastPx")),
+            "change_pct": round(_num(r.get("pxChangeRate")) * 100, 2),
+            "change_pct_snapshot": round(_num(r.get("pxChangeRateSnapshot")) * 100, 2),
+            "min5_chgpct": round(_num(r.get("min5Chgpct")) / 100, 2),
+            "net_fund_flow": _num(r.get("netFundFlow")),
+            "rise_first": str(rise.get("name") or ""),
+            "fall_first": str(fall.get("name") or ""),
+            "related_count": len(r.get("relatedStocks") or []),
+        })
+    return {"rows": rows}
+
+
+def fetch_stock_anomaly(start_time: Any = 0, end_time: Any = 0, asc: bool = False,
+                        limit: int = 20, codes: Optional[List[str]] = None,
+                        categories: Optional[List[str]] = None) -> Dict[str, Any]:
+    """【新 kind stock_anomaly】个股异动流（**支持历史分时回看**）。
+
+    上游 `list/stock/abnormal`（rjhy-stock-watching）：⚠ def 写 method:"get" 实为
+    **POST + JSON body + JSON.stringify 签名**（见 _signed_post_json）。
+    参数：start_time/end_time = 时间窗（int ms 或 "YYYY-MM-DD[ HH:MM]"；end_time=0
+    表示到当前——⚠ 上游 -1 反而返回空，见实现注释）、asc=方向、limit=条数、
+    codes=股票筛选（6 位码列表→上游 stocks）、categories=异动类别筛选（上游原值直通）。
+    行：{time, code, name, market, type_name, type_code, direction, category,
+    price, price_snapshot, change_pct, change_pct_snapshot, display, sector_name,
+    sector_code, sector_change_pct}。单位：价格=元、change_pct=小数×100(%)。
+    """
+    stocks: List[Dict[str, str]] = []
+    for c in codes or []:
+        code = str(c).strip()
+        if len(code) == 6 and code.isdigit():
+            stocks.append({"market": "sh" if code.startswith(("6", "9")) else "sz",
+                           "symbol": code})
+    body = {
+        "startTime": _to_ms(start_time),
+        # ⚠ end_time 实测语义：0=到现在（可用）；-1 反而返回空（页面初始态也发 0）。
+        "endTime": _to_ms(end_time) if end_time not in (None, "") else 0,
+        "asc": bool(asc),
+        "limit": max(1, int(limit or 20)),
+        "stocks": stocks,
+        "categories": list(categories or []),
+    }
+    data = _signed_post_json("/api/1/list/stock/abnormal", body, base=_WATCH) or []
+    rows: List[Dict[str, Any]] = []
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        sec = r.get("sector") or {}
+        rows.append({
+            "time": _dt_str(r.get("alarmTime")),
+            "code": str(r.get("symbol") or ""),
+            "name": str(r.get("name") or ""),
+            "market": str(r.get("market") or ""),
+            "type_name": str(r.get("typeName") or ""),
+            "type_code": str(r.get("typeCode") or ""),
+            "direction": str(r.get("direction") or r.get("typeDirection") or ""),
+            "category": str(r.get("category") or ""),
+            "price": _num(r.get("lastPx")),
+            "price_snapshot": _num(r.get("priceSnapshot")),
+            "change_pct": round(_num(r.get("pxChangeRate")) * 100, 2),
+            "change_pct_snapshot": round(_num(r.get("pxChangeRateSnapshot")) * 100, 2),
+            "display": str(r.get("displayData") or ""),
+            "sector_name": str(sec.get("name") or ""),
+            "sector_code": str(sec.get("symbol") or ""),
+            "sector_change_pct": round(_num(sec.get("pxChangeRate")) * 100, 2),
+        })
+    return {"rows": rows}
+
+
 from app.data_sources.provider_index import register  # noqa: E402
 
 
 @register
 class JfztIndexProvider:
     name = "jfzt"
-    priority = 55          # 东财(40)/zzshare(45)/akshare(50) 之后，作资金流补充/兜底源
+    # 东财(40)/zzshare(45)/akshare(50) 计划退役（2026-12-24 用户裁定），故排在它们
+    # 之前；tencent/sina/eltdx 等保留源不动。退役完成后可再前移。
+    priority = 35
     markets = {"CNStock"}
     capabilities = {
         "market_flow_rt": fetch_market_flow_rt,
@@ -539,8 +866,14 @@ class JfztIndexProvider:
         "sector_flow": fetch_sector_flow,
         "market_flow_min": fetch_market_flow_min,
         "stock_flow_ranking": fetch_stock_flow_ranking,
+        "plate_anomaly": fetch_plate_anomaly,
+        "stock_anomaly": fetch_stock_anomaly,
         "index_quote": fetch_index_quote,
         "index_kline": fetch_index_kline,
+        "stock_boards": fetch_stock_boards,
+        "index_fflow": fetch_index_fflow,
+        "sector_list": fetch_sector_list,
+        "sector_stocks": fetch_sector_stocks,
     }
 
     def fetch(self, kind: str, **params) -> Dict[str, Any]:

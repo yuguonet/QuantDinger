@@ -84,6 +84,8 @@ class CardRuntime:
         self._lock = threading.RLock()
         self._turn_usage: Dict[str, Dict[str, float]] = {}
         self._calls: Dict[str, Dict[str, int]] = {}
+        # P0（2026-12-24）：卡片命中/跳过留痕的去重集合（per-run，见 `_note`）
+        self._seen: Dict[str, set] = {}
 
     # ---- registration -------------------------------------------------
     def register(self, card: CardSpec, hook: str, fn: Callable[[dict], Sequence[Effect]],
@@ -116,11 +118,13 @@ class CardRuntime:
         with self._lock:
             self._turn_usage[run_id] = {"tokens": 0.0, "over": 0.0}
             self._calls[run_id] = {}
+            self._seen[run_id] = set()
 
     def end_turn(self, run_id: str) -> None:
         with self._lock:
             self._turn_usage.pop(run_id, None)
             self._calls.pop(run_id, None)
+            self._seen.pop(run_id, None)
 
     @staticmethod
     def _ctx_budget() -> int:
@@ -155,8 +159,40 @@ class CardRuntime:
             return True
 
     # ---- emit ---------------------------------------------------------
+    def _note(self, run_id: str, trace: Any, event: str, card: CardSpec,
+              hook: str, **extra) -> None:
+        """卡片「命中 / 跳过」留痕（P0 可观测性，2026-12-24）。
+
+        【为什么必须有】此前只有 `card_metric`（卡片自己上报的指标），
+        `emit` 里被 disabled/域不匹配跳过的卡片**完全不可见** ⇒ 无法回答
+        「这张卡本轮到底生效了吗」，也无法在退役 plan 预选（P2）后回归卡片。
+
+        【为什么去重】`emit` 每步都会跑（一轮可达 40 步），逐次落 trace 会刷爆。
+        每 run 每个 `(hook, card_id, event)` 只留第一条 ⇒ 上限 = 卡片数 × hook 数。
+        非安全语义：留痕失败一律吞掉（fail-open），绝不影响主链。
+        """
+        if trace is None:
+            return
+        try:
+            key = f"{hook}|{getattr(card, 'id', '')}|{event}"
+            seen = self._seen.setdefault(run_id or "", set())
+            if key in seen:
+                return
+            seen.add(key)
+            payload = {"card_id": getattr(card, "id", ""),
+                       "card_version": getattr(card, "version", 1),
+                       "hook": hook,
+                       "declared_status": getattr(card, "status", "")}
+            # 注意：**不能**再把 `event` 放进 kwargs —— `trace.emit(event, **kw)`
+            # 的第一个位置参数就叫 event，同名 kw 会 TypeError（实测被 fail-soft 吞掉）。
+            payload.update(extra)
+            trace.emit(event, **payload)
+        except Exception:
+            pass
+
     def emit(self, hook: str, ctx: dict) -> List[Emission]:
         run_id = str((ctx or {}).get("run_id") or "")
+        trace = (ctx or {}).get("trace")
         budget = self._ctx_budget()
         out: List[Emission] = []
         # K4（2026-12-19）：按 run 域装配。域列表为空 = 未知（plan 前）⇒ 通用执行；
@@ -177,10 +213,13 @@ class CardRuntime:
                 continue
             status = card.effective_status()
             if status == "disabled":
+                self._note(run_id, trace, "card_skip", card, hook, reason="disabled")
                 continue
             if run_domains and card.domains and not card_applies(card.domains, run_domains):
                 logger.debug("[card] %s 跳过（域不匹配: %s ∉ %s）",
                              card.id, list(card.domains), run_domains)
+                self._note(run_id, trace, "card_skip", card, hook,
+                           reason="domain_mismatch:" + ",".join(card.domains))
                 continue
             effects: List[Effect] = []
             try:
@@ -212,6 +251,8 @@ class CardRuntime:
                 if usage["tokens"] > budget:
                     usage["over"] += 1
             out.append(Emission(card=card, status=status, effects=effects))
+            self._note(run_id, trace, "card_hit", card, hook,
+                       effective=status, effects=len(effects))
         return out
 
     def prompt_text(self) -> str:

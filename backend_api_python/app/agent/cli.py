@@ -285,8 +285,7 @@ def _list_tools():
         print(f"  ── {dom}  ({len(names)})")
         for i in range(0, len(names), 3):     # 每行 3 个，别把终端刷爆
             print("     " + "".join(f"{n:<34s}" for n in names[i:i + 3]).rstrip())
-    print("\n  运行期还会按任务**预选**子集（`plan/tool_plan.py`），"
-          "不是每轮全量下发。")
+    print("\n  运行期只按域下发按需层，其余工具由模型经工具目录 + activate_tools 自选。")
     if warm.get("error"):
         print(f"\n  [!] 工具面预热失败: {warm['error']}")
 

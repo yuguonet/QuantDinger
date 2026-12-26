@@ -81,51 +81,16 @@ os.environ.setdefault("QD_EVIDENCE_REVIEW", "0")
 #  脚本化假模型（对齐 DeterministicModel 的鸭子类型）
 
 
-def _preselect_marker() -> str:
-    """预选请求的识别标记，取自 PLAN_SYSTEM 常量本身。
-
-    【2026-10-01 教训】首版把判据写死成提示词里的一个词（"工具路由器"），
-    后来预选从「LLM 路由器」重构为「外置 plan」、提示词改写 ⇒ 判据静默失配
-    ⇒ ScriptedModel 不再短路预选 ⇒ 所有按"第 N 次调用 = 第 N 个动作"编排的
-    用例错位一格。故判据必须与常量绑定，不写死文案。
-    """
-    from app.agent.plan import PLAN_SYSTEM as _ps
-    return str(_ps).strip()[:16]
-
-
-def _is_preselect_request(messages) -> bool:
-    """识别 QDAgent 的工具预选请求（首条 system 以 PLAN_SYSTEM 开头）。
-
-    比"没有 tools 参数"更可靠——压缩摘要同样是不带 tools 的纯文本回合，不能误伤。
-    """
-    try:
-        first = (messages or [{}])[0] or {}
-        return _preselect_marker() in str(first.get("content") or "")
-    except Exception:
-        return False
-
-
 class ScriptedModel:
-    """按脚本顺序返回响应的假模型。
-
-    【2026-10-01 契约变更】QDAgent 现在在每次 run 前会先发一次**工具预选**
-    请求（纯文本、不带 tools）。若这里照常消耗一条脚本输出，所有按"第 N 次
-    调用 = 第 N 个工具动作"编排的用例会整体错位一格（实测 test 6 表现为
-    `cat tmp/demo.txt` 报 FileNotFoundError —— 因为 write 那条被预选吃掉了）。
-    故预选请求在**此处短路**返回空选，不消耗脚本；预选本身另有 test 覆盖。
-    """
+    """按脚本顺序返回响应的假模型。"""
     def __init__(self, outputs: list[dict]):
         self.outputs = outputs
         self.i = -1
         self.n_calls = 0
-        self.preselect_calls = 0
         self.token_stats = TokenStats()
 
     def query(self, messages, **kwargs):
         self.n_calls += 1
-        if kwargs.get("tools") is None and _is_preselect_request(messages):
-            self.preselect_calls += 1
-            return {"content": "[]"}
         self.i += 1
         self.token_stats.input_tokens += 50
         self.token_stats.output_tokens += 25
@@ -749,6 +714,40 @@ def test_17_tool_tiering():
     cap = agent.config.max_active_domain_tools
     agent.activate_tools(sorted(on_demand)[: cap + 5])
     check("激活数受上限约束", len(agent._activated) <= cap, f"{len(agent._activated)}>{cap}")
+    # 工具地图非空（2026-12-24 实测事故：宿主缺 `_DEFERRED_DOMAIN_HINTS` ⇒ AttributeError
+    # 被 fail-open 吞成空串，模型整轮看不到分层与目录，且无任何报警）。
+    check("工具地图非空（fail-open 不得吞成空串）",
+          bool(agent._tool_face._tool_map_text()), "")
+    # Layer 1（2026-12-24，对齐 Anthropic Tool Search）：按需层「名+一句话描述」常驻，
+    # 否则模型不知道"有什么可搜"，只能盲发 search_resources。
+    try:
+        txt = agent._tool_face.tool_directory_summary()
+        est = len(txt) / 1.6
+        check("Layer1 工具目录常驻且含按需工具名",
+              bool(txt) and target in txt, txt[:120])
+        check("Layer1 目录 token 预算 < 3000", est < 3000,
+              f"{len(txt)} 字符 ≈ {est:.0f} token")
+        check("Layer1 目录随工具地图进本轮 task",
+              "[工具目录" in (agent._tool_face._tool_map_text() or ""))
+    except Exception as e:
+        check("Layer1 工具目录可生成", False, f"{type(e).__name__}: {e}")
+    # 证据审查域门：公共域工具（code_call/run_shell）不计入"事实证据"
+    # （2026-12-24 修：纯代码任务被数字溯源门连拦 3 次 ⇒ status=grounding_failed）。
+    _bak = list(getattr(agent, "messages", []) or [])
+    try:
+        agent.messages = [{"role": "assistant", "content": "",
+                           "tool_calls": [{"function": {"name": "code_call",
+                                                        "arguments": "{}"}}]}]
+        agent.last_user_query = "写一个跑马灯的代码并运行,显示结果"
+        check("代码任务不触发数字溯源门（公共域不计证据）",
+              agent._evidence_review_applies(agent.last_user_query) is False, "")
+    except Exception as e:
+        check("代码任务不触发数字溯源门", False, f"{type(e).__name__}: {e}")
+    finally:
+        try:
+            agent.messages = _bak
+        except Exception:
+            pass
 
 
 def test_18_activate_and_auto_activate():
@@ -858,65 +857,36 @@ def test_20_prefetch_trace():
 
 
 def test_21_tool_preselect():
-    """工具预选：1 次 LLM 点名替代 search_tools→list_tools→activate_tools 三轮。
+    """run 前只做域路由，工具交模型自选（预选 LLM 已退役）。
 
-    覆盖三条红线：幻觉名必须丢弃、只做加法、fail-open（开关关掉即不预选）。
+    契约：`plan_prerun` 产出的报告 `enabled=False / selected=[] /
+    reason="模型自选工具"`，`plan_text`/`skill` 恒空串；预选实现在
+    PlanService 上**不存在**（防回潮）。工具靠 Layer 1 目录 +
+    `search_resources`/`activate_tools` 由模型自行激活。
     """
-    print("test 21: 工具预选（跨领域自适应，替代静态白名单）")
-
-    class _SelModel:
-        def __init__(self):
-            self.seen = []
-        def query(self, messages, **kwargs):
-            self.seen.append(messages)
-            return {"content": '["get_fund_flow", "不存在的幻觉工具"]'}
-        def get_template_vars(self):
-            return {}
-
-    env = get_environment({"environment_class": "local"})
-    model = _SelModel()
-    agent = QDAgent(model, env, tool_functions=[get_demo_quotes])
-    # 人为造一个按需层（真实场景由 _sync_tool_tiers 从 finance/knowledge 子域切出）
-    agent._on_demand_names = ["get_fund_flow", "get_sector_fund_flow"]
-    for n, desc in (("get_fund_flow", "获取个股资金流"),
-                    ("get_sector_fund_flow", "获取板块资金流")):
-        agent._defs_by_name[n] = {"function": {
-            "name": n, "description": desc,
-            "parameters": {"properties": {"stock_code": {}}}}}
-
-    rep = agent._plan._run_external_plan("帮我看看茅台的资金流")
-    check("预选已启用", rep["enabled"] is True, str(rep))
-    check("目录规模=按需层大小", rep["catalog_size"] == 2, str(rep))
-    check("幻觉工具名被丢弃", rep["selected"] == ["get_fund_flow"], str(rep))
-    check("点名工具已进首轮 schema", "get_fund_flow" in agent.active_tool_names(),
-          str(agent.active_tool_names()))
-    check("预选请求不带 tools（防递归调工具）",
-          len(model.seen) == 1 and all(_preselect_marker() in str(m[0].get("content", ""))
-                                       for m in model.seen))
-
-    # ★ 域特征闸门已退役：无关问题也进预选 LLM，
-    #   质量防线交 lint 零相关裁剪——不再靠词面拦截。
-    rep_w = agent._plan._run_external_plan("今天北京天气怎么样")
-    check("无闸门：无关问题也发预选 LLM（质量交 lint 裁剪）",
-          len(model.seen) == 2 and rep_w.get("gate_miss") is None,
-          str(rep_w)[:200])
-
-    # fail-open：模型报错不应炸掉主流程（无闸门后直接测原始路径）
-
-    class _Boom:
-        def query(self, *a, **k):
-            raise RuntimeError("网关 500")
-        def get_template_vars(self):
-            return {}
-    agent.model = _Boom()
-    rep2 = agent._plan._run_external_plan("再看一个")
-    check("预选异常 fail-open 不抛错", rep2["selected"] == [] and "fail-open" in rep2["reason"],
-          str(rep2)[:200])
-
-    # 开关关闭
-    agent.config.tool_preselect = False
-    rep3 = agent._plan._run_external_plan("再看一个")
-    check("开关关闭后不预选", rep3["selected"] == [] and "已关闭" in rep3["reason"], str(rep3)[:160])
+    print("test 21: 工具面归模型自选（域路由仍在，预选 LLM 已退役）")
+    # 离线：关掉路由总开关 ⇒ 不调路由 LLM，也不受网络/模型影响
+    old_route = os.environ.get("QD_DOMAIN_ROUTE")
+    os.environ["QD_DOMAIN_ROUTE"] = "0"
+    try:
+        env = get_environment({"environment_class": "local"})
+        agent = QDAgent(ScriptedModel([{"content": "ok"}]), env,
+                        tool_functions=[get_demo_quotes])
+        report = agent.plan_prerun("帮我看看茅台的资金流")
+        check("报告 enabled=False（无预选 LLM）", report["enabled"] is False, str(report)[:200])
+        check("selected 恒空", report["selected"] == [], str(report["selected"]))
+        check("reason 标明模型自选", report["reason"] == "模型自选工具", report["reason"])
+        check("plan_text 为空串", report["plan_text"] == "", str(report["plan_text"]))
+        check("skill 为空串", report["skill"] == "", str(report["skill"]))
+        check("PlanService 上无 _run_external_plan（预选实现已删）",
+              hasattr(agent._plan, "_run_external_plan") is False, "")
+        check("报告已落宿主（下游读同一份）",
+              agent.last_plan_report is report, "")
+    finally:
+        if old_route is None:
+            os.environ.pop("QD_DOMAIN_ROUTE", None)
+        else:
+            os.environ["QD_DOMAIN_ROUTE"] = old_route
 
 
 def test_22_context_window_single_source():
@@ -939,106 +909,16 @@ def test_22_context_window_single_source():
     check("_context_window 与配置一致", _context_window() == win, f"{_context_window()} vs {win}")
 
 
-def test_23_preselect_lint():
-    """预选的确定性校正层（对齐旧系统 plan_linter 的 R1/R4）。
-
-    LLM 选得对不对**不由 LLM 判**：能被词典/索引查出来的不劳 LLM。
-    旧系统真正的稳定性来源就在这里，首版缺失它 ⇒ 预选方差大于效应。
-
-    三态必验：
-      R1 补位——任务确有某域需求但工具面没覆盖 → 补首选工具（宁多不可断）
-      R4 裁剪——与 plan 自述目标零相关 → 裁（保留面 >= MIN_FACE）
-      R4b 作废——几乎全零相关且词典也无需求 → 整体作废（天气 +136% 的治法）
-    """
-    from app.agent.plan import lint_selection, apply_lint, detect_domains, check_domain_dict, get_tool_index, DATA_DOMAINS, MIN_FACE
-    from app.agent.tools._base import ToolProvider
-
-    provider = ToolProvider.get_or_build()
-    names = list(provider.get_functions())
-    defs = {}
-    for n in names:
-        fn = provider.get(n)
-        defs[n] = {"function": {
-            "name": n, "description": ((getattr(fn, "__doc__", "") or n)[:120]),
-            "parameters": {"properties": {}}}}
-    # 2026-12-18 code 域落表：BaseTool 域工具（bash/write/edit/glob/grep）不在
-    # provider 函数扫描面，但已在 DATA_DOMAIN_TOOLS['code'] —— 可用名单按
-    # 「注册表口径 = provider ∪ 域类」补齐，否则词典自检会把它们误报为陈旧。
-    try:
-        from app.agent.tools._discovery import discover_all_tool_classes
-        # 目录即域（2026-12-21）：根目录 + 全部领域子目录的 BaseTool 都要进可用
-        # 名单 —— 主框架不写域名，新增域目录自动覆盖。
-        names += [n for n in discover_all_tool_classes() if n not in names]
-    except Exception:
-        pass
-    idx = get_tool_index(defs)
-
-    # 词典自检：词典引用的工具名必须逐字存在于注册表
-    # 词典与注册表两处漂移 ⇒ 词典失效无人报警（本守卫防此）
-    stale = check_domain_dict(names)
-    # env=tool_deps：词典引用的工具所在模块因缺第三方包没注册上 → 缺件而非词典陈旧
-    check("词典工具名 ⊆ 注册表（防词典陈旧）", stale == [], str(stale), env="tool_deps")
-    check("词典非空且每域有首选", len(DATA_DOMAINS) >= 1
-          and all(len(t) >= 1 for _d, _k, t in DATA_DOMAINS), str(len(DATA_DOMAINS)))
-
-    def run(q, sel, plan_text, parsed=True, plan=None):
-        rep = lint_selection(q, sel, available_names=names, index=idx,
-                             plan_text=plan_text, parsed=parsed, plan=plan)
-        return rep, apply_lint(sel, rep)
-
-    # R4b：天气任务被硬塞 8 个股票工具（首版实测 30k→70.9k，+136% 的成因）
-    bad8 = ["get_realtime_quote", "get_fund_flow", "resolve_stock", "_technical_analysis",
-            "search_stocks", "market_flow", "analyze_trend", "_get_chip_distribution"]
-    rep, out = run("今天北京天气怎么样", bad8, "查询北京今日天气 温度 风力 空气质量")
-    check("R4b 误判作废：天气被塞股票工具 → 清空", rep.misselected and out == [],
-          f"misselected={rep.misselected} out={out}")
-
-    # R1：plan 声明 finance 域但工具面没有任何域内工具 → 补核心入口（宁多不可断）
-    #  域来源 = plan 声明域（一级域化后 detect_domains 恒 []，见审计 §3 P1-1）
-    rep, out = run("帮我看看茅台的资金流", ["search_tools"],
-                   "获取贵州茅台主力资金净流入 近5日资金流",
-                   plan={"domains": ["finance"]})
-    check("R1 覆盖补位：声明域无工具覆盖 → 补核心入口",
-          "get_realtime_quote" in out
-          and any(c.get("domain") == "finance" for c in rep.coverage),
-          f"coverage={rep.coverage} additions={rep.additions} out={out}")
-
-    # R1 不误补：域内已有工具覆盖 ⇒ 不补位
-    rep, out = run("帮我看看茅台的行情", ["get_realtime_quote"], "现价 涨跌幅 成交量",
-                   plan={"domains": ["finance"]})
-    check("R1 不误补：域内已有工具 ⇒ 不补位", rep.additions == [],
-          str(rep.additions))
-
-    # R4：选股任务正常，不得误裁
-    rep, out = run("帮我选几只强势股", ["search_stocks", "get_hot_stocks_with_reason"],
-                   "筛选当前强势个股 代码 名称 涨幅 入选理由")
-    check("R4 不误杀：正常选股工具保留",
-          all(t in out for t in ("search_stocks", "get_hot_stocks_with_reason"))
-          and not rep.misselected, f"out={out} pruned={rep.pruned}")
-
-    # 保守原则：plan 未解析（模型只回裸数组）→ 无语义基准，不得裁
-    rep, out = run("帮我看看茅台的资金流", ["get_realtime_quote"], "", parsed=False)
-    check("无语义基准时保守不裁", rep.pruned == [] and not rep.misselected,
-          f"pruned={rep.pruned} misselected={rep.misselected}")
-
-    # 域识别本身的合理性：词面路由已退役（一级域化），域语义唯一事实源 = 预选 LLM
-    #  的 plan 声明域 ⇒ detect_domains 恒空是**设计**，这里锁住"不得回潮"。
-    check("detect_domains 已退役恒空（域语义归 plan 声明域）",
-          detect_domains("看看资金流") == [], str(detect_domains("看看资金流")))
-    check("MIN_FACE 保底已设置", isinstance(MIN_FACE, int) and MIN_FACE >= 1, str(MIN_FACE))
-
-
 def test_24_tool_grading():
-    """工具分层（2026-10-01 用户裁定口径）——两级，按需层由预选/activation 激活。
+    """工具分层（2026-10-01 用户裁定口径）——两级，按需层由 activation 激活。
 
       一级 必选：tools/ 顶层（common）+ mimo 原生 → 每轮全量下发
-      二级 域内：tools/<子目录>（finance/knowledge…）→ 按任务筛选后激活
+      二级 域内：tools/<子目录>（finance/knowledge…）→ 按任务激活
 
-    本用例专治一个真问题：
-      ① 管线函数被当工具——预选管线的公开函数是给代码 import 的，不是给模型
-         调的；此前它们住在 tools/ 自发现目录下，全部进了必选层（27 个里占 13 个）。
-         2026-10-13 P9 已**迁出扫描目录**到 `app/agent/plan/`：名单式排除
-         （`_NOT_TOOLS`）要手工同步、忘了是静默的，移出目录才是根治。
+    本用例专治一个真问题：管线函数被当工具——域表/技能目录的公开函数是给代码
+    import 的，不是给模型调的；此前它们住在 tools/ 自发现目录下，全部进了必选层。
+    2026-10-13 P9 已**迁出扫描目录**到 `app/agent/plan/`：名单式排除
+    （`_NOT_TOOLS`）要手工同步、忘了是静默的，移出目录才是根治。
     """
     from app.agent.tools._base import ToolProvider
 
@@ -1049,20 +929,15 @@ def test_24_tool_grading():
     #    ★ 判据用「模块实际公开函数」而不是任何名单：名单是人写的，新增函数
     #      忘了登记时它会一起漏——那就测不出来了（自己验自己）。
     import inspect
-    from app.agent.plan import tool_plan as _tp
-    from app.agent.plan import plan_cooc as _cooc
-    from app.agent.plan import plan_stats as _stats
+    from app.agent.plan import domain_state as _ds
+    from app.agent.plan import catalog as _cat
     registered = set(provider.get_tool_names())
-    for _mod, _label in ((_tp, "预选管线"), (_cooc, "共现权重"), (_stats, "观测计数器")):
+    for _mod, _label in ((_ds, "域表"), (_cat, "技能目录")):
         pub = {n for n, o in vars(_mod).items()
                if inspect.isfunction(o) and getattr(o, "__module__", "") == _mod.__name__
                and not n.startswith("_")}
         leaked = sorted(registered & pub)
         check(f"{_label}的公开函数一律不是工具", not leaked, f"leaked={leaked}")
-    check("预选管线已移出 tools/ 自发现目录",
-          all(m.__name__.startswith("app.agent.plan.")
-              for m in (_tp, _cooc, _stats)),
-          "/".join(m.__name__ for m in (_tp, _cooc, _stats)))
     check("必选层仍保留真工具（统一发现口 + 记忆）",
           {"list_resources", "search_resources", "activate_tools", "recall"} <= common,
           str(sorted(common)))
@@ -1075,20 +950,13 @@ def test_24_tool_grading():
 
 
 def test_25_toolface_preload():
-    """工具面预加载（2026-10-01，对齐旧系统「启动时筛一次 + 绝不裸工具面」）。
+    """工具面预加载（2026-10-01，对齐旧系统「启动时筛一次」）。
 
-    旧系统两处设计在迁移中被丢掉，本用例逐条锁回：
-      ① **启动期预热**：旧 `agent.py` 模块级 `NodeContext(llm).init_tools()`。
-         迁移后变懒加载 ⇒ 实测 3.1s 冷路径压在首条消息上。现由 `warmup_tool_face()`
-         在装配期跑掉，且幂等（重复调用不重复扫描）。
-      ② **域兜底（防裸工具面）**：旧 `task_agent.py` P0 断言——域选择失效绝不能降成
-         "只有通用工具"的裸沙箱（09-19 故障机制）。预选空手时按 **plan 声明域**
-         补核心子集，零 LLM；**没声明域就一个不补**（天气问题不许被硬塞股票工具）。
-         域来源 = 预选 LLM 的 `plan["domains"]`（一级域化后 detect_domains 恒 []，
-         见审计 §3 P1-1 接线修复）。
+    旧系统设计在迁移中被丢掉：启动期预热（旧 `agent.py` 模块级
+    `NodeContext(llm).init_tools()`）。迁移后变懒加载 ⇒ 实测 3.1s 冷路径压在
+    首条消息上。现由 `warmup_tool_face()` 在装配期跑掉，且幂等（重复调用不重扫）。
     """
     from app.agent.tools._base import ToolProvider
-    from app.agent.plan import fallback_domain_tools
     from app.agent.qd_agent import warmup_tool_face
 
     # ① 预热：done + 工具数 > 0，且重复调用不重扫（elapsed 沿用首次）
@@ -1100,26 +968,8 @@ def test_25_toolface_preload():
           f"{w1.get('elapsed')} → {w2.get('elapsed')}")
 
     provider = ToolProvider.get_or_build()
-
-    # ② 域兜底：plan 声明域 ⇒ 补核心子集；无域声明/预选失败 ⇒ 一个不补
     dom_names = [n for n in provider.list_by_domain("finance")]
-    check("域内候选非空（否则兜底无从补起）", len(dom_names) > 0, str(len(dom_names)))
-    fb_fin, doms_fin = fallback_domain_tools(dom_names, plan={"domains": ["finance"]})
-    check("域兜底：plan 声明 finance 且空手 ⇒ 补到 finance 核心子集",
-          doms_fin == ["finance"] and fb_fin and set(fb_fin) <= set(dom_names),
-          f"{doms_fin} → {fb_fin}")
-    check("域兜底核心序：个股代表工具（行情）排前，不是字典序首个回测工具",
-          fb_fin and fb_fin[0] == "get_realtime_quote", str(fb_fin))
-    fb_none, doms_none = fallback_domain_tools(dom_names, plan={"domains": []})
-    check("域兜底克制：无域声明（天气/闲聊）⇒ 一个不补",
-          not fb_none and not doms_none, f"{doms_none} → {fb_none}")
-    fb_fail, doms_fail = fallback_domain_tools(dom_names)      # 预选调用失败：无 plan
-    check("域兜底克制：预选失败（无 plan）⇒ 不猜域、一个不补",
-          not fb_fail and not doms_fail, f"{doms_fail} → {fb_fail}")
-
-    # ④（原"闸门强制拦截后仍由域兑底补面"用例）随域特征闸门退役而删除
-    #   闸门没了，"强制拦截 + 域兑底补面"的前置条件不复存在；
-    #   防裸工具面的职责由预选 LLM + lint + search_tools 三道既有防线承接。
+    check("域内候选非空（域表已装配）", len(dom_names) > 0, str(len(dom_names)))
 
 
 def test_26_accountability_v11():
@@ -1308,7 +1158,7 @@ def test_27_reset_wiring_observation():
       * 追责链此前**没接进盘后 worker** ⇒ intaker 写的 claims 永远停在 pending，
         闭环是断的（2026-10-01 补全）。这里锁"接线存在"，防再次断链。
       * 复位是**破坏性**操作，必须保证默认 dry_run，否则一次误触就清空全表。
-      * 观测计数器（`plan_stats` / `judge_stats`）是"先量化再决定要不要救"
+      * 观测计数器（`judge_stats`）是"先量化再决定要不要救"
         的载体，锁住它的归类与阈值逻辑不退化。
     """
     # ① 复位入口：默认必须是 dry_run（防破坏）
@@ -1338,31 +1188,7 @@ def test_27_reset_wiring_observation():
     health = EV.get_worker_health()
     check("worker 健康视图含追责字段", "last_accountability" in health, str(list(health)))
 
-    # ③ 空域观测：归类稳定 + 比例计算正确
-    from app.agent.plan import plan_stats as PS
-    PS.reset()
-    for _ in range(9):
-        PS.record_selected("ok")
-    r = PS.record_empty_face("帮我看看大盘", "no_pick", 100)
-    check("空域占比计算正确(1/10)", abs(r["rate"] - 0.1) < 1e-9, str(r["rate"]))
-    rep = PS.report()
-    check("空域样本不足时不下结论（提示继续观测）",
-          "样本不足" in rep["verdict"], rep["verdict"])
-    PS.record_selected("ok")             # 凑到 >=50 之外仍应提示样本不足(<50)
-    for _ in range(60):
-        PS.record_selected("ok")
-    check("样本足够后按阈值给结论", "健康" in PS.report()["verdict"], PS.report()["verdict"])
-
-    # ④ 空手原因归类稳定（改文案不能断统计）
-    from app.agent.qd_plan import PlanService
-    check("_empty_route 归类：模型未点名",
-          PlanService._empty_route({"reason": "模型未点名(可能是纯问答)"}) == "no_pick", "")
-    check("_empty_route 归类：lint 作废",
-          PlanService._empty_route({"reason": "lint 判定整体误判，已作废"}) == "lint_void", "")
-    check("_empty_route 认不出时不猜（unknown）",
-          PlanService._empty_route({"reason": "某种全新文案"}) == "unknown", "")
-
-    # ⑤ judge 观测：默认未启用时应明确提示，且一致率口径正确
+    # ③ judge 观测：默认未启用时应明确提示，且一致率口径正确
     from app.agent.chain import judge_stats as JS
     JS.reset()
     j0 = JS.report()
@@ -1376,7 +1202,6 @@ def test_27_reset_wiring_observation():
     check("judge 分歧按类型分组", j1["disagree_by_type"].get("level") == 2,
           str(j1["disagree_by_type"]))
     JS.reset()
-    print("  [info] 处置备忘: " + PS.DECISION_NOTE.strip().splitlines()[1].strip()[:40])
 
 
 def _cleanup_trace_rows(base_id: int = 0) -> None:
@@ -1448,18 +1273,21 @@ def test_28_closed_loop_consumers():
         from app.agent.chain import weight_hints as WH
         WH.reset()
         snap = WH.snapshot(force=True)
-        check("权重快照含四层(skill/tool/chain/domain)",
-              all(k in snap for k in ("skill", "tool", "chain", "domain")), str(list(snap)))
+        check("权重快照含四层(skill/chain/domain/domain_calib)",
+              all(k in snap for k in ("skill", "chain", "domain", "domain_calib")),
+              str(list(snap)))
         rep = WH.report()
         check("权重自检报告可读（含阈值与低权重名单）",
               "threshold" in rep and "low" in rep, str(rep)[:80])
         # 低权重判定：造一个假快照验证阈值生效（不写库）
-        WH._cache["tool"] = {"good_tool": 0.95, "bad_tool": 0.30}
-        low = WH.low_weight("tool")
+        # tool 层已于 2026-12-24 退役（用户裁定「删除工具权重 + 惩罚问责闭环」），
+        # 判定口径改用仍存活的 chain 层。
+        WH._cache["chain"] = {"good_chain": 0.95, "bad_chain": 0.30}
+        low = WH.low_weight("chain")
         check("低权重名单按阈值筛出（升序，最差在前）",
-              low == ["bad_tool"], str(low))
+              low == ["bad_chain"], str(low))
         check("权重提示只提示不过滤（低权重仍在候选里）",
-              "bad_tool" in (WH.hint_text(["good_tool", "bad_tool"]) or ""), "")
+              "bad_chain" in (WH.hint_text() or ""), "")
     except Exception as e:
         check("权重消费端可导入", False, f"{type(e).__name__}: {e}")
 
@@ -2499,16 +2327,13 @@ def test_39_skill_weight_multiplier():
     `qd_agent_weights.layer='skill'` 已实锤为死链（权重全 1.0 且 n=0、
     键名错配，阶段 0 基线），且 §14.3 要求技能候选排序的反馈收敛到新链
     唯一读口 `skill_events.weight_of()`（qd_skill_feedback），旧读口摘除、
-    避免排序双账本。乘子语义随之移入预选 Top-K 池
-    （candidate_index.apply_feedback_rerank：final = base × weight，限幅
-    [0.9,1.1]、只调序不过滤、冷启动恒等；守卫 tests/test_v45_*）。
+    避免排序双账本。
 
-    本用例改守摘除后的四条不变量（静态/行为均可证）：
+    本用例改守摘除后的三条不变量（静态/行为均可证）：
       ① 冷启动（无反馈）⇒ _rank_skills 纯词典分序，2 元组 (分, 名)；
       ② 注入阈值仍消费 _rank_skills 的原始分（_prefetch 源码防回退）；
       ③ 旧 layer='skill' 排序读口确已摘除（qd_service 无 _skill_weight /
-         weight_hints / 旧读调用）——排序仅读新反馈 API（§14.3 验收原文）；
-      ④ Top-K 池确已接新反馈软重排（candidate_index 有 apply_feedback_rerank）。
+         weight_hints / 旧读调用）——排序仅读新反馈 API（§14.3 验收原文）。
     """
     print("\n[test_39] 技能排序：旧权重乘子摘除 + 新反馈唯一读口（G→阶段5）")
     try:
@@ -2564,12 +2389,6 @@ def test_39_skill_weight_multiplier():
               and not _wh_names
               and not (_calls & {"weight_of", "snapshot", "feedback_detail"}),
               "")
-
-        # ④ Top-K 池接新反馈软重排（乘子语义的新家）
-        import app.agent.plan.candidate_index as _ci
-        check("Top-K 池接新反馈软重排（apply_feedback_rerank + weight_of）",
-              "apply_feedback_rerank" in _inspect.getsource(_ci)
-              and "weight_of" in _inspect.getsource(_ci), "")
     finally:
         QS._skill_score = orig_score
 
@@ -3023,14 +2842,27 @@ def test_46_p0_memory_pollution_guards():
     check("③ 知识文档不带历史信封", txt.count("历史会话·") == 1, txt[:200])
     check("④ 跨session计数进留痕", "跨session" in str(blk.get("reason")), str(blk))
 
+    # ⑥ 检索补码闸门（2026-12-24 用户实证）：`写一段跑马灯代码并运行` 被拼成
+    #   `…（标的 002292）` ⇒ RAG/FTS 按股票口径跑偏。只有「指代/追问」才补码。
+    from app.agent.qd_service import _followup_allows_code
+    check("⑥ 代码/新问句不补上一轮标的码",
+          _followup_allows_code("写一段跑马灯代码并运行") is False
+          and _followup_allows_code("明天买什么股?") is False)
+    check("⑥ 指代追问才补上一轮标的码",
+          _followup_allows_code("再分析一下") is True
+          and _followup_allows_code("它明天还能涨吗") is True)
+
     # ⑤ 端到端：非法来源结论被 grounding 门拦截重写（比例式会放行， 拦截）
+    #   问句必须落在**显式声明 evidence_review=True 的域**（finance）——2026-12-24
+    #   起溯源门只在声明域生效；"茅台现在多少钱"被分类器判成 data（无卡片）⇒ 不审，
+    #   用它会让本用例测不到门本身。
     agent = _build_agent([
         {"content": "", "tool_calls": [_tool_call("get_demo_quotes", {})]},
         {"content": "结论：贵州茅台现价 1688.0 元（来源：get_demo_quotes）。"
                     "另：市场情绪分 25（来源：会话记忆）。"},
         {"content": "结论：贵州茅台现价 1688.0 元（来源：get_demo_quotes）。"},
     ])
-    status, result = agent.run("茅台现在多少钱")
+    status, result = agent.run("贵州茅台明天走势如何?支撑位在哪?")
     check("⑤ 非法来源结论被拦截重写", agent.model.n_calls == 3,
           f"n_calls={agent.model.n_calls}")
     check("⑤ 重写后无会话记忆来源", "会话记忆" not in result, result[:120])
@@ -3155,17 +2987,22 @@ def test_47_skill_discovery_and_bm25():
     try:
         _txt_r, _rep_r = _svc._prefetch("帮我做个选股筛选", "__t47d__")
         _sk_r = [b for b in _rep_r["blocks"] if b.get("kind") == "skill"]
-        check("⑥ 金融语境 rank 段给一行名单（不注正文）",
-              "[技能提示]" in _txt_r
+        check("⑥ 中置信候选只给技能目录（名+描述，不注正文）",
+              "[技能目录]" in _txt_r
+              and "market-screener：" in _txt_r
               and _sk_r and _sk_r[0].get("injected") is False
               and _sk_r[0].get("rank_hint"),
               str(_sk_r)[:200])
+        # ★ 2026-12-24 口径变更（用户裁定「技能好像无法加载」+「学 Claude」）：
+        #   技能目录 = 渐进披露 L1，**无条件常驻**（名 + 一句话适用场景），不再被
+        #   BM25 命中/金融闸门挡住；被挡的只是**正文注入**。负例判据从"无任何技能名"
+        #   改为"无正文注入（[相关技能：]）+ 目录仍在"。
         _txt_w, _rep_w2 = _svc._prefetch("今天天气怎么样", "__t47e__")
-        check("⑥ 非金融语境无技能名单（闸门同步 rank 通道）",
-              "[技能提示]" not in _txt_w, _txt_w[:120])
+        check("⑥ 非金融语境：目录常驻、正文不注入",
+              "[技能目录]" in _txt_w and "[相关技能：" not in _txt_w, _txt_w[:160])
         _txt_f, _rep_f2 = _svc._prefetch("写一段Python脚本计算斐波那契数列", "__t47f__")
-        check("⑥ 全 drop 场景无技能名单",
-              "[技能提示]" not in _txt_f, _txt_f[:120])
+        check("⑥ 全 drop 场景：目录常驻、正文不注入",
+              "[技能目录]" in _txt_f and "[相关技能：" not in _txt_f, _txt_f[:160])
     except Exception as e:
         check("⑥ rank 名单断言可执行", False, f"{type(e).__name__}: {e}")
 
@@ -3218,8 +3055,8 @@ def test_48_multi_skill_orchestration():
         check("③ 四点名仅注入 ≤3 个(MAX_AUTOLOAD 预算)",
               _sk3 and 2 <= len(_sk3[0].get("names") or []) <= 3,
               str(_sk3)[:220])
-        check("③ 溢出技能进一行名单",
-              "[技能提示]" in _txt3, _txt3[-200:])
+        check("③ 溢出技能进技能目录",
+              "[技能目录]" in _txt3, _txt3[-200:])
     except Exception as e:
         check("③ 预算断言可执行", False, f"{type(e).__name__}: {e}")
 
@@ -3399,7 +3236,7 @@ if __name__ == "__main__":
               test_16_web_search_registered_as_common, test_17_tool_tiering,
               test_18_activate_and_auto_activate, test_19_availability_probe,
               test_20_prefetch_trace, test_21_tool_preselect,
-              test_22_context_window_single_source, test_23_preselect_lint,
+              test_22_context_window_single_source,
               test_24_tool_grading, test_25_toolface_preload,
               test_26_accountability_v11, test_27_reset_wiring_observation,
               test_28_closed_loop_consumers,

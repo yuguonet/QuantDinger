@@ -360,6 +360,64 @@ def _ak():
     return ak
 
 
+def fetch_stock_concepts() -> Dict[str, Any]:
+    """全市场 个股→概念 映射（stock_concepts）→ {"rows": [{code, concepts}, ...]}。
+
+    2026-12-24 修复：原 capabilities 引用了**未定义**的 fetch_stock_concepts（
+    取数即 NameError）。现补齐实现：concepts 为概念名**逗号分隔字符串**
+    （对齐 em_basic.stock_tags.concepts 与 basicinfo_db.stock_basic_info.concepts
+    的存储格式）。
+
+    akshare 两段式：stock_board_concept_name_em() 概念清单 →
+    stock_board_concept_cons_em() 逐概念成分股，按 code 聚合后按 code 升序。
+    概念板块约 400 个 ⇒ 逐个走 get_akshare_limiter 排队（同本文件其它接口约定）。
+    空结果一律 raise：is_rows 对空 list 判 True，返回空信封会挡死同族后续源。
+    """
+    get_akshare_limiter().wait()
+    ak = _ak()
+    boards = ak.stock_board_concept_name_em()
+    if boards is None or getattr(boards, "empty", True):
+        raise RuntimeError("akshare 概念板块清单返回空")
+
+    def _col(df, *names):
+        for n in names:
+            if n in getattr(df, "columns", ()):
+                return n
+        return None
+
+    name_col = _col(boards, "板块名称", "概念名称")
+    if not name_col:
+        raise RuntimeError("akshare 概念板块清单缺名称列: %s"
+                           % list(getattr(boards, "columns", [])))
+
+    concepts_by_code: Dict[str, list] = {}
+    for name in boards[name_col].tolist():
+        concept = _ss(name)
+        if not concept:
+            continue
+        get_akshare_limiter().wait()
+        try:
+            cons = ak.stock_board_concept_cons_em(symbol=concept)
+        except Exception as e:
+            logger.warning("[akshare] stock_concepts 概念 %s 成分股失败: %s", concept, e)
+            continue
+        code_col = _col(cons, "代码") if cons is not None else None
+        if not code_col:
+            continue
+        for c in cons[code_col].tolist():
+            code = strip_market_prefix(_ss(c))
+            if len(code) == 6 and code.isdigit():
+                names = concepts_by_code.setdefault(code, [])
+                if concept not in names:  # 同概念重复成分/重复板块名去重
+                    names.append(concept)
+
+    if not concepts_by_code:
+        raise RuntimeError("akshare stock_concepts 解析后为空")
+    rows = [{"code": code, "concepts": ",".join(names)}
+            for code, names in sorted(concepts_by_code.items())]
+    return {"rows": rows}
+
+
 from app.data_sources.provider_basic import register   # noqa: E402
 
 

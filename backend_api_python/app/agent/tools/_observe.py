@@ -14,8 +14,9 @@
 窗口对 jsonl/txt 为落盘切片子集、对 json(dict) 为 payload 等价视图（TOON/JSON，非字节子集）；
 I3 footer 与实际裁切一致；I4 框架层 max_observation_length=0（不与本模块叠加）。
 
-【纯函数】零 LLM、零领域词（除可选的域摘要投影器——由 `domain_packs.wiring`
-按工具名外挂，缺席即空、行为与旧版逐字一致），便于单测。
+【纯函数】零 LLM、零领域词（域摘要投影器由 `domain_packs.wiring` 按工具名外挂，
+缺席即走框架级通用表 `_generic_table`——只按形状（同构 dict-of-dict）投影、不认字段名），
+便于单测。
 落盘/台账失败一律 fail-open：降级为纯窗口输出 + 逐字披露错误，绝不假称已存。
 """
 from __future__ import annotations
@@ -30,20 +31,30 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from ..runtime.artifacts import (
-    artifact_run_dir, atomic_write_text, safe_segment, utf8_prefix, write_artifact_bytes,
+    artifact_run_dir, atomic_write_text, json_block_paths, safe_segment, utf8_prefix,
+    write_artifact_bytes,
 )
 
 # ── 配置项（§8，唯一权威维度是字节；行数仅与 read.py 同源常量）────────────────────
 MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "2048"))  # same-source read.py ReadToolConfig.max_output_bytes
 MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))  # 同源 read.py ReadToolConfig.max_view_lines（默认 2000，env 可覆盖）；FIELD_MAX_BYTES 已随 A 轨字段截断退役删除
 # 大结果只有小预览进主上下文；结构摘要、path、SHA 与 ledger 负责定位完整原件。
-PREVIEW_BYTES = max(4, int(os.getenv("QD_OBS_PREVIEW_BYTES", "512")))
+PREVIEW_BYTES = max(4, int(os.getenv("QD_OBS_PREVIEW_BYTES", "1024")))
 SUMMARY_KEY_BYTES = max(8, int(os.getenv("QD_OBS_SUMMARY_KEY_BYTES", "96")))
 SUMMARY_BYTES = max(256, int(os.getenv("QD_OBS_SUMMARY_BYTES", "1024")))
 SPILL_BYTES = int(os.getenv("QD_OBS_MAX_SPILL_BYTES", str(64 * 1024 * 1024)))
 NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))
 SPILL_ALWAYS = os.getenv("QD_OBS_SPILL_ALWAYS", "1").strip().lower() not in ("0", "false", "off")
 RETENTION_DAYS = int(os.getenv("QD_OBS_RETENTION_DAYS", "7"))
+# 小结果整份内联（2026-12-26）：全量 ≤ INLINE_MAX_BYTES 的结果直接整份进上下文，不再
+# 「1024B 摘要 + 1024B 预览 + 让模型 read_artifact 回读」。实测 screen_candidates 池结果
+# 11.4KB 在 8KB 窗口下要 2 次 read_artifact（其余块 3.8KB + candidates 7.2KB）才能看全，
+# 合计 token 与整份内联相当却多 2 次工具往返。
+# 阈值直接配置为 32768（.env 的 QD_OBS_INLINE_MAX_BYTES；近 5 日 163 个 screen_candidates
+# 产物实测：池结果 68/73 ≤32KB —— 41行 11.4KB ~ 107行 26.5KB、最高 32.5KB，detail 90/90
+# ≤32KB；仅 5 个 126 行大池 53~103KB 超阈，仍走摘要+定向读。其余工具 8~32KB 结果同期
+# 仅十余个，代价可控）。未配置默认 0 = 关闭（保持旧行为，不误伤 envless 场景/测试）。
+INLINE_MAX_BYTES = max(0, int(os.getenv("QD_OBS_INLINE_MAX_BYTES", "0")))
 # 落盘与台账基座锚定到模块位置 app/agent（与 final_answers.jsonl 同源），
 # 不随 cwd 漂移：否则从 backend_api_python/ 跑 CLI 会把台账写进 backend_api_python/traces，
 # 与对拍脚本默认读取的 app/agent/traces 错位、新样本装配不到 corpus（根因修复，非补丁）。
@@ -458,16 +469,195 @@ def _project_summary(tool_name: Optional[str], payload: Any) -> str:
         return ""
 
 
+# 通用表格投影的确定性上限（与领域无关）：行数 / 每行额外字段数 / 短字符串长度。
+# 三者只影响摘要形状，不改语义：超出行数只标「还有 N 行」，超长字符串整项丢弃
+# （正文仍在 artifact 里，可用 json_paths 定向取回）。
+_GENERIC_MAX_ROWS = int(os.getenv("QD_OBS_TABLE_ROWS", "8"))
+_GENERIC_MAX_FIELDS = int(os.getenv("QD_OBS_TABLE_FIELDS", "12"))
+_GENERIC_STR_MAX = int(os.getenv("QD_OBS_TABLE_STR_MAX", "40"))
+
+
+def _fmt_num(value: Any) -> str:
+    """数值紧凑化：整数不带小数，浮点保留 2 位（turnover=9.152716636657715 这类 19 字节纯浪费）。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if num == int(num) and abs(num) < 1e15:
+        return str(int(num))
+    return ("%.2f" % num).rstrip("0").rstrip(".")
+
+
+def _generic_scalars(obj: Any, depth: int = 0) -> list:
+    """摊平标量（嵌套 dict 用 a.b，最多下钻一层）；跳过长文本/空值/布尔。"""
+    out = []
+    if not isinstance(obj, dict):
+        return out
+    for key, value in obj.items():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (str, int, float)):
+            if value is None or value == "":
+                continue
+            if isinstance(value, str) and len(value) > _GENERIC_STR_MAX:
+                continue
+            out.append((str(key), value))
+        elif isinstance(value, dict) and depth < 1:
+            out.extend(("%s.%s" % (key, k2), v2)
+                       for k2, v2 in _generic_scalars(value, depth + 1))
+    return out
+
+
+def _dict_children(mapping: Any) -> list:
+    """`{k: {...}}` → [(k, {...})]，跳过非 dict 子项（列表/标量交给结构摘要）。"""
+    if not isinstance(mapping, dict):
+        return []
+    return [(k, v) for k, v in mapping.items() if isinstance(v, dict)]
+
+
+def _homogeneous(rows: list) -> bool:
+    """行是否同构（各行至少共享 2 个同名键）：表格只对同构行有意义。
+
+    `{counts:{...}, details:{code:{...}}}` 这种「统计块 + 记录表」混合的顶层
+    不同构，真正的行集合在下钻一层的 details 里。
+    """
+    if not rows:
+        return False
+    common = set(rows[0][1].keys())
+    for _, row in rows[1:]:
+        common &= set(row.keys())
+    return len(common) >= 2
+
+
+def _columnar_rows(mapping: Any) -> list:
+    """列式 `{columns:[列名], rows:[[值...] | {列名:值}]}` → `[(行标签, {列名: 值})]`。
+
+    【为什么需要·2026-12-25 实测】`screen_candidates` 池模式的候选表是列式的
+    （`columns` 23 列 + `rows` 50+ 行），定制投影删除后由通用表兜底，但通用表只认
+    同构 dict-of-dict ⇒ 列式表**完全不可摘要**，且同层 `sector_focus`（2 个 dict）
+    被误当成"记录集合"顶在最前 ⇒ 模型看不到候选，连发 18 次 `read_artifact`
+    盲翻 artifact 直到步数耗尽。列式是「表」的显式声明，比形状猜测更可靠。
+
+    【口径】只做结构与列名映射，不认字段语义；首列同时作行标签（代码/名称），
+    非字符串首列退回序号。`rows` 元素不是 list/dict 时跳过该行（不臆造）。
+    """
+    if not isinstance(mapping, dict):
+        return []
+    cols, rows = mapping.get("columns"), mapping.get("rows")
+    if not (isinstance(cols, list) and cols and isinstance(rows, list) and rows):
+        return []
+    if not all(isinstance(c, str) and c for c in cols[:16]):
+        return []
+    out: list = []
+    for i, row in enumerate(rows):
+        if isinstance(row, dict):
+            rec = {str(k): v for k, v in row.items() if isinstance(k, str)}
+        elif isinstance(row, (list, tuple)):
+            rec = {cols[j]: v for j, v in enumerate(row) if j < len(cols)}
+        else:
+            continue
+        if not rec:
+            continue
+        first = rec.get(cols[0])
+        label = str(first) if isinstance(first, (str, int, float)) and str(first).strip() \
+            else str(i + 1)
+        out.append((label, rec))
+    return out
+
+
+def _generic_rows(payload: Any) -> list:
+    """定位「记录集合」：显式列式优先；否则顶层同构行；再否则下钻一层取最大者。
+
+    只下钻一层（`{count, data:{code:body}}` / `{day, counts, details}` 是两种
+    最常见的包装形态），再深就交给结构摘要 + json_paths 定向读取。
+    """
+    col = _columnar_rows(payload)
+    if col:
+        return col
+    top = _dict_children(payload)
+    if _homogeneous(top):
+        return top
+    best: list = []
+    best_col: list = []
+    for _, value in top:
+        inner = _dict_children(value)
+        if _homogeneous(inner) and len(inner) > len(best):
+            best = inner
+        col = _columnar_rows(value)
+        if len(col) > len(best_col):
+            best_col = col
+    return best_col if len(best_col) > len(best) else best
+
+
+def _generic_row_line(key: Any, value: Any, byte_budget: int) -> str:
+    """单个记录 → 一行：行首固定保留前 3 个短字符串（名称/分类等定性字段），
+    其后数值（round 2）、剩余短标量；超出行预算时从尾部整项丢弃。"""
+    scalars = _generic_scalars(value)
+    parts = ([str(v) for _, v in scalars if isinstance(v, str)][:3]
+             + ["%s=%s" % (k, _fmt_num(v)) for k, v in scalars
+                if isinstance(v, (int, float))]
+             + ["%s=%s" % (k, v) for k, v in scalars if isinstance(v, str)][3:])
+    parts = parts[:_GENERIC_MAX_FIELDS]
+    label = str(key)
+    # 行标签已给出实体标识（代码/键名），行内重复值（如 code 字段）与重复项一律去重
+    uniq: list = []
+    for part in parts:
+        if part and part != label and part not in uniq:
+            uniq.append(part)
+    parts = uniq
+    line = " ".join([label] + parts)
+    while parts and len(line.encode("utf-8")) > byte_budget:
+        parts.pop()
+        line = " ".join([label] + parts)
+    return line
+
+
+def _generic_table(payload: Any, budget: int = 0) -> str:
+    """通用表格投影：记录集合 → 每行一个子对象（框架级，与领域无关）。
+
+    为什么存在：为单个工具写定制投影没有通用性（每加一个工具就要再写一份）。
+    本函数只认形状与同构性，不认字段名，于是任何新工具的「多候选/多实体」
+    结果都自动获得结论级摘要；细节仍在 artifact 里，可用 json_paths 定向取回。
+    表最多占摘要预算的 3/5（其余留给结构摘要与 footer，避免表把 `[json_paths]` 挤掉）。
+    """
+    rows = _generic_rows(payload)
+    if not rows:               # 单对象/无同构行：结构摘要已足够，不生成表
+        return ""
+    total = len(rows)
+    limit = budget or max(256, SUMMARY_BYTES * 3 // 5)
+    shown = rows[:_GENERIC_MAX_ROWS]
+    head = "[table] %d row%s\n" % (total, "" if total == 1 else "s")
+    # 每行预算按「行数 + 1」均分，预留一行给「还有 N 条」提示
+    row_budget = max(40, (limit - len(head.encode("utf-8"))) // (len(shown) + 1))
+    lines, used = [], len(head.encode("utf-8"))
+    for key, value in shown:
+        line = _generic_row_line(key, value, row_budget)
+        size = len(line.encode("utf-8")) + 1
+        if used + size > limit:
+            break
+        lines.append(line)
+        used += size
+    hidden = total - len(lines)
+    if hidden > 0:
+        lines.append("…(%d more; use read_artifact json_paths for the rest)" % hidden)
+    return head + "\n".join(lines)
+
+
 def _shape_summary(payload: Any, form: str, total_bytes: int, records: int,
                    tool_name: Optional[str] = None) -> str:
     """大结果的确定性有界结构摘要；不调用 LLM，不复制整份正文或长键。
 
-    域投影（可选）排在结构摘要**之前**：预算不够时先保结论级数值、再砍结构行，
-    末尾的「用 read_artifact 续读」提示始终保留（它是明细回读的唯一引导）。
+    结论级摘要排在结构摘要**之前**：域投影优先（域 pack 声明过的工具），缺席时用
+    框架级通用表（`_generic_table`，只认形状不认字段名）；预算不够时先保结论、再砍
+    结构行，末尾的「用 read_artifact 续读」提示始终保留（它是明细回读的唯一引导）。
     """
     lines = ["[Large result externalized: type=%s records=%d bytes=%d]"
              % (form, records, total_bytes)]
     if isinstance(payload, dict):
+        # 可用块路径排在最前：预算不够时优先保它（比 keys 更能减少回读轮次）
+        hints = json_block_paths(payload)
+        if len(hints) >= 2:
+            lines.append("[json_paths] " + " | ".join(_summary_key(h) for h in hints))
         keys = [_summary_key(k) for k in payload.keys()]
         lines.append("object keys: " + ", ".join(keys[:20]) + (" …" if len(keys) > 20 else ""))
         nested = []
@@ -485,10 +675,18 @@ def _shape_summary(payload: Any, form: str, total_bytes: int, records: int,
             lines.append("record keys: " + ", ".join(_summary_key(k) for k in list(first)[:20]))
     tail = "Only a bounded raw preview is inline; use read_artifact to retrieve exact windows."
     body = "\n".join(lines)
+    budget = SUMMARY_BYTES - len(tail.encode("utf-8")) - 1
+    # 结构行（json_paths / object keys）先占预算、表只吃剩余——旧实现把表放前面再整块
+    # 尾部截断，表一胖就把「去哪读」的指针行截掉（实测 screen_candidates 摘要截在
+    # object keys 的 "session," 处）。域投影器不按预算裁，保持其在前（既有契约）。
     proj = _project_summary(tool_name, payload)
     if proj:
         body = proj + "\n" + body
-    budget = SUMMARY_BYTES - len(tail.encode("utf-8")) - 1
+    else:
+        table_budget = max(0, budget - len(body.encode("utf-8")) - 1)
+        table = _generic_table(payload, table_budget) if table_budget >= 160 else ""
+        if table:
+            body = body + "\n" + table
     if len(body.encode("utf-8")) > budget:
         marker = "\n…(summary capped)"
         keep = max(1, budget - len(marker.encode("utf-8")))
@@ -603,12 +801,18 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     #    的等价视图**（数据零丢失），磁盘紧凑 JSON 仍为权威真源。I2 由此放宽：json 路径不再要求
     #    「窗口是落盘字节前缀」，因 TOON 与 JSON 是等价再编码；jsonl/txt 仍维持字节切片子集。
     #  · jsonl/txt/scalar → 维持「落盘文本切片」（list=行=记录，read 可按 offset 寻址）。
+    #  · 小结果整份内联（INLINE_MAX_BYTES）：给足预算让窗口直接装下全量；仍被行数上限截断
+    #    （>MAX_LINES 行）时 capped=True，照旧落回 _large_preview 摘要路径。
+    inline_small = 0 < INLINE_MAX_BYTES and total_bytes <= INLINE_MAX_BYTES
+    win_budget = MAX_BYTES
+    if inline_small:
+        win_budget = (total_bytes + 2048) if form == "json" else (total_bytes + 1)
     if form == "json":
-        window, capped, _has_table = _toon_window(payload, MAX_BYTES)
+        window, capped, _has_table = _toon_window(payload, win_budget)
         shown = 1
         window_encoding = "toon" if _has_table else "json"
     else:
-        window, shown, capped = _window_text(full, form, MAX_BYTES, MAX_LINES)
+        window, shown, capped = _window_text(full, form, win_budget, MAX_LINES)
         window_encoding = form
     continuation, next_pos = ("line", shown + 1) if form == "jsonl" else ("byte", 0)
     preview_size = len(window.encode("utf-8"))
@@ -659,6 +863,7 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
         "out_file": abs_path or None, "bytes": total_bytes, "records": records,
         "window": (0, shown), "capped": capped, "sha256": sha, "success": True,
         "window_encoding": window_encoding, "externalized": capped,
+        "inline_small": bool(inline_small and not capped),
         "preview_bytes": preview_size,
         "continuation": {continuation: next_pos} if capped else None,
     }

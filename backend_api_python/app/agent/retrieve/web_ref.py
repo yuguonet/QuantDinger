@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 """外部方法参考（web reference）—— **唯一实现**，三条链路共用。
 
-【三个调用方（检索实现 / 缓存 / 措辞只有这一份）】
-  1. 路由降级（`qd_plan.plan_prerun`）：路由 LLM 不可用、落正则/词面兜底 ⇒
-     先检索方法参考，再跑 plan（跳过"盲规划"）。
-  2. 首轮 plan 判坏（no_pick / lint 作废）⇒ 检索后**带参考重规划**（同一接线处）。
-  3. 执行层回炉（`cards/web_ref` 的 on_replan）⇒ 注入 `_replan_hint` 供下一轮规划。
+【唯一调用方（检索实现 / 缓存 / 措辞只有这一份）】
+  执行层回炉（`cards/web_ref` 的 on_replan）⇒ 注入 `_replan_hint` 供下一轮规划。
+  （run 前预选 LLM 的两处预检索已随该路径退役删除。）
 
 【口径：参考 ≠ 证据】
 文本只进**规划输入**（plan task / replan hint），不进 `observation_corpus`，
@@ -66,18 +64,21 @@ _LOCK = threading.Lock()
 
 # ── 开关 ──────────────────────────────────────────────────────────────
 def mode() -> str:
-    """当前模式：off / shadow / active（未设置/非法值回落 **active**）。
+    """当前模式：off / shadow / active（未设置/非法值回落 **off**）。
 
-    【为什么默认 active（2026-12-22 用户裁定转正）】shadow 期已观测到三路都能
-    正常触发（回炉 2~3 条命中、版本2 no_pick 预检索命中），参考带「非证据」声明
-    且不进 observation_corpus，风险可控 ⇒ 默认注入。要回退观测口径：
-    `QD_WEB_REF=shadow`（只检索不注入）或 `=off`（全关）。
+    【为什么默认 off（2026-12-24 用户裁定）】实测为**负作用**：回炉轮把网络
+    搜来的「方法与排查」注进 `_replan_hint`，代码/闲聊类任务里全是噪音，还会
+    诱导模型引用网络数字（溯源门拦截率上升）。卡片 `anti_pattern.kill_criteria`
+    早已写明「参考里的数字被当数据引用 → 回退」，现按该判据关停，**暂不删除**
+    实现（待找到更好的接线位置再开）。
+    另一个变化：`plan_prerun` 的两处预检索已随预选 LLM 退役删除，现在只剩
+    `cards/web_ref` 的 on_replan 一路。
 
     注意与 `cards/web_ref/card.yaml` 的 `switch.default` 保持同值——两处不一致会
     出现「卡片 active、服务路径不注入」的错位。
     """
     raw = (os.getenv("QD_WEB_REF") or "").strip().lower()
-    return raw if raw in ("off", "shadow", "active") else "active"
+    return raw if raw in ("off", "shadow", "active") else "off"
 
 
 def enabled() -> bool:

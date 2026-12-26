@@ -256,7 +256,7 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
     Returns:
         酿造结果列表 [{"chain_name", "status", ...}]，失败项带 error。
     """
-    from .store import query_brew_candidates, query_brew_ready, get_run_tree_digest, get_tool_weights, get_brew_states, set_brew_state
+    from .store import query_brew_candidates, query_brew_ready, get_run_tree_digest, get_brew_states, set_brew_state
 
     _today = date.today()
     states = {s["chain_name"]: s for s in get_brew_states()} if trigger == "auto" else {}
@@ -320,10 +320,11 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
     # 统一出口 `app.agent.llm` 后 provider/model 只有一套解析逻辑，不存在两套
     # 解析链打架的问题，这段也就没有存在理由了 —— LLM 在真正调用处按需取。
 
-    # 工具质量上下文（领域无关：签名清单=全 provider；低权重名单=回测统计）
+    # 工具签名清单上下文（领域无关：取自全 provider）
+    # 2026-12-24：`qd_agent_weights` 的 tool 层退役（用户裁定「删除工具权重 + 惩罚问责闭环」），
+    # 原「低权重工具名单」提示段一并删除——它读的就是该层的读侧通道。
     provider = None
     signatures = "（不可用）"
-    low_tools = "（无数据）"
     try:
         from ..tools._base import ToolProvider
         # ★  修：原来 get_default() 为 None 时自建 provider 且把
@@ -336,15 +337,8 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
         if provider:
             from ..utils.prescan import prescan_tools
             signatures = prescan_tools(provider, limit=40, query="")
-        from .store import get_tool_weights as _gtw
-        weights = _gtw()
-        # S5：阈值改用模块常量 LOW_WEIGHT_THRESHOLD（单一事实源），
-        # 与 task_agent.py plan 提示处同源。「工具差」三源口径不同
-        # （熔断=连续失败/权重=回测胜率/此处=低胜率名单）。
-        low = sorted(n for n, w in weights.items() if w < LOW_WEIGHT_THRESHOLD)
-        low_tools = ", ".join(low[:15]) if low else "（暂无低权重工具）"
     except Exception as e:
-        logger.warning("[Brewer] 工具质量上下文获取失败（继续酿造）: %s", e)
+        logger.warning("[Brewer] 工具签名清单获取失败（继续酿造）: %s", e)
 
     template = _load_brew_template()
     results = []
@@ -378,7 +372,6 @@ def brew_skills(min_runs: int = 5, limit: int = 3, trigger: str = "auto") -> lis
             user_query=digest.get("user_query", ""),
             plan=digest.get("plan", "") or "（无）",
             signatures=signatures,
-            low_weight_tools=low_tools,
             steps=steps_txt or "（无步骤记录）",
             skill_name=skill_name,
         )

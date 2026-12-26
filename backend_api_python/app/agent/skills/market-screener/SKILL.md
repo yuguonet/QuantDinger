@@ -65,15 +65,33 @@ screen_candidates(day="", max_candidates=10, codes=["000888", "600519"])
 | `candidates[]` | **全池紧凑事实**（每只一行，展示顺序=加权排序分降序，**不代表定档结论**），字段见下 |
 | `live_watch[]` | 盘中资金为王前列（仅盘中，盘后 `[]`），见 §六 |
 | `regime` | 大盘/板块强度事实 `market`/`board_strength`（**只作参考**）。**盘中**=实时广度+板块成员涨跌；**非盘中（盘前=上一交易日盘后）**=数据日收盘口径（涨跌停/炸板率/资金方向 + 板块资金榜，`up_ratio/vs_index_pp` 为 null=无实时宽度）。**不再为空**，直接用，不要再去外面另取大盘广度/板块数据 |
-| `counts` | 池计数 `universe/kept/pools/pool_rows`（全池行数）/`pool_returned`（实际返回行数；默认等于 `pool_rows`，若发生截断则小于它） + `watch_scored`/`watch_ranked`（仅盘中） |
+| `counts` | 池计数 `universe/kept/pools/pool_rows`（全池行数）/`pool_returned`（实际返回行数；默认等于 `pool_rows`，若发生截断则小于它）+ `watch_scored`/`watch_ranked`（仅盘中）；不输出各池 gate drop 计数 |
+
 | `unknowns[]` | 未获取维度（**必须如实写进结论**） |
 | `source_errors` / `cache_hits` | 数据源失败明细／命中缓存的源（说明新鲜度，不改结论） |
 
-`candidates` 是**表格**：`{columns:[...], rows:[[...],...]}`，每行按 `columns` 顺序取值。**默认返回全部候选、不截断**；展示顺序按加权分降序（龙头 +3、涨停 +7、热榜40~100 +1、两连板 +2；跟风 -1、换手<5%或>20% -1、封板资金<5000万 -3、烂板>2 -3、上龙虎榜 -3；同分涨停优先，再按 龙头档→|2−连板|→封单↓→代码）；行序仅作初筛参考，定档仍按 §3.1。行数看 `counts.pool_rows`/`pool_returned`。
+`candidates` 是**表格**：`{columns:[...], rows:[[...],...]}`，每行按 `columns` 顺序取值。**默认返回全部候选、不截断**；展示顺序按加权分降序（涨停 +7、涨停且 `open_count>2` +2、热榜40~100 +1、两连板 +2；换手<5%或>20% -1、上龙虎榜 -3；封板资金<5000万、龙头、跟风不加权；同分涨停优先，再按 龙头档→|2−连板|→封单↓→代码）；行序仅作初筛参考，定档仍按 §3.1。行数看 `counts.pool_rows`/`pool_returned`。
 
 `columns` 依次为：
-`code,name,theme,theme_kind,lead_type,lead_kind,zt_streak,wave_days,wave_zt,seal_yi,open_count,hot_rank,pos20,dist_ma20_pct,structure,r1,r5,r20,heavy,high_position,flow_double_negative,flow_still_out,limit_up`
+`code,name,t3_win_rate,t3_risk,prev_zt_grade,theme,theme_kind,lead_type,lead_kind,zt_streak,wave_days,wave_zt,seal_yi,open_count,hot_rank,pos20,dist_ma20_pct,structure,r1,r5,r20,heavy,high_position,flow_double_negative,flow_still_out,limit_up`
 
+- 所有池闸均已在 `_collect` 进入 universe 之前执行；`_apply_filter` 不再执行任何池闸或公共高位/KDJ。**龙虎榜闸第一步执行；其未命中集合仅内部用于跨池剔除**（从 zt/broken/hot/lianban/prev_zt 同步去掉），**不输出 drop 明细/计数/rejected 数据**；其它池先去掉该未命中集合，再各自过闸；命中 lhb 闸的股票允许留在其它池。**闸与打标是两套独立规则**：闸决定谁进 universe；进入 universe 后按各池打标条件直接写 `t3_win_rate`（历史 T+3 胜率字符串，如 `"70.5%"`），不再输出 `grade=普通/优秀`。各池“命中打标条件 / 未命中”的历史 T+3 胜率（最新 40 日 2026-10-27~12-21 复核）：① 涨停池 `KDJ当日金叉`：69.0% / 50.5%；② 炸板池 `close<=MA20 + KDJ当日金叉 + RSI14 30~50`：69.7% / 46.9%；③ 龙虎榜 `KDJ当日金叉 + MACD零轴下 + RSI14>=50`：77.3% / 52.9%；④ 人气榜 `MA空头排列 + 近5日MA5下穿MA20 + RSI14 30~50`：73.9% / 53.4%；⑤ 昨日首板 `20<=KDJ K<50`：70.4% / 48.0%；⑥ 连板池 `RSI14 30~50`：80.0% / 57.9%。多池取所属池中最高的适用分组胜率。
+
+- **涨停池流程**（2026-12-25 严格顺序）：原始涨停池 → 去连板池股票 → **去龙虎榜闸未命中股票** → **涨停池闸 = 高位+KDJ**（高位剔除；KDJ当日金叉 或 K 20~50 保留）→ 进 universe；`pools["zt"]` 不再含连板来源，但可含 lhb 闸命中的龙虎榜股票。
+
+- **炸板池流程**（2026-12-25 严格顺序）：原始炸板池 → **去龙虎榜闸未命中股票** → `_broken_gate_filter`（`MACD近5日金叉` 且 `KDJ超买(K>=80 或 J>90)` 剔除）→ 进 universe；命中剔除者不进入 `pools["broken"]`/universe。
+- **龙虎榜正向并行闸**（2026-12-25，第一步执行，已替换 formula_d）：原始龙虎榜 → 正向并行闸 → universe；龙虎榜成员**未命中**以下三路 OR 即内部标记为未命中，并从其它五池（zt/broken/hot/lianban/prev_zt）、universe、daily 全部剔除（不输出任何 drop 数据）：
+  1. `M`：`机构买入>=2家` 且 `涨停池换手>=10%`（只可能命中当日涨停股，用原始涨停池含连板；已去掉封单比）；
+  2. `T1`：`KDJ当日金叉` 且 `RSI14 30~50`（不要求涨停，适用全部龙虎榜）；
+  3. `T4`：`近5日MA5下穿MA20` 且 `KDJ当日金叉`（不要求涨停，适用全部龙虎榜）。
+  非涨停龙虎榜只能走 T1/T4；数据缺失不保留（正向白名单默认拒绝）。
+- **人气榜(hot)正向闸**（2026-12-25，进入 universe 之前执行）：原始人气榜 → 去掉龙虎榜闸未命中股票 → 正向闸 → universe；hot 成员需满足
+  `MA20下弯 且 (KDJ当日金叉+KDJ K 20~50 或 近5日MA5下穿MA20 或 MA空头排列)`；
+  未命中只移除 `hot` 归属（若该票仅来自 hot 则不进 universe，其它池归属不受影响）；只过滤，不产生 drop/计数/rejected 记录。
+- **昨日首板(prev_zt)闸**（2026-12-25，进入 universe 之前执行）：原始昨日涨停池 → 去掉龙虎榜闸未命中股票 → prev_zt闸 → universe；今日已在涨停池（含连板）的股票移除 `prev_zt` 归属；其余需 `MA空头排列 或 MA20下弯`，保留者仅 `20<=KDJ K<50` 标 `prev_zt_grade="优"`（旧打标字段保留；`t3_win_rate` 已直接给 70.2%/48.1%）；未命中只移除 `prev_zt` 归属（仅 prev_zt 来源则不进 universe）；只过滤，不产生 drop/计数/rejected 记录。
+- **连板池**（与涨停池平级的六池之一）：原始 `limit_up_pool` 中 `continuous_zt_days>=2` 的股票独立成池（不是从 `pools["zt"]` 再拆分；`zt` 是首板、`lianban` 是连板，两者共享同一份原始行但平级）；不设额外池闸；仅去掉龙虎榜闸未命中股票。
+- `t3_risk="T+3差"` 仅标记连板池 `DIF% (DIF/close*100) = 0~2` 的票，**只标记不加闸**。
+- `prev_zt_grade="优"` 仅标记保留在 `prev_zt` 池且 `20<=KDJ K<50` 的票；其它为 null。
 - `flow{r1,r5,r20,heavy}` 摊平成 4 列。
 - **几天几板**：`wave_days`=几天，`wave_zt`=几板（例：4天2板 → `wave_days=4, wave_zt=2`；3天2板 → `3,2`）。断波口径：从最近涨停向前数，连续 3 个无涨停日即断波（前3天无涨停）；窗口内涨停占比 **≥50%** 才成立（4天2板=2/4=50% 算；`100011` 前3天无涨停，断波后只算最后2天=2连板，不算6天3板）；不足则丢掉窗口内最早涨停继续收窄；缺失为 null。
 - `zt_streak`=高度（优先 `wave_zt`，回退连续/昨日首板/连板口径；炸板票按触及涨停 +1）。
@@ -90,6 +108,20 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 
 ## 三、判断（这是你的工作）
 
+### 3.0 环境闸（前置，有否决权：先于 §3.1 定档生效，2026-12-26 用户裁定）
+
+判据（任一命中即关闸）：`market.cautious=true` **或** `broken_rate>=30`。
+
+关闸后本日输出口径：
+- **① 只写一句**「今日无高胜率标的（环境闸：大盘谨慎 / 炸板率 XX%）」，**不画买点表、不给 buy_zone/stop/T+1 把握度**；
+- 其余票全部进 ② 观察区（只数 + 前 3 只名字，禁止逐只列）；
+- ② 里必须写明关闸依据的具体数字（涨跌停家数、`broken_rate`、`net5_sum_yi`），不得只写"环境偏弱"。
+
+依据：涨停板全体 T+3 均值 −0.07%、胜率 49.0%（40 决策日，`tmp/bt_groups_40d_v5_oc.log`）；
+环境偏弱时"缩小范围"只是选股口径，不改变负期望本身。**本闸为纪律闸，尚未按 `cautious`
+分组做专项回测**（口径待补，先按用户裁定硬执行）；若要放开，用 `market.cautious=false`
+且 `broken_rate<30` 的交易日对照统计后再改。
+
 ### 3.1 六档判据（按顺序，命中即定档，后续不再翻）
 1. **证据不足**：无 `structure` 或 `structure=未知`（K线/资金都缺）。
 2. **深亏高发区**：`dist_ma20_pct>15` **且** `pos20>95`（位置硬否决）。
@@ -100,6 +132,14 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
    - 所属板块未进资金榜前 5（板块数据可用时：用本票 `theme_kind` 选 `sector_focus.industry` 或 `.concept` 的 `top` 名单，再看本票 `theme` 是否在前 5；缺板块数据时不据此降档）。
 6. **观察区**：其余（震荡/高位/资金缺失）。
 
+> **档位 ≠ 可买清单（2026-12-26 实测纠偏）**：§3.1 只判「档」——它决定 ② 里写
+> 机会区/观察区/偏空区的依据与 T+N 方向，**不决定能不能进 ①**。进 ① 必须**另外**
+> 依次过 §3.0 环境闸 → §3.7 准入 → §3.3 资金闸。
+> 实测反例（2026-12-25 收盘那轮）：两只 `open_count=2/1` 的首板被判成机会区后
+> 直接写进 ① 并给了买点区间与止损——违反 §3.7「`open_count<=2` 降级」条。
+> **机会区里的首板票（`limit_up=true` 且 `open_count<=2`）永远进不了 ①**，
+> 只能进 ② 并标「非高胜率档」。
+
 只按事实判断，**不折算总分、不二次加权、不写加权表**。
 
 ### 3.2 排序（自定，但结果要可复述）
@@ -109,7 +149,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 
 ### 3.3 资金闸（**有否决权**：优先级在 §3.7 准入之后、进①清单之前）
 
-> 顺序：先过 §3.7 准入（资格）→ **再过本节资金闸（否决）** → 才能进 ① 可买清单/次日候选。
+> 顺序：先过 §3.0 环境闸 → 再 §3.7 准入（资格）→ **最后过本节资金闸（否决）** → 才能进 ① 可买清单/次日候选。
 > 被本节否决的票**只能进 ② 观察区**，并写明否决原因；**不得**出现在 ① 里（2026-12-24 实测：曾一边写“按 §3.3 回避”一边把它塞进可买清单）。
 > ⚠ 本节阈值**尚未做同口径回测验证**，按用户裁定保留否决权；如后续回测显示无区分度再降级。
 
@@ -149,7 +189,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
   - 板块强弱：`up_ratio≥0.6` 且 `vs_index_pp>0` → 偏强；`up_ratio<0.4` → 偏弱；其余为中。
   - 行业资金集中度：`sector_focus.concentration` = 前3/全部净流入；`≥0.5` = 资金集中在少数板块；`<0.5` = 资金分散、无明确主线。
   - 盘中指数资金为正（`market.intraday_direction=="inflow"`）但行业 `breadth_in_pct<50` → 疑似权重护盘，中小盘更弱。
-  - 大盘谨慎（`market.cautious`）或炸板率偏高（`broken_rate≥30%`）→ 缩小范围，只看资金榜前列板块龙头，跟风慎选/轻仓，接力打折。
+  - 大盘谨慎（`market.cautious`）或炸板率偏高（`broken_rate≥30%`）→ **不是"缩小范围"，而是 §3.0 环境闸关闸**：① 不出可买清单、不给买点/止损/把握度，只出 ② 观察区。
   - 近5日 `direction_seq_5d` 中 `outflow≥3` 日 → 资金偏弱，控制仓位。
   - 大盘撕裂 → 按撕裂选：指数弱而宽度强时优先强势板块内**资金靠前**的票，不追高位补跌权重。
   - 大盘偏强（`width`/`sentiment` 均强/偏强）→ 放开候选与板块范围，龙头+跟风都可考虑；偏弱 → 缩小范围，只看资金榜前列板块龙头，跟风慎选。
@@ -171,7 +211,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 4. 只对最终入选的少数几只调 `codes=[...]` 取 detail 补买点/止损。
 
 **两条数据源红线（2026-12-24 实测教训：曾误把 rejected 当 kept，错报「无机会区」）**
-- `high_position=true` 的票**不可能出现在 `candidates` 里**——入口 `_apply_filter` 已整体剔除高位。若在 candidates 里看到 `high_position=true`，说明你读的是 `universe`/`rejected`/`live_watch` 而非 candidates，**必须重查，不得据此下「无机会区」结论**。
+- `high_position=true` 的票**不可能出现在 `candidates` 里**——入口 `_apply_filter` 已整体剔除高位，且要求 KDJ 当日金叉或 K 20~50。若在 candidates 里看到 `high_position=true`，说明你读的是 `universe`/`rejected`/`live_watch` 而非 candidates，**必须重查，不得据此下「无机会区」结论**。
 - `codes` 明细模式**能从 universe 取到被剔除的票**（高位票也能查出明细）——「detail 查得到」≠「在可买池」；只有 `candidates` 里的代码才是候选。
 
 **正向准入（可买清单优先只放这一类）**
@@ -184,7 +224,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 
 **降级（不删票，只是不给买点：列观察区/备选 + 一句原因）**
 - `limit_up=true` 但 `open_count<=2`：45.9%，比烂板低 14.8pp → 降级，标「非高胜率档」。
-- **炸板池**（`limit_up=false` 且当日冲板未封住）：T+3 45.6%、均值 −0.54% → 降级，只列观察区。
+- **炸板池**（`limit_up=false` 且当日冲板未封住）：整体 T+3 45.6%、均值 −0.54% → 降级，只列观察区；`MACD近5日金叉 + KDJ超买` 的炸板票已由入口闸直接剔除，不进入候选。
   ⚠ 不要连带降级昨日涨停：`prev_zt`（昨日涨停、今日未涨停）T+3 **50.1%**、T+2 49.8%，反而高于基线 4.4pp，可作备选。
 
 **只展示、不参与任何取舍**
@@ -204,7 +244,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 ```
 <标题：具体日期锚定，如「2026-12-21 参考」；禁止「明日/今天/次日」>
 
-① 可买清单 / 次日候选（放最前，**只列通过 §3.7 准入的票**，按 §3.2 排序）：
+① 可买清单 / 次日候选（放最前，**只列同时通过 §3.0 环境闸与 §3.7 准入的票**，按 §3.2 排序）：
    · **盘前 / 盘后**（`session.mode = premarket|postmarket`）→ 标题写「① 可买清单」，列：
      `代码｜名称｜买入方式(A次日开盘/B当日回踩)｜买点区间｜止损(stop)｜方向 T+1(把握)｜T+3｜T+5`
    · **盘中**（`intraday|auction`）→ 标题写「① 次日候选（买点待下一盘前给）」，**只列**：
@@ -249,7 +289,7 @@ pool **不含** `buy_zone/stop/pools/lead_role/turnover/ma5/ma10/ma20/ret5_pct/v
 - **`flow_pattern`（资金形态，标注不参与定档）**：`先撤后回`(20日<−10% 且 5日>5%)=有利形态须写进依据但不得上调档位；`持续流入`=兑现风险提示（回测显著跑输）；`持续流出`=只陈述不下结论。`flow_worst_pos` 落 4~5 须标「近两日大额流出」。
 - **盘中 VWAP**：`states.vwap`=当日成交量加权均价，`px_vs_vwap`=均价上/下/附近（±0.15%）=当天多空成本线；盘后无此项。
 - **盘中实时位置（detail）**：`live.last/change_pct/fund_ratio/zone_state/in_zone/above_zone_pct/below_stop`；`buy_zone` 是**数据日收盘/MA5 的回踩参考区间**，盘中现价常高于它（`above_zone_pct>0`）——此时 `zone_state=高于区间上沿，等回踩`，**不是今日可买价**，按 §3.5 **仅 B 类受限**（A 类烂板票按次日开盘买，不受此限）。`live_watch.tradeable` 仅表示昨日是否在 kept 池内（非高位），不代表今日可买。
-- **均线/MACD**：`ma_align`(多头/空头/纠缠)、`ma20_slope`(上翘/走平/下弯，±0.3%)、`ma_cross`(近5日 MA5 上/下穿 MA20)、`macd_pos`(零轴上/下)、`macd_cross`(金叉/死叉/多头/空头排列)、`macd_hist`(红/绿柱放大·缩短)，均来自同一份 K 线，只作印证。
+- **均线/MACD**：`ma_align`(多头/空头/纠缠)、`ma20_slope`(上翘/走平/下弯，±0.3%)、`ma_cross`(近5日 MA5 上/下穿 MA20)、`macd_pos`(零轴上/下)、`macd_cross`(近3日金叉/死叉/多头/空头排列)、`macd_gold5`(近5日金叉布尔)、`macd_hist`(红/绿柱放大·缩短)，均来自同一份 K 线，只作印证。
 - **`live_watch`（盘中）**：`fund_ratio`=当日净额÷流通市值×100（已按盘子归一，可跨票比），`tradeable`=昨日是否在 kept 池内（非高位），`limit_up`=按实时涨幅判的当日封板，`pools`=**昨日六池**归属（不是今日状态）。口径是「资金为王」，涨幅只作第二参照。
 
 

@@ -647,6 +647,7 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 |---|---|
 | **选技能** | ✅ **2026-10-17 改为 LLM 语义选择**：预选器从技能目录里点名（`plan.skill`）⇒ 该名经 `skill_hint` **覆盖** `_rank_skills` 的关键词 top-1，且**绕过** `_SKILL_INJECT_MIN`（该阈值防的是**弱关键词**误注大正文，显式点名不属于它要防的情形）。非法/幻觉名 ⇒ 丢弃回落关键词（fail-open，不猜不静默）。`_rank_skills`（词典分 + 范围信号 + 意图信号 + `_FINANCE_GATE`）**降级为 fallback** 保留，未删 |
 | **注入** | 渐进式（2026-10-20 起）：`_skill_block` = **使用场景（首个 `##` 段）** + `[技能大纲]`（小节清单）+ `[按需读取]` 路标；**不再盲截正文**。小技能（≤2200）仍全文。**执行型技能不注正文**：命中 `EXECUTABLE_SKILLS` 时改注**分发卡片** `_dispatch_card()`（≤600 字符门禁） |
+| **可见性**（2026-12-24，学 Claude Code 渐进披露） | `[技能目录]` **无条件常驻**本轮 task：所有「未注入正文」的技能逐行给「名字：一句话适用场景（≤60 字）」，并说明命中适用场景时先 `read_skill(name=…)` 取正文。此前可见性 = BM25 命中 ∧ 金融闸门 ∧ 非 G 模式，三者任一不成立模型就看不到任何技能名（实测「帮我看看贵州茅台明天走势」BM25 全 drop ⇒ 连 auto-agent 存在都不知道）。目录只给能力清单、不给推理脚手架；正文注入的 auto/rank 判定与预算（`QD_SKILL_MAX_AUTOLOAD`）不变 |
 | **去重** | `_skill_seen`（per session，LRU 有容量上限）：二次命中只给一行指针，正文不再重复注入 |
 | **读** | `read_skill(name)` 全文 / `read_skill(name, heading=)` 小节 / `read_skill(name, resource=)` 资源 |
 | **执行** | `run_skill(name, arguments)` → 子进程 `scripts/skill_run.py`（仅执行型技能） |
@@ -801,8 +802,11 @@ qd_agent 两处主判定点（回炉 `_failed`、收尾过滤）与 `qd_aftercar
 **证据审查（自审轮，默认开）**：grounding gate 之后一次独立 LLM 调用（`qd_grounding._run_evidence_review_call`，
 `QD_EVIDENCE_REVIEW` 默认开）按四段式（①列证据 ②指最弱 ③「暂不判断：理由」④「结论可交付」）自审证据强度。
 **域门**（2026-12-17，`_evidence_review_applies`）：域词面（`review_applies`，卡 domain_keywords）∪ **本轮实际调用的
-工具域**两路信号——仅 finance/data 跑审查；「6700xx 今天涨了吗」这类只有标的无域词的问法靠工具域兜底命中；
+工具域**两路信号；「6700xx 今天涨了吗」这类只有标的无域词的问法靠工具域兜底命中；
 代码/方法论交付直接 unknown 放行（不花 LLM 不误拦）。
+★ **2026-12-24 用户裁定「溯源门只在金融领域」**：`_review_domain` 的默认从「未声明⇒审」
+翻成「**未声明⇒不审**」，只有卡片显式 `policy={"evidence_review": True}` 的域（当前仅 finance）才审；
+无卡片/未声明域一律放行。数字溯源门（`_run_grounding_gate` 的 `_numeric_on`）与证据自审共用同一域门，故一并收敛。
 **verdict 结构化消费**（`parse_evidence_verdict` → pass/hold/unknown）：pass/unknown 不动交付（消除纯增 token）；
 hold 只加标注（`_label_hold`：`【证据强度提示】本轮部分结论证据偏弱`，无数字不可误读为新证据）。
 **2026-12-18 用户裁定：移除二次重写链**——旧 `_rewrite_held_answer`（hold → 二次 LLM 重写正文）实测成功率仅 24%，

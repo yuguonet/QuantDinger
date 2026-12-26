@@ -28,6 +28,7 @@ Usage notes:
   - It is very helpful if you write a clear, concise description of what this command does in 5-10 words.
   - If the output exceeds ${max_output_lines} lines or ${max_output_bytes} bytes, the observation starts with `...output truncated...` and keeps the beginning and the end within those limits; a `...N lines (M bytes) omitted here...` marker stands where the middle was cut. The omitted part is not recoverable afterwards, so make the command specific (e.g. run a single test file, use the tool's own filters) instead of producing unnecessarily large output.
 
+  - Never run a command that does not exit on its own (servers, GUIs, `watch`, daemons, marquee / 滚动演示类无限循环程序) in the foreground: the call blocks until the timeout and you get no output until then. Verify it started with a bounded run (`timeout 5 python x.py` - exit code 124 means it ran fine and was stopped on purpose), or start it detached (`nohup python x.py > x.log 2>&1 &`) and read the log. Do not raise the timeout to wait for a program that never ends.
   - Avoid using Bash with the `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or when these commands are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:
     - File search: Use `glob` (NOT find or ls)
     - Content search: Use `grep` tool (NOT grep or rg)

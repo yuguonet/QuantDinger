@@ -1,0 +1,15 @@
+'# 自动生成': 由 chain/policy_brew 盘后写入；删除本文件即回滚到 card.yaml 默认
+generated_at: '2026-12-25'
+evidence:
+  as_of: '2026-12-25'
+  regime: down
+  vol_bucket: mid
+  cell_days: 0
+  cell_n: 0
+  cell_rate: 0.0
+  base: 0.5059760956175299
+  allow_thresholds: false
+  reason: 本轮样本不足，只改话术类键 hint_no_base，补充说明格内天数仅1天、各档样本波动大，避免误读；阈值类键未输出。
+policy:
+  hint_no_base: ⇒ 无全样本基线可比，仅作参考，不据此改变档位。本轮格内样本不足（chop/mid 仅1天，up/mid 仅1天），各档命中率波动大：chop/mid
+    深亏高发区60%(10)但观察区0%(6)；up/mid 机会区80%(10)但观察区50%(26)覆盖广。请勿据此收紧或放宽，仅作参考。

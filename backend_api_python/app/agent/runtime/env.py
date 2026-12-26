@@ -209,6 +209,47 @@ class LocalEnvironment:
         """[QD] 惰性初始化 Windows POSIX 环境（原在模块导入期，P2-13）。"""
         _ensure_posix_env()
 
+    # ── [QD] 超时回收整棵进程树（2026-12-24）────────────────────────────
+    def _communicate_bounded(self, proc, timeout: int) -> dict:
+        """按 timeout 收输出；超时则**杀掉整棵进程树**并返回部分输出 + rc=124。
+
+        【根因】旧实现 `subprocess.run(..., timeout)` 只 kill 直接子进程
+        （Windows 上是 bash.exe），Git Bash 里起的 python/node 孙进程会被"托孤"
+        继续跑——实测「写段跑马灯并运行」：工具已按 timeout 返回，跑马灯仍在后台
+        滚动，用户看到"代码一直在运行、没有退出"（2026-12-24 CLI 实证）。
+        只有拿到 pid 才能 taskkill /T（Windows）或 killpg（POSIX），故改用 Popen。
+        """
+        try:
+            out, _ = proc.communicate(timeout=int(timeout))
+            return {"output": out or "", "returncode": proc.returncode}
+        except subprocess.TimeoutExpired:
+            self._kill_process_tree(proc.pid)
+            try:
+                out, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, _ = proc.communicate()
+            tail = (out or "").rstrip()
+            msg = "Command timed out; process tree killed."
+            return {"output": f"{tail}\n{msg}" if tail else msg, "returncode": 124}
+
+    @staticmethod
+    def _kill_process_tree(pid: int) -> None:
+        """回收进程树：Windows 用 taskkill /T，POSIX 用 killpg；失败不改变超时语义。"""
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
+            else:
+                import signal
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001 —— 回收失败不应把超时变成异常
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
     # ── [QD] POSIX 执行后端：命令写临时 .sh 交 Git Bash ──────────────────
     def _run_via_gitbash(self, command: str, cwd: str, timeout: int) -> dict:
         path = ""
@@ -222,14 +263,12 @@ class LocalEnvironment:
             env["LANG"] = "C.UTF-8"
             env["PYTHONIOENCODING"] = "utf-8"
             env["MSYS_NO_PATHCONV"] = "1"
-            res = subprocess.run(
-                [_GIT_BASH, path], cwd=cwd, env=env, timeout=timeout,
+            proc = subprocess.Popen(
+                [_GIT_BASH, path], cwd=cwd, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
             )
-            return {"output": res.stdout, "returncode": res.returncode}
-        except subprocess.TimeoutExpired:
-            return {"output": "Command timed out", "returncode": 124}
+            return self._communicate_bounded(proc, timeout)
         except OSError:
             # fail-soft：Git Bash 起不来就退回 cmd.exe，不引入新崩溃
             return self._run_via_comspec(command, cwd, timeout)
@@ -242,19 +281,20 @@ class LocalEnvironment:
 
     def _run_via_comspec(self, command: str, cwd: str, timeout: int) -> dict:
         """上游原版 shell=True 路径（cmd.exe / POSIX sh），保持逐字节一致。"""
-        result = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             text=True,
             cwd=cwd,
             env=os.environ | self.config.env,
-            timeout=timeout,
             encoding="utf-8",
             errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            # POSIX 下单独进程组，超时才能 killpg 回收孙进程（Windows 走 taskkill /T）
+            start_new_session=(os.name != "nt"),
         )
-        return {"output": result.stdout, "returncode": result.returncode}
+        return self._communicate_bounded(proc, timeout)
 
     def execute(self, command: str, cwd: str = "", timeout: int = None):
         """Execute a command in the local environment and return the result as a dict."""

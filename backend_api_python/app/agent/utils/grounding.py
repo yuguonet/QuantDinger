@@ -32,11 +32,13 @@ observations 已被 _truncate_observations 截到 400 字符，拿它当语料�
 - 改阈值/触发条件前先看 check_grounding 两条规则的注释（0.3 / 0.5 各有出处）。
 """
 
-import math
 import re
 from typing import Tuple
 
-_NEXT_VALUE_RE = re.compile(r"[ \t]*(?:[:：=][ \t]*)?(\d+(?:\.\d+)?)")
+# span 后紧跟的数值（2026-12-26：认千分位——`[tool#1] 219,636,530.94` 是一个数，
+# 旧式 `\d+(?:\.\d+)?` 只吃到 `219`）。group(1) 供 `verify_spans` 的覆盖范围计算。
+_NEXT_VALUE_RE = re.compile(
+    r"[ \t]*(?:[:：=][ \t]*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)")
 
 # 代码示例剥离（2026-12-17）：数值溯源只针对**交付正文**，代码块里的演示数字
 # （`[1, 2, 2, 3]` 之类）不是"本轮从工具取到的数据"。
@@ -295,14 +297,224 @@ _SPAN_RE = re.compile(r"\[([^\[\]]{1,60})\]")   # [工具名#N] / [算式:…]
 
 _PROB_CTX_RE = re.compile(r"(?:把握|置信|概率|p\s*=|P\s*\()")  # 概率上下文豁免
 
+# 非数据数字（2026-12-26 修）：日期/时间/年份/股票代码是**标识符**，不是数据声明，
+# 不参与「每个数字须可溯源」的覆盖要求。
+# 【为什么】旧口径下 `2026-12-25` 被拆成 2026 / 12 / 25、股票代码 `300346` 也当数值
+# 要求标注 → 一张含日期与代码的表格永远凑不齐逐数字标注 ⇒ 真数据答复被 span 门
+# 连拦 3 轮 → `grounding_failed`（实测 2026-12-26「南大光电昨日资金流入流出」run：
+# 69 个数值 69/69 在工具输出里，去掉 span 后比例门 100% 通过）。
+_NON_DATA_NUM_RE = re.compile(
+    r"(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"            # 2026-12-25 / 2026/12/25
+    r"|(?:19|20)\d{2}\s*年"                              # 2026年
+    r"|\d{1,2}[-/]\d{1,2}(?!\d)"                         # 12-21（表格里的月-日）
+    r"|\d{1,2}:\d{2}(?::\d{2})?"                         # 10:00 / 10:00:09
+    r"|(?<!\d)(?:00|30|60|68|83|87|88|92|43)\d{4}(?!\d)"  # 股票代码 300346
+)
+
+
+def _in_ranges(start: int, end: int, ranges: list) -> bool:
+    return any(s0 <= start and end <= e0 for s0, e0 in ranges)
+
+
+def _non_data_ranges(text: str) -> list:
+    return [(m.start(), m.end()) for m in _NON_DATA_NUM_RE.finditer(text or "")]
+
+
+# —— [算式:…] 求值（P1-e 恢复 + 词法统一，2026-12-26）———————————————
+# 旧实现自带一套 `\d+(?:\.\d+)?` 数字正则（不认千分位）且只支持 `A=B×C` / `A=B/C`，
+# 与文件头「数值词法只有一套 `_NUM_FULL_RE`」自相矛盾：模型真实写出的
+# `[算式:219,636,530.94÷1e8≈2.20]` 5/5 被判「算式格式不支持或无效」→ 重写死循环。
+_FORMULA_NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+")
+_F_REL_TOL_ABS = 0.05
+_F_REL_TOL_REL = 0.005
+
+
+def _f_tokenize(s: str):
+    """[算式:…] 正文 → token 列表（num/op/rel）；含不认识字符返回 None。"""
+    toks = []
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c in " \t":
+            i += 1
+            continue
+        if c.isdigit() or c == ".":
+            m = _FORMULA_NUM_RE.match(s, i)
+            if not m:
+                return None
+            j = m.end()
+            base = float(m.group(0).replace(",", ""))
+            em = re.match(r"[eE]([+-]?\d+)", s[j:])
+            if em:                                   # 1e8 这类纯倍率：不要求在语料里
+                j += em.end()
+                val, is_scale = base * (10.0 ** int(em.group(1))), True
+            else:
+                unit = s[j] if j < n and s[j] in _UNIT_SCALE else ""
+                if unit:
+                    j += 1
+                val, is_scale = base * _UNIT_SCALE.get(unit, 1.0), False
+            if j < n and s[j] == "%":
+                j += 1
+                val = val / 100.0
+            toks.append(("num", val, is_scale))
+            i = j
+            continue
+        if c in "+-×*/÷()":
+            toks.append(("op", c, False))
+            i += 1
+            continue
+        if c in "=≈":
+            toks.append(("rel", c, False))
+            i += 1
+            continue
+        return None
+    return toks
+
+
+def _f_eval(toks: list):
+    """算式表达式求值 → (value, inputs[(float, is_scale)])；语法/除零抛 ValueError。"""
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def eat():
+        t = toks[pos[0]]
+        pos[0] += 1
+        return t
+
+    def expr():
+        v, ins = term()
+        while True:
+            t = peek()
+            if not (t and t[0] == "op" and t[1] in "+-"):
+                break
+            op = eat()[1]
+            v2, ins2 = term()
+            v = v + v2 if op == "+" else v - v2
+            ins = ins + ins2
+        return v, ins
+
+    def term():
+        v, ins = factor()
+        while True:
+            t = peek()
+            if not (t and t[0] == "op" and t[1] in "×*÷/"):
+                break
+            op = eat()[1]
+            v2, ins2 = factor()
+            if op in "×*":
+                v = v * v2
+            else:
+                if v2 == 0:
+                    raise ValueError("除数为零")
+                v = v / v2
+            ins = ins + ins2
+        return v, ins
+
+    def factor():
+        t = peek()
+        if t and t[0] == "op" and t[1] in "+-":
+            op = eat()[1]
+            v, ins = factor()
+            return (-v if op == "-" else v), ins
+        return primary()
+
+    def primary():
+        t = peek()
+        if t is None:
+            raise ValueError("表达式不完整")
+        if t[0] == "num":
+            eat()
+            return t[1], [(t[1], t[2])]
+        if t[0] == "op" and t[1] == "(":
+            eat()
+            v, ins = expr()
+            t2 = peek()
+            if not (t2 and t2[0] == "op" and t2[1] == ")"):
+                raise ValueError("括号不匹配")
+            eat()
+            return v, ins
+        raise ValueError("格式不支持或无效")
+
+    v, ins = expr()
+    if pos[0] != len(toks):
+        raise ValueError("格式不支持或无效")
+    return v, ins
+
+
+def _operand_grounded(v: float, corpus_vals: list) -> bool:
+    """算式输入操作数是否在语料。
+
+    【为什么不用 `numbers_match(..., allow_pct_scale=True)` 一步到位】
+    01 缩放 + `tol_abs=0.5` 会让小数值被宽容差吞掉：88 经 /100 变 0.88 后
+    |0.88-1.26|=0.38 ≤ 0.5 就"溯源"了（负样本 99=88×1.125 被误放）。
+    故拆开：原样匹配吃宽容差；跨百分号写法（0.059 ↔ 5.9）须近乎精等（tol_abs=0.05）。
+    1<v<2 视为 1+增速 的派生因子 → 反查语料里的 r%。
+    """
+    for c in corpus_vals:
+        if numbers_match(v, c, allow_pct_scale=False):
+            return True
+        if numbers_match(v * 100.0, c, allow_pct_scale=False, tol_abs=0.05):
+            return True
+        if numbers_match(v, c / 100.0, allow_pct_scale=False, tol_abs=0.05):
+            return True
+    if 1.0 < v < 2.0:
+        return _operand_grounded((v - 1.0) * 100.0, corpus_vals)
+    return False
+
+
+def _verify_formula(body: str, corpus_vals: list):
+    """核对 [算式:…]：输入在语料 + 重算相符。返回 None=通过，否则错误说明。"""
+    toks = _f_tokenize(body or "")
+    if not toks:
+        return "算式格式不支持或无效"
+    rel = [k for k, t in enumerate(toks) if t[0] == "rel"]
+    if len(rel) != 1:
+        return "算式格式不支持或无效"
+    k = rel[0]
+    left, right = toks[:k], toks[k + 1:]
+    if not left or not right:
+        return "算式格式不支持或无效"
+    try:
+        lv, li = _f_eval(left)
+        rv, ri = _f_eval(right)
+    except OverflowError:
+        return "算式格式不支持或无效"
+    except ValueError as e:
+        return str(e) if str(e) == "除数为零" else "算式格式不支持或无效"
+    left_lit = len(left) == 1 and left[0][0] == "num"
+    right_lit = len(right) == 1 and right[0][0] == "num"
+    if left_lit and right_lit:                  # 单位换算：两侧互校
+        result, inputs, calc = lv, li + ri, rv
+    elif left_lit:                              # A = 表达式
+        result, inputs, calc = lv, ri, rv
+    elif right_lit:                             # 表达式 = A（或 ≈ A）
+        result, inputs, calc = rv, li, lv
+    else:
+        if abs(lv - rv) > max(_F_REL_TOL_ABS, _F_REL_TOL_REL * max(abs(lv), abs(rv))):
+            return "重算偏差（%.4f vs %.4f）" % (lv, rv)
+        result, inputs, calc = lv, li + ri, rv
+    for v, is_scale in inputs:
+        if is_scale or v == 1.0:
+            continue
+        if not _operand_grounded(v, corpus_vals):
+            return "输入操作数不在语料（%.6g）" % v
+    if abs(result - calc) > max(_F_REL_TOL_ABS, abs(result) * _F_REL_TOL_REL):
+        return "重算偏差（%.4f vs %.4f）" % (result, calc)
+    return None
+
 
 def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
-    """P0-2 L2：span 级标注核验（L2a 存在性 + L2b 正确性 + 概率豁免）。
+    """P0-2 L2：span 级标注核验（L2a 数字可溯源 + L2b 标注正确性 + 概率豁免）。
 
-    协议：[工具名#messages内该工具第N次调用] 或 [算式:…]——
-    结论段数字逐条带标注；无标注数字=未溯源（span 级强约束）。
-    概率标注（(把握65%)、P(T+1涨)=0.62——claims.py:183 契约格式）豁免。
-    L2b：标注工具名须在 corpus 分工具段（== tool=X ==）里存在（前置 A 切片）。
+    协议：[工具名#messages内该工具第N次调用] 或 [算式:…]。
+    L2a（2026-12-26 改口径）：出现标注 ⇒ 每个非标识符数值**至少要在本轮工具输出里**
+    （有标注更好，但"没逐数字写标注"本身不再判违规）。旧口径要求「每个数字都带标注」
+    ⇒ 表格类答复（日期/代码/整列数字）永远过不了 ⇒ 真数据答复被连拦到 grounding_failed。
+    L2b：工具标注须与 corpus 对得上（有 `== tool=X ==` 分段时按段核，无分段时按整份语料核）；
+    算式标注走 `_verify_formula`（输入在语料 + 重算相符）。
+    概率标注（(把握65%)、P(T+1涨)=0.62——claims.py:183 契约格式）与日期/代码等标识符豁免。
     """
     if not text:
         return True, ""
@@ -316,96 +528,80 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
     unannotated: list = []
     _span_ranges = [(mm.start(), mm.end()) for mm in span_matches]
     for _span_match in span_matches:
-        if not _span_match.group(1).startswith("算式:"):
+        if not _span_match.group(1).startswith("算式"):
             _next_value = _NEXT_VALUE_RE.match((text or "")[_span_match.end():])
             if _next_value:
                 _span_ranges.append((_span_match.end() + _next_value.start(1),
                                      _span_match.end() + _next_value.end(1)))
+    _non_data = _non_data_ranges(text or "")
     for m in _NUM_FULL_RE.finditer(text or ""):
         # 唯一词法：group(2) 是原始数字串（group(1)=符号, group(3)=亿/万/千, group(4)=%）
         n = m.group(2)
         if len(n.lstrip("0.")) < 2:
+            continue
+        if _in_ranges(m.start(), m.end(), _non_data):
             continue
         ctx = (text or "")[max(0, m.start() - 30): m.end() + 10]
         if _PROB_CTX_RE.search(ctx):
             continue
         # 断点4修复（2026-12-16 fork 评审）：数字在任一 span 字符范围内（[算式:44.94 内）即已标注——
         # 原 pre-window 检查漏 span 起始数字（[算式:44.94 的 44.94 前 5 字是"算式:"无"]）→ 误标未标注。
-        if any(s0 <= m.start() and m.end() <= e0 for s0, e0 in _span_ranges):
+        if _in_ranges(m.start(), m.end(), _span_ranges):
             continue
-        unannotated.append(n)
-    if not unannotated:
-        # L2b（正确性）：标注工具名须在 corpus 分工具段 + 标注数字在该段内（前置 A/B）
-        import re as _re2
-        _segs: dict = {}
-        for _sm in _re2.finditer(r"== tool=(\S+) ==\n(.*?)(?=\n== tool=|\Z)", corpus or "", _re2.S):
-            _segs.setdefault(_sm.group(1), []).append(_sm.group(2))
-        bad = []
-        for _span_match in span_matches:
-            s = _span_match.group(1)
-            if s.startswith("算式"):
-                try:
-                    _body = (s or "")[len("算式:"):]
-                    _corpus_nums = [float(x) for x in extract_numbers(corpus or "")]
-                    _number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
-                    _m = _re2.fullmatch(
-                        rf"\s*({_number})\s*=\s*({_number})\s*[×*]\s*({_number})\s*",
-                        _body)
-                    _md = _re2.fullmatch(
-                        rf"\s*({_number})\s*=\s*({_number})\s*/\s*({_number})\s*",
-                        _body)
-                    if _m:
-                        # A=B×C：输入 B、C 须在语料；重算 B×C ≈ A
-                        _res = float(_m.group(1))
-                        _op1 = float(_m.group(2))
-                        _op2 = float(_m.group(3))
-                        if not all(math.isfinite(v) for v in (_res, _op1, _op2)):
-                            bad.append("%s 含非有限数字" % s[:20])
-                        elif not (any(numbers_match(_op1, c) for c in _corpus_nums)
-                                and any(numbers_match(_op2, c) for c in _corpus_nums)):
-                            bad.append("%s 输入操作数不在语料（%s,%s）" % (s[:20], _op1, _op2))
-                        elif abs(_res - _op1 * _op2) > max(0.05, abs(_res) * 0.005):
-                            bad.append("%s 重算偏差（%.4f vs %.4f）" % (s[:20], _res, _op1 * _op2))
-                    elif _md:
-                        _res = float(_md.group(1))
-                        _op1 = float(_md.group(2))
-                        _op2 = float(_md.group(3))
-                        if not all(math.isfinite(v) for v in (_res, _op1, _op2)):
-                            bad.append("%s 含非有限数字" % s[:20])
-                        elif _op2 == 0:
-                            bad.append("%s 除数为零" % s[:20])
-                        elif not (any(numbers_match(_op1, c) for c in _corpus_nums)
-                                and any(numbers_match(_op2, c) for c in _corpus_nums)):
-                            bad.append("%s 输入操作数不在语料（%s,%s）" % (s[:20], _op1, _op2))
-                        elif abs(_res - _op1 / _op2) > max(0.05, abs(_res) * 0.005):
-                            bad.append("%s 重算偏差（%.4f vs %.4f）" % (s[:20], _res, _op1 / _op2))
-                    else:
-                        bad.append("%s 算式格式不支持或无效" % s[:20])
-                except (ValueError, OverflowError):
-                    bad.append("%s 含无效数字" % s[:20])
-                continue
-            mm = _re2.match(r"^(\w+)", s or "")
-            tool = mm.group(1) if mm else ""
-            if tool not in _segs:
-                bad.append(s + "（工具无输出）")
-                continue
-            # 标注数字（span 后第一个数值）须在 tool 段内——跨工具数字降级统计信号（前置 B）
-            _after = (text or "")[_span_match.end():_span_match.end() + 40]
-            _num_after = _re2.search(r"\d+(?:\.\d+)?", _after)
-            if _num_after:
+        _v = float(n.replace(",", ""))
+        if m.group(3):
+            _v *= _UNIT_SCALE.get(m.group(3), 1.0)
+        if m.group(1) == "-":
+            _v = -_v
+        unannotated.append((n, _v))
+    _cvals = _corpus_values(corpus or "")
+    _allow_pct = "%" in (corpus or "")
+    _ungrounded = [n for n, v in unannotated
+                   if not any(numbers_match(v, c, allow_pct_scale=_allow_pct) for c in _cvals)]
+    if _ungrounded:
+        guide = (
+            "数字溯源失败（%d 个数值既无 [工具名#N]/[算式:…] 标注，也不在本轮工具输出中，"
+            "疑似编造）：%s。修复：只写本轮工具输出里的数字（带 [工具名#N] 标注），"
+            "无法溯源的删除或改为「未获取」。"
+            % (len(_ungrounded), _ungrounded[:10]))
+        return False, guide
+    # 走到这里：所有非标识符数值都在工具输出里（无标注也放行）。仍需核标注本身对不对（L2b）。
+    # L2b（正确性）：标注工具名须在 corpus 分工具段 + 标注数字在该段/整份语料内（前置 A/B）
+    import re as _re2
+    _segs: dict = {}
+    for _sm in _re2.finditer(r"== tool=(\S+) ==\n(.*?)(?=\n== tool=|\Z)", corpus or "", _re2.S):
+        _segs.setdefault(_sm.group(1), []).append(_sm.group(2))
+    bad = []
+    for _span_match in span_matches:
+        s = _span_match.group(1)
+        if s.startswith("算式"):
+            _err = _verify_formula(s[len("算式:"):], _cvals)
+            if _err:
+                bad.append("%s %s" % (s[:40], _err))
+            continue
+        mm = _re2.match(r"^(\w+)", s or "")
+        tool = mm.group(1) if mm else ""
+        if _segs and tool not in _segs:
+            bad.append(s + "（工具无输出）")
+            continue
+        # 标注数字（span 后第一个数值）须在工具语料里——跨工具数字降级统计信号（前置 B）。
+        # 无 `== tool= ==` 分段（ledger 卡 shadow/off 时确实没有）→ 降级按整份语料核。
+        _after = (text or "")[_span_match.end():_span_match.end() + 40]
+        _na = _re2.search(r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", _after)
+        if _na:
+            _nv = float(_na.group(0).replace(",", ""))
+            if _segs:
                 _vals = extract_numbers(" ".join(_segs[tool]))
-                if not any(numbers_match(float(_num_after.group(0)), x) for x in _vals):
-                    bad.append("%s→%s 不在 %s 输出" % (s, _num_after.group(0), tool))
-        if bad:
-            guide = ("数字溯源失败（标注与数字不符：%s——标注工具的输出里无该数字）。"
-                     "修复：只引用真在工具输出里的数字，或删除编造数字。" % bad[:3])
-            return False, guide
-        return True, ""
-    guide = ("数字溯源失败（%d 个数值无 [工具名#N]/[算式:…] 标注——span 级要求：结论段"
-             "每个数字带引用标注，无标注=未溯源）。以下数字缺标注：%s。"
-             "修复：逐数字补 [工具名#messages内该工具第N次调用] 或 [算式:…]；"
-             "无法溯源的删除或改「未获取」。" % (len(unannotated), unannotated[:10]))
-    return False, guide
+                _in = any(numbers_match(_nv, x) for x in _vals)
+            else:
+                _in = any(numbers_match(_nv, x, allow_pct_scale=_allow_pct) for x in _cvals)
+            if not _in:
+                bad.append("%s→%s 不在 %s 输出" % (s, _na.group(0), tool or "工具"))
+    if bad:
+        guide = ("数字溯源失败（标注与数字不符：%s——标注工具的输出里无该数字）。"
+                 "修复：只引用真在工具输出里的数字，或删除编造数字。" % bad[:3])
+        return False, guide
+    return True, ""
 
 
 def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:

@@ -43,7 +43,7 @@ SPLIT_MODULES = (
     "qd_config",       # QDAgentConfig + 上下文窗口/压缩阈值口径
     "qd_guards",       # 危险面守卫 + 交易确认闸
     "qd_budgeting",    # 成本记账 + 硬熔断
-    "qd_plan",    # 工具预选（点名 + lint + 域兜底）
+    "qd_plan",    # 工具面服务（域路由 + 续问内联 + 技能声明补位）
     "qd_tool_face",    # 工具分层 / 注册 / 预热 / 地图
     "qd_aftercare",    # 轨迹收尾 / 追责 / C3P / 案例记忆
     "qd_grounding",    # 数字溯源门
@@ -64,8 +64,7 @@ SERVICE_MEMBERS = {
         "_tool_availability_text", "_active_tool_definitions", "activate_tools",
         "active_tool_names", "reset_run_activation", "get_model_query_kwargs")),
     "_plan": (PlanService, (
-        "plan_prerun", "_run_external_plan", "_preselect_query",
-        "_finish_preselect", "_empty_route", "supplement_skill_declared")),
+        "plan_prerun", "_preselect_query", "supplement_skill_declared")),
     "_guards": (GuardService, ("_trading_confirm_guard", "_danger_guard", "_deny")),
     "_qd_budget": (BudgetService, (
         "_account_budget", "_last_step_tool_calls", "_maybe_turn_compact")),
@@ -208,20 +207,6 @@ def test_real_agent_composes_services_and_interceptor_order() -> None:
 # ═══════════════════════════════════════════════════════════════
 #  ③ 行为：搬过去的纯逻辑仍然正确（不看实现看结果）
 # ═══════════════════════════════════════════════════════════════
-
-def test_empty_route_classification() -> None:
-    """`_empty_route` 把「为什么空手」归成稳定标签（供 counters 分组归因）。
-
-    标签必须**稳定**：改文案不能断统计，所以只认关键字、认不出归 unknown。
-    """
-    qd_agent = importlib.import_module("app.agent.qd_agent")
-    f = PlanService._empty_route
-    assert f({"reason": "模型未点名(可能是纯问答)"}) == "no_pick"
-    assert f({"reason": "lint 判定整体误判，已作废"}) == "lint_void"
-    assert f({"reason": "预选调用失败(fail-open): Timeout"}) == "call_error"
-    assert f({}) == "unknown"
-    assert f({"reason": "某种没见过的新文案"}) == "unknown"
-
 
 def test_deny_output_shape() -> None:
     """`_deny` 产出必须是 mimo ToolOutput 字典：success=False + danger_denied 标记。

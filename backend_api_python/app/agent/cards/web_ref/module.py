@@ -2,14 +2,13 @@
 """回炉外部方法参考卡（on_replan）——**薄壳**，检索/缓存/措辞全在 `retrieve/web_ref.py`。
 
 【挂在 on_replan 而不是 pre_plan 的原因】
-主链时序：`plan_prerun`(route→plan) → prefetch → `run()` → `_run_inner`(每轮 plan→agent→回炉)。
-回炉时 `_plan_prerun=False`（qd_agent.py:1296），下一轮会在 agent 之前重跑 plan；
-on_replan 的 `inject_context` 拼进 `_replan_hint`（qd_agent.py:1335），正是下一轮 plan 的输入
+主链时序：`plan_prerun`(reset→route) → prefetch → `run()` → `_run_inner`(每轮 agent→回炉)。
+回炉时 `_plan_prerun=False`（qd_agent.py:1296），下一轮会在 agent 之前重跑 reset/route；
+on_replan 的 `inject_context` 拼进 `_replan_hint`（qd_agent.py:1335），正是下一轮的输入
 ⇒ 不需要新 hook，也不额外加一次规划调用。
 
-【同源】路由降级预检索、首轮 plan 判坏重规划（qd_plan._web_reference）与本草稿卡
-共用 `retrieve.web_ref`：同一个 query 拼装、同一份缓存、同一段「非证据」措辞。
-开关也只有一个：`QD_WEB_REF=off|shadow|active`（卡片 switch 读同一 env）。
+【同源】本卡是本模块唯一调用方，检索实现/缓存/措辞全在 `retrieve.web_ref`。
+开关只有一个：`QD_WEB_REF=off|shadow|active`（卡片 switch 读同一 env）。
 
 【口径】参考 ≠ 证据：只进 `_replan_hint`，不进 `observation_corpus` ⇒ 不参与数字溯源。
 

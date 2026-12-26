@@ -12,6 +12,10 @@ Store — qd_agent_traces 树形持久化层（替代旧 qd_evaluations）。
 注（P3-15，2026-12-19）：`load_tree`/`_row_to_node`/`query_cached_tools`/
 `get_eval_stats` 长期零调用方（仅 `chain/__init__` 导出），已删除。
 
+注（2026-12-24，用户裁定「删除工具权重 + 惩罚问责闭环」）：`qd_agent_weights` 的
+**tool 层已整体退役**——现役 `get_tool_weights()` 与死代码 `query_low_weight_tools()`
+一并删除；权重表只保留 skill / factor / chain / domain / domain_calib 五层。
+
 一张表存一棵树，用 parent_id 自引用。
 root_id 字段冗余存储根节点 id，方便快速查整棵树。
 """
@@ -587,19 +591,6 @@ def get_skill_weights() -> Dict[str, float]:
     except Exception as e:
         logger.warning("[Store] 获取 Skill 权重失败: %s", e)
     return weights
-def get_tool_weights() -> Dict[str, float]:
-    """从 qd_agent_weights 获取工具权重（layer='tool'，2026-09-15 与 skill/factor 同表）。"""
-    from app.utils.db import get_db_connection
-    weights = {}
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT name, weight FROM qd_agent_weights WHERE layer = 'tool'")
-            for row in cur.fetchall():
-                weights[row["name"]] = row["weight"]
-    except Exception as e:
-        logger.warning("[Store] 获取工具权重失败: %s", e)
-    return weights
 
 
 def get_factor_weights(skill_name: str = None) -> Dict[str, float]:
@@ -867,49 +858,6 @@ def get_run_tree_digest(root_id: int, max_children: int = 12) -> Optional[dict]:
     except Exception as e:
         logger.warning("[Store] 节点树摘要查询失败 root=%s: %s", root_id, e)
         return None
-
-# [AUDIT-MASK:B2|] 死代码实锤：仅定义+chain/__init__ 导出，全 backend 零生产调用方
-# （现役通道 = get_tool_weights + 调用方 <0.7 过滤）。统一清理阶段连同导出项删除。
-def query_low_weight_tools(min_appearances: int = 5, max_win_rate: float = 0.4) -> set:
-    """聚合 qd_agent_traces，返回低权重工具集合。
-
-    工具出现次数 >= min_appearances 且所在链路 win_rate < max_win_rate → 低权重。
-    结果缓存 10 分钟，避免每次调用都聚合。
-    """
-    from app.utils.db import get_db_connection
-    import time
-
-    # 简单内存缓存
-    cache_key = f"{min_appearances}_{max_win_rate}"
-    if not hasattr(query_low_weight_tools, '_cache'):
-        query_low_weight_tools._cache = {}
-    cached = query_low_weight_tools._cache.get(cache_key)
-    if cached and time.time() - cached[1] < 600:
-        return cached[0]
-
-    try:
-        with get_db_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT child.name
-                FROM qd_agent_traces child
-                JOIN qd_agent_traces root ON child.root_id = root.id
-                WHERE child.layer = 'tool'
-                  AND root.layer = 'chain'
-                  AND root.correct IS NOT NULL
-                GROUP BY child.name
-                HAVING COUNT(*) >= %s
-                   AND AVG(CASE WHEN root.correct THEN 1.0 ELSE 0.0 END) < %s
-            """, (min_appearances, max_win_rate))
-            result = {row['name'] for row in cur.fetchall()}
-            query_low_weight_tools._cache[cache_key] = (result, time.time())
-            if result:
-                logger.info("[Store] 低权重工具 (%d): %s", len(result), result)
-            return result
-    except Exception as e:
-        logger.warning("[Store] 查询工具权重失败: %s", e)
-        return set()
-
 
 def get_delta_digest(chain_name: str, since_date=None, since_root_id: int = None,
                      max_children: int = 20) -> Optional[dict]:

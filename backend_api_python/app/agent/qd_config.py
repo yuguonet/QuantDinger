@@ -618,23 +618,9 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   要单独把 bash 放回必注入层，用不含 bash 的名册覆盖即可（非 FnToolAdapter
     #   在 resident 分支恒必注入，见 qd_tool_face._partition_tools）。
     on_demand_tools: List[str] = field(default_factory=_tool_connect_defaults)
-    # 工具预选
-    # 分层后模型要靠 search_resources→activate_tools 才能摸到一个按需
-    # 工具（实测 21 次调用里 13 次是发现轮）。这里在 run 前用 **1 次轻量 LLM** 把
-    # "预计要用的工具"从极简目录里点名出来，直接激活进首轮 ⇒ 21 次 → 1+3~4 次。
-    # 比静态白名单 QD_EXTRA_CORE_TOOLS 强的点：跨领域自适应（写跑马灯不会白挂
-    # 金融工具），而静态白名单换领域就失效。
-    # ★ 纯 fail-open：预选失败/选空一律退回 search_resources 老路，绝不丢工具。
-    tool_preselect: bool = field(
-        default_factory=lambda: os.getenv("QD_TOOL_PRESELECT", "1").strip().lower()
-        not in ("0", "false", "no", "off"))
-    # 单次预选最多点名几个工具（太大 ⇒ 分了等于没分；太小 ⇒ 还要补发现轮）
-    preselect_max_tools: int = field(
-        default_factory=lambda: _safe_env_int("QD_PRESELECT_MAX", 8))
     # ★ 域特征闸门（preselect_gate / preselect_hints，env QD_PRESELECT_GATE /
-    #   QD_PRESELECT_HINTS）已退役（ 用户裁定：简洁性优先，宁可每问
-    #   多付一次预选 LLM）——词表属框架层领域硬编码（约束第 3 条），且 miss 侧
-    #   域兜底在一级域化后恒空手。退役登记见 plan/domain_state.py 四。
+    #   QD_PRESELECT_HINTS）已退役（用户裁定：简洁性优先）——词表属框架层领域
+    #   硬编码（约束第 3 条）。工具面的域由路由 LLM 判定，工具交模型自选。
     # 上下文预算（实测修复 / 同日二次修正）
     # mimo 的 `compaction_context_window` 默认 **1_000_000**，而我们的模型窗口是
     # 十万级 ⇒ `<context_usage>` 页脚的分母永远是 1M、`context_usage_warn_fraction=0.8`

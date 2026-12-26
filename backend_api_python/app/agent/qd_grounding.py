@@ -73,18 +73,21 @@ def evidence_review_enabled() -> bool:
 #  不新增第二套域词面。
 #  ★ 2026-12-22 去域名（约束第 2 条）：原 `_REVIEW_DOMAINS = {"finance","data"}`
 #    是框架侧的第二份域清单——新增/删除一个被审域都得回来改本文件。现改成
-#    **声明式默认**：域卡片 `policy={"evidence_review": ...}` 说了算；未声明的
-#    域（如 data，无卡片）按"事实类默认审"；分类器的无域哨兵不审。
+#    **声明式默认**：域卡片 `policy={"evidence_review": ...}` 说了算。
+#  ★ 2026-12-24 用户裁定「溯源门只在金融领域」：**未声明 ⇒ 不审**。溯源门是
+#    「取数→结论」证据链组件，只有显式声明 `evidence_review=True` 的域（当前仅
+#    finance）才需要数字/证据核验；无卡片的域、卡片没写该键的域一律放行——
+#    不再"先审了再说"，避免非金融交付白花一次审查 LLM 或被误拦。
 
 
 def _review_domain(dom: str) -> bool:
-    """该域是否适用证据审查：**域卡片 policy 声明**，未声明按事实类默认审。
+    """该域是否适用证据审查：**只看域卡片显式声明**，未声明即不审。
 
-    三档（与改造前行为逐个等价，2026-12-22）：
-      · 卡片声明了 `evidence_review` ⇒ 按声明（finance=True、code=False）；
-      · 无卡片的域（data）⇒ True（事实/实测类交付正是最需要核验的）；
-      · `NO_DOMAIN`/空串（分类器判不出域）⇒ False（闲聊没有可核验语料）。
-    本函数不认任何具体域名，新增域只改该域的卡片。
+    三档（2026-12-24 用户裁定后）：
+      · 卡片声明 `evidence_review=True` ⇒ 审（当前仅 finance）；
+      · 卡片声明 False（code）或**未声明**/无卡片 ⇒ 不审（默认关闭）；
+      · `NO_DOMAIN`/空串（分类器判不出域）⇒ 不审（闲聊没有可核验语料）。
+    本函数不认任何具体域名，新增被审域只改该域卡片的 `policy`。
     """
     if not dom:
         return False
@@ -93,18 +96,18 @@ def _review_domain(dom: str) -> bool:
         return False
     try:
         from .domain_profiles import load_profile
-        return bool(load_profile(dom).policy.get("evidence_review", True))
+        return bool(load_profile(dom).policy.get("evidence_review", False))
     except Exception:  # noqa: BLE001 —— 无卡片（ProfileCoverageError）或卡片装配失败
-        # 都按"事实类"处理：多花 1 次审查 LLM 好过让无证据链的结论直接交付。
-        return True
+        # 无卡片 = 该域未声明审查需求 ⇒ 不审（缺席语义，与 qd_service 域块一致）。
+        return False
 
 
 def review_applies(query: str) -> bool:
     """本轮交付是否**适用**证据审查（确定性域门，零 LLM）。
 
-    · 域卡片声明 `evidence_review=True` 或未声明（事实/实测类）⇒ 审；
-    · 卡片声明 False（代码/方法论）或分类器判不出域（闲聊）⇒ 不审，
-      直接放行（等价 verdict=unknown）；
+    · 域卡片显式声明 `evidence_review=True`（finance）⇒ 审；
+    · 卡片声明 False（代码/方法论）、未声明、无卡片或分类器判不出域（闲聊）
+      ⇒ 不审，直接放行（等价 verdict=unknown）；
     · 分类器不可用/异常 ⇒ 不审（fail-open：不因分类故障改变交付）。
     具体哪些域被审由 `domain_profiles/<域>.py` 决定，本文件不写域名。
     """
@@ -500,7 +503,13 @@ class GroundingService:
         对"6700xx 今天涨了吗"这类**只有标的、没有域词**的问法会判 general（实测）。
         而这类问法恰恰是审查的主战场 ⇒ 用"本轮真调过 finance 域工具"兜底：
         调过取数工具 = 事实类交付 = 必须审。
-        代码任务只调 bash（native，不在工具注册表）⇒ 两路都不命中 ⇒ 不审。
+
+        【只认"子目录域"工具】根目录 = 公共域（约束16：shell / 文件 / 统一发现口 /
+        代码执行 `code_call`）是通用工具箱，**其调用不构成事实交付**。
+        ★ 2026-12-24 实测事故：代码任务（"写个跑马灯并运行"）只调了 `code_call`，
+        它 domain='common' 且无域卡片 ⇒ 旧实现走"未声明 ⇒ 默认审"分支 ⇒ 数字溯源门
+        把行号/颜色/时长当编造，连拦 3 次后 status=grounding_failed，原答复被替换成
+        安全文案。现按 `provider.get_domains()`（子目录域清单）过滤：公共域一律不计。
         """
         if review_applies(query):
             return True
@@ -513,11 +522,13 @@ class GroundingService:
         try:
             from .tools._base import ToolProvider
             p = ToolProvider.get_or_build()
+            evidence_domains = set(p.get_domains())   # 子目录域（不含公共域）
             messages = self._scoped_messages()
             direct = [str(((tc.get("function") or {}).get("name")) or "")
                       for m in messages for tc in (m.get("tool_calls") or [])]
             for name in direct + _code_call_nested_tool_names(messages):
-                if name and _review_domain(p.get_domain(name)):
+                _dom = p.get_domain(name) if name else ""
+                if _dom in evidence_domains and _review_domain(_dom):
                     return True
         except Exception:
             return False
@@ -533,15 +544,17 @@ class GroundingService:
             不是原始 corpus 全文 —— 旧口径的 `corpus[:1500]` 盲截是假 hold 根因。
           · 失败 fail-open：返 {"verdict": "unknown", "reason": ""}
             （不伪造 pass、也不因解析失败拦交付——诚实红线）。
-          · **域门**（2026-12-17）：仅 finance/data 跑审查（`review_applies`），
-            代码/方法论交付直接 unknown 放行，不花 LLM 也不误拦。
+          · **域门**（2026-12-17 加、2026-12-24 收紧）：只有卡片显式声明
+            `evidence_review=True` 的域（finance）跑审查（`review_applies`），
+            其余域直接 unknown 放行，不花 LLM 也不误拦。
 
         返回:{"verdict": "pass"|"hold"|"unknown", "reason": str}。
         """
         if not evidence_review_enabled():
             return {"verdict": "unknown", "reason": ""}
-        # 域门（2026-12-17）：代码/方法论交付没有"结论 vs 证据"可比对，审查必判
-        # hold ⇒ 白花一次 LLM 且误拦交付。只对 finance/data 跑（见 review_applies）。
+        # 域门（2026-12-17 加、2026-12-24 收紧为仅显式声明域）：非事实类交付
+        # 没有"结论 vs 证据"可比对，审查必判 hold ⇒ 白花一次 LLM 且误拦交付。
+        # 只对卡片声明 `evidence_review=True` 的域（finance）跑（见 review_applies）。
         _q = str(getattr(self._host, "last_user_query", "") or "")
         if not self._evidence_review_applies(_q):
             return {"verdict": "unknown", "reason": "skip:non-factual-domain"}

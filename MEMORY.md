@@ -12,6 +12,7 @@
     backend_api_python/app/watchlist    自选股列表
     backend_api_python/app/screener    筛股器
     backend_api_python/app/data_source    数据源
+    backend_api_python\.env               配置文件
 
 ## 关键设计文档
 - docs目录中及根目录/当前系统目录下

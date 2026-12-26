@@ -171,7 +171,7 @@ def reset_weights(dry_run: bool = True) -> Dict[str, Any]:
                        return_per_day = NULL,
                        decay_half_life = NULL,
                        last_updated = NOW()
-                WHERE layer IN ('skill', 'factor', 'tool', 'chain')
+                WHERE layer IN ('skill', 'factor', 'chain')
             """, (_WEIGHT_INITIAL, _SAMPLE_INITIAL))
             out["rows"] = int(cur.rowcount or 0)
             conn.commit()

@@ -132,7 +132,10 @@ def repro_meta(tool_manifest=None) -> dict:
 # read_artifact 的**定位参数**进 trace：其余工具仍只记 args_sha（防 trace 膨胀）。
 # 为什么单独开这个口（2026-12-20）：观测层加了结论摘要后，模型仍并行读 5 次 artifact，
 # 但 trace 只有 args_sha，看不出读了哪块 ⇒ 无法判断是补明细还是重复读。
-_READ_ARTIFACT_ARG_KEYS = ("json_path", "offset", "byte_offset", "max_bytes", "max_lines")
+# 2026-12-26 增补：加 json_paths——批量子树读是模型最常用的读法，旧投影漏记它，
+# 实测 3 次 read_artifact 只看得到 path_name、看不出读了哪块，无法对账是否重复/探路。
+_READ_ARTIFACT_ARG_KEYS = ("json_path", "json_paths", "offset", "byte_offset",
+                           "max_bytes", "max_lines")
 
 
 def _read_artifact_trace_args(raw: Any) -> dict:

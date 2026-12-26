@@ -13,8 +13,18 @@
 技能模块已改为薄壳 re-export 本文件。回评红线（claims 抽法）不受影响。
 
 短中线池常量（工具 docstring 声明，可 env 覆盖）：
-  · 过滤只剔高位（pos20>85 或 dist>15）；MA 多头闸与换手≥4% 闸已于 2026-12-24 退役，
-    原因与回测数字见 `_apply_filter` docstring
+  · 六池平级（lhb / hot / broken / zt / lianban / prev_zt；2026-12-25 严格流程，所有池闸都在进入 universe 之前执行，龙虎榜闸先执行）：
+    龙虎榜正向并行闸：机构>=2+换手>=10，或 KDJ金叉+RSI30~50，
+    或 MA5下穿MA20+KDJ金叉；未命中者（内部集合）从六池同步剔除，不输出 drop 数据；
+    zt 与 lianban 平级：共享原始 limit_up_pool 行，按 continuous_zt_days 分流（zt 首板 / lianban 连板），不是从 zt 池拆分；
+    涨停池：原始涨停数据(首板)去 lhb_gate_drop 股票 → `_zt_gate`+高位/KDJ → universe；
+    炸板池：原始炸板池去 lhb_gate_drop 股票 → `_broken_gate_filter`（MACD近5日金叉+KDJ超买剔除）→ universe；
+    人气榜：原始人气榜去 lhb_gate_drop 股票 → 正向闸（MA20下弯 且 (KDJ金叉+K20~50 或 MA5下穿MA20 或 MA空头)）；
+    未命中只移除 hot 归属（只过滤，不产生 drop/failed/计数/rejected 链路）；
+    昨日首板：原始昨日涨停池去 lhb_gate_drop 股票 → 今日涨停移出 prev_zt；其余需 MA空头或MA20下弯（只过滤，不产生 drop/failed/计数/rejected 链路）；
+    连板池（平级）：原始 limit_up_pool 连续涨停>=2 去 lhb_gate_drop 股票 → universe；不设额外池闸。
+    打标：按各池“胜率分组”条件直接写 `t3_win_rate`（如 "69.0%"）；打标与闸是两套独立规则，不再输出普通/优秀。
+    公共 _apply_filter 不执行任何池闸；MA 多头闸与换手≥4% 闸已于 2026-12-24 退役，原因与回测数字见 `_apply_filter` docstring
   · 池来源：涨停池/炸板池/龙虎榜/人气榜/连板/昨日首板（六池聚合；昨日炸板池已按用户裁定移除）
     连板池口径（2026-12-22 改）：当日连续涨停天数 >= QD_SCR_LB_MIN（默认 2），即 continuous_zt_days
 """
@@ -22,6 +32,7 @@ from __future__ import annotations
 
 
 import os
+import re
 from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -131,7 +142,11 @@ def _load_hot(day: str, top: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
 
 
 def _load_broken(day: str) -> Dict[str, Dict[str, Any]]:
-    """c 炸板池：保留 zt_time/open_count，丢 open_count > QD_SCR_BROKEN_MAX 的烂板。"""
+    """c 炸板池：保留 zt_time/open_count，丢 open_count > QD_SCR_BROKEN_MAX 的烂板。
+
+    本函数只做原始池加载；炸板池闸（MACD近5日金叉+KDJ超买剔除）由 `_collect`
+    在去掉 lhb_gate_drop 股票后、进 universe 前调用 `_broken_gate_filter` 执行。
+    """
     from app.data_sources.cn_stock_ext import limit_pool
     cap = _env_int("QD_SCR_BROKEN_MAX", 5)
     rows = limit_pool("broken_board_pool", trade_date=day)
@@ -158,7 +173,9 @@ def _load_broken(day: str) -> Dict[str, Dict[str, Any]]:
 
 
 def _load_zt(day: str) -> Dict[str, Dict[str, Any]]:
-    """d 涨停池：zt_time/seal_amount/turnover_rate/continuous_zt_days/sector。
+    """涨停数据原始行（limit_up_pool，含首板与连板），供 zt / lianban 两个平级池分流。
+
+    zt_time/seal_amount/turnover_rate/continuous_zt_days/sector。
 
     追加波次派生（2026-12-23 用户口径）：wave_start/wave_days/wave_zt/
     wave_density/wave_low_price = 从**K线低位启动的首板**起统计的「N天M板」波次，
@@ -312,6 +329,8 @@ def _ta_forms(bars: List[dict]) -> Dict[str, Any]:
     hist = [(d - e) * 2 for d, e in zip(dif, dea)]
     out["macd_dif"] = round(dif[-1], 3)
     out["macd_dea"] = round(dea[-1], 3)
+    out["macd_dif_pct"] = (round(dif[-1] / closes[-1] * 100, 2)
+                           if closes[-1] else None)
     out["macd_pos"] = "零轴上" if dif[-1] > 0 else "零轴下"
     cross = "多头排列" if dif[-1] >= dea[-1] else "空头排列"
     for i in range(max(1, len(dif) - 3), len(dif)):
@@ -322,6 +341,14 @@ def _ta_forms(bars: List[dict]) -> Dict[str, Any]:
             cross = "近3日死叉"
             break
     out["macd_cross"] = cross
+    # 炸板池闸用：近5日（含当日）是否出现 DIF 上穿 DEA（与近3日 macd_cross 分开，
+    # 不改旧标签口径）。
+    gold5 = False
+    for i in range(max(1, len(dif) - 5), len(dif)):
+        if dif[i] > dea[i] and dif[i - 1] <= dea[i - 1]:
+            gold5 = True
+            break
+    out["macd_gold5"] = bool(gold5)
     if len(hist) >= 2:
         h0, h1 = hist[-2], hist[-1]
         if h1 > 0:
@@ -349,7 +376,71 @@ def _ta_forms(bars: List[dict]) -> Dict[str, Any]:
             out["ma_cross"] = "近5日MA5下穿MA20"
         else:
             out["ma_cross"] = "无交叉"
+    # RSI14（Wilder）：用于连板/候选的 RSI30~50 分级与标签
+    n = 14
+    if len(closes) > n:
+        gain = loss = 0.0
+        for i in range(1, n + 1):
+            d = closes[i] - closes[i - 1]
+            gain += max(d, 0.0)
+            loss += max(-d, 0.0)
+        ag, al = gain / n, loss / n
+        for i in range(n + 1, len(closes)):
+            d = closes[i] - closes[i - 1]
+            ag = (ag * (n - 1) + max(d, 0.0)) / n
+            al = (al * (n - 1) + max(-d, 0.0)) / n
+        out["rsi14"] = round(100.0 if al == 0 else 100 - 100 / (1 + ag / al), 1)
     return out
+
+
+def _kdj_forms(bars: List[dict]) -> Dict[str, Any]:
+    """KDJ（9,3,3）形态事实：kdj_k/kdj_d/kdj_j + kdj_gold（当日金叉）。
+
+    日线前复权；收盘/最高/最低缺失时跳过该行。K/D 初值 50，标准 2/3 平滑。
+    """
+    valid = []
+    for b in (bars or []):
+        if not isinstance(b, dict) or b.get("close") is None:
+            continue
+        try:
+            if float(b.get("close") or 0) > 0:
+                valid.append(b)
+        except (TypeError, ValueError):
+            continue
+    if len(valid) < 9:
+        return {}
+    highs, lows, closes = [], [], []
+    for b in valid:
+        c = float(b.get("close") or 0)
+        h = b.get("high")
+        l = b.get("low")
+        try:
+            h = float(h) if h is not None else c
+            l = float(l) if l is not None else c
+        except (TypeError, ValueError):
+            h = l = c
+        highs.append(max(h, c))
+        lows.append(min(l, c))
+        closes.append(c)
+    k = d = 50.0
+    ks: List[float] = []
+    ds: List[float] = []
+    for i in range(len(closes)):
+        lo = min(lows[max(0, i - 8):i + 1])
+        hi = max(highs[max(0, i - 8):i + 1])
+        rsv = 50.0 if hi == lo else (closes[i] - lo) / (hi - lo) * 100.0
+        k = 2.0 / 3.0 * k + 1.0 / 3.0 * rsv
+        d = 2.0 / 3.0 * d + 1.0 / 3.0 * k
+        ks.append(k)
+        ds.append(d)
+    j = 3.0 * ks[-1] - 2.0 * ds[-1]
+    prev_k, prev_d = ks[-2], ds[-2]
+    return {
+        "kdj_k": round(ks[-1], 1),
+        "kdj_d": round(ds[-1], 1),
+        "kdj_j": round(j, 1),
+        "kdj_gold": bool(ks[-1] > ds[-1] and prev_k <= prev_d),
+    }
 
 
 def _daily_facts(bars: List[dict]) -> Optional[Dict[str, Any]]:
@@ -412,7 +503,10 @@ def _daily_facts(bars: List[dict]) -> Optional[Dict[str, Any]]:
         "pos20": pos20, "dist_ma20_pct": dist_ma20,
         "structure": structure,
     }
-    ta = _ta_forms(valid)
+    ta = _ta_forms(valid) or {}
+    kdj = _kdj_forms(valid)
+    if kdj:
+        ta.update(kdj)
     if ta:
         out["ta"] = ta
     return out
@@ -460,28 +554,87 @@ def _zt_wave_stats(day: str, codes: List[str]) -> Union[dict, ToolResult]:
     return out
 
 
-def _load_lianban(day: str, zt: Optional[Dict[str, Dict[str, Any]]] = None,
+def _zt_gate(zt: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """涨停池准入闸（2026-12-25 用户裁定）：剔除连板股，只留首板。
+
+    口径：`continuous_zt_days <= 1` 保留；>=2 的连板股不进入 `pools["zt"]`。
+    `_load_lianban` 仍使用未过闸的原始涨停池计算 `lianban` 池。
+    """
+    return {code: rec for code, rec in (zt or {}).items()
+            if int(rec.get("continuous_zt_days") or 0) <= 1}
+
+
+def _lhb_gate_eval(rec: Dict[str, Any],
+                    zt_rec: Optional[Dict[str, Any]],
+                    ta: Dict[str, Any]) -> Dict[str, Any]:
+    """龙虎榜正向并行闸（2026-12-25 用户裁定，去掉封单比）。
+
+    保留（三路 OR）：
+      M  : 机构买入>=2家 且 当日涨停池换手>=10%（不再要求封单/流通值）
+      T1 : KDJ当日金叉 且 RSI14 30~50（不要求涨停，适用全部 LHB）
+      T4 : 近5日MA5下穿MA20 且 KDJ当日金叉（不要求涨停，适用全部 LHB）
+    非涨停 LHB 无法满足 M（无涨停池换手），但可通过 T1/T4 保留。
+    数据缺失：M 缺换手/机构即不满足；T1/T4 缺日线事实即不满足；正向白名单默认不保留。
+    """
+    reason = str(rec.get("lhb_reason") or rec.get("reason") or "")
+    mb = re.search(r"(\d+)\s*家机构买入", reason)
+    inst_buy = int(mb.group(1)) if mb else 0
+    buy_amt = float(rec.get("buy_amount") or 0)
+    sell_amt = float(rec.get("sell_amount") or 0)
+    turn = float((zt_rec or {}).get("turnover_rate") or 0)
+    m_hit = bool(inst_buy >= 2 and turn >= 10)
+    kdj_gold = bool((ta or {}).get("kdj_gold"))
+    rsi = _num((ta or {}).get("rsi14"))
+    t1_hit = bool(kdj_gold and rsi is not None and 30 <= rsi < 50)
+    ma_cross = str((ta or {}).get("ma_cross") or "")
+    t4_hit = bool(kdj_gold and ma_cross == "近5日MA5下穿MA20")
+    matched: List[str] = []
+    if m_hit:
+        matched.append("M:inst_buy>=2+turnover>=10%")
+    if t1_hit:
+        matched.append("T1:kdj_gold+rsi30~50")
+    if t4_hit:
+        matched.append("T4:ma_cross_down+kdj_gold")
+    return {
+        "keep": bool(m_hit or t1_hit or t4_hit),
+        "matched": matched,
+        "inst_buy": inst_buy,
+        "turnover": turn,
+        "buy_yi": round(buy_amt / 1e8, 4),
+        "sell_yi": round(sell_amt / 1e8, 4),
+        "kdj_gold": kdj_gold,
+        "rsi14": rsi,
+        "ma_cross": ma_cross,
+    }
+
+
+def _lhb_gate_hit(*args, **kwargs) -> bool:
+    """兼容壳：返回是否“保留”（正向闸 keep）；仅供探针/缓存指纹引用。"""
+    return bool(_lhb_gate_eval(*args, **kwargs).get("keep"))
+
+
+def _load_lianban(day: str,
+                  limit_up_raw: Optional[Dict[str, Dict[str, Any]]] = None,
                   minimum: Optional[int] = None) -> Dict[str, int]:
-    """e 连板池：当日涨停池中「连续涨停天数 >= minimum」的股票。
+    """e 连板池（与涨停池平级的六池之一）：原始 limit_up_pool 中连续涨停 >= minimum 的股票。
 
     口径按用户裁定（2026-12-22，B 方案「连续涨停」）：
-      · 复用涨停池的 continuous_zt_days（严格连续，断一天即归零），
-        与市场日常「连板」语义一致；
+      · 复用 `limit_up_pool` 原始行的 continuous_zt_days（严格连续，断一天即归零）；
       · 默认 minimum=2（1 板是首板，不算连板），env QD_SCR_LB_MIN 可覆盖；
-      · 数据来源优先复用 `_collect` 已取到的当日 `zt`（单一事实源，不重复取数）；
-        未传入时自行按日取 limit_up_pool。
+      · **与 `pools["zt"]`（首板池）平级**，不是从 `pools["zt"]` 再拆分；
+        两者只是共享同一份原始 limit_up_pool 行以避免重复取数（`limit_up_raw` 未传入时自行按日取）。
     返回 {code: 连板天数}。
     """
     m = minimum if minimum is not None else _env_int("QD_SCR_LB_MIN", 2)
-    if zt is None:
+    if limit_up_raw is None:
         from app.data_sources.cn_stock_ext import limit_pool
-        zt = {}
+        limit_up_raw = {}
         for r in limit_pool("limit_up_pool", trade_date=day):
             code = _norm_code(r.get("stock_code"))
             if code:
-                zt[code] = {"continuous_zt_days": int(r.get("continuous_zt_days") or 0)}
+                limit_up_raw[code] = {"continuous_zt_days": int(r.get("continuous_zt_days") or 0)}
     out: Dict[str, int] = {}
-    for code, rec in (zt or {}).items():
+    for code, rec in (limit_up_raw or {}).items():
         days = int((rec or {}).get("continuous_zt_days") or 0)
         if days >= m:
             out[code] = days
@@ -508,17 +661,50 @@ def _names_from_basic(codes: Set[str]) -> Union[dict, ToolResult]:
 def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
     """第一步总入口：六池取数 → 代码归一化 → 统计每票在哪些池出现。
 
+    严格池流程（2026-12-25 用户裁定，六个池平级：lhb / hot / broken / zt / lianban / prev_zt；所有池闸都在进入 universe 之前）：
+      · 龙虎榜先执行正向并行闸 → 未命中 `lhb_gate_drop` 的股票从所有池（zt/broken/hot/lianban/prev_zt）同步剔除；
+      · zt 与 lianban 平级：共享原始 limit_up_pool 行，按 continuous_zt_days 分流（zt 首板 / lianban 连板），不是从 zt 池再拆；
+      · 涨停池：原始涨停数据(首板) → 去掉 lhb_gate_drop 股票 → `_zt_gate` 首板闸 → 高位+KDJ → universe；
+      · 炸板池：原始炸板池 → 去掉 lhb_gate_drop 股票 → `_broken_gate_filter`（MACD近5日金叉+KDJ超买剔除）→ universe；
+      · 龙虎榜：原始龙虎榜 → `_lhb_gate_filter` 正向并行闸 → universe；
+      · 人气榜：原始人气榜 → 去掉 lhb_gate_drop 股票 → `_hot_prev_gate_filter` 人气榜闸 → universe；
+      · 昨日首板：原始昨日涨停池 → 去掉 lhb_gate_drop 股票 → `_hot_prev_gate_filter` prev_zt 闸 → universe；
+      · 连板池（平级）：原始 limit_up_pool 中连续涨停>=2 → 去掉 lhb_gate_drop 股票 → universe；不设额外池闸。
+      打标与闸是两套独立规则：闸决定进 universe；进入 universe 后由 `_apply_filter` 按各池分组条件直接写 `t3_win_rate`（历史 T+3 胜率），不再输出普通/优秀。
+
     Args:
         day: 目标交易日 YYYY-MM-DD
         with_lhb: False 时跳过龙虎榜（盘中当日榜未发布时用）
 
     """
-    lhb = _load_lhb(day) if with_lhb else {}
-    hot = _load_hot(day)
-    broken = _load_broken(day)
-    zt = _load_zt(day)
-    lianban = _load_lianban(day, zt=zt)
-    prev_zt = _load_prev_zt(day)
+    lhb_raw = _load_lhb(day) if with_lhb else {}
+    hot_raw = _load_hot(day)
+    broken_raw = _load_broken(day)
+    zt_all = _load_zt(day)
+    lianban_raw = _load_lianban(day, limit_up_raw=zt_all)
+    prev_raw = _load_prev_zt(day)
+
+    # 1) 龙虎榜闸先执行：未命中代码（内部集合）从所有池同步剔除，不输出 drop 数据。
+    lhb, _lhb_drop_codes = _lhb_gate_filter(day, lhb_raw, zt_all)
+    _lhb_drop_codes = set(_lhb_drop_codes)
+
+    # 2) 涨停池：原始涨停数据(limit_up_pool 全量) - 平级连板池股票 - lhb 闸未命中 → 首板闸 → 高位+KDJ
+    _lianban_codes = set(lianban_raw)
+    _zt_src = {c: r for c, r in zt_all.items()
+               if c not in _lianban_codes and c not in _lhb_drop_codes}
+    _zt_applied = _zt_gate(_zt_src)
+    zt, zt_gate_drop = _pool_high_kdj_filter(_zt_applied, day)
+
+    # 3) 炸板池：原始炸板池 - lhb 闸未命中 → 炸板闸
+    _broken_src = {c: r for c, r in broken_raw.items() if c not in _lhb_drop_codes}
+    broken, broken_gate_drop = _broken_gate_filter(_broken_src, day)
+
+    # 4) 人气榜 / 昨日首板：去掉 lhb 闸未命中后各自过闸；连板池同步去掉 lhb 闸未命中
+    lianban = {c: v for c, v in lianban_raw.items() if c not in _lhb_drop_codes}
+    _hot_src = {c: r for c, r in hot_raw.items() if c not in _lhb_drop_codes}
+    _prev_src = {c: r for c, r in prev_raw.items() if c not in _lhb_drop_codes}
+    hot, prev_zt = _hot_prev_gate_filter(
+        day, hot=_hot_src, prev_zt=_prev_src, zt_all=zt_all)
 
     names: Dict[str, str] = {}
     for m in (lhb, broken, hot, zt, prev_zt):
@@ -568,10 +754,13 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
         "source": "screen_pool六池管道(cn_stock_ext+dragon_tiger_local+screen_query)",
         "universe": universe,
         "pools": pool_maps,
+        "zt_all": zt_all,
+        "broken_gate_drop": broken_gate_drop,
+        "zt_gate_drop": zt_gate_drop,
         "missing": [],
     }
 
-# —— KPI 过滤（只保留换手率下限；均线闸 2026-12-24 退役）——
+# —— KPI 过滤（高位 + KDJ + 炸板池专属闸；均线闸/换手率闸 2026-12-24 退役）——
 
 
 def _is_high_position(pos20: Any, dist_ma20_pct: Any) -> Optional[bool]:
@@ -586,24 +775,326 @@ def _is_high_position(pos20: Any, dist_ma20_pct: Any) -> Optional[bool]:
     return bool((pos is not None and pos > 85) or (dist is not None and dist > 15))
 
 
-def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, Any]:
-    """第二步过滤（2026-12-24 用户裁定：**只剔除高位**），返回
-    {kept: {code: rec}, rejected: {code: reason}, daily, meta}。
+def _high_kdj_eval(f: Dict[str, Any], ta: Dict[str, Any]) -> Dict[str, Any]:
+    """涨停池/炸板池共用闸口径（用户 2026-12-25 定义）：
+    `保留 = 非高位 且 (KDJ当日金叉 或 20<=KDJ K<50)`。
+    """
+    f = f or {}
+    ta = ta or {}
+    high = _is_high_position(f.get("pos20"), f.get("dist_ma20_pct")) is True
+    k = _num(ta.get("kdj_k"))
+    gold = bool(ta.get("kdj_gold"))
+    kdj_ok = gold or (k is not None and 20 <= k < 50)
+    return {"keep": bool((not high) and kdj_ok),
+            "high": high, "kdj_gold": gold, "kdj_k": k}
 
-    universe 来自 _pools.collect()["universe"]。取数失败的代码进 rejected，
+
+def _zt_grade_excellent(ta: Dict[str, Any]) -> bool:
+    """涨停池打标条件（最新 40 日 T+3 胜率 69.0% / n=590）：
+    `KDJ当日金叉`。
+    """
+    return bool((ta or {}).get("kdj_gold"))
+
+
+def _pool_high_kdj_filter(pool_map: Dict[str, Dict[str, Any]],
+                          day: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """池闸前置（进 universe 前）：对给定池执行高位+KDJ闸，返回 (保留, 被闸记录)。
+    当前仅用于 涨停池（已去连板股票、已去 lhb_gate_drop 股票后）。
+    """
+    if not pool_map:
+        return {}, {}
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
+    lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
+    kd = kline_batch(sorted(pool_map), days=lookback, as_of=day)
+    bars_map = kd.get("codes") or {}
+    keep: Dict[str, Dict[str, Any]] = {}
+    drops: Dict[str, Any] = {}
+    for code, rec in pool_map.items():
+        f = _daily_facts(bars_map.get(code) or [])
+        ta = (f or {}).get("ta") or {}
+        ev = _high_kdj_eval(f, ta)
+        if ev.get("keep"):
+            keep[code] = rec
+            if isinstance(rec, dict):
+                rec["t3_win_rate"] = _t3_win_rate_text(_pool_t3_win_rate("zt", f, ta))
+        else:
+            drops[code] = {
+                "name": str(rec.get("stock_name") or ""),
+                "reason": "高位+KDJ闸(高位或非金叉/K20~50)",
+                "high": ev.get("high"), "kdj_gold": ev.get("kdj_gold"),
+                "kdj_k": ev.get("kdj_k"),
+            }
+    return keep, drops
+
+
+def _broken_gate_hit(ta: Dict[str, Any]) -> bool:
+    """炸板池专属闸（2026-12-25）：MACD近5日金叉 且 KDJ超买（K>=80 或 J>90），命中剔除。"""
+    ta = ta or {}
+    macd_gold5 = bool(ta.get("macd_gold5"))
+    k = _num(ta.get("kdj_k"))
+    j = _num(ta.get("kdj_j"))
+    kdj_over = (k is not None and k >= 80) or (j is not None and j > 90)
+    return bool(macd_gold5 and kdj_over)
+
+
+def _broken_grade_excellent(f: Dict[str, Any], ta: Dict[str, Any]) -> bool:
+    """炸板池打标条件（最新 40 日 T+3 胜率 69.7% / n=89）：
+    `close<=MA20 且 KDJ当日金叉 且 RSI14 30~50`。
+    """
+    f = f or {}
+    ta = ta or {}
+    c = _num(f.get("close"))
+    ma20 = _num(f.get("ma20"))
+    below = c is not None and ma20 is not None and c <= ma20
+    gold = bool(ta.get("kdj_gold"))
+    rsi = _num(ta.get("rsi14"))
+    return bool(below and gold and rsi is not None and 30 <= rsi < 50)
+
+
+def _lhb_grade_excellent(ta: Dict[str, Any]) -> bool:
+    """龙虎榜池“优秀”条件（闸后 T+3 胜率 >70%，40日回测 77.3% / n=22）：
+    `KDJ当日金叉 且 MACD零轴下 且 RSI14>=50`。
+    """
+    ta = ta or {}
+    rsi = _num(ta.get("rsi14"))
+    return bool(ta.get("kdj_gold") and str(ta.get("macd_pos") or "") == "零轴下"
+                and rsi is not None and rsi >= 50)
+
+
+def _hot_grade_excellent(ta: Dict[str, Any]) -> bool:
+    """人气榜池“优秀”条件（闸后 T+3 胜率 >70%，40日回测 73.9% / n=46）：
+    `MA空头排列 且 近5日MA5下穿MA20 且 RSI14 30~50`。
+    """
+    ta = ta or {}
+    rsi = _num(ta.get("rsi14"))
+    return bool(str(ta.get("ma_align") or "") == "空头排列"
+                and str(ta.get("ma_cross") or "") == "近5日MA5下穿MA20"
+                and rsi is not None and 30 <= rsi < 50)
+
+
+def _prev_zt_grade_excellent(ta: Dict[str, Any]) -> bool:
+    """昨日首板池“优秀”条件（闸后 T+3 胜率 >70%，40日回测 70.4% / n=338）：
+    `20<=KDJ K<50`。
+    """
+    ta = ta or {}
+    k = _num(ta.get("kdj_k"))
+    return bool(k is not None and 20 <= k < 50)
+
+
+def _lianban_grade_excellent(ta: Dict[str, Any]) -> bool:
+    """连板池“优秀”条件（T+3 胜率 >70%，40日回测 80.0% / n=55）：
+    `RSI14 30~50`。
+    """
+    ta = ta or {}
+    rsi = _num(ta.get("rsi14"))
+    return bool(rsi is not None and 30 <= rsi < 50)
+
+
+# 各池“闸后分组历史 T+3 胜率”（最新 40 日 2026-10-27~12-21；T+1 开盘买/T+3 收盘卖/扣费 0.3%）。
+# 闸（保留/剔除）与打标规则是两套独立逻辑：闸决定谁进 universe；这里只用打标条件
+# （`_*_grade_excellent`）把进池票映射到对应分组的 T+3 历史胜率，不再输出普通/优秀。
+# 每组为 (命中打标条件的 T3 胜率, 未命中该条件的 T3 胜率)，单位 %。
+_T3_WIN_RATE_BY_POOL: Dict[str, Tuple[float, float]] = {
+    "zt": (69.0, 50.5),        # match n=590 / non-match n=275
+    "broken": (69.7, 46.9),    # match n=89 / non-match n=736
+    "lhb": (77.3, 52.9),       # match n=22 / non-match n=204
+    "hot": (73.9, 53.4),       # match n=46 / non-match n=1087
+    "prev_zt": (70.4, 48.0),   # match n=338 / non-match n=623
+    "lianban": (80.0, 57.9),   # match n=55 / non-match n=247
+}
+
+
+def _pool_t3_win_rate(pool: str, f: Dict[str, Any], ta: Dict[str, Any]) -> Optional[float]:
+    """按所属池的打标条件返回该票对应分组的 40 日历史 T+3 胜率（%）。"""
+    pair = _T3_WIN_RATE_BY_POOL.get(pool)
+    if not pair:
+        return None
+    if pool == "zt":
+        hit = _zt_grade_excellent(ta)
+    elif pool == "broken":
+        hit = _broken_grade_excellent(f, ta)
+    elif pool == "lhb":
+        hit = _lhb_grade_excellent(ta)
+    elif pool == "hot":
+        hit = _hot_grade_excellent(ta)
+    elif pool == "prev_zt":
+        hit = _prev_zt_grade_excellent(ta)
+    elif pool == "lianban":
+        hit = _lianban_grade_excellent(ta)
+    else:
+        return None
+    return float(pair[0] if hit else pair[1])
+
+
+def _t3_win_rate_text(rate: Optional[float]) -> Optional[str]:
+    return (f"{rate:.1f}%" if rate is not None else None)
+
+
+def _broken_gate_filter(broken: Dict[str, Dict[str, Any]],
+                        day: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    if not broken:
+        return {}, {}
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
+    lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
+    kd = kline_batch(sorted(broken), days=lookback, as_of=day)
+    bars_map = kd.get("codes") or {}
+    keep: Dict[str, Dict[str, Any]] = {}
+    drops: Dict[str, Any] = {}
+    for code, rec in broken.items():
+        f = _daily_facts(bars_map.get(code) or [])
+        ta = (f or {}).get("ta") or {}
+        if _broken_gate_hit(ta):
+            drops[code] = {"name": str(rec.get("stock_name") or ""),
+                           "reason": "炸板闸(MACD近5日金叉+KDJ超买)"}
+        else:
+            keep[code] = rec
+            if isinstance(rec, dict):
+                rec["t3_win_rate"] = _t3_win_rate_text(_pool_t3_win_rate("broken", f, ta))
+    return keep, drops
+
+
+def _high_kdj_gate_hit(f: Dict[str, Any], ta: Dict[str, Any]) -> bool:
+    return bool(_high_kdj_eval(f, ta).get("keep"))
+
+
+def _hot_gate_eval(ta: Dict[str, Any]) -> Dict[str, Any]:
+    """人气榜(hot)正向闸（2026-12-25 用户裁定）：
+    `保留 = ma_slope_down AND ((kdj_gold AND 20<=kdj_k<50) OR ma_cross_down OR ma_bear)`。
+    A/B/C 共用 MA20 下弯（`ma20_slope == 下弯`）；日线/结构缺失默认不保留。
+    """
+    ta = ta or {}
+    kdj_k = _num(ta.get("kdj_k"))
+    kdj_gold = bool(ta.get("kdj_gold"))
+    a = bool(kdj_gold and kdj_k is not None and 20 <= kdj_k < 50)
+    b = str(ta.get("ma_cross") or "") == "近5日MA5下穿MA20"
+    c = str(ta.get("ma_align") or "") == "空头排列"
+    slope = str(ta.get("ma20_slope") or "") == "下弯"
+    return {"keep": bool(slope and (a or b or c)),
+            "slope": slope, "a": a, "b": b, "c": c}
+
+
+def _hot_gate_hit(ta: Dict[str, Any]) -> bool:
+    return bool(_hot_gate_eval(ta).get("keep"))
+
+
+def _prev_zt_gate_eval(ta: Dict[str, Any], in_today_zt: bool) -> Dict[str, Any]:
+    """昨日首板(prev_zt)闸（2026-12-25 用户裁定）：
+      · 今日已在涨停池（含连板）的 → 移除 prev_zt 归属（已归今日连板/涨停池）；
+      · 其余需 `ma_bear OR ma_slope_down`；命中“胜率>70%”的 KDJ K 20~50 时标记优
+        （prev_zt_grade="优"）。
+    日线缺失不保留（正向闸默认拒绝）。
+    """
+    ta = ta or {}
+    ma_bear = str(ta.get("ma_align") or "") == "空头排列"
+    slope_down = str(ta.get("ma20_slope") or "") == "下弯"
+    premium = _prev_zt_grade_excellent(ta)
+    if in_today_zt:
+        return {"keep": False, "premium": premium, "ma_bear": ma_bear,
+                "slope_down": slope_down, "today_zt": True}
+    return {"keep": bool(ma_bear or slope_down),
+            "premium": premium,
+            "ma_bear": ma_bear, "slope_down": slope_down,
+            "today_zt": False}
+
+
+def _prev_zt_gate_hit(ta: Dict[str, Any], in_today_zt: bool) -> bool:
+    return bool(_prev_zt_gate_eval(ta, in_today_zt).get("keep"))
+
+
+def _lhb_gate_filter(day: str,
+                     lhb: Dict[str, Dict[str, Any]],
+                     zt_all: Dict[str, Dict[str, Any]],
+                     ) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    """龙虎榜正向并行闸（进入 universe 前，第一步执行）。
+
+    返回 `(lhb_keep, lhb_fail_codes)`；`lhb_fail_codes` 仅内部用于从所有池同步剔除，
+    **不输出 drop 明细/计数**。命中 M/T1/T4 的龙虎榜股票保留在 lhb 池，并允许继续参与其它池。
+    """
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
+    lhb_map = dict(lhb or {})
+    keep: Dict[str, Dict[str, Any]] = {}
+    fail: Set[str] = set()
+    if not lhb_map:
+        return keep, fail
+    kd = kline_batch(sorted(lhb_map), days=_env_int("QD_SCR_WAVE_LOOKBACK", 60), as_of=day)
+    bars_map = kd.get("codes") or {}
+    for code, rec in lhb_map.items():
+        f = _daily_facts(bars_map.get(code) or [])
+        ta = (f or {}).get("ta") or {}
+        ev = _lhb_gate_eval(rec, (zt_all or {}).get(code), ta)
+        if ev.get("keep"):
+            keep[code] = rec
+        else:
+            fail.add(code)
+    return keep, fail
+
+
+def _hot_prev_gate_filter(day: str, *,
+                          hot: Dict[str, Dict[str, Any]],
+                          prev_zt: Dict[str, Dict[str, Any]],
+                          zt_all: Dict[str, Dict[str, Any]],
+                          ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """人气榜 / 昨日首板正向闸（进入 universe 前；调用方已剔除 lhb_gate_drop 股票）。
+
+    只做过滤并返回 `(hot_keep, prev_zt_keep)`，不产生 drop 记录/计数/rejected 链路：
+      · hot 未命中只移除 hot 归属；
+      · prev_zt 今日涨停或未命中 ma_bear/ma_slope_down 只移除 prev_zt 归属；
+        保留者仅 KDJ K 20~50 标 `prev_zt_grade="优"`。
+    日线事实一次性取 qfq，缺失默认拒绝。
+    """
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
+    codes = sorted(set(hot or {}) | set(prev_zt or {}))
+    ta_of: Dict[str, Dict[str, Any]] = {}
+    if codes:
+        kd = kline_batch(codes, days=_env_int("QD_SCR_WAVE_LOOKBACK", 60), as_of=day)
+        for code, seq in (kd.get("codes") or {}).items():
+            f = _daily_facts(seq or [])
+            ta_of[code] = (f or {}).get("ta") or {}
+
+    hot_keep: Dict[str, Dict[str, Any]] = {}
+    for code, rec in (hot or {}).items():
+        if _hot_gate_eval(ta_of.get(code) or {}).get("keep"):
+            hot_keep[code] = rec
+
+    prev_keep: Dict[str, Dict[str, Any]] = {}
+    for code, rec in (prev_zt or {}).items():
+        ta = ta_of.get(code) or {}
+        pev = _prev_zt_gate_eval(ta, bool(code in (zt_all or {})))
+        if pev.get("keep"):
+            prev_keep[code] = rec
+            if isinstance(rec, dict):
+                rec["prev_zt_grade"] = ("优" if pev.get("premium") else None)
+    return hot_keep, prev_keep
+
+
+def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str,
+                  zt_all: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """第二步过滤（2026-12-25：所有池闸已在 `_collect` 进入 universe 之前完成；
+    闸与打标是两套独立规则：闸决定进 universe，打标直接把各池分组历史 T+3 胜率写到
+    `t3_win_rate`，不再输出普通/优秀），返回 {kept, rejected, daily, meta}。
+
+    universe 来自 `_collect()["universe"]`（已过全部池闸）。取数失败的代码进 rejected，
     不静默丢弃（宁可漏掉不能错）。
 
-    【为什么不再用 MA 多头 + 换手≥4%（旧口径已退役）】
-    40 个决策日（2026-10-20~12-17）实测两道旧闸都**反向**：
-      · MA10>MA20 且双双上翘：kept 44.7%（深亏 22.0%），被 MA 拦下的反而 49.9%（深亏 12.4%）；
-      · 换手≥4%：kept 47.4%（深亏 16.9%），被换手拦下的 49.7%（深亏 8.4%）；
-      · 全 universe 基线 47.9%。
-    机制：两条都在筛「已经走强/活跃」的票，而回测口径是「T+1 开盘无条件买入」——
-    这类票次日开盘已含溢价，等于买在趋势末端。
-    现改为**只剔高位**（`_is_high_position`）：高位组全 universe T+3 40.7% 是最差一档，
-    剔除后剩 69.8%、T+3 47.8%，优于旧 kept 的 44.7%。
-    复现：tmp/bt_kept_gate_20261224.py、tmp/bt_neg_scan_20261224.py。
+【闸门口径（全部前移至 _collect，进入 universe 之前）】
+    · 涨停池：去连板股票、去 lhb 闸未命中股票 → 首板闸 → 高位+KDJ → universe；打标：KDJ金叉→69.0%，否则→50.5%。
+    · 炸板池：去 lhb 闸未命中股票 → 炸板专属闸（MACD近5日金叉+KDJ超买剔除）→ universe；
+      打标：close<=MA20+KDJ金叉+RSI30~50 →69.7%，否则→46.9%。
+    · 龙虎榜：M/T1/T4 正向并行闸 → universe（未命中六池同步剔除）；打标：KDJ金叉+MACD零轴下
+      +RSI>=50 →77.3%，否则→52.9%。
+    · 人气榜：MA20下弯 + (KDJ金叉+K20~50 / MA5下穿MA20 / MA空头) → universe；打标：MA空头+
+      MA5下穿MA20+RSI30~50 →73.9%，否则→53.4%。
+    · 昨日首板：今日涨停移出；其余需 MA空头或MA20下弯 → universe；打标：KDJ K20~50→70.4%，
+      否则→48.0%（prev_zt_grade="优" 保留原逻辑）。
+    · 连板池：无额外池闸（剔除 lhb 闸未命中者）；打标：RSI14 30~50→80.0%，否则→57.9%。
+    · 多池取所属池中最高的适用分组历史 T+3 胜率；`t3_win_rate` 为字符串如 "69.0%"。
+    · 本函数不再执行池闸与公共高位/KDJ 过滤。
     """
+
+    # 【旧口径已退役】2026-10-20~12-17 40 个决策日实测旧两道闸（MA多头 + 换手≥4%）反向：
+    #   MA10>MA20 且双双上翘 kept 44.7%（深亏 22.0%），被拦下反而 49.9%（深亏 12.4%）；
+    #   换手≥4% kept 47.4%（深亏 16.9%），被拦下 49.7%（深亏 8.4%）；基线 47.9%。
+    # 早期待验证口径；高位/KDJ 已按用户严格流程前移至 zt/broken 池闸（_collect）
     slow = _env_int("QD_SCR_MA_SLOW", 20)
 
     codes = sorted(universe)
@@ -629,24 +1120,34 @@ def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str) -> Dict[str, An
     turnover_snapshot_needed: Set[str] = set()
 
     for code, rec in universe.items():
+        f = daily.get(code) or {}
+        ta = f.get("ta") or {}
         bars = bars_map.get(code) or []
         closes = [float(b.get("close") or 0) for b in bars if float(b.get("close") or 0) > 0]
         if len(closes) < slow + 1:
             rejected[code] = f"kline不足({len(closes)}<{slow + 1})"
             continue
-        # 高位剔除（唯一策略闸，口径见 _is_high_position / docstring）
-        f = daily.get(code) or {}
-        if _is_high_position(f.get("pos20"), f.get("dist_ma20_pct")) is True:
-            rejected[code] = (f"高位(pos20={f.get('pos20')},"
-                              f"dist={f.get('dist_ma20_pct')})")
-            continue
-
+        # 日线事实 + 标签（先对全部 universe 计算）
+        pools = set(rec.get("pools") or [])
+        is_lianban = int(_num(rec.get("lianban_days")) or 0) >= 2
+        # 打标与闸是两套独立规则：闸决定谁进 universe；这里按各池打标条件映射到
+        # 对应分组的历史 T+3 胜率（多池取最高适用分组），不再输出普通/优秀。
+        _rates = [r for p in pools for r in [_pool_t3_win_rate(p, f, ta)] if r is not None]
+        t3_win_rate = _t3_win_rate_text(max(_rates)) if _rates else None
+        # 连板池 DIF%=0~2：仅标记 T+3 差，不加闸（用户 2026-12-25）
+        dif_pct = _num(ta.get("macd_dif_pct"))
+        t3_risk = ("T+3差" if (is_lianban and dif_pct is not None
+                              and 0 <= dif_pct < 2) else None)
+        rec.pop("grade", None)
+        rec["t3_win_rate"] = t3_win_rate
+        rec["t3_risk"] = t3_risk
+        # 所有池闸均在 _collect 进入 universe 前完成
         turn = float(rec.get("turnover_rate") or 0)
         if turn <= 0:
             turnover_snapshot_needed.add(code)
 
         out = dict(rec)
-        out.update({"turnover_rate": turn})
+        out.update({"turnover_rate": turn, "t3_win_rate": t3_win_rate, "t3_risk": t3_risk})
         kept[code] = out
 
     caliber = "kline_1d_final"
@@ -720,7 +1221,10 @@ def screen_pool(day: str) -> Dict[str, Any]:
       · filtered：{kept, rejected, meta}（过滤后的候选/拒绝原因/过滤口径）
       · daily：全 universe 的日线事实（**前复权**：close/ma5/ma10/ma20/high_20d/
         low_20d/vol_ratio/ret5_pct/pos20/dist_ma20_pct/structure）+ `ta`（均线/MACD 形态标签）
-      · pools：六池原始成员表；counts：{universe, kept, pools, boards 列式表}
+      · pools：六池成员表（所有池闸已在 `_collect` 进入 universe 前执行：zt 首板+高位/KDJ、
+          broken 炸板闸、lhb 正向并行闸、hot/prev_zt 正向闸；连板池剔除 lhb 未命中者）；
+          `t3_win_rate` 直接标各池分组历史 T+3 胜率（闸与打标是两套规则，见 `_apply_filter` docstring）；
+          counts：{universe, kept, pools, boards 列式表}；不输出任何 gate drop 数据
       · filtered_meta、source、missing。
 
     Args:
@@ -730,13 +1234,14 @@ def screen_pool(day: str) -> Dict[str, Any]:
     if not day:
         return ToolResult(success=False, error="无法解析数据日（交易日历不可用）")
     collected = _collect(day)
-    filtered = _apply_filter(collected["universe"], day)
+    filtered = _apply_filter(collected["universe"], day,
+                             zt_all=collected.get("zt_all") or {})
     # 板块统计前移（2026-12-11 用户裁定；2026-12-22 注释纠偏；2026-12-23 合并成列式表）：
     # 三度量（涨停只数 / 炸板只数 / 封单额亿）仍然全部保留，但返回值由三个 map 合并为
     # 一个 {columns, rows} 列式表 —— 键名只写一次、板块键按并集出现一次：
     #   columns = ["kind","board","zt_count","broken_count","seal_sum_yi"]
     #   rows    = [[kind, board, zt_count, broken_count, seal_sum_yi], ...]
-    # 口径不变：当日 zt + broken 池全量（不按 kept 过滤）；缺键按 0 补齐
+    # 口径：当日 zt（首板闸后）+ broken（炸板池闸后），不按 kept 过滤；缺键按 0 补齐
     # （原三 map 缺键也是 0 语义，实测原 map 无零值歧义）；seal_sum_yi 单位亿元，
     # round 2。行序=zt_count↓→broken_count↓→seal_sum_yi↓→key（稳定可复现）。
     # 板块归属来自 screen_query.board_members(kind="both")，一股多板块各计一次。
@@ -1090,6 +1595,29 @@ def _fetch_screen(day: str, with_lhb: bool
         _FILTER_FP = hashlib.md5((
             inspect.getsource(_apply_filter)
             + inspect.getsource(_is_high_position)
+            + inspect.getsource(_high_kdj_eval)
+            + inspect.getsource(_pool_high_kdj_filter)
++ inspect.getsource(_broken_gate_hit)
+            + inspect.getsource(_broken_gate_filter)
++ inspect.getsource(_broken_grade_excellent)
+            + inspect.getsource(_zt_grade_excellent)
+            + inspect.getsource(_lhb_grade_excellent)
+            + inspect.getsource(_hot_grade_excellent)
+            + inspect.getsource(_prev_zt_grade_excellent)
+            + inspect.getsource(_lianban_grade_excellent)
+            + inspect.getsource(_pool_t3_win_rate)
+            + inspect.getsource(_t3_win_rate_text)
+            + repr(sorted(_T3_WIN_RATE_BY_POOL.items()))
+            + inspect.getsource(_lhb_gate_eval)
+            + inspect.getsource(_lhb_gate_filter)
+            + inspect.getsource(_hot_prev_gate_filter)
+            + "strict-pool-flow-20261225-all-gates-preuniverse-v8-lhb-drop-feed"
+            + inspect.getsource(_hot_gate_eval)
+            + inspect.getsource(_prev_zt_gate_eval)
+            + inspect.getsource(_zt_gate)
+            + inspect.getsource(_ta_forms)
+            + inspect.getsource(_kdj_forms)
+            + inspect.getsource(_daily_facts)
         ).encode("utf-8")).hexdigest()[:8]
     name = f"screen_{day}_lhb{int(with_lhb)}_{_FILTER_FP}.json"
     hit = _cget(name)
@@ -1522,6 +2050,9 @@ def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
         out.append({
             "code": code,
             "name": str(rec.get("stock_name") or ""),
+            "t3_win_rate": rec.get("t3_win_rate"),
+            "t3_risk": rec.get("t3_risk"),
+            "prev_zt_grade": rec.get("prev_zt_grade"),
             "pools": pools,
             "pool_count": int(_num(rec.get("pool_count")) or 0),
             "turnover": _num(rec.get("turnover_rate")),
@@ -2331,7 +2862,8 @@ def _live_state(c: Dict[str, Any], vw: Dict[str, Any]) -> Dict[str, Any]:
 # 只砍非定档必需的列（buy_zone/stop/lead_role/tradable 在 detail 里拿），
 # 用数组化去掉「每行重复字段名」这个体积大头。
 _POOL_COLUMNS = [
-    "code", "name", "theme", "theme_kind", "lead_type", "lead_kind",
+    "code", "name", "t3_win_rate", "t3_risk", "prev_zt_grade", "theme", "theme_kind",
+    "lead_type", "lead_kind",
     "zt_streak", "wave_days", "wave_zt", "seal_yi", "open_count", "hot_rank",
     "pos20", "dist_ma20_pct", "structure",
     "r1", "r5", "r20", "heavy", "high_position", "flow_double_negative",
@@ -2587,6 +3119,9 @@ def _run_candidates(day: str = "", max_candidates: int = 10,
         still = (None if r1 is None else bool(r1 < 0))
         out = {
             "code": r["code"], "name": r.get("name"),
+            "t3_win_rate": r.get("t3_win_rate"),
+            "t3_risk": r.get("t3_risk"),
+            "prev_zt_grade": r.get("prev_zt_grade"),
             "theme": r.get("theme"), "theme_kind": r.get("theme_kind"),
             "lead_type": r.get("lead_type"), "lead_role": r.get("lead_role"),
             "lead_kind": r.get("lead_kind"),
@@ -2636,7 +3171,9 @@ def _run_candidates(day: str = "", max_candidates: int = 10,
             d = _compact(r, f)
             fl = d["flow"]
             arr.append([
-                d["code"], d["name"], d["theme"], d["theme_kind"], d["lead_type"],
+                d["code"], d["name"], d["t3_win_rate"], d["t3_risk"], d["prev_zt_grade"],
+                d["theme"], d["theme_kind"],
+                d["lead_type"],
                 d["lead_kind"], d["zt_streak"], d["wave_days"], d["wave_zt"],
                 d["seal_yi"], d["open_count"], d["hot_rank"],
                 d["pos20"], d["dist_ma20_pct"], d["structure"],

@@ -1109,9 +1109,30 @@ class QDAgent(MimocodeAgent):
         # 覆盖率可按 run 聚合进 evaluator。
         if result is None:
             spec = getattr(self, "_qd_task_spec", None)
-            if spec and spec.get("deliverables"):
+            # v2 双源（2026-12-24 提智）：spec 空（预选退役恒空）⇒ 问句确定性抽取
+            # 期望交付物——「Idle 但交付未覆盖 ⇒ 回炉」质量护栏以零 LLM 成本恢复
+            #（AGENT_FLOW_v2 §2.4 自陈下线代价）。域词在 finance 拔插点；泛问句
+            # 返回 [] 不核对（防误拦）。
+            _dels = (spec or {}).get("deliverables") or []
+            if not _dels:
+                try:
+                    from .domain_packs.finance.query_deliverables import (
+                        extract_deliverables as _extract_dels)
+                    # step() 无 task 参——从 messages 的 user 段提取 [用户问题] 标记
+                    _q = None
+                    for _m in reversed(self.messages or []):
+                        if _m.get("role") == "user":
+                            _c = str(_m.get("content") or "")
+                            _qm = re.search(r"\[用户问题\]\s*\n(.+?)(?:\n\n|\Z)", _c, re.S)
+                            if _qm:
+                                _q = _qm
+                                break
+                    _dels = _extract_dels((_q.group(1) if _q else "") or "")
+                except Exception:
+                    _dels = []
+            if _dels:
                 verdicts = delivery_verdicts(
-                    _last_assistant_text(self.messages), spec["deliverables"])
+                    _last_assistant_text(self.messages), _dels)
                 uncovered = [v["deliverable"] for v in verdicts
                              if v["verdict"] == "missing"]
                 _cont = getattr(self, "_qd_continuation_used", False)
@@ -1150,6 +1171,18 @@ class QDAgent(MimocodeAgent):
                 import datetime as _dt
                 _fd = _future_mmdd_in(
                     _last_assistant_text(self.messages), _dt.date.today())
+                if _fd:
+                    # 证据豁免（2026-12-25）：本轮工具语料里出现过的日期不算编造。
+                    # 门本意是"工具不可能给出未来**数据**"，不看出处会把合法的日历
+                    # 标签当编造：`screen_candidates` 的 `valid_to`（持有截止日）
+                    # 恒晚于数据日，实测每轮 12-25/12-29/12-31 必中 ⇒ 白烧一轮、
+                    # 并把最终交付改写成防御性文案。取不到语料则不豁免（保守）。
+                    try:
+                        _corpus = self._grounding._observation_corpus()
+                    except Exception:      # noqa: BLE001 —— 语料不可用：维持原判
+                        _corpus = ""
+                    if _corpus:
+                        _fd = [d for d in _fd if d not in _corpus]
                 if _fd and not getattr(self, "_qd_future_date_notified", False):
                     self._qd_future_date_notified = True
                     if self.trace is not None:
@@ -1277,10 +1310,7 @@ class QDAgent(MimocodeAgent):
                 if status in (_RunStatus.BUDGET_WRAPPED.value, _RunStatus.STEP_WRAPPED.value,
                               _RunStatus.TRUNCATED.value, _RunStatus.INTERRUPTED.value):
                     break
-                _forged = getattr(self, "_qd_forged_name", None)
-                if _forged:
-                    self._qd_force_s_name = _forged   # R4：下一轮机器强制 S（用新锻造技能交付）
-                self._qd_forged_name = None
+                # v2 DEAD（R4 机器强制 S）：锻造轮随预选退役下线，清死代码 2026-12-24。
                 _uncovered = getattr(self, "_qd_uncovered", None) or []
                 # Idle=成功但交付核对仍有未覆盖 ⇒ 也回炉（让 plan 层出新 skill 补交付）；
                 # 非 Idle（失败/截断）本就回炉。二者同受 QD_PLAN_ROUNDS 同一上限管。
@@ -1341,6 +1371,15 @@ class QDAgent(MimocodeAgent):
                         self._replan_hint += (
                             f"\n已有结果落盘(full_path)：{_fp}；据其读明细，勿整段重跑技能。")
                     self._qd_force_replan = ""   # 消费一次（禁用名单/锚点跨轮保留）
+                # 纠偏用计划（2026-12-26 用户裁定：update_plan 的主用途是纠偏，不做开局仪式）：
+                # 回炉 = 已确认跑偏（失败 / 交付未覆盖 / 换参回炉），此时才要求把清单重写为
+                # 「已完成 / 放弃及原因 / 剩余」——逼模型承认沉没成本并收口，而不是继续探索。
+                # 本轮已触达 update_plan 的不再要求重列（它已在轮内更新过，重复要求只是白花一步）。
+                if not getattr(self, "_qd_plan_touched", False):
+                    self._replan_hint = (self._replan_hint or "") + (
+                        "\n【重列计划·纠偏】先用 update_plan 重写清单：已完成（结论/数据落点）、"
+                        "放弃（原因）、剩余（1~2 步交付动作）；随后按剩余项收口交付，"
+                        "不要再开新的探索分支。")
                 # on_replan 卡片注入（ledger 台账 / web_ref 外部参考）在 hint 组装完
                 # 之后拼接：此前先拼后赋值被覆盖，属哑炮（2026-12-22 修）。
                 if _rinj:
@@ -1422,6 +1461,17 @@ class QDAgent(MimocodeAgent):
             except Exception:
                 pass
 
+    def _run_external_plan(self, task: str | dict) -> dict:
+        """外部规划 report（v2·预选退役）：直接产空 report——工具面归模型自选。
+
+        【v2】规划 LLM 随预选整体退役（AGENT_FLOW_v2 §2.3）：selected/skill/
+        plan_text/plan_mode 恒空、reason="模型自选工具"——下游消费者（技能注入/
+        派遣纪律/回炉 hint）全部走退化口径。代码保留供未来预选重启。
+        """
+        return {"enabled": False, "selected": [], "skill": "", "plan_text": "",
+                "plan_mode": "", "task_mode": "", "reason": "模型自选工具",
+                "domains": [], "mode": "data", "confidence": ""}
+
     def _run_inner(self, task: str | dict, **kwargs) -> tuple[str, str]:
         # ★ 首轮 system 必须**在这里** seed（2026-12-17 回归修复）
         #   根因：mimo `base.py:210` 用 `first_turn = not self.messages` 判是否
@@ -1472,6 +1522,19 @@ class QDAgent(MimocodeAgent):
                 "【工作记忆注入】\n" + pinj + "\n"
                 "以上为外置工作记忆参考——据当前任务选取有用条目，不重复上面已记录的探索；"
                 "以本轮工具取数为准。")
+        # 阶段 1：外部规划（v2·预选退役重建块——2026-12-24 事故恢复）：
+        # `_run_external_plan` 产空 report（selected=[]、skill/plan_text/plan_mode 空，
+        # reason="模型自选工具"）——工具面归模型自选（AGENT_FLOW_v2 §1.4/§2.3）。
+        # ⚠ 本块曾因他人改动丢失 ⇒ NameError(_plan_text) 整链断裂（status=error），
+        # 按 AGENT_FLOW_v2 语义等价重建（v2 下七变量恒空·行为与 doc 一致）。
+        _rep = self._run_external_plan(task)
+        _plan_text = str(_rep.get("plan_text") or "").strip()
+        _goal = str(_rep.get("goal") or "").strip()
+        _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
+        _skill = str(_rep.get("skill") or "").strip()
+        _plan_mode = str(_rep.get("plan_mode") or "").strip()
+        _task_mode = str(_rep.get("task_mode") or "").strip() or "数据"
+        _refs = [str(x).strip() for x in (_rep.get("reference_skills") or []) if str(x).strip()]
         # H10 修复（2026-12-17 审计）：三**成本计数器**（tokens/steps_total/
         # tool_calls）**不在此处归零**——_run_inner 每回炉轮调用，开头清零 ⇒
         # 实际预算 = 标称 × QD_PLAN_ROUNDS（3 轮回炉 ⇒ 步数/工具上限放 3 倍）。
@@ -1502,82 +1565,7 @@ class QDAgent(MimocodeAgent):
         self._qd_run_ctx.last_tool_streak = 0
         self._qd_run_ctx.spiral_notified = set()        # 每轮重置（容器字段）
         self._qd_forge_mode = False               # 模式 F 锻造轮（每轮重置；plan_mode==F 才置真）
-        self._qd_forge_key = ""                    # R5 去重键（本 run 的 F 锻造请求指纹）
-        self._qd_forge_gap = ""                    # 本 run 缺口文本（供 record_forge digest）
-        if not self._plan._plan_prerun_done():   # skill 进预选：service 已预跑 reset+预选（技能提示必须先于 prefetch）⇒ 跳过；这里再 reset 会清掉预选激活成果
-            self._tool_face.reset_run_activation()     # 按 run 清空按需层激活（防跨 run schema 泄漏）
-            # 工具预选：必须在 tool_map / tool_availability 渲染**之前**跑，
-            # 否则地图里看不到刚被点名激活的工具，模型会以为还得先去 search。
-            self.last_plan_report = self._plan._run_external_plan(task)
-        # 技能搬运：plan 层产出 skill 级规划文本（去 JSON 骨架）。
-        # 2026-12-07 架构裁定：plan 层=选/生成 skill，主 agent=按 skill 干活。
-        # plan_text 即本轮 skill 内容（有 skill 选 skill，无 skill 出动态 skill）。
-        # 主 agent 只认 skill：skill 给什么就做什么，不考虑问题与答案的关系。
-        _rep = self.last_plan_report or {}
-        # R4（机器强制 S）：上一轮锻造出新技能 ⇒ 本轮**不重判模式**，直接按 S 用新技能交付
-        #   （造→必然用，不依赖 LLM 是否愿再选；plan_text 不贴，避免手册冒充）。
-        _force_s = getattr(self, "_qd_force_s_name", "")
-        if _force_s:
-            _rep = dict(_rep)
-            _rep["plan_mode"] = "S"
-            _rep["skill"] = _force_s
-            self._qd_force_s_name = ""
-        _plan_text = str(_rep.get("plan_text") or "").strip()
-        _skill = str(_rep.get("skill") or "").strip()
-        _plan_mode = str(_rep.get("plan_mode") or "").strip()
-        # 任务类型（2026-12-10 架构修复）：方法论轮走轻路径——execute_action 门控
-        # 数据工具、交付核对豁免回炉；漏声明默认数据（安全默认）。
-        _task_mode = str(_rep.get("task_mode") or "").strip() or "数据"
-        _refs = [str(x).strip() for x in (_rep.get("reference_skills") or []) if str(x).strip()]
-        _goal = str(_rep.get("goal") or "").strip()
-        _dels = [str(d).strip() for d in (_rep.get("deliverables") or []) if str(d).strip()]
-        # R5 指纹去重：同一(规范化query + 参考集 + 缺口)已锻造过 ⇒ 直接 S 复用既有技能，不再重复锻造/增殖。
-        #   仅在 plan_mode==F 时查；命中即把本轮模式改成 S（用命中技能名），跳过锻造轮。
-        self._qd_forge_gap = ""
-        try:
-            import re as _re5
-            _gm5 = _re5.search(r'##\s*缺口\s*\n(.+?)(?:\n##|\Z)', _plan_text or "", _re5.S)
-            if _gm5:
-                self._qd_forge_gap = _gm5.group(1).strip()[:400]
-        except Exception:
-            pass
-        # Phase A：plan_lint 必须在 refs/goal/缺口解析后派发；query 与 F 锻造去重共用同一变量。
-        _dedup_q = str(getattr(self, "last_user_query", "") or "") or _goal
-        # P3-1（2026-12-19）：inject 此前整包丢弃（返回值未接收）——与 pre_plan 同口径
-        # 注入为 user 消息；当前 route 卡只发 advise(宿主已消费)/metric，行为不变。
-        _, _plinj = self._card_dispatch(
-            "plan_lint", report=_rep, task=task, query=_dedup_q,
-            reference_skills=_refs, gap=self._qd_forge_gap)
-        if _plinj:
-            self.add_message("user", _plinj)
-        self._qd_forge_key = ""
-        if _plan_mode == "F":
-            try:
-                from .chain.skill_forge import forge_key, lookup_forge
-                self._qd_forge_key = forge_key(_dedup_q, _refs, self._qd_forge_gap)
-                _hit = lookup_forge(self._qd_forge_key)
-            except Exception:
-                _hit = None
-            if _hit and str(_hit.get("skill_name") or "").strip():
-                # 去重命中：本轮直接 S 复用既有技能，不再锻造
-                _reuse = str(_hit.get("skill_name")).strip()
-                _rep = dict(_rep)
-                _rep["plan_mode"] = "S"
-                _rep["skill"] = _reuse
-                _plan_mode = "S"
-                _skill = _reuse
-            else:
-                # 未命中：受限内联锻造（参考正文内联+禁工具+单次出 SKILL.md），不依赖 agent 自由发挥跑偏
-                _new = self._forge_round_inline(_refs, self._qd_forge_gap, _dels)
-                if _new:
-                    self._qd_forged_name = _new
-                    self._qd_uncovered = list(_dels or ["（锻造轮禁答，下一轮按其交付）"])
-                    return "Idle", ("【锻造完成】已锻造技能 `%s`，覆盖本任务缺口；"
-                                    "下一轮按其复用交付。" % _new)
-                # 锻造失败 fail-open：退常规规划（本轮按 G 交付），不空转
-                _rep = dict(_rep)
-                _rep["plan_mode"] = "G"
-                _plan_mode = "G"
+
         if _plan_text or _goal or _dels or _skill:
             self._qd_task_spec = {"goal": _goal, "deliverables": ([] if _plan_mode == "F" else _dels),
                                   "plan_text": _plan_text, "skill": _skill}
@@ -1671,8 +1659,8 @@ class QDAgent(MimocodeAgent):
                     _safe_env_int("QD_PLAN_STEP_MULT", 5) * _step_count + 4)
             # 派遣纪律只在模式 G（手工取数）下下发；模式 S 由技能内部处理，勿再催手工 runner。
             # 方法论轮同样不下发（2026-12-10）：不取证、无批量取数，发了就是催模型去取数。
-            if (not _skill and not getattr(self, "_qd_forge_mode", False)
-                    and _task_mode == "数据"):
+            # 锻造模式排除已删（2026-12-24 清死代码：`_qd_forge_mode` 恒 False ⇒ 排除恒真）
+            if not _skill and _task_mode == "数据":
                 lines.append("【派遣纪律】多标的/多板块的批量取证：**先由你把取数代码段写好**"
                              "（runner 的 batch.json 或一条完整命令），**直接走 runner 批执行**"
                              "（自包含：目标+代码段+期望输出形状），回报成功/部分失败/中断；"
@@ -1798,50 +1786,7 @@ class QDAgent(MimocodeAgent):
         # 且阶段验收的价值主要在"多轮大循环的大项目"里（单轮短任务加了只增成本）。
         # 将来要做的落点就在这里（formatter 之后、grounding 之前），判据与埋点见
         # docs/AGENT_DESIGN_v2_20261001.md §阶段验收（暂缓）。搜索本标记即可定位。
-        # 模式 F（锻造轮·禁答）：本轮只造技能、不交付。抽 SKILL.md → 发布(块4 同款跨进程锁) →
-        #   禁答并促回炉（置 _qd_uncovered 让 run() 在第2轮按新技能/改选重规划）。
-        if getattr(self, "_qd_forge_mode", False):
-            import re as _re_f2
-            from .chain.skill_forge import extract_skill_md, publish_forged_skill
-            _pub = {"ok": False, "status": "no_skill_block"}
-            _skmd = extract_skill_md(message)
-            if _skmd:
-                _nm = _re_f2.search(r'^---[\s\S]*?^name:\s*([A-Za-z0-9_-]+)', _skmd, _re_f2.M)
-                _sid = _nm.group(1) if _nm else ""
-                if _sid:
-                    try:
-                        from .chain.store import acquire_run_lock, release_run_lock
-                        from .chain.skill_brewer import _BREW_LOCK_NAME, _BREW_LOCK_TTL
-                        if acquire_run_lock(_BREW_LOCK_NAME, _BREW_LOCK_TTL):
-                            try:
-                                _pub = publish_forged_skill(
-                                    skill_id=_sid, skmd=_skmd,
-                                    sample_name="", active_infos=None)
-                            finally:
-                                release_run_lock(_BREW_LOCK_NAME)
-                        else:
-                            _pub = {"ok": False, "status": "locked"}
-                    except Exception as _e:
-                        _pub = {"ok": False, "status": "publish_error",
-                                "issues": [f"{type(_e).__name__}: {_e}"]}
-            if _pub.get("ok"):
-                message = ("【锻造完成】已登记技能 `%s`，覆盖本任务缺口；"
-                           "下一轮按其复用交付。" % _sid)
-                self._qd_forged_name = _sid   # R4：记名，供 run() 下一轮机器强制 S
-                # R5：登记锻造指纹（同 query+参考集+缺口 下次直接 S 复用，不再重造）。
-                try:
-                    from .chain.skill_forge import record_forge
-                    record_forge(getattr(self, "_qd_forge_key", ""), _sid,
-                                 provenance="forged", reference_skills=_refs,
-                                 gap_digest=(getattr(self, "_qd_forge_gap", "") or "")[:120])
-                except Exception:
-                    pass
-            else:
-                message = ("【锻造轮】未产出可用技能（%s）；下一轮改走常规规划交付。"
-                           % str(_pub.get("status") or "fail"))
-            self._qd_uncovered = list(_dels or ["（锻造轮不交付，需下一轮交付）"])
-            status = "Idle"
-            return status, message
+
         # 用户显式字数是最终交付契约，在 grounding 前先完成一次无工具压缩。
         status, message = self._enforce_output_length(status, message)
         # 溯源 + 合规收尾；异常结束状态不做重写（见 GroundingService）。
@@ -1893,74 +1838,6 @@ class QDAgent(MimocodeAgent):
         # ★ 收尾移到 `run()` 的 plan 循环**之后**（多轮 run 只收尾一次，
         #   否则每轮回炉都会重复写案例/决策树）。
         return status, message
-
-    def _forge_round_inline(self, refs, gap, dels) -> str:
-        """受限内联锻造：参考正文内联 + 禁工具 + 单次 model.query 产 SKILL.md → 发布/登记。
-
-        返回新技能名；失败返回 ""（调用方 fail-open 退 G）。不跑 agent 工具回路——避免 agent
-        读了参考后跑偏去抓数据交付、而非产 SKILL.md（真链实测根因）。
-        """
-        try:
-            from .chain.skill_forge import (build_forge_contract, extract_skill_md,
-                                            publish_forged_skill, record_forge)
-            import re as _r
-            refs = [str(r).strip() for r in (refs or []) if str(r).strip()]
-            sk = getattr(self, "skills", None)
-            bodies = []
-            for r in refs:
-                b = ""
-                try:
-                    b = (sk.get_body(r) if sk else "") or ""
-                except Exception:
-                    b = ""
-                bodies.append("=== 参考技能「%s」正文（已内联，禁止再 read_skill）===\n%s" % (r, b[:2500]))
-            contract = build_forge_contract(
-                user_query=str(getattr(self, "last_user_query", "") or "")[:400],
-                reference_skills=refs, gap=gap or "", deliverables=dels or [])
-            msgs = [
-                {"role": "system", "content": "你是技能锻造器。参考技能正文已内联在用户消息，"
-                 "**禁止调用任何工具（含 read_skill）**；严格按锻造契约产出完整 SKILL.md"
-                 "（frontmatter + 正文），放在 ```skill 围栏内作为唯一输出。"},
-                {"role": "user", "content": contract + "\n\n" + "\n\n".join(bodies)},
-            ]
-            resp = self.model.query(msgs)
-            text = resp.get("content", "") if isinstance(resp, dict) else getattr(resp, "content", "")
-            if isinstance(text, list):
-                text = "".join(str(getattr(p, "text", p)) for p in text)
-            skmd = extract_skill_md(text)
-            if not skmd:
-                return ""
-            m = _r.search(r'^---[\s\S]*?^name:\s*([A-Za-z0-9_-]+)', skmd, _r.M)
-            sid = m.group(1) if m else ""
-            if not sid:
-                return ""
-            # 块4 同款跨进程锁包住发布+登记（锁不可用 ⇒ fail-open 直发）
-            pub = {"ok": False}
-            _lockname = None
-            try:
-                from .chain.store import acquire_run_lock, release_run_lock
-                from .chain.skill_brewer import _BREW_LOCK_NAME, _BREW_LOCK_TTL
-                _lockname = _BREW_LOCK_NAME
-                if acquire_run_lock(_BREW_LOCK_NAME, _BREW_LOCK_TTL):
-                    try:
-                        pub = publish_forged_skill(skill_id=sid, skmd=skmd,
-                                                   sample_name="", active_infos=None)
-                    finally:
-                        release_run_lock(_BREW_LOCK_NAME)
-                else:
-                    return ""
-            except Exception:
-                pub = publish_forged_skill(skill_id=sid, skmd=skmd, sample_name="", active_infos=None)
-            if not pub.get("ok"):
-                return ""
-            try:
-                record_forge(getattr(self, "_qd_forge_key", ""), sid, provenance="forged",
-                             reference_skills=refs, gap_digest=(gap or "")[:120])
-            except Exception:
-                pass
-            return sid
-        except Exception:
-            return ""
 
     def trace_prefetch(self, report: dict) -> None:
         """预取留痕（2026-10-01）：把"本轮注入了哪些上下文块"落 trace。

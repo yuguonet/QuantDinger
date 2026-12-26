@@ -59,9 +59,9 @@ _ACTIVATION_SOURCE_RANK = {
 
 # 工具地图的名单呈现口径（2026-12-18 去 coding 特判后推广到所有组）：
 #   · 成员 ≤ N ⇒ 全列并带参数签名（按需层 schema 不在上下文里，名字+形状必须在）；
-#   · 成员 > N ⇒ "例：前 6 个"（大域省 token，精确检索交给 search_resources）。
+#   · 成员 > N ⇒ 只给「域 + 数量」，完整名单交给 Layer 1 `[工具目录]`（名+描述，
+#     两段各印一次，避免同一批名字在上下文里出现两遍）。
 _DEFERRED_FULL_LIST_MAX = 8
-_DEFERRED_EXAMPLE_MAX = 6
 
 #  工具面预加载—— 复刻旧系统「启动时筛一次，消息路径不扫」
 # 工具面预加载由 `QDAgent._build_tool_registry` 在
@@ -239,8 +239,9 @@ class ToolFaceService:
         「多轮里上轮激活的工具还可能用得上」），实测每会话多漏 ≈2,280 tok schema
         （审计文档 §三）。会话级在新架构下已无必要：按需层本就是"用什么激活什么"，
         上轮激活过、本轮又被点名的工具由 `execute_action` 的 fail-open 就地再激活。
-        【必须在预选之前】`qd_agent._run_inner` 在 `_run_external_plan` 之前调用，
-        否则残留项会挤占 FIFO 名额、顶掉本轮预选成果。
+        【必须在 run 前预跑之前】`qd_agent._run_inner` 之外的第一步（service 的
+        `plan_prerun` / `_run_inner` 兜底）调用，否则残留项会挤占 FIFO 名额、
+        顶掉本轮刚激活的工具面。
         【T7 热生效（2026-10-17）】同点刷新三分组：`_activated` 清空后重算
         core/on_demand/disabled，保证"改配置 ⇒ 下一 run 生效"且不带着上轮的
         禁用/延迟残留。顺序在清空**之后**：先丢激活态，再按新配置分组。
@@ -362,7 +363,13 @@ class ToolFaceService:
                 return DOMAIN_LABELS[group]
         except Exception:
             pass
-        return self._host._DEFERRED_DOMAIN_HINTS.get(
+        # ★ 2026-12-24 修（探针实测）：原写 `self._host._DEFERRED_DOMAIN_HINTS`——
+        #   该表是 **ToolFaceService 自己的类属性**（拆服务时从 QDAgent 搬走），宿主上没有
+        #   ⇒ 任何不在 DOMAIN_LABELS 里的组（common/kernel/other 及未装载标签的域）都会
+        #   AttributeError，被 `_tool_map_text` 的 fail-open 吞成**整张地图为空串**
+        #   （实测真 agent：模型完全看不到工具分层与目录）。
+        _hints = getattr(self, "_DEFERRED_DOMAIN_HINTS", None) or {}
+        return _hints.get(
             group, "%s 域工具" % group if group and group != "other" else "其他未分域工具")
 
     def _tool_domain(self, name: str) -> str:
@@ -490,6 +497,52 @@ class ToolFaceService:
         except Exception:
             return task
 
+    # Layer 1：按需层「名称 + 一句话描述」目录（对齐 Anthropic Tool Search）
+    def tool_directory_summary(self, *, max_desc: int = 60, max_tools: int = 80,
+                               names: Optional[List[str]] = None) -> str:
+        """按需层工具的「名称 + 一句话描述」常驻摘要，**不含参数 schema**。
+
+        【为什么需要】模型要发现按需层工具，此前必须**先盲发**一次
+        `search_resources`；若它根本不知道有 `screen_candidates`，就不会去搜。
+        把目录（名 + 短描述）常驻，模型才能"看见 → 判断 → 按需激活"。
+        Anthropic Tool Search 的等价物就是这个常驻目录（schema 仍按需下发）。
+
+        【挂载点】`_tool_map_text()` 末尾（随 `[工具地图]` 进本轮 task 尾部，
+        走既有的 prompt-cache 友好通道），不单独再拼一段。
+
+        【体积】默认 80 个 ×（名字 + ≤60 字描述）≈ 3~5k 字符；超出部分只给条数，
+        精确检索交给 `search_resources`。env：
+          - `QD_TOOL_DIRECTORY=0`    整段关闭（回退到只有分组名单的旧地图）
+          - `QD_TOOL_DIRECTORY_MAX`  条数上限（默认 80；0 = 不限）
+          - `QD_TOOL_DIRECTORY_DESC` 描述字数上限（默认 60）
+
+        【不做什么】不拼参数 schema（那是 Layer 2，激活时由 `_defs_by_name` 取），
+        否则等于把全量定义又塞回上下文。
+        """
+        try:
+            from .qd_config import _safe_env_int
+            if (os.getenv("QD_TOOL_DIRECTORY", "1") or "1").strip() in ("0", "false", "False"):
+                return ""
+            max_tools = _safe_env_int("QD_TOOL_DIRECTORY_MAX", max_tools)
+            max_desc = _safe_env_int("QD_TOOL_DIRECTORY_DESC", max_desc)
+            source = list(names if names is not None
+                          else (getattr(self._host, "_on_demand_names", None) or []))
+            shown = source[:max_tools] if max_tools > 0 else source
+            defs = getattr(self._host, "_defs_by_name", {}) or {}
+            lines: List[str] = []
+            for name in shown:
+                fn = (defs.get(name) or {}).get("function") or {}
+                desc = str(fn.get("description") or "").strip().replace("\n", " ")
+                lines.append(f"- {name}（{desc[:max_desc]}）" if desc else f"- {name}")
+            if not lines:
+                return ""
+            tail = (f"\n（另有 {len(source) - len(shown)} 个工具未列出，"
+                    f"用 search_resources 检索）" if len(source) > len(shown) else "")
+            return ("[工具目录·按需层：名称+一句话描述；schema 未激活前不下发]\n"
+                    + "\n".join(lines) + tail)
+        except Exception:   # noqa: BLE001 —— 目录是提示面，失败即不出现（fail-open）
+            return ""
+
     # 工具地图（作 [工具地图] 块注入本轮 task，省发现轮）
     def _tool_map_text(self) -> str:
         """提智点 C：分层工具地图（必注入层列名，按需层只给域+数量以省 token）。"""
@@ -503,36 +556,21 @@ class ToolFaceService:
                 groups.setdefault(domain, []).append(name)
             lines = ["[必注入·每轮可直接调用]",
                      "  " + ", ".join(self._host._core_names)]
-            # ★ 已激活段：工具预选把按需工具提前激活进本轮 schema 后，
-            #   必须**明确告诉模型"这些已可直接调用"**。首版没写这一段，地图里按需层
+            # ★ 已激活段：按需工具被 search_resources / activate_tools 激活进本轮 schema
+            #   后，必须**明确告诉模型"这些已可直接调用"**。首版没写这一段，地图里按需层
             #   仍一律标注"需先 search_resources 检索、activate_tools 激活" ⇒ 模型照旧走
-            #   三轮发现，预选白做（实测 stock_screen 发现轮一次没少、token 反而 +21%）。
+            #   三轮发现（实测：发现轮一次没少、token 反而 +21%）。
             activated = [n for n in getattr(self._host, "_activated", [])
                          if n not in self._host._core_names]
             if activated:
                 # ★  改口径：`_activated` 现为**per-run**（`qd_agent._run_inner`
                 #   每轮开头清空）——原为会话级累积（G4），实测每会话多漏
-                #   ≈2,280 tok schema，故改按 run 重置。措辞恢复"本轮"（名单即本轮预选/
-                #   激活成果）。上轮激活过、本轮又被点名的工具由 execute_action 的
+                #   ≈2,280 tok schema，故改按 run 重置。措辞"本轮"（名单即本轮激活成果）。
+                #   上轮激活过、本轮又被点名的工具由 execute_action 的
                 #   fail-open 就地再激活。
-                # ★  审计 T3：预选 lint 覆盖补位加进来的工具带**原因**
-                #   标注（"任务涉及估值/基本面"）——旧版只列名字，模型不知道为何
-                #   多出一个没点过的工具，实测把能补 PE/PB 的 stock_profile
-                #   白白放着没用，报告留了本可避免的"未获取"缺口。
-                #   来源：qd_agent 在预选后、渲染前写好 last_plan_report；
-                #   此处现算（不落新属性）——历史选择（qd_agent ≤420 拆分红线
-                #   已于  随全部文件长度约束废除）。
-                #   域词汇表迁入 plan 包（qd_plan ≤600 行
-                #   单职责预算守卫已同步废除），导入路径随迁。
-                from .plan import preselect_additions
-                additions = preselect_additions(
-                    getattr(self._host, "last_plan_report", {}) or {})
                 lines += ["[已激活·本轮可直接调用，**不要再** "
                           "search_resources/activate_tools]",
-                          "  " + ", ".join(
-                              n + (f"（预选补充：任务涉及{additions[n]}）"
-                                   if n in additions else "")
-                              for n in activated)]
+                          "  " + ", ".join(activated)]
             lines.append("[延迟·需先 activate_tools 点名激活；不确定名字用 search_resources 检索]")
             if groups:
                 for dom, names in sorted(groups.items()):
@@ -549,12 +587,20 @@ class ToolFaceService:
                         lines.append(f"  - {dom}（{len(names)} 个）{desc}："
                                      f"{', '.join(self._deferred_with_sigs(names))}")
                     else:
-                        lines.append(f"  - {dom}（{len(names)} 个）{desc} —— 例："
-                                     f"{', '.join(names[:_DEFERRED_EXAMPLE_MAX])}")
+                        # Layer 1 口径（2026-12-24，对齐 Anthropic Tool Search）：
+                        # 大域的完整「名称 + 一句话描述」统一由下方 [工具目录] 段承载，
+                        # 这里不再重复 6 个示例名（两段目录会把同一批名字印两遍）。
+                        lines.append(f"  - {dom}（{len(names)} 个）{desc} "
+                                     f"—— 完整名单见下方[工具目录]")
             else:
                 lines.append("（本会话无按需层工具）")
+            _dir = self.tool_directory_summary()
+            if _dir:
+                lines.append(_dir)
             return "\n".join(lines)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 —— 地图是提示面，失败即整段不出现
+            # 留 debug 痕：裸 `return ""` 会让"地图静默变空"这种事故完全不可见
+            logger.debug("[tool_face] 工具地图渲染失败(fail-open): %s", e, exc_info=True)
             return ""
 
     def _deferred_with_sigs(self, names: List[str]) -> List[str]:

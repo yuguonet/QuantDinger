@@ -3,17 +3,16 @@
 
 钉的四件事，都是"改完容易悄悄退化"的那类：
 
-  1. **数据域词典单源**：全仓只允许 `plan/tool_plan.py::DATA_DOMAINS` 一份。
+  1. **数据域表单源**：全仓只允许 `plan/domain_state.py::DATA_DOMAIN_TOOLS` 一份。
      此前 `tools/finance/domain_meta.py::_DATA_DOMAINS` 是第二份，且**早已与活的
-     分叉**（realtime_quote vs quote、fund_flow vs fundflow，还引用了已下线的
-     get_index_kline / day_series）—— 同一件事两个事实源，改一处漏一处。
+     分叉**——同一件事两个事实源，改一处漏一处。
   2. **DomainSpec 字段只留活的**：`primary`/`intent_verbs`/`data_domains`/
      `list_producers`/`list_consumers` 五个字段连同 6 个零消费方函数已删。
      删它们的判据是「只被零消费方函数读」，不是「看着没用」。
-  3. **每个 tools/*/domain_meta.py 必须装得进 SPEC**：`_load_from_tools` 对装载
+  2. **每个 tools/*/domain_meta.py 必须装得进 SPEC**：`_load_from_tools` 对装载
      失败只 `logger.warning` ⇒ 字段一旦不匹配，该域会**静默消失**（实测：删字段后
      knowledge 域就是这样掉出去的，靠导入冒烟才抓到）。
-  4. **不得再出现幻觉引用**：`domain_meta.py` 曾写着"已补断言 tests/test_wiring.py
+  3. **不得再出现幻觉引用**：`domain_meta.py` 曾写着"已补断言 tests/test_wiring.py
      W20a/b/c"，而那个文件根本不存在。
 
 存活的 domain_registry API（有消费方，删了才是真事故）：
@@ -63,8 +62,8 @@ def _iter_py(root: Path):
 def _assigned_names(py: Path) -> set:
     """源码里被**赋值**的顶层名（不含注释/docstring 里的同名字符串）。
 
-    AST 走 tests/_repo_scan_cache 的进程内缓存（2026-12-17）：本文件 3 个守卫
-    原来各自全仓 read_text + ast.parse，重复 ~43s（占全量 1/4）。
+    AST 走 tests/_repo_scan_cache 的进程内缓存（2026-12-17）：全仓 read_text +
+    ast.parse 很贵，守卫之间共用同一份树。
     """
     tree = _cached_tree(py)
     if tree is None:
@@ -124,29 +123,27 @@ def _call_sites():
     return _CALL_SITES["sites"]
 
 
-def test_data_domain_dict_has_exactly_one_source() -> None:
-    """全仓只允许**一份**数据域词典，且必须在 `plan/domain_state.py`
-    （2026-11-29 P7 拆分：域表随「域与文本识别」轴迁出 tool_plan，守卫随事实走）。
+def test_data_domain_tools_has_exactly_one_source() -> None:
+    """全仓只允许**一份**数据域表，且必须在 `plan/domain_state.py`。
 
-    ★ 这是本次要根治的核心：`tools/finance/domain_meta.py` 里那份与活的早已分叉
-      （域名拼法不同、还含已下线工具名），两套并行 = 同一个决策两个事实源。
+    ★ 这是本类守卫的核心：第二份词典迟早与活的漂移（历史上已经漂过：
+      realtime_quote vs quote、fund_flow vs fundflow，还带已下线的
+      get_index_kline）——同一件事两个事实源，改一处漏一处。
     """
     hits = []
     for py in _iter_py(_BACKEND):
-        # 文本预筛：源码不字面出现 "DATA_DOMAINS"（含 _DATA_DOMAINS 子串）就
-        # 不可能有同名赋值 ⇒ 不解析（931 文件只剩 1-2 个真候选要 parse）。
+        # 文本预筛：源码不字面出现 "DATA_DOMAIN_TOOLS"（含 _DATA_DOMAIN_TOOLS 子串）
+        # 就不可能有同名赋值 ⇒ 不解析，省解析开销。
         src = _cached_text(py)
-        if src is None or "DATA_DOMAINS" not in src:
+        if src is None or "DATA_DOMAIN_TOOLS" not in src:
             continue
         names = _assigned_names(py)
-        for n in ("DATA_DOMAINS", "_DATA_DOMAINS"):
+        for n in ("DATA_DOMAIN_TOOLS", "_DATA_DOMAIN_TOOLS"):
             if n in names:
                 hits.append((py.relative_to(_BACKEND).as_posix(), n))
-    assert hits == [("app/agent/plan/domain_state.py", "DATA_DOMAINS")], (
-        f"数据域词典的定义处应为唯一一处 `preselect/domain_state.py::DATA_DOMAINS`"
-        f"（2026-11-29 P7 拆分随迁），"
-        f"实际：{hits}\n第二份词典迟早与活的漂移（历史上已经漂过："
-        f"realtime_quote vs quote、fund_flow vs fundflow，还带已下线的 get_index_kline）")
+    assert hits == [("app/agent/plan/domain_state.py", "DATA_DOMAIN_TOOLS")], (
+        f"数据域表的定义处应为唯一一处 `plan/domain_state.py::DATA_DOMAIN_TOOLS`，"
+        f"实际：{hits}\n第二份词典迟早与活的漂移")
 
 
 def test_domain_spec_keeps_only_live_fields() -> None:
@@ -246,11 +243,6 @@ def test_no_comment_references_a_nonexistent_test_file() -> None:
     """
     import re as _re
 
-    # 已核实的退役引用（文件确实不存在，注释为历史沿革说明，不修注释本体——
-    # 修注释需动非 test* 文件）：preselect/ 已并入 plan/，其 baseline 随目录退役。
-    _RETIRED_REF_PAIRS = {
-        "tests/_p9_planner_baseline.py": {"tests/_p9_preselect_baseline.py"},
-    }
     # 2026-12-20：必须整体捕获可选 `app/agent/` 前缀，否则
     # `app/agent/tests/test_x.py` 会被当成 `tests/test_x.py` 误报（真文件在前缀下）。
     pat = _re.compile(r"(?<![\w./-])((?:app/agent/)?tests/[A-Za-z0-9_./\-]+\.py)")
@@ -264,9 +256,6 @@ def test_no_comment_references_a_nonexistent_test_file() -> None:
         for m in pat.finditer(src):
             target = _BACKEND / m.group(1)
             if not target.exists():
-                if m.group(1) in _RETIRED_REF_PAIRS.get(
-                        py.relative_to(_BACKEND).as_posix(), set()):
-                    continue
                 bad.append(f"{py.relative_to(_BACKEND).as_posix()} → {m.group(1)}")
     assert not bad, (
         "以下注释引用了不存在的测试文件（幻觉引用，会让人以为有守卫其实没有）：\n  "

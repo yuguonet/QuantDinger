@@ -95,7 +95,9 @@ _SKILL_DISPATCH_TOOL = "run_skill"
 # ★ 工具归并的权重迁移表已整体删除。
 #   原 `TOOL_ALIAS` / `TOOL_WEIGHT_MIGRATION` 映射（18 个旧工具名 → 新工具名）不再维护：
 #   - 数据库实测 `qd_agent_weights(layer='tool')` 旧工具名行 = 0，映射表空转从未命中；
-#   - evaluator 对「工具面已消失的旧名行」直接 DELETE 清理，不做权重迁移；
+#   - evaluator 曾对「工具面已消失的旧名行」直接 DELETE 清理，不做权重迁移；
+#     该 tool 层已于 2026-12-24 整体退役（用户裁定「删除工具权重 + 惩罚问责闭环」），
+#     evaluator 不再写/清该层，本注释仅留作历史沿革。
 #   - 未来工具归并时，旧名权重行由人工一次性 UPDATE 改名，不靠常驻映射表。
 
 

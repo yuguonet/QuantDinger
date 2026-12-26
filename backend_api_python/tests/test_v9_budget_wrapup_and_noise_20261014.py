@@ -16,10 +16,6 @@ mimo `BaseAgent.run` 把提示串当本轮 answer 返回，而成本计数器**�
 【P2a】`qd_aftercare._plan_lint` 在正常 Idle 收尾也告警"计划未清账"（模型常把 plan
 当 TODO、不回写 completed）⇒ 噪声。修法：仅异常收尾（截断/熔断/溯源失败/空回复）告警。
 
-【P2b】`preselect_stats.record_empty_face`：① 闸门(route=gate)有意跳过却计入
-empty_rate 分母；② 无最小样本下限 ⇒ 打招呼 1/1=100% 即 WARNING。修法：gate 单列不计、
-加最小样本下限。
-
 ⚠ 指纹/接线漂移即红：改任何控制文案或收尾路径都需同步本文件。
 """
 from __future__ import annotations
@@ -299,25 +295,6 @@ def test_plan_lint_warns_only_on_abnormal_status(caplog) -> None:
     assert [r for r in caplog.records if "plan-lint" in r.getMessage()], \
         "异常收尾必须告警"
     assert abnormal.trace.events and abnormal.trace.events[0][0] == "plan_lint"
-
-
-# ── P2b：preselect-empty 统计口径 ──────────────────────────────────
-# （原 test_preselect_gate_not_counted_in_empty_rate：route="gate" 单列计数，
-#   随域特征闸门退役删除 2026-12-05——空域率口径不变，只留 no_pick/lint_void 等。）
-
-
-def test_preselect_empty_face_no_warning_on_single_sample(caplog) -> None:
-    ps = importlib.import_module("app.agent.plan.plan_stats")
-    ps.reset()
-    try:
-        with caplog.at_level(logging.WARNING,
-                             logger="app.agent.plan.plan_stats"):
-            ps.record_empty_face(query="帮我看看", route="no_pick")
-        assert not [r for r in caplog.records if "preselect-empty-face" in r.getMessage()], \
-            "单样本(1/1=100%)不该 WARNING（无最小样本下限）"
-        assert ps.empty_rate() > 0  # 但仍计数
-    finally:
-        ps.reset()
 
 
 if __name__ == "__main__":  # pragma: no cover

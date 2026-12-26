@@ -12,8 +12,11 @@ impl: app/agent/cards/web_ref/module.py
 hooks: [on_replan]
 depends: []
 metrics: [web_ref_searched, web_ref_hit]
-# 与 retrieve/web_ref.py 的 mode() 默认值保持同值（默认 active，2026-12-22 转正）
-switch: {env: QD_WEB_REF, default: active}
+# 与 retrieve/web_ref.py 的 mode() 默认值保持同值。
+# 2026-12-24 用户裁定关停（默认 off）：实测负作用——回炉注入的网络「方法参考」
+# 在代码/闲聊任务上是噪音，且诱导模型引用网络数字（溯源拦截率上升），正好命中
+# 下方 anti_pattern.kill_criteria。实现保留、待找到更好的接线位置再开。
+switch: {env: QD_WEB_REF, default: off}
 budget: {token: 800, calls: 1}
 anti_pattern:
   strongest_objection: 网络结果噪音大且可能夹带错误方法；注入错误参考比不注入更贵

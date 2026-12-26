@@ -28,8 +28,9 @@
   `tests/test_v6_tools_base_split.py` 用 `is` 断言守着这一点。
   （`_SUPERSEDED_BY_MERGE` 名单已于 2026-10-22 AP.8 整体删除，不再 re-export。）
   （`TOOL_WEIGHT_MIGRATION` 映射表已于 2026-10-22 用户裁定整体删除：数据库实测
-    `qd_agent_weights(layer='tool')` 旧工具名行 = 0，映射表空转从未命中；evaluator
-    对旧名行直接 DELETE。不再 re-export。）
+    `qd_agent_weights(layer='tool')` 旧工具名行 = 0，映射表空转从未命中。该表所在的
+    tool 层已于 2026-12-24 随「删除工具权重 + 惩罚问责闭环」整体退役，evaluator 不再
+    写/清该层；不再 re-export。）
 
 设计原则：
   - 一个注册表，一次扫描，两种输出（函数 + schema）
