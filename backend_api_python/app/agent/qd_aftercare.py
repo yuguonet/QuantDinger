@@ -407,6 +407,10 @@ class AftercareService:
             # store 按它把本轮并入首轮 root；round 仅用于日志对账。
             "run_key": str(getattr(self._host, "_qd_run_key", "") or ""),
             "round": int(getattr(self._host, "_qd_round_no", 0) or 0),
+            # B'（2026-12-26）：域错配观测（只记不判）。mismatch = 本轮路由域与实际
+            # 成功调用工具域不一致的次数；session_domains = 会话级域画像（仅观测）。
+            "domain_mismatch": list(getattr(self._host, "_qd_domain_mismatches", None) or []),
+            "session_domains": list(getattr(self._host, "_qd_session_domains", None) or []),
         }
 
         # 追责 / C3P / 案例同样必须绑定本轮快照，不能在后台读取已复用的宿主。
@@ -469,7 +473,9 @@ class AftercareService:
                 capture_run_metrics(getattr(trace, "run_id", "") or "",
                                    status, _snap.get("steps"),
                                    tokens=_snap.get("tokens") or 0,
-                                   cached=_snap.get("cached") or 0)
+                                   cached=_snap.get("cached") or 0,
+                                   domain_mismatch=len(_snap.get("domain_mismatch") or []),
+                                   session_domains=_snap.get("session_domains") or [])
             except Exception:
                 pass
             try:

@@ -725,7 +725,7 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
             dec_un = [raw for raw, v in decimal_pairs
                       if not _token_grounded(raw, v, corpus, _cvals, _allow_pct)][:10]
             guide = (
-                f"数字溯源失败（价格/金额类：{len(decimal_nums)} 个小数数值仅 {dec_grounded} 个可溯源）。"
+                f"数字溯源失败（价格/金额类：{len(decimal_pairs)} 个小数数值仅 {dec_grounded} 个可溯源）。"
                 f"以下价格/金额类小数在工具输出中找不到（疑似编造）：{dec_un}。"
                 "修复方法：① 用之前步骤从工具取到的**变量**（如 latest['c']）代替写死的数字；"
                 "② 无法变量化的数值**必须删除或给出可溯源算式**（无'（估算）'逃逸——数值要么可溯源要么不存在）；"

@@ -286,6 +286,10 @@ class QDAgent(MimocodeAgent):
         self.last_plan_report: dict = {}
         # H1（2026-12-26 审计修复）：plan_prerun 写入的本轮路由域暂存（run() 入口一次性转移）。
         self._qd_pending_run_domains: list = []
+        # B'（2026-12-26 用户裁定）：域事实以"成功调用的工具域"兜底并入**本轮**集合；
+        # mismatch 只观测不改路由初值；session_domains 仅会话级画像（不参与卡片装配）。
+        self._qd_domain_mismatches: list = []
+        self._qd_session_domains: list = []
         # 压缩阈值兜底：dataclass default_factory 已算好，仅在显式传 None 时补。
         if not getattr(self.config, "compaction_threshold_tokens", None):
             self.config.compaction_threshold_tokens = _compaction_threshold()
@@ -486,6 +490,60 @@ class QDAgent(MimocodeAgent):
             if d0 and d0 not in out:
                 out.insert(0, d0)
         return out
+
+    def _observe_tool_domain(self, tool_name: str) -> None:
+        """B'（2026-12-26 用户裁定）：以**成功调用的工具所属域**兜底并入本轮域集合。
+
+        【为什么】域路由是**事前预测**（正则/窄 LLM/词面），判错则只影响卡片/交付
+        清单。而工具自带 `domain`（`tools/<子域>/` 目录名，见 `_provider` 扫描口径），
+        是**事后事实**：成功调用了 finance 工具，本轮确实涉及金融。故把它并入
+        `_qd_run_domains`（并集，不覆盖），让后续派发与下一轮看到真实域。
+
+        【三条硬边界】
+          ① **只并入本轮** `_qd_run_domains`，绝不写会话级持久域——否则
+             "金融→代码→金融"三轮互相污染卡片（用户裁定）；
+          ② 只认**成功**调用（`error` 为空才进本方法）且域非 `common`（common 工具
+             任何域都用，不能当域信号）；
+          ③ 不覆盖路由初值、不加 LLM、不改工具面；本轮已派发的 pre_plan 卡无法回溯
+             （物理限制），但 post_action / pre_deliver 及下一轮会用上新域。
+
+        会话级画像 `_qd_session_domains` **仅观测**，不进 `_run_domains()`。
+        全程 fail-open：任何异常都不得打断工具主链。
+        """
+        name = str(tool_name or "")
+        if not name:
+            return
+        try:
+            from .tools._provider import ToolProvider
+            prov = ToolProvider.get_default() or ToolProvider.get_or_build()
+            dom = str(prov.get_domain(name) or "").strip()
+        except Exception:  # noqa: BLE001 —— 观测面 fail-open
+            return
+        if not dom or dom == "common":
+            return
+        try:
+            if dom not in self._qd_session_domains:
+                self._qd_session_domains.append(dom)
+        except Exception:
+            pass
+        run_doms = self._run_domains()
+        if dom in run_doms:
+            return
+        try:
+            if not isinstance(getattr(self, "_qd_run_domains", None), list):
+                self._qd_run_domains = list(run_doms)
+            if dom not in self._qd_run_domains:
+                self._qd_run_domains.append(dom)
+            self._qd_domain_mismatches.append(
+                {"tool": name, "tool_domain": dom, "routed": list(run_doms)})
+        except Exception:
+            return
+        if getattr(self, "trace", None) is not None:
+            try:
+                self.trace.emit("domain_mismatch", tool=name,
+                                tool_domain=dom, routed=list(run_doms))
+            except Exception:
+                pass
 
     def _run_scoped_messages(self) -> list:
         """本轮消息窗口：run 起始锚点**之后**的消息（证据门唯一读取面的来源）。
@@ -801,6 +859,13 @@ class QDAgent(MimocodeAgent):
                 seen.add(name)
                 self.add_message("user", hint)
         except Exception:  # noqa: BLE001 —— 提示面 fail-open，不影响主链
+            pass
+        # B'（2026-12-26）：工具真实成功调用后，以工具所属域兜底并入**本轮**域集合。
+        # 只认成功（error 为空）且域非 common；不改路由初值、不写会话级持久域。
+        try:
+            if not error:
+                self._observe_tool_domain(str((action or {}).get("tool") or ""))
+        except Exception:  # noqa: BLE001 —— 观测面 fail-open
             pass
 
     def _execute_action_impl(self, action: dict) -> dict:

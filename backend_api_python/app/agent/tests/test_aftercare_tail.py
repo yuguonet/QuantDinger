@@ -68,7 +68,9 @@ def _isolate_tail(monkeypatch, async_mode, metric_calls, isolate_case=True):
         monkeypatch.setattr(AftercareService, "_record_case", lambda *args: None)
     monkeypatch.setattr(aftercare, "_dump_final_answer", lambda *args: None)
     monkeypatch.setattr("app.agent.chain.metrics.capture_run_metrics",
-                        lambda *args: metric_calls.append(args))
+                        # 必须收 **kwargs：真实调用以 tokens=/cached= 传参，旧 `lambda *args`
+                        # 会 TypeError 被 fail-open 吞掉 ⇒ 断言恒 0、守卫形同虚设（2026-12-26 修）。
+                        lambda *a, **k: metric_calls.append((a, k)))
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])

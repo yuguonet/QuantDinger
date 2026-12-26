@@ -34,7 +34,8 @@ def _ensure_dir() -> None:
 
 
 def capture_run_metrics(run_id: str, status: str = "", steps: int = 0,
-                        tokens: int = 0, cached: int = 0) -> None:
+                        tokens: int = 0, cached: int = 0,
+                        domain_mismatch: int = 0, session_domains=None) -> None:
     """每 run 收尾落一行（aftercare _collect 调用——fail-open 绝不阻断主链）。
 
     只落**可得字段**（run_id/status/steps/tokens/cached/cache_hit_rate/ts）；
@@ -43,6 +44,10 @@ def capture_run_metrics(run_id: str, status: str = "", steps: int = 0,
     W-09（2026-12-26）：补 `tokens/cached/cache_hit_rate`。此前缓存只进 trace 单行，
     日更 JSONL 里没有 ⇒ "改提示词/改工具目录是否提升前缀缓存"无法按天看趋势。
     `cache_hit_rate = cached/total`，total 含输出 ⇒ 口径是**下界**，趋势可用、绝对值偏保守。
+
+    B'（2026-12-26 用户裁定）：补 `domain_mismatch`（本轮"路由域与实际成功调用的工具域
+    不一致"的次数，只观测不改路由）与 `session_domains`（会话级域画像，仅观测，不参与
+    卡片装配）——用于先量化"域判错到底多频繁"，再决定是否上单规划契约。
     """
     try:
         _ensure_dir()
@@ -55,6 +60,8 @@ def capture_run_metrics(run_id: str, status: str = "", steps: int = 0,
             "cached_tokens": int(cached or 0),
             "cache_hit_rate": (round(int(cached or 0) / int(tokens), 4)
                                if int(tokens or 0) else None),
+            "domain_mismatch": int(domain_mismatch or 0),
+            "session_domains": list(session_domains or []),
         }
         # 写侧单源（v51 守卫同口径）：append_jsonl 持锁——并发采集不交错半行。
         from ..utils.jsonl_io import append_jsonl as _app

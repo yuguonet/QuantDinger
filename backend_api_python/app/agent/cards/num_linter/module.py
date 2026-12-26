@@ -57,14 +57,21 @@ _DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 _PERIOD_MARKERS = ("近", "期间", "区间", "日", "周", "月", "T+", "分钟")
 
 
-def lint_future_dates(text: str, today=None) -> List[Dict[str, Any]]:
+def lint_future_dates(text: str, today=None, corpus: str = "") -> List[Dict[str, Any]]:
     """答案里出现**晚于 today** 的 ISO 日期 ⇒ issue（金融"数据幻象"最重项之一）。
 
     只认 `20xx-xx-xx`；today 缺省取本机日期，解析失败的日期直接跳过（fail-open）。
+    证据豁免（2026-12-26，口径同 `qd_agent` 日期编造检测的语料豁免）：
+    `corpus`（本轮工具输出语料）里出现过的日期不算编造——`screen_candidates` 的
+    `next_trade_day` / `valid_to`（T+1/T+3/T+5 持有截止日）是交易日历标签、恒晚于
+    数据日；不豁免会把合规交付按「疑似超前/编造日期」误拦截（实测 2026-12-26：
+    2026-12-25 收盘参考里的「下一交易日 2026-12-28」被拦）。
+    corpus 取不到（空串）⇒ 不豁免（保守）。
     返回 [{kind, date, line}]。
     """
     from datetime import date as _date
     today = today or _date.today()
+    corpus = str(corpus or "")
     out: List[Dict[str, Any]] = []
     for i, line in enumerate(str(text or "").splitlines(), 1):
         for m in _DATE_RE.finditer(line):
@@ -72,9 +79,26 @@ def lint_future_dates(text: str, today=None) -> List[Dict[str, Any]]:
                 d = _date.fromisoformat(m.group(1))
             except ValueError:
                 continue
-            if d > today:
+            if d > today and m.group(1) not in corpus:
                 out.append({"kind": "future_date", "date": m.group(1), "line": i})
     return out
+
+
+def _corpus_from_ctx(ctx: dict) -> str:
+    """本轮工具输出语料（未来日期证据豁免用）；取不到 ⇒ 空串（保守不豁免）。"""
+    agent = (ctx or {}).get("agent")
+    if agent is None:
+        return ""
+    try:
+        fn = getattr(agent, "observation_corpus", None)
+        if callable(fn):
+            return str(fn() or "")
+    except Exception:
+        pass
+    try:
+        return str(agent._grounding._observation_corpus() or "")
+    except Exception:
+        return ""
 
 
 def lint_percentile_without_period(text: str) -> List[Dict[str, Any]]:
@@ -133,7 +157,11 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     # 改为确定性 lint（散文删掉、规则留在这里）：
     #   · 日期晚于当前数据日 = 编造（「数据幻象」最重事故之一）；
     #   · 分位/名次不带期间 = 口径违规（「近5日 p75」≠「近30日 p75」）。
-    rule_hits = lint_future_dates(text) + lint_percentile_without_period(text)
+    # 未来日期：先扫一遍；有命中才去取语料做证据豁免（无命中不白拼语料）。
+    _future = lint_future_dates(text)
+    if _future:
+        _future = lint_future_dates(text, corpus=_corpus_from_ctx(ctx))
+    rule_hits = _future + lint_percentile_without_period(text)
     effs = [Effect("metric", {"metric": "num_linter_mismatch_rate",
                               "value": 1.0 if issues else 0.0,
                               "window": "run", "card_id": "num_linter",
