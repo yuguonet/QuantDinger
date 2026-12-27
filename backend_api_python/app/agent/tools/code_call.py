@@ -123,6 +123,9 @@ class CodeCallTool(BaseTool):
             "and the processed result together). "
             "snippet/stdout/stderr/calls manifest are saved as artifacts; only a small "
             "output tail is returned, so print only the fields you will cite. "
+            "If the output you need is already an artifact, continue reading it with "
+            "read_artifact(offset=...) — do NOT re-run the snippet to re-read the same "
+            "content; cite line numbers only from on-disk reads (read/grep/read_artifact). "
             "write/edit/bash and confirmation-gated business writes are not available through "
             "call_tool. On syntax/execution failure, fix the whole snippet and rerun once."
         )
@@ -241,7 +244,11 @@ class CodeCallTool(BaseTool):
         if preview:
             output.extend(["output_tail_preview:", preview])
             if preview_capped:
-                output.append("(Only the tail preview is inline; use read_artifact for exact output windows.)")
+                output.append(
+                    "(Only the tail preview is inline. Continue with "
+                    "read_artifact(path=%s, offset=...) for exact output windows; "
+                    "do NOT re-run this snippet to re-read the same output.)"
+                    % (stdout_meta["path"],))
         elif preview_source:
             output.append("(Preview empty at the configured UTF-8 byte budget; use read_artifact.)")
         elif not error:

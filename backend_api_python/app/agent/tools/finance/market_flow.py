@@ -439,10 +439,170 @@ def market_flow_realtime(with_overview: bool = True, with_state: bool = True) ->
     return {"summary": summary, **out}
 
 
-def market_flow_daily(days: int = 30) -> dict:
+def market_flow_daily(days: int = 30, with_factor: bool = False) -> dict:
     """市场·日线资金流：近 N 日「沪深指数成分合计」逐日净额序列 + 方向序列 + 分位（≤60 日）。
 
     Args:
         days: 回溯交易日数（1~60，默认 30）
+        with_factor: 是否附 factor 资金面因子段（净流入强度/连续性/量能趋势 →
+            0-100 分 + 明细）。2026-12-27 代码下沉聚合（自 market-prediction 技能
+            scripts 迁入，评分口径零漂移）；默认 False 省 token，技能/需要时显式开。
     """
-    return _market_fund_flow(days=int(days or 30))
+    out = _market_fund_flow(days=int(days or 30))
+    if with_factor:
+        out = dict(out) if isinstance(out, dict) else {"error": str(getattr(out, "error", ""))}
+        out["factor"] = _fund_flow_factor()
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  资金面因子（2026-12-27 代码下沉：自 skills/market-prediction/scripts/_factors.py
+#  迁入聚合；评分口径零漂移，金丝雀见 tests/test_factor_migration_parity.py）
+# ═══════════════════════════════════════════════════════════
+# 【数据路径（用户约束：数据尽量走 data_sources）】flow 摘要经
+#   market_cn.fund_flow_api.market_flow_summary（本地 kline_1m 聚合，底层 data_sources）；
+#   量能经 market_cn.index.get_index_daily_kline（底层 data_sources.coord_index 多源调度）。
+#   不新增 akshare/外部直连。
+# 【口径】composite = net*0.40 + persistence*0.35 + volume*0.25（子权重属因子定义，
+#   五维层权重留在技能编排）；失败降级 {"score": 50, "details": {"error": …}}，
+#   降级 ≠ 0 分（绝不伪造有效数据）。评分函数为纯函数，可独立测试。
+
+_INDEX_CODE_SH = "000001"   # 上证指数（量能口径，与原实现同源）
+
+
+def _clamp100(score: float) -> float:
+    return max(0.0, min(100.0, float(score)))
+
+
+def _score_net_flow(flow: Dict) -> float:
+    """主力净流入强度（net_pct = 净流入/成交额，单位 %）。"""
+    net_pct = flow.get("net_pct")
+    if net_pct is None:
+        return 50
+    net_pct = float(net_pct)
+    score = 50
+    if net_pct >= 10:
+        score = 85
+    elif net_pct >= 5:
+        score = 75
+    elif net_pct >= 2:
+        score = 65
+    elif net_pct >= 0:
+        score = 55
+    elif net_pct >= -2:
+        score = 45
+    elif net_pct >= -5:
+        score = 35
+    else:
+        score = 20
+    if str(flow.get("direction", "")).lower() == "outflow":
+        score -= 5
+    return _clamp100(score)
+
+
+def _score_flow_persistence(flow: Dict) -> float:
+    """基于 direction_seq / history 的连续性。"""
+    seq = flow.get("direction_seq") or []
+    if not seq:
+        seq = [
+            "inflow" if float((h or {}).get("net_yi", 0) or 0) > 0 else "outflow"
+            for h in (flow.get("history") or [])
+        ]
+    if not seq:
+        return 50
+    max_in = max_out = cur_in = cur_out = 0
+    for direction in seq[-20:]:
+        if direction == "inflow":
+            cur_in += 1
+            cur_out = 0
+            max_in = max(max_in, cur_in)
+        elif direction == "outflow":
+            cur_out += 1
+            cur_in = 0
+            max_out = max(max_out, cur_out)
+    score = 50
+    if max_in >= 5:
+        score += 20
+    elif max_in >= 3:
+        score += 10
+    if max_out >= 5:
+        score -= 20
+    elif max_out >= 3:
+        score -= 10
+    in_ratio = sum(1 for d in seq[-20:] if d == "inflow") / len(seq[-20:])
+    if in_ratio > 0.7:
+        score += 15
+    elif in_ratio > 0.6:
+        score += 5
+    elif in_ratio < 0.3:
+        score -= 15
+    elif in_ratio < 0.4:
+        score -= 5
+    return _clamp100(score)
+
+
+def _score_volume_trend(volumes: List[float]) -> float:
+    if len(volumes) < 20:
+        return 50
+    vol_5 = sum(volumes[-5:]) / 5
+    vol_20 = sum(volumes[-20:]) / 20
+    vol_60 = sum(volumes[-60:]) / 60 if len(volumes) >= 60 else vol_20
+    vr_5_20 = vol_5 / vol_20 if vol_20 > 0 else 1
+    vr_20_60 = vol_20 / vol_60 if vol_60 > 0 else 1
+    score = 50
+    if vr_5_20 > 1.5:
+        score += 25
+    elif vr_5_20 > 1.2:
+        score += 15
+    elif vr_5_20 > 1.0:
+        score += 5
+    elif vr_5_20 < 0.7:
+        score -= 15
+    elif vr_5_20 < 0.5:
+        score -= 25
+    if vr_20_60 > 1.2:
+        score += 10
+    elif vr_20_60 < 0.8:
+        score -= 10
+    return _clamp100(score)
+
+
+def _fund_flow_factor() -> Dict[str, Any]:
+    """资金面因子（原 market-prediction 的 compute_fund_flow_factors）：
+    全市场主力净流入 + 连续性 + 成交量趋势 → {score, details}。
+
+    Returns:
+        dict: {"score": 0-100 一位小数, "details": {net_flow/persistence/volume_trend/
+        net_yi/net_pct/direction/direction_seq/trade_date/freshness[, warnings]}}；
+        任何失败降级为 {"score": 50, "details": {"error": …}}。
+    """
+    try:
+        from app.market_cn.fund_flow_api import market_flow_summary
+        from app.market_cn.index import get_index_daily_kline
+
+        flow = market_flow_summary(days=20) or {}
+        klines = get_index_daily_kline(_INDEX_CODE_SH, 60) or []
+        volumes = [float(k.get("volume", 0)) for k in klines if k.get("volume")]
+
+        net_score = _score_net_flow(flow)
+        persistence_score = _score_flow_persistence(flow)
+        volume_score = _score_volume_trend(volumes)
+        composite = net_score * 0.40 + persistence_score * 0.35 + volume_score * 0.25
+
+        details = {
+            "net_flow": round(net_score, 1),
+            "persistence": round(persistence_score, 1),
+            "volume_trend": round(volume_score, 1),
+            "net_yi": flow.get("net_yi"),
+            "net_pct": flow.get("net_pct"),
+            "direction": flow.get("direction"),
+            "direction_seq": flow.get("direction_seq"),
+            "trade_date": flow.get("trade_date"),
+            "freshness": flow.get("freshness"),
+        }
+        if flow.get("freshness") == "stale" or flow.get("stale"):
+            details.setdefault("warnings", []).append("资金流数据滞后，方向信号仅供参考")
+        return {"score": round(composite, 1), "details": details}
+    except Exception as e:
+        logger.warning("[market_flow] fund_flow factor failed: %s", e)
+        return {"score": 50, "details": {"error": str(e)}}

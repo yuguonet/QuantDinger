@@ -55,6 +55,11 @@ def _table_labels(text: str) -> Dict[str, List[float]]:
 _DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 # 期间标记：行内出现任一即视为"分位带期间"（近5日 / 20日 / 区间 / T+3 …）
 _PERIOD_MARKERS = ("近", "期间", "区间", "日", "周", "月", "T+", "分钟")
+# 「分位」不是统计分位的语境（2026-12-26 误报修复）：
+#   · 布林带 %B 是「带内位置」（实测：「布林带：价格处于带内 40.66% 分位，带宽 16.36%」），
+#     本来就不需要「近N日」期间；
+#   · 「全市场分位前 X%」是数据日横截面口径（SKILL 认可写法），也不需要期间。
+_PERCENTILE_EXEMPT_CTX = ("布林", "带内", "带宽", "全市场")
 
 
 def lint_future_dates(text: str, today=None, corpus: str = "") -> List[Dict[str, Any]]:
@@ -104,12 +109,15 @@ def _corpus_from_ctx(ctx: dict) -> str:
 def lint_percentile_without_period(text: str) -> List[Dict[str, Any]]:
     """分位/名次没带期间 ⇒ issue（「近5日 p75」≠「近30日 p75」，跨期间拼分位=口径违规）。
 
-    只扫非表格行（表格有列头承载期间）；行内含任一期间标记即放行。
+    只扫非表格行（表格有列头承载期间）；行内含任一期间标记即放行；
+    命中 `_PERCENTILE_EXEMPT_CTX`（布林带带内位置 / 全市场横截面分位）的行不判违规。
     返回 [{kind, line}]。
     """
     out: List[Dict[str, Any]] = []
     for i, line in enumerate(str(text or "").splitlines(), 1):
         if "|" in line:
+            continue
+        if any(w in line for w in _PERCENTILE_EXEMPT_CTX):
             continue
         if not re.search(r"(?<![A-Za-z])p\d{1,2}(?![\d%])|分位", line):
             continue
@@ -152,6 +160,9 @@ def lint_consistency(text: str) -> List[Dict[str, Any]]:
 
 def _on_pre_deliver(ctx: dict) -> List[Effect]:
     text = str((ctx or {}).get("message") or "")
+    # 复验轮（2026-12-26）：定向修复后重跑本卡只回答「还命中吗」——
+    # 不重复落指标/annotate（避免一轮两样本污染 num_linter 指标）。
+    _revalidate = bool((ctx or {}).get("revalidate"))
     issues = lint_consistency(text)
     # A 类规则下沉（2026-12-26）：原常驻在域纪律散文里的两条**可机判**规则，
     # 改为确定性 lint（散文删掉、规则留在这里）：
@@ -162,21 +173,25 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     if _future:
         _future = lint_future_dates(text, corpus=_corpus_from_ctx(ctx))
     rule_hits = _future + lint_percentile_without_period(text)
-    effs = [Effect("metric", {"metric": "num_linter_mismatch_rate",
+    effs: List[Effect] = []
+    if not _revalidate:
+        effs.extend([
+            Effect("metric", {"metric": "num_linter_mismatch_rate",
                               "value": 1.0 if issues else 0.0,
                               "window": "run", "card_id": "num_linter",
                               "card_version": 3}),
             Effect("metric", {"metric": "num_linter_rule_hit_rate",
                               "value": 1.0 if rule_hits else 0.0,
                               "window": "run", "card_id": "num_linter",
-                              "card_version": 3})]
-    if issues:
-        effs.append(Effect("annotate", {"issues": issues[:6]}))
-    if rule_hits:
-        effs.append(Effect("annotate", {"issues": rule_hits[:6]}))
-    # active 拦截（2026-12-26）：命中即 block，交付文本**前置**一段校验横幅。
-    # 沿用 grounding hold 的"标注不隐藏"教训（2026-12-18：二次重写曾让 97 次
-    # 用户拿不到答案）⇒ 不吞答案、不改原文，只让违规条目在交付时显式可问责。
+                              "card_version": 3})])
+        if issues:
+            effs.append(Effect("annotate", {"issues": issues[:6]}))
+        if rule_hits:
+            effs.append(Effect("annotate", {"issues": rule_hits[:6]}))
+    # active 拦截（2026-12-26）：命中即 block；payload 带 `repair: True` 供宿主
+    # 先做「定向修复 1 轮 → 复验」（qd_agent._deliver_lint_repair），修好就不贴横幅；
+    # 修不好才沿用下方横幅。沿用 grounding hold 的"标注不隐藏"教训（2026-12-18）⇒
+    # 不吞答案、不改原文。
     if issues or rule_hits:
         lines: List[str] = []
         for it in issues[:3]:
@@ -192,6 +207,7 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
         effs.append(Effect("block", {
             "message": "【交付前校验·拦截】\n" + "\n".join(lines)
                        + "\n以上条目与原文不一致或口径不明，不得直接采信；原文保留供核对。",
+            "repair": True,
         }, terminal=True))
     return effs
 

@@ -10,22 +10,31 @@
 成功、bash 熔断后仍连发 13 次）。按参数指纹计数：连续 3 次同参 ⇒ 短路——不执行、
 返回固定观测，把控制权从模型手里拿走。K=3 给足「换参 refine」前奏（实测前 2 次在
 换参，第 3 次起纯重复）。
+
+**2026-12-26 升级·摘除工具面**：短路只回观测体时弱模型会无视文案原样重发——
+实测 code_call 同参连发 12 次（23:45:34→23:45:53），每次都短路但每次都耗掉一步
+LLM，直到 `step_wrapped`/LimitsExceeded。连续同参达 `QD_NO_PROGRESS_DISABLE_STREAK`
+（默认 5）起把工具追加进 `disabled_names`（调用方传 `_disabled_names` ⇒ 本轮
+工具面摘除，与 bash_spiral kill 同一机制）；短路（不执行）语义不变。
 """
 from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from ..run_context import RunContext
 from ._env import breaker_env
 
 
-def check(action: dict, ctx: RunContext) -> Optional[dict]:
-    """同参指纹计数——连续 ≥3（env `QD_NO_PROGRESS_STREAK`）⇒ 返回短路观测体。
+def check(action: dict, ctx: RunContext,
+          disabled_names: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """同参指纹计数——连续 ≥3（env `QD_NO_PROGRESS_STREAK`）⇒ 返回短路观测体；
+    连续 ≥`QD_NO_PROGRESS_DISABLE_STREAK`（默认 5）⇒ 追加进 disabled_names 摘除工具面。
 
     Returns: None=放行（计数已更新）；dict=短路体（output/success/metadata，
-    调用方直接 return 不再执行 super）。
+    调用方直接 return 不再执行 super）。`disabled_names` 缺省 None 时退化为旧行为
+    （只短路不摘除），兼容老调用点/单测。
 
     【compact 豁免（2026-12-26）】`compact` 的参数恒为 `{}`，但它不是"无进展重复"：
     每次成功压缩后历史已变。实测 2026-12-26 13:18 run：第 3 次起被本断路器短路
@@ -46,10 +55,28 @@ def check(action: dict, ctx: RunContext) -> Optional[dict]:
     n = (prev[1] + 1) if (prev and prev[0] == sha) else 1
     streak[name] = (sha, n)
     no_prog = breaker_env("QD_NO_PROGRESS_STREAK", 3)
-    if n >= no_prog:
+    if n < no_prog:
+        return None
+    disable_at = max(no_prog + 1, breaker_env("QD_NO_PROGRESS_DISABLE_STREAK", 5))
+    disabled_now = False
+    if (n >= disable_at and isinstance(disabled_names, list)
+            and name not in disabled_names):
+        # 摘除工具面（同 bash_spiral kill 机制：从 `_active_tool_definitions` /
+        # 目录消失）。名单在下一 run 开头由 `reset_run_activation` 重算；同一 run
+        # 的回炉轮不重置（回炉后仍禁用，防复读）。
+        disabled_names.append(name)
+        disabled_now = True
+    if isinstance(disabled_names, list) and name in disabled_names:
         return {"output": (f"[无进展断路] 工具 {name} 已连续 {n} 次以完全相同参数"
-                          f"（阈值 {no_prog}）且未产生新信息——停止重复。"
-                          "若需不同结果请改变参数/策略，或直接基于已有数据交付。"),
+                           f"（阈值 {no_prog}）且未产生新信息——{name} 已从本轮工具面"
+                           "摘除。请改用其他工具，或基于**已取到的数据**直接交付；"
+                           "缺的维度如实标注「该维度未获取」，不要再重复同一调用。"),
                 "success": False,
-                "metadata": {"tool": name, "no_progress": True, "streak": n}}
-    return None
+                "metadata": {"tool": name, "no_progress": True, "streak": n,
+                             "no_progress_disabled": True, "disabled_now": disabled_now}}
+    return {"output": (f"[无进展断路] 工具 {name} 已连续 {n} 次以完全相同参数"
+                      f"（阈值 {no_prog}）且未产生新信息——停止重复。"
+                      "若需不同结果请改变参数/策略，或直接基于已有数据交付。"),
+            "success": False,
+            "metadata": {"tool": name, "no_progress": True, "streak": n,
+                         "no_progress_disabled": False, "disabled_now": False}}

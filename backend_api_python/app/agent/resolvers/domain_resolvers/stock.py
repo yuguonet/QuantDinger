@@ -88,12 +88,111 @@ def _expand_stock_query(user_input: str, entities: list[dict]) -> str:
     expanded = user_input
     for e in entities:
         if e.get('name') and e.get('code'):
+            _pair = f"{e['name']}({e['code']})"
+            if _pair in expanded:
+                continue            # 已被字面标注过（避免 (600392)(600392) 双写）
             if e['name'] in expanded:
-                expanded = expanded.replace(e['name'], f"{e['name']}({e['code']})", 1)
+                expanded = expanded.replace(e['name'], _pair, 1)
             elif e['code'] in expanded:
-                expanded = expanded.replace(e['code'], f"{e['name']}({e['code']})", 1)
+                expanded = expanded.replace(e['code'], _pair, 1)
 
     return expanded
+
+
+# ── 纯字面股票名标注（2026-12-27，用户裁定方向）────────────────────────────
+# 「分析盛和资源」→「分析盛和资源(600392)」：只做**完整股票简称**的词表精确替换
+# （最长优先），不做领域判断/不做模糊搜索/不判歧义；agent 直接读到代码。
+# 名称索引全量缓存（QD_STOCK_NAME_INDEX_TTL 秒，默认 600）；DB 不可用 ⇒ 原文原样。
+_NAME_INDEX: dict = {}
+_NAME_INDEX_RE = None
+_NAME_INDEX_AT = 0.0
+_NAME_INDEX_LOCK = None
+_NAME_ANNOTATED_TAIL_RE = re.compile(r"^\((?:\d{6}|[A-Za-z]{2}\d{6})\)")
+# 全词匹配守卫（2026-12-27 用户裁定）：股票简称后紧跟地名/机构等词尾时说明它是
+# 更长词的一部分（「贵州茅台镇」「看茅台镇天气」），不得加代码。
+_NAME_WORD_EXTEND_CHARS = "镇市县区省乡村路街道巷号店局站网园馆楼厂"
+_NAME_WORD_EXTEND_PREFIXES = ("公司", "集团", "股份")
+
+
+def _name_index():
+    """全量 active 股票 简称→代码（进程缓存 + 合并正则，最长优先）。"""
+    global _NAME_INDEX, _NAME_INDEX_RE, _NAME_INDEX_AT, _NAME_INDEX_LOCK
+    import os as _os
+    import threading as _threading
+    import time as _time
+    if _NAME_INDEX_LOCK is None:
+        _NAME_INDEX_LOCK = _threading.Lock()
+    try:
+        ttl = int(_os.getenv("QD_STOCK_NAME_INDEX_TTL", "600") or "600")
+    except ValueError:
+        ttl = 600
+    if _NAME_INDEX and (_time.time() - _NAME_INDEX_AT) < ttl:
+        return _NAME_INDEX, _NAME_INDEX_RE
+    with _NAME_INDEX_LOCK:
+        if _NAME_INDEX and (_time.time() - _NAME_INDEX_AT) < ttl:
+            return _NAME_INDEX, _NAME_INDEX_RE
+        try:
+            import concurrent.futures as _cf
+
+            def _load():
+                from app.utils.basicinfo_db import get_stock_basic_db
+                return get_stock_basic_db().get_all_stocks(status="active")
+
+            with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
+                rows = _pool.submit(_load).result(timeout=10)
+            idx = {}
+            for r in (rows or []):
+                nm = str(r.get("name") or "").strip()
+                sym = str(r.get("symbol") or "").strip()
+                if nm and sym and nm not in idx:
+                    idx[nm] = sym
+            if idx:
+                pat = "|".join(re.escape(n) for n in sorted(idx, key=len, reverse=True))
+                _NAME_INDEX, _NAME_INDEX_RE = idx, re.compile(pat)
+                _NAME_INDEX_AT = _time.time()
+        except Exception:
+            pass
+    return _NAME_INDEX, _NAME_INDEX_RE
+
+
+def _literal_annotate(text: str):
+    """把文本里出现的完整股票简称就地追加 ``(代码)``；返回 (新文本, [(code, name)...])。
+
+    纯字面：最长优先、精确全名、不判领域/不模糊/不歧义；已紧跟 ``(代码)`` 不重标。
+    """
+    try:
+        idx, pat = _name_index()
+        if not text or not idx or pat is None:
+            return text, []
+        hits = []
+        out = []
+        pos = 0
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if s < pos:
+                continue
+            nm = m.group(0)
+            code = idx.get(nm)
+            if not code:
+                continue
+            if _NAME_ANNOTATED_TAIL_RE.match(text[e:e + 12]):
+                continue
+            # 全词匹配：后接地名/词尾字符 ⇒ 属于更长词（茅台镇…），不标注
+            _nxt = text[e:e + 1]
+            if (_nxt and _nxt in _NAME_WORD_EXTEND_CHARS) or text.startswith(
+                    _NAME_WORD_EXTEND_PREFIXES, e):
+                continue
+            out.append(text[pos:s])
+            out.append(f"{nm}({code})")
+            pos = e
+            if (code, nm) not in hits:
+                hits.append((code, nm))
+        if not hits:
+            return text, []
+        out.append(text[pos:])
+        return "".join(out), hits
+    except Exception:
+        return text, []
 
 
 # 代码类请求闸门（新增）
@@ -209,8 +308,30 @@ class StockResolver(EntityResolver):
             with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
                 return _pool.submit(_search, keyword, limit).result(timeout=10)
 
+        def _exact_name(keyword: str):
+            """按名称精确查单只（get_stock：symbol/name 精确），同样线程隔离+超时。
+
+            修（2026-12-27）：`search_stocks` 的 LIKE 分支是 `ORDER BY symbol LIMIT
+            limit*2`——短词命中多只会把精确同名挤出窗口；且分隔符含「和」会把
+            「盛和资源」拆成「盛」「资源」。精确同名优先查询不受两者影响。
+            """
+            def _go():
+                return get_stock_basic_db().get_stock(keyword)
+            try:
+                import concurrent.futures as _cf
+                with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
+                    return _pool.submit(_go).result(timeout=10)
+            except Exception:
+                return None
+
         def _candidates(keyword: str) -> list:
             """名称模糊搜索的候选列表（空=未匹配）。长度>1 表示无法唯一确定。"""
+            # 精确同名优先：命中即唯一候选（避免 LIKE 按 symbol 截断漏掉精确项）
+            if keyword and not keyword.isdigit():
+                hit = _exact_name(keyword)
+                if (isinstance(hit, dict) and hit.get("symbol")
+                        and str(hit.get("status") or "active") == "active"):
+                    return [{"code": hit.get("symbol"), "name": hit.get("name", "")}]
             try:
                 rows = _resolve_async(keyword, limit=_AMBIGUOUS_LIMIT)
             except Exception:
@@ -241,9 +362,18 @@ class StockResolver(EntityResolver):
 
         entities = []
 
+        # 0. 纯字面股票名标注（2026-12-27）：用户消息里的完整股票简称就地追加 (代码)
+        #    ——「分析盛和资源」→「分析盛和资源(600392)」。不做领域判断/不模糊/不歧义，
+        #    下面第 1 步的 6 位码提取会直接认出 600392 ⇒ 不再走拆词模糊路径。
+        text_in, _named = _literal_annotate(user_input)
+        for _c, _n in _named:
+            entities.append({"code": _c, "name": _n, "type": "stock"})
+
         # 1. 提取所有6位股票代码（前后不能紧跟数字）
-        codes = re.findall(r'(?<!\d)(\d{6})(?!\d)', user_input)
+        codes = re.findall(r'(?<!\d)(\d{6})(?!\d)', text_in)
         for code in codes:
+            if any(e.get("code") == code for e in entities):
+                continue            # 字面标注已收（避免重复查名/重复入列）
             # 查询代码对应的名称
             name = ""
             try:
@@ -255,10 +385,14 @@ class StockResolver(EntityResolver):
             entities.append({"code": code, "name": name, "type": "stock"})
 
         # 2. 提取中文股票名称（去掉动词后按分隔符拆分）
-        clean_input = (self._verbs.sub('', user_input) if self._verbs is not None
-                   else user_input).strip()
+        clean_input = (self._verbs.sub('', text_in) if self._verbs is not None
+                   else text_in).strip()
+        # 已字面标注的「名称(代码)」整段先移除：否则「和」分隔符会把已解析的名字再
+        # 拆出「资源」等碎片（"盛和资源(600392)" → "盛"+"资源"）而误触发歧义反问。
+        for _c, _n in _named:
+            clean_input = clean_input.replace(f"{_n}({_c})", "")
         for code in codes:
-            clean_input = clean_input.replace(code, '')
+            clean_input = clean_input.replace(f"({code})", "").replace(code, "")
         clean_input = clean_input.strip()
 
         # 代码类请求让路：本解析器不该对"动文件"的请求表态
@@ -269,6 +403,17 @@ class StockResolver(EntityResolver):
             return None
 
         ambiguous = []      # [(关键词, [候选, ...]), ...] 无法唯一确定 → 反问
+        if clean_input:
+            # 整段精确同名优先（2026-12-27 修）：分隔符含「和」，「盛和资源」会被
+            # 拆成「盛」+「资源」→ 只拿「资源」去模糊搜出 5 只无关候选 ⇒ 误判歧义
+            # 反问（实测事故：分析盛和资源 → 匹配到 5 只资源股，真身 600392 不在列表）。
+            # 拆分前先拿整段做一次精确同名查询，命中即直接作为唯一标的。
+            _whole = _exact_name(clean_input)
+            if (isinstance(_whole, dict) and _whole.get("symbol")
+                    and str(_whole.get("status") or "active") == "active"):
+                entities.append({"code": _whole["symbol"],
+                                 "name": _whole.get("name", ""), "type": "stock"})
+                clean_input = ""
         if clean_input:
             raw_names = [n.strip() for n in
                          (self._separators.split(clean_input)

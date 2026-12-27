@@ -10,7 +10,7 @@
 |---|---|---|
 | `ledger` | online / shadow | 只读现役 `traces/tool_io/<run_id>.jsonl`，补记失败/非数据调用；输出 `ledger_coverage_data` + `tool_call_total` |
 | `anti_pattern` | online / shadow | 通用 5 条 + A股 2 条规则影子评估；`StreakStore` 新建；不改变主链行为 |
-| `num_linter` | online / active | 散文数字 vs Markdown 表格数字确定性交叉检查 + A 类域规则（日期超前 / 分位无期间）；命中 ⇒ 交付前置拦截横幅 |
+| `num_linter` | online / active | 散文数字 vs Markdown 表格数字确定性交叉检查 + A 类域规则（日期超前 / 分位无期间）；命中可定向修复（1 轮）→ 复验通过则不贴横幅、仍命中才交付前置拦截横幅 |
 | `self_check` | prompt / shadow(off) | 自检清单已实现；**A2 prompt A/B 实测回归，默认 off** |
 
 ## Phase B 第一批

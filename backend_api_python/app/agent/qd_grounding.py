@@ -146,9 +146,31 @@ def _code_call_nested_tool_names(messages) -> list:
 
 #  §12 改动 A（2026-12-16 P1-d）：verdict 结构化解析（纯函数可单测）。
 #   返回 {"verdict": "pass"|"hold"|"unknown", "reason": str}——
-#   · 命中 "暂不判断[:：]" → hold，理由取冒号后文本（截 120 字）——**否定优先**
+#   · 命中肯定式 "暂不判断[:：]" → hold，理由取冒号后文本（截 120 字）——**否定优先**
 #   · 文本命中 "结论可交付" → pass
 #   · 其余（空串/格式跑偏/自由发挥）→ unknown——模型跑偏不当证据不足（诚实红线）
+#
+# 【2026-12-26 修复：否定式/回声式「暂不判断」被误判 hold】
+#   实测 trace：审查员写「无需暂不判断：置信度高、证据≥2 条」「环境闸多条件一致
+#   且证据链≥2，置信度足够」这类**结论可交付**的话，旧正则只要出现 `暂不判断[:：]`
+#   就判 hold ⇒ 交付被贴上「未通过证据自审·<pass 口径理由>」的横幅（正文没问题、
+#   标签反着说）。现在只把**肯定式**的「暂不判断」当 hold：
+#     · 前缀是否定/无需（无需暂不判断：… / 不需要暂不判断：…）⇒ 不是 hold；
+#     · 冒号后紧跟否定答复（暂不判断：否 / 不需要…）⇒ 不是 hold；
+#     · 前缀是提问回声（是否(需/需要)暂不判断：…）⇒ 只有答「是/需要」才算 hold。
+#   否定优先不变：真 hold（如「不能说结论可交付，暂不判断：证据不足」）仍先于
+#   「结论可交付」命中。
+_HOLD_CLAM_RE = re.compile(r"暂不判断\s*[:：]\s*(.{1,120})")
+_HOLD_NEG_PREFIX_RE = re.compile(
+    r"(?:无需|无须|不用|不需要|不必|不需|没必要|没有必要|排除|勿需|不能|不可|"
+    r"无法|不|未|没|非)(?:作出|做|进行|再)?\s*$")
+_HOLD_NEG_ANSWER_RE = re.compile(
+    r"\s*[（(【\[]?\s*(?:否(?![定性])|不需要|无需|无须|不必|不用|没必要|没有必要|"
+    r"无此必要|不必要)")
+_HOLD_ASK_PREFIX_RE = re.compile(r"是否\s*(?:需要|需)?\s*$")
+_HOLD_YES_ANSWER_RE = re.compile(r"\s*(?:是|需要|需|要(?!点))(?![不没])")
+
+
 def parse_evidence_verdict(text: str) -> dict:
     """从自审文本解析 verdict（§12 A 改动，纯函数可单测）。
 
@@ -156,12 +178,21 @@ def parse_evidence_verdict(text: str) -> dict:
     根因：原顺序下，自审文本同时含两个短语（如"不能说结论可交付，暂不判断：
     证据不足"）会命中 pass，绕过 hold 的改写/隐藏路径。安全方向的判定（hold）
     必须先于放行判定（pass）。`unknown` 仍原样交付（诚实红线，不伪造 hold）。
+    2026-12-26：否定式/回声式「暂不判断」不算 hold（见上注释）。
     """
-    import re as _re
     t = str(text or "").strip()
-    # 全角/半角冒号变体（"暂不判断:" / "暂不判断："）——否定优先，先判 hold
-    m = _re.search(r"暂不判断[:：](.{1,120})", t)
-    if m:
+    for m in _HOLD_CLAM_RE.finditer(t):
+        before = t[max(0, m.start() - 12):m.start()]
+        if _HOLD_NEG_PREFIX_RE.search(before):
+            continue                       # 无需暂不判断：… ⇒ 不是 hold
+        if _HOLD_NEG_ANSWER_RE.match(m.group(1)):
+            continue                       # 暂不判断：否 / 不需要 ⇒ 不是 hold
+        if _HOLD_ASK_PREFIX_RE.search(before):
+            a = _HOLD_YES_ANSWER_RE.match(m.group(1))
+            if not a:                      # 是否暂不判断：… 但没答「是」⇒ 不是 hold
+                continue
+            reason = str(m.group(1))[a.end():].strip(" ，,。:：;；")[:120]
+            return {"verdict": "hold", "reason": reason}
         return {"verdict": "hold", "reason": str(m.group(1)).strip()[:120]}
     if "结论可交付" in t:
         return {"verdict": "pass", "reason": ""}
@@ -194,11 +225,53 @@ def _digest_budget() -> int:
         return _DIGEST_DEFAULT_CHARS
 
 
+_JSON_EXPAND_MIN = 400      # 单行 JSON 正文超过此长度才摊平（小 JSON 原样够读）
+_JSON_LEAF_CAP = 400        # 摊平叶子上限（防超大 JSON 爆 CPU）
+
+
+def _json_leaf_lines(part: str) -> List[str]:
+    """把单行 JSON 语料摊成「键路径=值」行（供 `_evidence_digest` 按数值行挑选）。
+
+    【为什么要（2026-12-26）】工具输出多为一整行 JSON（单行 10~20KB）。旧逻辑
+    「按行选 + 每行截 240 字」下，一条 14KB 的 JSON 证据摘要只剩开头 240 字，
+    审查员看不到后段数值 ⇒ 系统性判「证据链不完整」hold。
+    非 JSON / 解析失败 ⇒ 返回 []（调用方沿用旧逻辑）。
+    """
+    import json as _json
+    s = str(part or "").strip()
+    if not s or s[0] not in "{[":
+        return []
+    try:
+        obj = _json.loads(s)
+    except Exception:
+        return []
+    out: List[str] = []
+
+    def _walk(node, path):
+        if len(out) >= _JSON_LEAF_CAP:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                _walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                _walk(v, f"{path}[{i}]" if path else f"[{i}]")
+        else:
+            txt = str(node)
+            # 只保留「数」与极短文本：摘要要核的是数，长文本（公告/新闻正文）不塞。
+            if any(ch.isdigit() for ch in txt) or len(txt) <= 24:
+                out.append(f"{path}={txt}"[:_DIGEST_LINE_MAX])
+
+    _walk(obj, "")
+    return out
+
+
 def _evidence_digest(parts: List[str], budget: Optional[int] = None) -> str:
     """把本轮工具观察压成审查员可读的证据摘要（模块函数，可单测）。
 
     Args:
-        parts: 每条工具消息的清洗后正文（`_observation_parts` 的产出）
+        parts: 每条工具消息的清洗后正文（`_observation_parts` 的产出；首行可带
+               `[tool:<名>]` 标记 → 摘入块头，审查员才知道每条证据来自哪个工具）
         budget: 总字符预算；None 取 `_digest_budget()`
 
     Returns:
@@ -211,9 +284,17 @@ def _evidence_digest(parts: List[str], budget: Optional[int] = None) -> str:
     per = max(_DIGEST_MIN_PER_PART, budget // len(parts))
     blocks: List[str] = []
     for i, part in enumerate(parts, 1):
+        _tname = ""
+        if part.startswith("[tool:") and "]" in part[:80]:
+            _tname = part[6:part.index("]")].strip()
+            part = part[part.index("]") + 1:].lstrip("\n")
         lines = [ln.strip() for ln in part.splitlines() if ln.strip()]
         if not lines:
             continue
+        if len(lines) <= 2 and len(part) >= _JSON_EXPAND_MIN:
+            _flat = _json_leaf_lines(part)
+            if _flat:
+                lines = _flat
         picked: List[int] = []
         used = 0
         for idx, ln in enumerate(lines):
@@ -240,7 +321,8 @@ def _evidence_digest(parts: List[str], budget: Optional[int] = None) -> str:
         body = "\n".join(ln[:_DIGEST_LINE_MAX] for ln in kept_lines)
         if total_chars > kept_chars:
             body += "\n…（本条省略 %d 字，共 %d 行）" % (total_chars - kept_chars, len(lines))
-        blocks.append("[证据%d·%d行/%d字]\n%s" % (i, len(lines), total_chars, body))
+        blocks.append("[证据%d%s·%d行/%d字]\n%s" % (
+            i, ("·" + _tname) if _tname else "", len(lines), total_chars, body))
     return "\n\n".join(blocks)
 
 
@@ -345,7 +427,13 @@ class GroundingService:
                         or "window truncated to fit budget" in s):
                     continue
                 kept.append(ln)
-            parts.append("\n".join(kept))
+            # 2026-12-26：带工具名标记（证据摘要块头用：审查员要能说「哪条来自哪个工具」，
+            # 旧摘要只有「证据N」编号，点评"证据链≥2条"无从谈起）。
+            _tname = str(msg.get("name") or "").strip()
+            _body = "\n".join(kept)
+            if _tname and not _retained:
+                _body = "[tool:%s]\n%s" % (_tname, _body)
+            parts.append(_body)
         # Phase 2 读取点：ledger active 时把 tool_io 原件正文补进语料，
         # 治"压缩后 messages 丢真值"；shadow/off 不改变现有行为。
         try:

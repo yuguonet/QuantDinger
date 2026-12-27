@@ -216,7 +216,8 @@ def _prewarm(index_codes: List[str], with_pool: bool) -> None:
 
 def market_breadth(index_codes: str = "000001.SH,399001.SZ,399006.SZ,000688.SH",
                    with_pool: bool = False,
-                   snapshot: Optional[Dict[str, Any]] = None
+                   snapshot: Optional[Dict[str, Any]] = None,
+                   with_factor: bool = False
                    ) -> Dict[str, Any]:
     """市场实时事实：全市场涨跌家数 + 涨停/跌停家数 + 主要指数涨幅 + 分维度强弱档。
 
@@ -233,6 +234,9 @@ def market_breadth(index_codes: str = "000001.SH,399001.SZ,399006.SZ,000688.SH",
             约 3 只）。需要"按真实封板价"的口径时才置 True。
         snapshot: 调用方已取好的 `snapshot_latest()` 结果；传入则**不再重复取数**
             （省 4.5s，供同时要全市场逐票涨幅的调用方注入）。
+        with_factor: 是否附 factor 情绪面因子段（涨跌停/炸板率/贪恐/宽度 →
+            0-100 分 + 明细）。2026-12-27 代码下沉聚合（自 market-prediction 技能
+            scripts 迁入，评分口径零漂移）；默认 False 省 token，技能/需要时显式开。
 
     Returns:
         {as_of,
@@ -459,4 +463,211 @@ def market_breadth(index_codes: str = "000001.SH,399001.SZ,399006.SZ,000688.SH",
         },
     }
     _ex.shutdown(wait=False)
+    if with_factor:
+        out["factor"] = _sentiment_factor(sentiment=sentiment, snap=snap)
     return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  情绪面因子（2026-12-27 代码下沉：自 skills/market-prediction/scripts/_factors.py
+#  迁入聚合；评分口径零漂移，金丝雀见 tests/test_factor_migration_parity.py）
+# ═══════════════════════════════════════════════════════════
+# 【数据路径（用户约束：数据尽量走 data_sources）】zt/dt/broken/宽度复用本工具
+#   已取的 sentiment/snap（其底层 data_sources.screen_query / 情绪快照协调器），
+#   零二次取数；仅贪恐 fear_greed_index（自带 5 分钟缓存）为增量取数。
+# 【口径】composite = limit_up_down*0.40 + broken_rate*0.20 + fear_greed*0.25
+#   + breadth*0.15（子权重属因子定义，五维层权重留在技能编排）；zt/dt 全 0 回退
+#   情绪快照 ztjs/dtjs，broken 0 回退 zbjs，宽度取快照 szbl（缺省 50）。
+#   失败降级 {"score": 50, "details": {"error": …}}，降级 ≠ 0 分。
+# 【唯一有意差异】details.emotion_date 用快照归一后的日期（原实现给原始 date1）；
+#   仅展示字段，不影响评分。
+
+
+def _score_limit_up_down(emotion: Dict) -> float:
+    up = int(emotion.get("limit_up_count", 0) or 0)
+    down = int(emotion.get("limit_down_count", 0) or 0)
+    ratio = up / max(down, 1)
+    score = 50
+    if up > 80:
+        score += 30
+    elif up > 50:
+        score += 20
+    elif up > 30:
+        score += 10
+    elif up < 10:
+        score -= 15
+    elif up < 5:
+        score -= 25
+    if down > 30:
+        score -= 20
+    elif down > 15:
+        score -= 10
+    if ratio > 5:
+        score += 15
+    elif ratio > 3:
+        score += 10
+    elif ratio > 1:
+        score += 5
+    elif ratio < 0.2:
+        score -= 25
+    elif ratio < 0.5:
+        score -= 15
+    return max(0.0, min(100.0, score))
+
+
+def _score_broken_rate(emotion: Dict) -> float:
+    broken = int(emotion.get("broken_count", 0) or 0)
+    total_zt = int(emotion.get("limit_up_count", 0) or 0) + broken
+    if total_zt == 0:
+        return 50
+    rate = broken / total_zt
+    if rate < 0.15:
+        return 90
+    if rate < 0.25:
+        return 75
+    if rate < 0.35:
+        return 60
+    if rate < 0.50:
+        return 40
+    if rate < 0.65:
+        return 25
+    return 10
+
+
+def _score_fear_greed(fg: Dict) -> float:
+    """贪恐：{timestamp, composite_score, label, indicators}，无 data 包裹。"""
+    score = fg.get("composite_score")
+    if score is None:
+        return 50
+    score = float(score)
+    if score > 80:
+        return 60
+    if score > 65:
+        return 75
+    if score > 55:
+        return 65
+    if score > 45:
+        return 55
+    if score > 35:
+        return 50
+    if score > 25:
+        return 55
+    if score > 15:
+        return 65
+    return 70
+
+
+def _score_breadth(up_ratio_pct: float) -> float:
+    """市场宽度：上涨家数占比（情绪快照 szbl，单位 %）。"""
+    if up_ratio_pct >= 80:
+        return 90
+    if up_ratio_pct >= 65:
+        return 80
+    if up_ratio_pct >= 55:
+        return 68
+    if up_ratio_pct >= 45:
+        return 55
+    if up_ratio_pct >= 30:
+        return 40
+    if up_ratio_pct >= 20:
+        return 25
+    return 15
+
+
+_FACTOR_CACHE: Dict[str, Any] = {}
+_FACTOR_CACHE_TTL = 600
+
+
+def _factor_cached(key: str, loader):
+    """自取模式的进程内 600s 缓存（与原 _factors 实现同 TTL 口径）。"""
+    import time as _time
+    rec = _FACTOR_CACHE.get(key)
+    if rec and _time.time() - rec[0] < _FACTOR_CACHE_TTL:
+        return rec[1]
+    val = loader()
+    _FACTOR_CACHE[key] = (_time.time(), val)
+    return val
+
+
+def _sentiment_factor(sentiment: Optional[Dict[str, Any]] = None,
+                      snap: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """情绪面因子（原 market-prediction 的 compute_sentiment_factors）：
+    涨跌停 + 炸板率 + 贪恐 + 宽度 → {score, details}。
+
+    Args:
+        sentiment: 已取好的 sentiment 段（zt/dt/broken…）；缺省自取（技能薄壳路径，
+        组装口径与原实现逐字段一致：三池优先、快照字段兜底）。
+        snap: 已取好的情绪快照段（zt/dt/broken/up_ratio/date）；缺省自取。
+
+    Returns:
+        dict: {"score": 0-100 一位小数, "details": {...}}，任何失败降级为
+        {"score": 50, "details": {"error": …}}。
+    """
+    try:
+        from app.market_cn.fear_greed_index import fear_greed_index
+
+        if sentiment is None or snap is None:
+            sentiment, snap = _sentiment_factor_inputs()
+        fg = fear_greed_index() or {}
+        zt = int(sentiment.get("zt") or 0)
+        dt = int(sentiment.get("dt") or 0)
+        broken = int(sentiment.get("broken") or 0)
+        # 池全空时用情绪快照语义字段兜底，避免误判"情绪冰点"（与原实现同则）
+        if zt == 0 and dt == 0:
+            zt = int(snap.get("zt") or 0)
+            dt = int(snap.get("dt") or 0)
+        if broken == 0:
+            broken = int(snap.get("broken") or 0)
+        breadth = float(snap.get("up_ratio") or 50)
+
+        ltd_score = _score_limit_up_down({"limit_up_count": zt, "limit_down_count": dt})
+        broken_score = _score_broken_rate({"broken_count": broken, "limit_up_count": zt})
+        fg_score = _score_fear_greed(fg)
+        breadth_score = _score_breadth(breadth)
+        composite = ltd_score * 0.40 + broken_score * 0.20 + fg_score * 0.25 + breadth_score * 0.15
+
+        details = {
+            "limit_up_down": round(ltd_score, 1),
+            "broken_rate": round(broken_score, 1),
+            "fear_greed": round(fg_score, 1),
+            "breadth": round(breadth_score, 1),
+            "zt_count": zt,
+            "dt_count": dt,
+            "broken_count": broken,
+            "up_ratio_pct": breadth,
+            "fg_composite": fg.get("composite_score"),
+            "fg_label": fg.get("label"),
+            "emotion_date": snap.get("date"),
+        }
+        if zt == 0 and dt == 0 and not (snap.get("available") or snap.get("up_ratio") is not None):
+            details.setdefault("warnings", []).append("涨跌停池与情绪快照均无数据")
+        return {"score": round(composite, 1), "details": details}
+    except Exception as e:
+        logger.warning("[market_breadth] sentiment factor failed: %s", e)
+        return {"score": 50, "details": {"error": str(e)}}
+
+
+def _sentiment_factor_inputs() -> tuple:
+    """自取模式的输入组装（与原 _factors.compute_sentiment_factors 逐字段同口径）：
+    三池 len 计数优先，全空回退情绪快照 ztjs/dtjs，broken 0 回退 zbjs，宽度取 szbl。
+    """
+    from app.market_cn.dragon_limit import get_broken_board, get_dt_pool, get_zt_pool
+    from app.market_cn.emotion import fetch_emotion_cycle
+
+    emo = _factor_cached("emotion", lambda: fetch_emotion_cycle() or {}) or {}
+    row = (emo.get("data") or {}).get("emotion") or {}
+    pools = _factor_cached("limit_pools", lambda: {
+        "zt": len(get_zt_pool() or []),
+        "dt": len(get_dt_pool() or []),
+        "broken": len(get_broken_board() or []),
+    })
+    snap = {
+        "available": bool(row),
+        "zt": int(row.get("ztjs", 0) or 0),
+        "dt": int(row.get("dtjs", 0) or 0),
+        "broken": int(row.get("zbjs", 0) or 0),
+        "up_ratio": float(row.get("szbl", 50) or 50),
+        "date": row.get("date1"),
+    }
+    sentiment = {"zt": pools["zt"], "dt": pools["dt"], "broken": pools["broken"]}
+    return sentiment, snap

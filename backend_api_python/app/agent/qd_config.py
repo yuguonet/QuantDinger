@@ -11,8 +11,9 @@ mimo config 与 os.getenv —— 这样配置能被单独测试。唯一例外�
   · `max_observation_length` —— **固定 0（关闭）**。观测层 observe() 落地后是全系统
     唯一裁切点（工具如实返回全量 → observe() 落盘 + 开窗 ≤ QD_OBS_MAX_BYTES），
     框架层再叠字符截断 = 双重截断 + 说谎 footer，故必须让路（规格 §4.4）。
-  · `compaction_context_window` —— mimo 默认 1_000_000，而我们的窗口是十万级
-    ⇒ 压缩提示永远不会出现。且**不能**拿 OPENAI_MAX_TOKENS 当窗口（量纲不同）。
+  · `compaction_context_window` —— mimo 默认 1_000_000；QD 由 `runtime/budget.py`
+    从 QD_CONTEXT_WINDOW（声明模型窗口，>=64K）派生有效工作窗口（上限 256K，
+    未声明回落 65536）。且**不能**拿 OPENAI_MAX_TOKENS 当窗口（量纲不同）。
   · `run_step_cap` —— 光有 step_limit 不够。原同段还有 run_token_budget，但
     2026-12-04 用户裁定删除单 run token 熔断线（多阶段大任务在真实阈值处被掐成
     半成品），该字段随之移除；token 只保留观测记账。
@@ -26,6 +27,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .runtime.antihack import QDAntiHackConfig
+from .runtime.budget import (
+    context_window_tokens as _budget_context_window,
+    compaction_threshold_tokens as _budget_compaction_threshold,
+    turn_compact_threshold_tokens as _budget_turn_compact_threshold,
+    tail_chars as _budget_tail_chars,
+)
 from .kernel.agent import MimocodeAgentConfig
 from .kernel.tools import MIMOCODE_CORE_TOOL_NAMES
 # env 解析单一源（2026-12-18 C7 收口）：本模块只做语义包装（min_value=None），
@@ -279,6 +286,7 @@ TRANSIENT_CONTROL_MARKERS = (
     # 前缀全部登记——此前逐轮累积外来前缀（跨轮残留污染同类复发）。
     "【工作记忆注入】",           # qd_agent._run_inner pre_plan ledger 工作记忆
     "【工作记忆（压缩保全）】",   # qd_budgeting on_compact ledger 压缩保全
+    "【证据锚点（压缩固化·机器生成·非 LLM 摘要）】",  # qd_agent._do_compact 压缩后直插锚点块（2026-12-27）
     "【近期教训（跨 run 统计",  # cards/memory_loop 教训注入
     "【fewshot·骨架",           # cards/fewshot 案例骨架注入（2026-12-17 复核：此前漏登记 ⇒ 跨请求累积）
     "（bash 螺旋断路）",         # breakers/bash_spiral 断路引导（全角括号与产出一致）
@@ -408,77 +416,34 @@ def compute_run_step_cap(step_limit: int, grace: int, explicit: int = 0) -> int:
 
 
 def _context_window() -> int:
-    """模型上下文窗口（token）——compaction 与 wrap_up 的**唯一**口径。
+    """有效工作窗口（token）——compaction 与 wrap_up 的**唯一**口径。
 
-    取值优先级：`QD_CONTEXT_WINDOW` > `QD_COMPACT_WINDOW`（旧名兼容）> 65536。
+    委托 `runtime/budget.py`（2026-12-27 预算自动派生）：
+      · 声明了 QD_CONTEXT_WINDOW（模型窗口，>=64K；<64K 不支持并钳到 64K）时，
+        工作窗口 = min(声明窗口, 262144) —— 最佳工作窗口 256K，不是越大越好；
+      · 未声明时回落 LEGACY 65536（与改造前一致，逐项 env 旧行为不变）。
 
-    【为什么 OPENAI_MAX_TOKENS 不能当真值】
-    它在 `app/agent/agent.py:44` 是被当 **max_tokens（单次输出上限）** 消费的，
-    与输入窗口是两个量纲。实测反证：6 步的选股任务单轮 input 已到约 45k 仍请求
-    成功 ⇒ 真实输入窗口必然 > 45k；若窗口真是 32k，那次请求早就 400 了。
-
-    ⚠ 想按 32768 做严格保护，显式设 `QD_CONTEXT_WINDOW=32768` 即可；
-      但请先确认模型真实窗口，否则阈值过低会导致**频繁无谓压缩**（丢上下文）。
+    【为什么 OPENAI_MAX_TOKENS 不能当真值】它是单次输出上限，与输入窗口量纲不同。
     """
-    for key in ("QD_CONTEXT_WINDOW", "QD_COMPACT_WINDOW"):
-        raw = (os.getenv(key) or "").strip()
-        if raw:
-            try:
-                return max(4096, int(raw))
-            except ValueError:
-                logger.warning("[ctx] %s 非整数，忽略: %r", key, raw)
-    # ★ 兜底**不再**取 OPENAI_MAX_TOKENS：两者量纲不同，拿输出上限当输入窗口会让
-    #   阈值低到在正常任务上误触发压缩（continuation 任务单轮就 41k，若窗口按 32k
-    #   算，阈值 18k，第二轮就会被压掉上下文）。65536 是实测折中：大于观测到的单轮
-    #   峰值 41k，又显著小于 mimo 原版那个形同虚设的 1_000_000。
-    return 65536
+    return _budget_context_window()
 
 
 def _compaction_threshold() -> Optional[int]:
-    """压缩触发阈值。显式配 `QD_COMPACT_THRESHOLD` 优先；否则按窗口比例。
+    """压缩触发阈值。显式配 `QD_COMPACT_THRESHOLD` 优先；否则按窗口比例（默认 0.55）。
 
-    比例默认 **0.55**（不是 mimo 的 0.92，也不是首版的 0.7）：压缩提示必须
-    明显早于"单轮装不下"出现——一轮里还要塞工具返回结果（单次可达数千 token）
-    与本轮输出，等到 0.9 再提示已经压不动了。用 `QD_COMPACT_RATIO` 调。
+    由 `runtime/budget.py::compaction_threshold_tokens` 统一推导，并用
+    `W - reserve(请求输出 + 系统/schema 开销)` 夹住，保证 prompt+输出不越窗。
     """
-    raw = (os.getenv("QD_COMPACT_THRESHOLD") or "").strip()
-    if raw:
-        try:
-            return max(2048, int(raw))
-        except ValueError:
-            logger.warning("[ctx] QD_COMPACT_THRESHOLD 非整数，忽略: %r", raw)
-    ratio = _safe_env_float("QD_COMPACT_RATIO", 0.55)
-    return max(2048, int(_context_window() * min(max(ratio, 0.1), 0.95)))
+    return _budget_compaction_threshold()
 
 
 def _turn_compact_threshold() -> int:
     """轮界主动压缩阈值（F12，C2）。
 
     优先级：QD_TURN_COMPACT_THRESHOLD > QD_TURN_COMPACT_RATIO*窗口 > 默认 0.40。
-    QD_TURN_COMPACT=0 时返回 0（关闭）。
-
-    为什么是 0.40（2026-12-19 由 0.30 上调，配合 `kernel/context.py` 的 CJK 感知估算）：
-      · 旧 0.30 是按"低估 3~4 倍"的字符估算校准的，中文实际要到 1.1 倍窗口才触发
-        ⇒ 等于永不触发。估算修正后名义比例直接等于真实占用比例，0.30 会在
-        ~20k tokens 就强压，对多源取数的长轮次过频（每轮多一次摘要调用 + 丢细节）。
-      · 不变式：**轮界强压必须早于模型自查压缩阈值（0.55）**，且给单轮增量留余量。
-        0.40 与 0.55 之间留 15pp（65k 窗口 ≈ 9.8k tokens），够一轮正常取数。
-      · 估算本身仍偏保守（CJK 取 1 token/字符，比真实高 10~40%）⇒ 名义 0.40
-        实际约等于真实占用的 0.45~0.55，仍在自查阈值之下。
+    QD_TURN_COMPACT=0 时返回 0（关闭）。推导/夹制在 `runtime/budget.py`。
     """
-    # 一键回退
-    if str((os.getenv("QD_TURN_COMPACT") or "").strip()).lower() == "0":
-        return 0
-    raw_thr = (os.getenv("QD_TURN_COMPACT_THRESHOLD") or "").strip()
-    if raw_thr:
-        try:
-            v = int(raw_thr)
-            return max(0, v)
-        except ValueError:
-            logger.warning("[ctx] QD_TURN_COMPACT_THRESHOLD 非整数，忽略: %r", raw_thr)
-    ratio = _safe_env_float("QD_TURN_COMPACT_RATIO", 0.40)
-    ratio = min(max(ratio, 0.05), 0.95)
-    return max(0, int(_context_window() * ratio))
+    return _budget_turn_compact_threshold()
 
 
 def _activate_priority_enabled() -> bool:
@@ -621,24 +586,17 @@ class QDAgentConfig(MimocodeAgentConfig):
     # ★ 域特征闸门（preselect_gate / preselect_hints，env QD_PRESELECT_GATE /
     #   QD_PRESELECT_HINTS）已退役（用户裁定：简洁性优先）——词表属框架层领域
     #   硬编码（约束第 3 条）。工具面的域由路由 LLM 判定，工具交模型自选。
-    # 上下文预算（实测修复 / 同日二次修正）
-    # mimo 的 `compaction_context_window` 默认 **1_000_000**，而我们的模型窗口是
-    # 十万级 ⇒ `<context_usage>` 页脚的分母永远是 1M、`context_usage_warn_fraction=0.8`
-    # 需要用到 79 万 token 才提示 ⇒ **压缩提示永远不会出现**，长会话只能靠模型
-    # 偶然自主调用 compact。实测后果：6 步的选股任务 input 累计到 136k tokens。
-    # 【二次修正·两个坑】
-    # ① 首版把 compaction 与 wrap_up_hint 的窗口写成**两个不同的 env 名**
-    #    （QD_COMPACT_WINDOW / QD_CONTEXT_WINDOW）⇒ 只改一个时两者会打架，
-    #    页脚分母和催收阈值对不上。现统一走 `_context_window()` 单一口径。
-    # ② `.env` 里的 **OPENAI_MAX_TOKENS=32768 是「单次输出上限」不是上下文窗口**
-    #    （agent.py:44 按 max_tokens 消费）。实测反证：选股任务 6 步里单轮 input
-    #    已到约 45k 仍请求成功 ⇒ 真实输入窗口必然 > 45k。故此处**不**拿
-    #    OPENAI_MAX_TOKENS 当窗口用，而是独立配置项 QD_CONTEXT_WINDOW，
-    #    并按「窗口 − 输出预留 − 安全余量」算阈值（比 0.7×window 更靠谱：
-    #    压缩提示必须早于"单轮放不下"出现，否则提示出来已经来不及压）。
+    # 上下文预算（2026-12-27 统一自动派生 → runtime/budget.py）
+    # 只声明 QD_CONTEXT_WINDOW（模型窗口，>=64K；<64K 不支持并钳到 64K）：
+    # 工作窗口 = min(声明窗口, 262144)（最佳 256K，不是越大越好）；未声明时回落
+    # LEGACY 65536（与改造前一致）。observe / read / 锚点 / 尾快照 / 压缩阈值全部
+    # 从同一工作窗口按比例派生，不再需要逐项 QD_OBS_* 手工配置。
+    # ⚠ OPENAI_MAX_TOKENS 是单次输出上限，不是输入窗口（量纲不同，不当窗口用）。
     compaction_context_window: int = field(default_factory=_context_window)
     compaction_threshold_tokens: Optional[int] = field(
         default_factory=_compaction_threshold)
+    # 压缩后保留最近工具原文的总字节/字符预算（由工作窗口派生；legacy 8000）。
+    compaction_tail_max_chars: int = field(default_factory=_budget_tail_chars)
     # 服务级可用性事实（由启动装配层注入，如 {"search_knowledge": retriever is not None}）
     service_availability: dict = field(default_factory=dict)
     # 上下文感知：MimocodeAgent 原生 <context_usage> + Compact 已覆盖；

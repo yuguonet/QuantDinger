@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Union, Literal
 from .._provider import ToolResult
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from ...log import logger
 from datetime import datetime
@@ -236,7 +236,8 @@ def get_realtime_quote(codes: str,
 # tushare 名: daily
 @_truncated_codes(limit=20)
 def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
-              kind: Literal["stock", "index"] = "stock") -> Union[Dict[str, Any], ToolResult]:
+              kind: Literal["stock", "index"] = "stock",
+              with_factor: bool = False) -> Union[Dict[str, Any], ToolResult]:
     """K线数据：返回统一结构的 OHLCV 序列（kind=stock 个股，kind=index 指数）；1D/1W 走本地库直连。
     dimension: kline,tech,chip
     ⚠ 仅在需要原始数据或自定义计算时调用（趋势/指标/形态/量价/筹码分析已内置取数）。
@@ -250,6 +251,10 @@ def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
         days: 返回 K 线根数，默认 30，最大 250；日线按交易日根数计
         adj: 复权口径 qfq(前复权,默认)/hfq(后复权)/none(不复权)；仅 stock 生效
         kind: stock=个股（默认）| index=指数（5m 直取，15m/30m/1H 由 5m 按交易分钟桶聚合）
+        with_factor: 是否附 factor 技术面因子段（MA 趋势/斜率/MACD/BOLL/趋势强度/
+            关键位 → 0-100 分 + 明细）。仅 kind=index 单代码生效（取数+评分同源）；
+            2026-12-27 代码下沉聚合（自 market-prediction 技能 scripts 迁入，评分口径
+            零漂移）；默认 False 省 token，需要时建议 days>=60（评分需 60+ 根）。
 
     """
     # codes 容错：模型可能传 list / list[tuple] / 数字 / 带前后缀串
@@ -402,8 +407,247 @@ def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
     #  模型拿 list 当 dict 切片 → TypeError "string indices must be integers"，
     #  连续两次触发熔断，是 step 爆炸的主要推手之一）
     # ★ summary 同构：{代码: {ma5/ma10/ma20/ma60/ma120/high_20d/…}}，多代码平铺。
-    return {"count": len(results), "data": results,
+    out = {"count": len(results), "data": results,
             "summary": summaries,
             "adj": (adj or "qfq").lower(), "error": None,
             "source": "CNStockDataSource(本地DB优先+远端补满)",
             "as_of": max((rows[-1].get("t") for rows in results.values() if rows), default=None)}
+    if with_factor:
+        if kind == "index" and len(results) == 1:
+            out["factor"] = _technical_factor(rows=next(iter(results.values())))
+        else:
+            out["factor"] = {"error": "factor 仅支持 kind=index 单代码（取数+评分同源）"}
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  技术面因子（2026-12-27 代码下沉：自 skills/market-prediction/scripts/_factors.py
+#  迁入聚合；评分口径零漂移，金丝雀见 tests/test_factor_migration_parity.py）
+# ═══════════════════════════════════════════════════════════
+# 【双模式】rows 传入 = 复用已有序列（get_kline 主路径，取数+评分同源零二次取数）；
+#   rows 缺省 = 自取（技能薄壳路径，market_cn.index.get_index_daily_kline 120 根，
+#   其底层 data_sources.coord_index 多源调度）。
+# 【并核评估】analysis_tools._calc_macd/_calc_boll 的 EMA 初始化口径与本因子的
+#   序列口径不同（短序列上会漂移），按金丝雀纪律（口径零漂移优先）保留评分内联，
+#   不强行合并计算核；原 _factors.py 的平行副本已随迁删除。
+# 【口径】weights = ma_trend .30 / ma_slope .15 / macd .20 / bollinger .15 /
+#   trend_strength .10 / key_level .10（子权重属因子定义，五维层权重留技能编排）；
+#   失败/数据不足降级 {"score": 50, "details": {"error": …}}，降级 ≠ 0 分。
+
+_INDEX_CODE_SH = "000001"   # 上证指数（自取模式口径，与原实现同源）
+
+
+def _clamp100(score: float) -> float:
+    return max(0.0, min(100.0, float(score)))
+
+
+def _ohlcv_series(rows: Optional[List[Any]]):
+    """双键行提取：工具面行（t/o/h/l/c/v）或 market_cn 行（close/high/low/volume）。"""
+    closes, highs, lows = [], [], []
+    for k in rows or []:
+        if not isinstance(k, dict):
+            continue
+        c = k.get("c", k.get("close"))
+        if not c:
+            continue
+        closes.append(float(c))
+        highs.append(float(k.get("h", k.get("high")) or c))
+        lows.append(float(k.get("l", k.get("low")) or c))
+    return closes, highs, lows
+
+
+def _compute_macd_score(closes: List[float]) -> float:
+    if len(closes) < 26:
+        return 50
+
+    def _ema(xs, period):
+        k = 2 / (period + 1)
+        e = xs[0]
+        for x in xs[1:]:
+            e = x * k + e * (1 - k)
+        return e
+
+    ema12 = _ema(closes, 12)
+    ema26 = _ema(closes, 26)
+    dif = ema12 - ema26
+
+    dif_series = []
+    for i in range(len(closes)):
+        if i >= 11:
+            ema12_i = _ema(closes[: i + 1], 12)
+            ema26_i = _ema(closes[: i + 1], 26)
+            dif_series.append(ema12_i - ema26_i)
+
+    if len(dif_series) < 9:
+        dea = dif_series[-1] if dif_series else 0
+    else:
+        dea = _ema(dif_series, 9)
+
+    hist = dif - dea
+    prev_hist = (
+        dif_series[-2] - (_ema(dif_series[:-1], 9) if len(dif_series) > 9 else dif_series[-2])
+        if len(dif_series) >= 2
+        else 0
+    )
+    if hist > 0 and hist > prev_hist:
+        return 85
+    if hist > 0:
+        return 70
+    if hist < 0 and hist < prev_hist:
+        return 25
+    return 40
+
+
+def _compute_bollinger_score(closes: List[float], highs: List[float], lows: List[float]) -> float:
+    if len(closes) < 20:
+        return 50
+    recent_closes = closes[-20:]
+    mid = sum(recent_closes) / 20
+    std = (sum((x - mid) ** 2 for x in recent_closes) / 19) ** 0.5
+    upper = mid + 2 * std
+    lower = mid - 2 * std
+    if upper == lower:
+        return 50
+    c = closes[-1]
+    pos_pct = (c - lower) / (upper - lower) * 100
+    if 40 <= pos_pct <= 60:
+        return 75
+    if 30 <= pos_pct < 40 or 60 < pos_pct <= 70:
+        return 65
+    if 20 <= pos_pct < 30 or 70 < pos_pct <= 80:
+        return 50
+    if 10 <= pos_pct < 20 or 80 < pos_pct <= 90:
+        return 35
+    return 20
+
+
+def _compute_trend_strength(highs: List[float], lows: List[float], closes: List[float]) -> float:
+    if len(closes) < 20:
+        return 50
+    plus_dm, minus_dm, tr = [], [], []
+    for i in range(1, min(20, len(closes))):
+        h_diff = highs[-i] - highs[-i - 1]
+        l_diff = lows[-i - 1] - lows[-i]
+        plus_dm.append(h_diff if h_diff > l_diff and h_diff > 0 else 0)
+        minus_dm.append(l_diff if l_diff > h_diff and l_diff > 0 else 0)
+        tr.append(max(highs[-i] - lows[-i], abs(highs[-i] - closes[-i - 1]), abs(lows[-i] - closes[-i - 1])))
+    if not tr:
+        return 50
+    atr = sum(tr) / len(tr)
+    if atr == 0:
+        return 50
+    plus_di = (sum(plus_dm) / len(plus_dm)) / atr * 100
+    minus_di = (sum(minus_dm) / len(minus_dm)) / atr * 100
+    dx = abs(plus_di - minus_di) / (plus_di + minus_di) * 100 if (plus_di + minus_di) > 0 else 0
+    if dx > 40:
+        return 90
+    if dx > 25:
+        return 75
+    if dx > 20:
+        return 60
+    return 40
+
+
+def _dynamic_round_levels(current: float) -> List[float]:
+    """按当前点位动态生成整数关口，避免写死 2500-4400。"""
+    step = 100 if current >= 1000 else (10 if current >= 100 else 1)
+    center = int(current / step)
+    return [i * step for i in range(max(1, center - 5), center + 6)]
+
+
+def _compute_key_level_break(closes: List[float], highs: List[float], lows: List[float]) -> float:
+    if len(closes) < 60:
+        return 50
+    c = closes[-1]
+    high_60, low_60 = max(highs[-60:]), min(lows[-60:])
+    high_20, low_20 = max(highs[-20:]), min(lows[-20:])
+    int_levels = _dynamic_round_levels(c)
+    nearest_above = min([lv for lv in int_levels if lv > c], default=c + 100)
+    nearest_below = max([lv for lv in int_levels if lv < c], default=c - 100)
+    score = 50
+    if c >= high_60 * 0.995:
+        score += 20
+    if c >= high_20 * 0.995:
+        score += 10
+    if c <= low_60 * 1.005:
+        score -= 20
+    if c <= low_20 * 1.005:
+        score -= 10
+    if (nearest_above - c) / c < 0.01:
+        score -= 5
+    if (c - nearest_below) / c < 0.01:
+        score += 5
+    return _clamp100(score)
+
+
+def _technical_factor(rows: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """技术面因子（原 market-prediction 的 compute_technical_factors）：
+    MA 趋势/斜率 + MACD + BOLL + 趋势强度 + 关键位 → {score, details}。
+
+    Args:
+        rows: 已取好的 K 级行（工具面 t/o/h/l/c/v 或 market_cn close/high/low/volume
+            双键均可）；缺省自取（技能薄壳路径，上证指数 120 根）。
+
+    Returns:
+        dict: {"score": 0-100 一位小数, "details": {...}}；数据不足/失败降级为
+        {"score": 50, "details": {"error": …}}。
+    """
+    try:
+        if rows is None:
+            from app.market_cn.index import get_index_daily_kline
+            rows = get_index_daily_kline(_INDEX_CODE_SH, 120) or []
+        closes, highs, lows = _ohlcv_series(rows)
+        if len(closes) < 60:
+            return {"score": 50, "details": {"error": "数据不足"}}
+
+        c = closes[-1]
+        ma5 = sum(closes[-5:]) / 5
+        ma10 = sum(closes[-10:]) / 10
+        ma20 = sum(closes[-20:]) / 20
+        ma60 = sum(closes[-60:]) / 60
+
+        if c > ma5 > ma10 > ma20 > ma60:
+            ma_score = 90
+        elif c > ma5 > ma10 > ma20:
+            ma_score = 75
+        elif c > ma5 > ma10:
+            ma_score = 60
+        elif c > ma20 > ma60:
+            ma_score = 55
+        elif c > ma20:
+            ma_score = 50
+        else:
+            ma_score = 30
+
+        ma20_prev = sum(closes[-21:-1]) / 20
+        ma20_slope = (ma20 - ma20_prev) / ma20_prev * 100 if ma20_prev > 0 else 0
+        slope_score = _clamp100(50 + ma20_slope * 10)
+
+        macd_score = _compute_macd_score(closes)
+        boll_score = _compute_bollinger_score(closes, highs, lows)
+        trend_score = _compute_trend_strength(highs, lows, closes)
+        key_level_score = _compute_key_level_break(closes, highs, lows)
+
+        composite = (
+            ma_score * 0.30 + slope_score * 0.15 + macd_score * 0.20
+            + boll_score * 0.15 + trend_score * 0.10 + key_level_score * 0.10
+        )
+        return {
+            "score": round(composite, 1),
+            "details": {
+                "ma_trend": round(ma_score, 1),
+                "ma_slope": round(slope_score, 1),
+                "ma20_slope_pct": round(ma20_slope, 2),
+                "macd": round(macd_score, 1),
+                "bollinger": round(boll_score, 1),
+                "trend_strength": round(trend_score, 1),
+                "key_level_break": round(key_level_score, 1),
+                "current_price": c,
+                "ma5": round(ma5, 2),
+                "ma20": round(ma20, 2),
+                "ma60": round(ma60, 2),
+            },
+        }
+    except Exception as e:
+        logger.warning("[kline_tools] technical factor failed: %s", e)
+        return {"score": 50, "details": {"error": str(e)}}

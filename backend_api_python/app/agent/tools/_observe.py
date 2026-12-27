@@ -36,25 +36,25 @@ from ..runtime.artifacts import (
 )
 
 # ── 配置项（§8，唯一权威维度是字节；行数仅与 read.py 同源常量）────────────────────
-MAX_BYTES = int(os.getenv("QD_OBS_MAX_BYTES", "2048"))  # same-source read.py ReadToolConfig.max_output_bytes
-MAX_LINES = int(os.getenv("QD_OBS_MAX_LINES", "2000"))  # 同源 read.py ReadToolConfig.max_view_lines（默认 2000，env 可覆盖）；FIELD_MAX_BYTES 已随 A 轨字段截断退役删除
-# 大结果只有小预览进主上下文；结构摘要、path、SHA 与 ledger 负责定位完整原件。
-PREVIEW_BYTES = max(4, int(os.getenv("QD_OBS_PREVIEW_BYTES", "1024")))
-SUMMARY_KEY_BYTES = max(8, int(os.getenv("QD_OBS_SUMMARY_KEY_BYTES", "96")))
-SUMMARY_BYTES = max(256, int(os.getenv("QD_OBS_SUMMARY_BYTES", "1024")))
-SPILL_BYTES = int(os.getenv("QD_OBS_MAX_SPILL_BYTES", str(64 * 1024 * 1024)))
+# 2026-12-27：全部比例型预算改由 `runtime/budget.py` 从 QD_CONTEXT_WINDOW（模型窗口）
+# 自动派生：声明窗口（>=64K、工作上限 256K）时 window/inline/summary/preview/表格
+# 行字段/读取/锚点/尾快照按比例放大；未声明时 LEGACY 回退旧默认（2048/0/1024/...）
+# 保持 envless 调用方与既有测试零漂移。模块级常量保留为可变属性（测试可 monkeypatch）。
+from ..runtime.budget import obs_budget as _obs_budget
+
+_B = _obs_budget()
+MAX_BYTES = _B["window_bytes"]            # 初显窗口（legacy 2048；AUTO 0.06·W，8~16KB）
+MAX_LINES = _B["max_lines"]               # 同源 read.py max_view_lines（默认 2000）
+PREVIEW_BYTES = _B["preview_bytes"]       # 大结果预览（legacy 1024；AUTO 1~2KB）
+SUMMARY_KEY_BYTES = _B["summary_key_bytes"]
+SUMMARY_BYTES = _B["summary_bytes"]       # 摘要预算（legacy 1024；AUTO 1~8KB）
+SPILL_BYTES = _B["spill_bytes"]
 NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))
 SPILL_ALWAYS = os.getenv("QD_OBS_SPILL_ALWAYS", "1").strip().lower() not in ("0", "false", "off")
 RETENTION_DAYS = int(os.getenv("QD_OBS_RETENTION_DAYS", "7"))
-# 小结果整份内联（2026-12-26）：全量 ≤ INLINE_MAX_BYTES 的结果直接整份进上下文，不再
-# 「1024B 摘要 + 1024B 预览 + 让模型 read_artifact 回读」。实测 screen_candidates 池结果
-# 11.4KB 在 8KB 窗口下要 2 次 read_artifact（其余块 3.8KB + candidates 7.2KB）才能看全，
-# 合计 token 与整份内联相当却多 2 次工具往返。
-# 阈值直接配置为 32768（.env 的 QD_OBS_INLINE_MAX_BYTES；近 5 日 163 个 screen_candidates
-# 产物实测：池结果 68/73 ≤32KB —— 41行 11.4KB ~ 107行 26.5KB、最高 32.5KB，detail 90/90
-# ≤32KB；仅 5 个 126 行大池 53~103KB 超阈，仍走摘要+定向读。其余工具 8~32KB 结果同期
-# 仅十余个，代价可控）。未配置默认 0 = 关闭（保持旧行为，不误伤 envless 场景/测试）。
-INLINE_MAX_BYTES = max(0, int(os.getenv("QD_OBS_INLINE_MAX_BYTES", "0")))
+# 小结果整份内联（2026-12-26）：全量 ≤ INLINE_MAX_BYTES 的结果直接整份进上下文；
+# 阈值从工作窗口派生（0.16·W token ×3B/token，8k~24k token → 24~72KB），不再手工配。
+INLINE_MAX_BYTES = _B["inline_max_bytes"]
 # 落盘与台账基座锚定到模块位置 app/agent（与 final_answers.jsonl 同源），
 # 不随 cwd 漂移：否则从 backend_api_python/ 跑 CLI 会把台账写进 backend_api_python/traces，
 # 与对拍脚本默认读取的 app/agent/traces 错位、新样本装配不到 corpus（根因修复，非补丁）。
@@ -481,9 +481,9 @@ def _project_summary(tool_name: Optional[str], payload: Any) -> str:
 # 通用表格投影的确定性上限（与领域无关）：行数 / 每行额外字段数 / 短字符串长度。
 # 三者只影响摘要形状，不改语义：超出行数只标「还有 N 行」，超长字符串整项丢弃
 # （正文仍在 artifact 里，可用 json_paths 定向取回）。
-_GENERIC_MAX_ROWS = int(os.getenv("QD_OBS_TABLE_ROWS", "8"))
-_GENERIC_MAX_FIELDS = int(os.getenv("QD_OBS_TABLE_FIELDS", "12"))
-_GENERIC_STR_MAX = int(os.getenv("QD_OBS_TABLE_STR_MAX", "40"))
+_GENERIC_MAX_ROWS = _B["table_rows"]
+_GENERIC_MAX_FIELDS = _B["table_fields"]
+_GENERIC_STR_MAX = _B["table_str_max"]
 
 
 def _fmt_num(value: Any) -> str:
@@ -574,28 +574,71 @@ def _columnar_rows(mapping: Any) -> list:
     return out
 
 
-def _generic_rows(payload: Any) -> list:
+def _generic_rows(payload: Any) -> tuple:
     """定位「记录集合」：显式列式优先；否则顶层同构行；再否则下钻一层取最大者。
 
-    只下钻一层（`{count, data:{code:body}}` / `{day, counts, details}` 是两种
-    最常见的包装形态），再深就交给结构摘要 + json_paths 定向读取。
+    2026-12-27 增补（只作为旧规则无结果时的兜底）：旧规则只认 dict-of-dict 与本层
+    下的 dict children，遇到 `{"zt":{"stocks":[...]}, "periods":[...]}` 这类
+    「dict 包一层 list[dict]」或顶层 list[dict] 的常见包装完全无表（实测
+    `stock_rank` 36KB → 0 行表、`sector_flow_daily` 225KB → 无用包装行）。
+    兜底按顶层顺序扫 list[dict] 与 dict→list[dict] 候选，取**最长**同构行集合，
+    并在表头标出路径（如 `[table] 16 rows (periods)`），避免把不同语义的兄弟
+    集合混成一张表。旧规则命中时行为/表头逐字不变。
+
+    Returns: (rows, label) —— label 为空串表示沿用旧规则（表头不带路径）。
     """
+    # 旧规则 1/2/3：命中即候选 old_rows（表头 label=""）
     col = _columnar_rows(payload)
     if col:
-        return col
-    top = _dict_children(payload)
-    if _homogeneous(top):
-        return top
-    best: list = []
-    best_col: list = []
-    for _, value in top:
-        inner = _dict_children(value)
-        if _homogeneous(inner) and len(inner) > len(best):
-            best = inner
-        col = _columnar_rows(value)
-        if len(col) > len(best_col):
-            best_col = col
-    return best_col if len(best_col) > len(best) else best
+        old_rows = col
+    else:
+        top = _dict_children(payload)
+        if _homogeneous(top):
+            old_rows = top
+        else:
+            best: list = []
+            best_col: list = []
+            for _, value in top:
+                inner = _dict_children(value)
+                if _homogeneous(inner) and len(inner) > len(best):
+                    best = inner
+                col = _columnar_rows(value)
+                if len(col) > len(best_col):
+                    best_col = col
+            old_rows = best_col if len(best_col) > len(best) else best
+
+    # 兜底：list[dict] 与 dict→list[dict] 的同构行集合（有界一层）。
+    # 旧规则只当「单行包装」也算命中（`_homogeneous` 对 1 行恒真，如 sector_flow 的
+    # 顶层唯一 dict child `data` → 表只有 1 行无用包装）；故仅当兜底找到**更多行**的
+    # 行集合时才采用它，否则原样返回旧结果（既有测试/输出零漂移）。
+    deep = []
+    if isinstance(payload, dict):
+        def _rows_from_list(lst: Any) -> list:
+            if not isinstance(lst, list) or not lst:
+                return []
+            pairs = [(str(i + 1), item) for i, item in enumerate(lst)
+                     if isinstance(item, dict)]
+            if len(pairs) != len(lst):
+                return []
+            return pairs if _homogeneous(pairs) else []
+
+        for key, value in payload.items():
+            if isinstance(value, list):
+                rows = _rows_from_list(value)
+                if rows:
+                    deep.append((len(rows), str(key), rows))
+            elif isinstance(value, dict):
+                for key2, value2 in value.items():
+                    if isinstance(value2, list):
+                        rows = _rows_from_list(value2)
+                        if rows:
+                            deep.append((len(rows), "%s.%s" % (key, key2), rows))
+    if deep:
+        deep.sort(key=lambda item: -item[0])
+        _n, label, rows = deep[0]
+        if len(rows) > len(old_rows):
+            return rows, label
+    return old_rows, ""
 
 
 def _generic_row_line(key: Any, value: Any, byte_budget: int) -> str:
@@ -629,13 +672,14 @@ def _generic_table(payload: Any, budget: int = 0) -> str:
     结果都自动获得结论级摘要；细节仍在 artifact 里，可用 json_paths 定向取回。
     表最多占摘要预算的 3/5（其余留给结构摘要与 footer，避免表把 `[json_paths]` 挤掉）。
     """
-    rows = _generic_rows(payload)
+    rows, label = _generic_rows(payload)
     if not rows:               # 单对象/无同构行：结构摘要已足够，不生成表
         return ""
     total = len(rows)
     limit = budget or max(256, SUMMARY_BYTES * 3 // 5)
     shown = rows[:_GENERIC_MAX_ROWS]
-    head = "[table] %d row%s\n" % (total, "" if total == 1 else "s")
+    head = "[table] %d row%s%s\n" % (
+        total, "" if total == 1 else "s", (" (%s)" % label) if label else "")
     # 每行预算按「行数 + 1」均分，预留一行给「还有 N 条」提示
     row_budget = max(40, (limit - len(head.encode("utf-8"))) // (len(shown) + 1))
     lines, used = [], len(head.encode("utf-8"))

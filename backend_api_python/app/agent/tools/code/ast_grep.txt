@@ -1,0 +1,14 @@
+- Structural code search and rewrite-preview tool powered by ast-grep (AST-based, understands code structure)
+- USE THIS TOOL for code-structure queries: who calls X, all definitions matching a shape, unused functions, refactoring targets, batch rewrite preview
+- USE THE grep TOOL instead for plain text: logs, markdown/docs, config files, error messages, string literals, comments, any mention of a name — pattern here is a CODE SNIPPET, not a regex
+- For symbol-level queries (definition/references/implementations of a class or function, cross-file rename, diagnostics) prefer Serena via mcp tools when configured (mcp_call_tool server=serena) — it uses real language servers and is the most precise of the three: grep=text, ast_grep=AST structure, serena=symbols
+- pattern is an AST code snippet with $META placeholders, e.g. "record_forge($A)", "def $NAME($$$ARGS)", "$MOD.$FN($A)" — matching is structural, whitespace-insensitive, and does NOT hit mentions inside strings/comments (use grep for those)
+- lang is required: python, javascript, typescript, tsx, css, html, java, rust, go, c, cpp, csharp, kotlin, ruby, php, swift, bash, yaml, json ...
+- Filter files with include (glob, eg. "*.py"); path accepts a directory or a single file (default: cwd)
+- rewrite (optional) is a replacement template with the same $META placeholders (eg. "forge.record_forge($A)"): returns a DIFF PREVIEW ONLY and never modifies files — to apply changes use edit/patch tools, or run `ast-grep run -p <pattern> -r <rewrite> --update-all` via bash
+- Results show file, line number, the matched line and captured metavariables (eg. [A=x]), capped at 100 matches
+- Line numbers refer to the on-disk file (authoritative); if a cached/summarized copy differs, trust the disk line numbers
+- Examples:
+  ast_grep(pattern="record_forge($A)", lang="python")            # structural: call sites only
+  ast_grep(pattern="def $NAME($$$ARGS): $$$BODY", lang="python", include="*.py")
+  ast_grep(pattern="$F($A)", lang="python", rewrite="skill_forge.$F($A)")   # preview batch rename

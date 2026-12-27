@@ -165,6 +165,8 @@ class MimocodeAgentConfig(DefaultAgentConfig):
     # Budget used as the denominator of the usage %. Defaults to
     # context_window - buffer when None.
     compaction_threshold_tokens: int | None = None
+    # 压缩后保留的最近工具原文总字符预算（kernel 只提供默认；上层可按窗口派生覆盖）。
+    compaction_tail_max_chars: int = 8000
     # Show the <context_usage> footer on tool results once usage crosses the
     # warn fraction, giving the model a concrete trigger for when to compact.
     show_context_usage: bool = True
@@ -335,7 +337,8 @@ class MimocodeAgent(DefaultAgent):
         # 语料为空（grounding 误拦）、<path> 锚点丢失（重复取数）；同日修正：不再原样
         # 保留 assistant(tool_calls) 组（会被模型复读重放）与页脚 <context_usage>（过期信号）。
         keep = int(os.getenv("QD_COMPACT_KEEP_TOOL", "6") or "6")
-        recent = _recent_tool_tail(self.messages, keep)
+        tail_chars = int(getattr(self.config, "compaction_tail_max_chars", 8000) or 8000)
+        recent = _recent_tool_tail(self.messages, keep, max_chars=tail_chars)
         # Reassigning self.messages bypasses add_message's file dump; write the
         # injected messages through it so the on-disk transcript records the cut.
         compacted_messages = [*system_messages, boundary]

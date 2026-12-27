@@ -66,6 +66,7 @@ from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
                         _compaction_threshold, compute_run_step_cap,
                         is_transient_control, is_budget_wrapup,
                         _safe_env_int, _safe_env_float)
+from .runtime.budget import anchor_bytes as _budget_anchor_bytes
 from .run_context import RunContext
 from .breakers import breaker_env as _breaker_env
 from .breakers.no_progress import check as _no_progress_check
@@ -275,6 +276,9 @@ class QDAgent(MimocodeAgent):
         # 工具失败熔断（严格，1 次失败本轮禁用）：
         # name → 失败摘要。每 run 重置。
         self._qd_banned_tools: dict = {}
+        # 压缩证据锚点候选（2026-12-27）：**会话级滚动**（不按请求清——轮界压缩压的是
+        # 历史消息，含上一请求的已读证据；清成空则压缩后锚点块恒空）。各段封顶 8 条。
+        self._qd_anchor_state: dict = {"files": {}, "pointers": [], "lines": []}
         self.trace = TraceAdapter(self.config.trace_dir or None) if self.config.trace_enabled else None
         # 工具分层台账（在 registry 建好后立刻快照）
         # _defs_by_name：全量定义（按需激活时从此取）；_core_names：每轮必下发；
@@ -686,8 +690,13 @@ class QDAgent(MimocodeAgent):
                 elif e.kind == "block" and e.terminal:
                     msg = (e.payload.get("message") if isinstance(e.payload, dict)
                            else str(e.payload)) or f"card {getattr(card, 'id', '')} blocked"
-                    block = {"output": msg, "success": False,
-                             "metadata": {"card": getattr(card, "id", "")}}
+                    _bmeta = {"card": getattr(card, "id", "")}
+                    # 2026-12-26：block payload 可带 `repair: True`（可定向修复标记）。
+                    # 宿主 run() 的 pre_deliver 处理会先试 1 轮定向修复再决定是否贴横幅；
+                    # 不透传时 block 里只剩 metadata.card，宿主无从判断是否值得修。
+                    if isinstance(e.payload, dict) and e.payload.get("repair"):
+                        _bmeta["repair"] = True
+                    block = {"output": msg, "success": False, "metadata": _bmeta}
                 elif e.kind == "annotate":
                     if self.trace is not None:
                         try:
@@ -800,6 +809,21 @@ class QDAgent(MimocodeAgent):
             pass
         return _sr["block"]
 
+    def _no_progress_block(self, name: str, result: dict) -> dict:
+        """无进展断路器接线：同参死循环把工具摘出工具面时留 trace，原样返回短路体。
+
+        判据/文案仍在 `breakers/no_progress.py`（本方法只做事件观测，fail-open）。
+        """
+        try:
+            _md = result.get("metadata") if isinstance(result, dict) else None
+            if isinstance(_md, dict) and _md.get("disabled_now"):
+                self._emit("no_progress_disable", tool=name,
+                           streak=int(_md.get("streak") or 0),
+                           step=self._steps_taken)
+        except Exception:
+            pass
+        return result
+
     def _note_bash_kill_replan(self) -> None:
         """bash 末级（bash_spiral kill）：disable 已生效，补置回炉理由。"""
         self._qd_force_replan = (getattr(self, "_qd_force_replan", "") or
@@ -837,10 +861,173 @@ class QDAgent(MimocodeAgent):
             if _fp:
                 self._qd_last_skill_fp = str(_fp)
 
+    # ── 压缩证据锚点（2026-12-27 修正版①）：压缩后由程序直插，不经 LLM 摘要 ──
+    _QD_ANCHOR_LINE_RES = (
+        re.compile(r"^\s*(\d{1,5})\s*\|\s*(\S.*)$"),
+        re.compile(r"^\s*Line\s+(\d{1,6})\s*[:：]\s*(\S.*)$"),
+    )
+
+    def _qd_note_anchor(self, action: dict, result) -> None:
+        """登记压缩锚点候选（数据指针 / 文件身份 / 行号行）——fail-open，不阻断主链。
+
+        数据源是工具真实返回（metadata.artifacts / args.path / output 的带行号行），
+        压缩后由 `_do_compact` 覆写为**普通 user 消息直插**（不经 LLM 摘要、不依赖
+        卡片 active——ledger 卡默认 shadow，不能靠它把锚点带过压缩）。
+        """
+        try:
+            if result is None:
+                return
+            if isinstance(result, dict):
+                ok = result.get("success", True) is not False
+                out = str(result.get("output") or "")
+                meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+            else:
+                ok = getattr(result, "success", True) is not False
+                out = str(getattr(result, "output", result) or "")
+                meta = getattr(result, "metadata", None) or {}
+                meta = meta if isinstance(meta, dict) else {}
+            if not ok:
+                return
+            st = getattr(self, "_qd_anchor_state", None)
+            if not isinstance(st, dict):
+                st = self._qd_anchor_state = {}
+            st.setdefault("files", {})
+            st.setdefault("pointers", [])
+            st.setdefault("lines", [])
+            tool = str((action or {}).get("tool") or "")
+            params = (action or {}).get("params")
+            params = params if isinstance(params, dict) else {}
+            stamp = _time.strftime("%H:%M:%S")
+            arts = meta.get("artifacts") if isinstance(meta.get("artifacts"), dict) else {}
+            paths = [meta.get("out_file")] + [arts.get(_k) for _k in ("stdout", "result", "calls")]
+            for p in [str(x) for x in paths if x][:2]:
+                try:
+                    from .runtime.artifacts import artifact_pointer
+                    ptr = artifact_pointer(p) or p
+                except Exception:
+                    ptr = p
+                st["pointers"].append("- %s %s → %s" % (tool, stamp, ptr))
+            st["pointers"] = st["pointers"][-8:]
+            for _k in ("path", "file", "file_path", "filename", "filepath"):
+                v = params.get(_k)
+                if isinstance(v, str) and v.strip():
+                    self._qd_anchor_file(st, v.strip())
+            if tool == "read_skill":
+                _nm = str(params.get("name") or "").strip()
+                _res = str(params.get("resource") or "").strip()
+                if _nm:
+                    try:
+                        from pathlib import Path
+                        from .paths import AGENT_ROOT
+                        _base = Path(AGENT_ROOT) / "skills" / _nm
+                        _fp = (_base / _res) if _res else (_base / "SKILL.md")
+                        if _fp.is_file():
+                            self._qd_anchor_file(st, str(_fp))
+                    except Exception:
+                        pass
+            if out and tool in ("read", "read_artifact", "read_skill", "code_call", "bash", "grep"):
+                for line in out.splitlines()[:400]:
+                    for pat in self._QD_ANCHOR_LINE_RES:
+                        m = pat.match(line)
+                        if m:
+                            anchor = "%s| %s" % (m.group(1), m.group(2).strip()[:120])
+                            if anchor not in st["lines"]:
+                                st["lines"].append(anchor)
+                            break
+                st["lines"] = st["lines"][-8:]
+        except Exception:
+            pass
+
+    def _qd_anchor_file(self, st: dict, raw_path: str) -> None:
+        """记录磁盘文件身份（bytes+sha8）；同路径重读不一致 ⇒ 保留并标 drifted。"""
+        try:
+            from pathlib import Path
+            p = Path(raw_path)
+            if not p.is_absolute():
+                try:
+                    from .paths import backend_root
+                    cand = Path(backend_root()) / p
+                except Exception:
+                    cand = p
+                p = cand if cand.exists() else p
+            if not p.is_file():
+                return
+            size = int(p.stat().st_size)
+            sha8 = hashlib.sha256(p.read_bytes()).hexdigest()[:8] if size <= 2 * 1024 * 1024 else ""
+            key = str(p)
+            prev = (st.get("files") or {}).get(key)
+            if key not in st["files"] and len(st["files"]) >= 8:
+                try:
+                    st["files"].pop(next(iter(st["files"])))
+                except Exception:
+                    pass
+            drifted = bool(prev and (prev.get("bytes") != size or prev.get("sha8") != sha8))
+            st["files"][key] = {"bytes": size, "sha8": sha8,
+                                "drifted": drifted or bool(prev and prev.get("drifted"))}
+        except Exception:
+            pass
+
+    def _qd_compact_anchor_block(self) -> str:
+        """压缩后直插的证据锚点块（字节上限由 runtime/budget 派生；legacy 2000 字节）。"""
+        try:
+            st = getattr(self, "_qd_anchor_state", None)
+            if not isinstance(st, dict):
+                return ""
+            files = st.get("files") or {}
+            pointers = st.get("pointers") or []
+            lines = st.get("lines") or []
+            if not (files or pointers or lines):
+                return ""
+            cap = max(256, int(_budget_anchor_bytes()))  # 预算自动派生（legacy=QD_COMPACT_ANCHOR_BYTES|2000）
+            out = ["【证据锚点（压缩固化·机器生成·非 LLM 摘要）】",
+                   "锚点是位置索引不是原文：引用行号/数值前按指针重读磁盘（read / read_artifact），"
+                   "不要用 code_call 重跑取同一内容。"]
+            if files:
+                out.append("· 文件（磁盘现状，行号以磁盘为准）：")
+                for k, v in list(files.items())[-6:]:
+                    out.append("- %s (%sB, sha256:%s)%s" % (
+                        k, v.get("bytes"), v.get("sha8") or "-",
+                        " ⚠曾变化" if v.get("drifted") else ""))
+            if pointers:
+                out.append("· 数据指针（read_artifact 续读）：")
+                out.extend(pointers[-8:])
+            if lines:
+                out.append("· 行号锚点（最近带行号输出；仅作线索，行号以磁盘为准）：")
+                out.extend("- " + x for x in lines[-8:])
+            acc, used = [], 0
+            for line in out:
+                b = len(line.encode("utf-8")) + 1
+                if used + b > cap:
+                    break
+                acc.append(line)
+                used += b
+            return "\n".join(acc)
+        except Exception:
+            return ""
+
+    def _do_compact(self) -> None:
+        """压缩后追加机器生成的证据锚点块（修正版①：不经 LLM 摘要，不依赖卡状态）。"""
+        _before = int(getattr(self, "_compact_count", 0) or 0)
+        super()._do_compact()
+        if int(getattr(self, "_compact_count", 0) or 0) <= _before:
+            return
+        try:
+            blk = self._qd_compact_anchor_block()
+            if blk:
+                self.add_message("user", blk)
+                if getattr(self, "trace", None) is not None:
+                    try:
+                        self.trace.emit("compact_anchor_block", chars=len(blk))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     def _notify_tool_called(self, action: dict, result, started: float, error=None) -> None:
         """在工具返回/抛错原位置发通知；具体旁路由统一注册表订阅。"""
         self._card_dispatch("on_tool_call", action=action, result=result,
                             elapsed_ms=(_time.perf_counter() - started) * 1000, error=error)
+        self._qd_note_anchor(action, result)
         # 域工具契约提示（2026-12-26）：某工具**真实成功调用一次**后，注入该域声明的
         # 一句话契约（每轮每工具至多一次）。原先这些口径常驻在域纪律散文里，只有真
         # 用到该工具时才有意义 ⇒ 改成按需。框架只经 wiring 查表，不认工具名/域名。
@@ -907,9 +1094,9 @@ class QDAgent(MimocodeAgent):
         if _sd["advise"]:
             self.add_message("user", _sd["advise"])
         # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
-        _np = _no_progress_check(action, self._qd_run_ctx)
+        _np = _no_progress_check(action, self._qd_run_ctx, getattr(self, "_disabled_names", None))
         if _np is not None:
-            return _np
+            return self._no_progress_block(name, _np)
         # 工具失败熔断（严格，1 次失败即本轮禁用）——判据已迁 breakers/tool_fail.py
         _tf = _tf_precheck(action, self._qd_banned_tools)
         if _tf is not None:
@@ -1339,6 +1526,8 @@ class QDAgent(MimocodeAgent):
             # （熔断形同虚设）。现在跨回炉轮存活，只在新请求起点重置。
             self._qd_banned_tools = {}
             self._qd_format_streak = {}
+            # 注：_qd_anchor_state 不在请求起点清空——轮界压缩压的是历史消息，锚点须覆盖
+            # 上一请求留在会话里的已读证据（会话级滚动，封顶见 _qd_note_anchor）。
             # 原始用户问题的最终总字数硬约束；续跑/回炉不得改用摘要重新解析。
             self._qd_output_char_limit = answer_char_limit(
                 str(getattr(self, "last_user_query", "") or task))
@@ -1508,6 +1697,35 @@ class QDAgent(MimocodeAgent):
             # Phase A：交付前/后能力卡（num_linter annotate、ledger flush/metric）
             _dblock, dinj = self._card_dispatch("pre_deliver", message=message,
                                                 status=status)
+            # 2026-12-26：可修复的 pre_deliver block（卡在 payload 里标 `repair`）先给
+            # 1 轮「定向修复 → 复验」机会（validate → repair → revalidate，用户同意
+            # 多一次 LLM）。修好（复验无命中 + 安全门过）就替换原稿、不贴横幅；
+            # 修不好/复验仍命中 ⇒ 沿用原拦截（fail-open，不改既有语义）。
+            if (_dblock and isinstance(_dblock, dict)
+                    and (_dblock.get("metadata") or {}).get("repair")
+                    and status == _RunStatus.IDLE.value):
+                _rbtxt = str(_dblock.get("output") or _dblock.get("message") or "")
+                try:
+                    from .qd_deliver_repair import repair_blocked_text
+                    _fixed = repair_blocked_text(message, _rbtxt)
+                except Exception:
+                    _fixed = None
+                _rwhy = ("no_repair" if not _fixed else
+                         self._grounding.guard_deliver_segment(
+                             _fixed, base_len=0,
+                             max_total=int(getattr(self, "_qd_output_char_limit", 0) or 0)))
+                if _fixed and not _rwhy:
+                    _db2, _dj2 = self._card_dispatch(
+                        "pre_deliver", message=_fixed, status=status, revalidate=True)
+                    if not _db2:
+                        message = _fixed
+                        _dblock = None
+                        dinj = _dj2
+                        self._emit("deliver_repair", ok=True)
+                    else:
+                        self._emit("deliver_repair", ok=False, reason="still_hit")
+                else:
+                    self._emit("deliver_repair", ok=False, reason=str(_rwhy)[:60])
             # CR-3 修复（2026-12-17 审计）：pre_deliver 的 inject（如 ledger 台账摘要）
             # 追加交付文本——此前 inject_context 全丢弃。
             if _dblock:

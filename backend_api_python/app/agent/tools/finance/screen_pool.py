@@ -265,7 +265,7 @@ def _wave_for_code(code: str, bars: List[dict], *, min_density: float,
     if not zt_idx:
         return None
     last = zt_idx[-1]
-    # ① 断波：连续 break_days 个无涨停日即断，窗口下界停在断点后的第一个涨停
+    # ① 断波：连续 break_days 个无涨停日即断，窗口下界停在断点前最后一个涨停
     lo, run = last, 0
     for j in range(last - 1, -1, -1):
         if flags[j] == 0:
@@ -578,11 +578,13 @@ def _lhb_gate_eval(rec: Dict[str, Any],
     """
     reason = str(rec.get("lhb_reason") or rec.get("reason") or "")
     mb = re.search(r"(\d+)\s*家机构买入", reason)
+    ms = re.search(r"(\d+)\s*家机构卖出", reason)
     inst_buy = int(mb.group(1)) if mb else 0
+    inst_sell = int(ms.group(1)) if ms else 0
     buy_amt = float(rec.get("buy_amount") or 0)
     sell_amt = float(rec.get("sell_amount") or 0)
     turn = float((zt_rec or {}).get("turnover_rate") or 0)
-    m_hit = bool(inst_buy >= 2 and turn >= 10)
+    m_hit = bool((inst_buy - inst_sell) >= 2 and turn >= 10)
     kdj_gold = bool((ta or {}).get("kdj_gold"))
     rsi = _num((ta or {}).get("rsi14"))
     t1_hit = bool(kdj_gold and rsi is not None and 30 <= rsi < 50)
@@ -599,6 +601,7 @@ def _lhb_gate_eval(rec: Dict[str, Any],
         "keep": bool(m_hit or t1_hit or t4_hit),
         "matched": matched,
         "inst_buy": inst_buy,
+        "inst_sell": inst_sell,
         "turnover": turn,
         "buy_yi": round(buy_amt / 1e8, 4),
         "sell_yi": round(sell_amt / 1e8, 4),
@@ -943,6 +946,11 @@ def _broken_gate_filter(broken: Dict[str, Dict[str, Any]],
     for code, rec in broken.items():
         f = _daily_facts(bars_map.get(code) or [])
         ta = (f or {}).get("ta") or {}
+        high = _is_high_position(f.get("pos20"), f.get("dist_ma20_pct")) is True
+        if high:
+            drops[code] = {"name": str(rec.get("stock_name") or ""),
+                           "reason": "高位闸(炸板池高位剔除)"}
+            continue
         if _broken_gate_hit(ta):
             drops[code] = {"name": str(rec.get("stock_name") or ""),
                            "reason": "炸板闸(MACD近5日金叉+KDJ超买)"}
@@ -2503,7 +2511,7 @@ def _market_view(limit_res: Optional[dict], flow_rt: Optional[dict],
         "net5_sum_yi": round(sum(nets), 2) if nets else None,
         "last_net_yi": nets[-1] if nets else None,
         "cautious": bool(broken_rate is not None
-                         and broken_rate > _envf("QD_SCR_BROKEN_RATE_CAUTION", 25.0)),
+                         and broken_rate > _envf("QD_SCR_BROKEN_RATE_CAUTION", 30.0)),
     }
 
 
@@ -2928,7 +2936,7 @@ def _rank_score(r: Dict[str, Any]) -> float:
     hr = _num(r.get("hot_rank"))
     if hr is not None and 40 <= hr <= 100:
         w += _RANK_W["hot_mid"]
-    if int(_num(r.get("wave_days")) or 0) == 2 and int(_num(r.get("wave_zt")) or 0) == 2:
+    if int(_num(r.get("zt_streak")) or 0) == 2:
         w += _RANK_W["two_board"]
     return w
 
@@ -2953,7 +2961,7 @@ def _universe_rank_score(rec: Dict[str, Any]) -> float:
     hr = _num(rec.get("hot_rank"))
     if hr is not None and 40 <= hr <= 100:
         w += _RANK_W["hot_mid"]
-    if int(_num(rec.get("wave_days")) or 0) == 2 and int(_num(rec.get("wave_zt")) or 0) == 2:
+    if int(_num(rec.get("zt_streak")) or 0) == 2:
         w += _RANK_W["two_board"]
     return w
 
