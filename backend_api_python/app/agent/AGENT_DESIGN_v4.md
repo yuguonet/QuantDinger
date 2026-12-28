@@ -575,7 +575,7 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 ### 3.3 外部 plan（规划层）：域路由 + 工具自选（预选已退役）
 
 > **v4 现行（2026-12-24 预选整体退役，"del preplan" 提交后）**：
-> ① **预选 LLM（点名工具 → 确定性 lint → 直接激活）已退役**：`qd_plan.py` 头注明写「工具面归模型自选」——`plan_prerun` 只剩 **reset + 域路由（`route_domains`）+ 续问内联**；报告 `selected` 恒空、`plan_text`/`skill`/`plan_mode` 恒空串，reason="模型自选工具"。`QD_PLAN_TOOLPRESELECT` 开关与 `_run_external_plan` 一并删除。
+> ① **预选 LLM（点名工具 → 确定性 lint → 直接激活）已退役**：`qd_plan.py` 头注明写「工具面归模型自选」——`plan_prerun` 只剩 **reset + 域路由（`route_domains`）+ 续问内联**；报告里的预选时代字段 `selected`/`skill`/`plan_text`/`plan_mode`/`reference_skills`/`parsed`/`llm_selected` **已整体删除**（2026-12-28 P1-1：删字段而非留恒空桩），reason="模型自选工具"。`QD_PLAN_TOOLPRESELECT` 开关与 `_run_external_plan` 一并删除。
 > ② **工具面归模型自选**：Layer 1 目录（`qd_tool_face.tool_directory_summary`，必注入 common + 按需域「名称 + 一句话描述」，`QD_TOOL_DIRECTORY`/`_MAX`(80)/`_DESC`(60)）+ `search_resources` / `activate_tools` 由模型自行激活；未激活直调 fail-open 就地激活。
 > ③ **域 = `tools/<目录>` 名，一级**（finance/knowledge/schedule），注册表扫描即得——零词典、零工具级声明；新增领域 = 新建目录放工具文件，框架代码零改动。**域判定的唯一事实源 = 路由 LLM（`domain_router.route_domains`）**，`detect_domains` 恒 `[]`；域三表由注册表派生（`domain_state.init_domain_tables`，fail-open）。
 > ④ **技能依赖合同保留**：SKILL.md frontmatter `tools:` 加载期对注册表强校验（§3.4）；技能注入退化为 `_rank_skills` 三路候选汇总裁定（hint 恒空 / 显式点名扫描（词边界整词、绕过金融闸门）/ BM25 auto 段）+ g 门（恒不生效）；**`[技能目录]` 无条件常驻**（12-24 可见性修复：BM25/闸门只决定正文是否自动注入，不决定是否可知）。
@@ -609,7 +609,7 @@ F25 阶段机：`idle → primed（service 预跑成功）→ running（_run_inn
 
 | 环节 | 机制 |
 |---|---|
-| **选技能**（预选退役后） | skill_hint 恒空（预选 LLM 退役）⇒ `_rank_skills` **三路候选汇总裁定**：① hint/高置信主技能（恒不命中）② 显式点名扫描（消息文本出现技能目录完整名，词边界整词，**绕过金融闸门**）③ BM25 auto 段（金融闸门内）；g 门（plan_g=True 时 BM25 auto 不注入正文）恒不生效。非法/幻觉名 ⇒ 丢弃回落关键词（fail-open，不猜不静默）。`_rank_skills`（词典分 + 范围信号 + 意图信号 + `_FINANCE_GATE`）保留 |
+| **选技能**（预选退役后） | 2026-12-28 清理：`skill_hint` 入参与 G/F 门（`_qd_plan_flags`、`forge_refs`）已删——它们读的 `report["skill"/"plan_mode"/"reference_skills"]` 恒空 ⇒ G 门恒关曾使 **BM25 auto 段永不注入正文**。现 `_rank_skills` **两路候选汇总裁定**：① 显式点名扫描（消息文本出现技能目录完整名，词边界整词，**绕过金融闸门**）② BM25 auto 段（金融闸门内，相关性达标即注入）。非法/幻觉名 ⇒ 丢弃回落关键词（fail-open，不猜不静默）。`_rank_skills`（词典分 + 范围信号 + 意图信号 + `_FINANCE_GATE`）保留 |
 | **注入** | 渐进式（2026-10-20 起）：`_skill_block` = **使用场景（首个 `##` 段）** + `[技能大纲]`（小节清单）+ `[按需读取]` 路标；**不再盲截正文**。小技能（≤2200）仍全文。**执行型技能不注正文**：命中 `EXECUTABLE_SKILLS` 时改注**分发卡片** `_dispatch_card()`（≤600 字符门禁） |
 | **可见性**（2026-12-24，学 Claude Code 渐进披露） | `[技能目录]` **无条件常驻**本轮 task：所有「未注入正文」的技能逐行给「名字：一句话适用场景（≤60 字）」，并说明命中适用场景时先 `read_skill(name=…)` 取正文。此前可见性 = BM25 命中 ∧ 金融闸门 ∧ 非 G 模式，三者任一不成立模型就看不到任何技能名（实测「帮我看看贵州茅台明天走势」BM25 全 drop ⇒ 连 auto-agent 存在都不知道）。目录只给能力清单、不给推理脚手架；正文注入的 auto/rank 判定与预算（`QD_SKILL_MAX_AUTOLOAD`）不变 |
 | **去重** | `_skill_seen`（per session，LRU 有容量上限）：二次命中只给一行指针，正文不再重复注入 |
@@ -1012,10 +1012,11 @@ QDAgentService.chat()  (外部经 agent.run_agent 同步入口进入)
   ├── 0 resolvers/bridge.resolve() 在 _run_sync 内调用 → (info, clarify)
   │       └ clarify 非空且 clarify_enabled() ⇒ 短路反问,直接返回(不进执行)
   ├── preselect_prerun()(★ 2026-10-17 前移):reset_run_activation → _maybe_preselect_tools
-  │       └ 产出 plan{goal, deliverables, domains, tools, skill};domains=一级域
-  │              (finance/knowledge/schedule,判不出=common only);skill 作 skill_hint
-  ├── _prefetch(resolve_info, skill_hint) → (text, report):记忆/RAG/技能渐进式注入,report 落 trace
-  │       └ skill_hint 覆盖关键词 top-1(非法名回落),执行型卡片点名的工具进 skill_force_tools
+  │       └ 产出 plan{goal, deliverables, domains, tools};domains=一级域
+  │              (finance/knowledge/schedule,判不出=common only)
+  ├── _prefetch(resolve_info) → (text, report):记忆/RAG/技能渐进式注入,report 落 trace
+  │       └ 技能选择 = BM25/关键词相关性 + 显式点名（2026-12-28 删 skill_hint 通道）,
+  │         执行型卡片点名的工具进 skill_force_tools
   ▼
 QDAgent._run_inner()
   ├── _card_dispatch("pre_plan")   ← 能力卡 pre_plan（route/memory_loop/fewshot 等注入/观测，§3.16）

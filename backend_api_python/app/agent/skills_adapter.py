@@ -230,8 +230,8 @@ def _register_skill_load_failure(name: str, err: BaseException) -> None:
 def _registry_tool_names(quiet: bool = False) -> Optional[set]:
     """工具注册表在册名集合（合同校验的唯一对照源）。
 
-    【懒 import】provider 在函数内 import（与 plan_cooc._core_names 同款）——
-    模块层 import provider 会造成装配时序耦合，包导入被 provider 拖下水。
+    【懒 import】provider 在函数内 import——模块层 import provider 会造成装配
+    时序耦合，包导入被 provider 拖下水。
     【fail-open 边界】注册表装配失败 ⇒ 返回 None（校验整体跳过），
     只对**加载器自身** fail-open，不阻断包导入/技能装载。
     【quiet】C2 重验挂在出口热路径（get_catalog_text 每轮调用）——
@@ -769,11 +769,8 @@ class QDSkillAdapter:
         """技能清单（按 priority 降序）。
 
         ★ `tools`（2026-10-17 补暴露）：frontmatter 声明的工具**早已加载进
-        `SkillInfo.tools`** 却被本函数吃掉 ⇒ 全仓零消费方（第二个
-        shrink_catalog 式白写元数据）。预选器（preselect.build_skill_catalog）
-        因此盲于技能需求 —— run8 实证：auto-agent 步骤 1 要 `get_kline`，
-        预选没给它 ⇒ 该步骤被静默跳过。这里补出来，供
-        ① 预选目录（技能候选 + 已声明工具）② 声明工具补位 消费。
+        `SkillInfo.tools`** 却被本函数吃掉（第二个白写元数据）。这里补出来，供
+        技能目录与声明工具补位（`qd_plan.supplement_skill_declared`）消费。
         【兼容性】已有消费方（服务侧技能打分 / CLI / flask API / skill_tools /
         evaluator）只读 name/description/tags/type ⇒ 加键无回归。
         """

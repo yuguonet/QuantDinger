@@ -16,6 +16,16 @@ from ..base import EntityResolver, ResolveResult
 
 logger = logging.getLogger(__name__)
 
+# D（2026-12-28 缺陷分析 P0-4）：零命中澄清开关。
+#   低置信（片段查不到任何标的）在**金融问句**里不再静默放行——问用户要代码，
+#   比让模型猜一个标的安全（错答案比没答案更危险）。默认开；
+#   QD_RESOLVER_CLARIFY_MISS=0 可只保留旧的 fail-open 行为（排障/误拦时用）。
+#   注意：执行期**异常**（DB/搜索不可用）仍 fail-open + warning（bridge 合同 I5）
+#   —— 基础设施故障时反问用户没有信息量，由日志与降级链暴露。
+def _clarify_miss_enabled() -> bool:
+    from ...agent_config import RouteConfig
+    return RouteConfig.from_env().resolver_clarify_miss
+
 # 词表（separators/verbs/fillers）已迁卡片 `resolver_profile`，构造时注入
 # （下方 `StockResolver.__init__`）；使用方式说明：
 #   separators  中文分隔符（拆多标的片段）
@@ -289,6 +299,28 @@ class StockResolver(EntityResolver):
         self._separators = _c("separators")
         self._verbs = _c("verbs")
         self._fillers = _c("fillers")
+        # D（2026-12-28）：零命中澄清（意图词 / 非个股泛词）——卡片未声明则整条规则不挂载
+        self._clarify_intent = _c("clarify_intent")
+        self._clarify_exclude = _c("clarify_exclude")
+
+    def _miss_needs_clarify(self, user_input: str, fragment: str) -> bool:
+        """该零命中片段是否应升级为澄清反问（D，2026-12-28）。
+
+        三道门（全部满足才反问，宁缺勿滥）：
+          ① 开关开 + 卡片声明了 clarify_intent/clarify_exclude（缺声明 = 不挂载）；
+          ② 问句带"问某只票"的意图词（泛问句不表态）；
+          ③ 片段自身不含盘面/池/面类泛词，且长度像名称（2~10 字、非纯数字）。
+        """
+        if not _clarify_miss_enabled():
+            return False
+        if self._clarify_intent is None or not self._clarify_intent.search(str(user_input or "")):
+            return False
+        frag = str(fragment or "").strip()
+        if len(frag) < 2 or len(frag) > 10 or frag.isdigit():
+            return False
+        if self._clarify_exclude is not None and self._clarify_exclude.search(frag):
+            return False
+        return True
 
     def resolve(self, user_input: str) -> Optional[ResolveResult]:
         try:
@@ -321,7 +353,8 @@ class StockResolver(EntityResolver):
                 import concurrent.futures as _cf
                 with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
                     return _pool.submit(_go).result(timeout=10)
-            except Exception:
+            except Exception as e:
+                _mark_db_fail("get_stock", e)   # 精确查抛 = 库/超时故障（非"查无此名"）
                 return None
 
         def _candidates(keyword: str) -> list:
@@ -334,14 +367,30 @@ class StockResolver(EntityResolver):
                     return [{"code": hit.get("symbol"), "name": hit.get("name", "")}]
             try:
                 rows = _resolve_async(keyword, limit=_AMBIGUOUS_LIMIT)
-            except Exception:
+            except Exception as e:
+                _mark_db_fail("search_stocks", e)
                 return []
             if not isinstance(rows, list):
+                # 契约是 list；非 list 只可能来自异常路径（已吞掉的那种）
+                _mark_db_fail("search_stocks", TypeError("非 list 返回: %r" % type(rows)))
                 return []
             return [{"code": r.get("symbol"), "name": r.get("name", "")}
                     for r in rows if r.get("symbol")]
 
         _fb_budget = [_FALLBACK_MAX_QUERIES]
+        # P0-4 残余（2026-12-28）：库不可用 vs 名称零命中必须分开。
+        # `basicinfo_db.search_stocks` 内部把 DB 异常吞成空列表（只在 debug 日志留痕），
+        # 精确查 `get_stock` 则会抛 —— 前者"故障"和后者"查无此名"在解析器眼里长得一样，
+        # 旧行为会把**基础设施故障**升格成"简称可能写错"反问用户（甩锅 + 与
+        # 文件头/`bridge`「执行期异常 fail-open」契约自相矛盾）。这里记一面失败旗：
+        # 本轮任何查询抛过异常 ⇒ 零命中不再触发反问，退回 fail-open。
+        _db_fail = [False]
+
+        def _mark_db_fail(where: str, err: Exception) -> None:
+            if not _db_fail[0]:
+                _db_fail[0] = True
+                logger.warning("[StockResolver] 股票库查询失败（本轮零命中不反问，fail-open）"
+                               " %s: %s: %s", where, type(err).__name__, err)
 
         def _shrink_hit(keyword: str) -> list:
             m = _CJK_LEAD_RE.match(keyword or "")
@@ -403,6 +452,7 @@ class StockResolver(EntityResolver):
             return None
 
         ambiguous = []      # [(关键词, [候选, ...]), ...] 无法唯一确定 → 反问
+        missing = []        # D：零命中片段（查不到任何标的）——低置信，可升级为反问
         if clean_input:
             # 整段精确同名优先（2026-12-27 修）：分隔符含「和」，「盛和资源」会被
             # 拆成「盛」+「资源」→ 只拿「资源」去模糊搜出 5 只无关候选 ⇒ 误判歧义
@@ -441,6 +491,8 @@ class StockResolver(EntityResolver):
                         entities.append({"code": _fb[0]['code'],
                                          "name": _fb[0].get('name', ''),
                                          "type": "stock"})
+                    else:
+                        missing.append(name)     # D：零候选 + 收缩兜底也零命中
                     continue
                 if len(cands) > 1:
                     # 精确同名优先收敛：只有一个候选与用户原词完全一致时不算歧义
@@ -480,6 +532,25 @@ class StockResolver(EntityResolver):
             )
 
         if not unique:
+            # D（2026-12-28 缺陷分析 P0-4）：零命中 ⇒ 反问要代码，不再静默放行
+            # （"分析×安科技" 拼错时旧行为是无声跳过解析，模型只能凭字面猜标的）。
+            # 仅当**一个实体都没解析出**时触发——已解析出部分标的不打断。
+            # P0-4 残余（2026-12-28）：本轮查询抛过异常（库不可用/超时）⇒ 零命中是
+            # 故障的副产物，不能反问"简称写错"（见 `_mark_db_fail`），退回 fail-open。
+            if missing and not _db_fail[0]:
+                cand = [m for m in dict.fromkeys(missing)
+                        if self._miss_needs_clarify(user_input, m)]
+                if cand:
+                    question = ("没找到与「%s」对应的股票（简称可能写错，或不在当前 A 股列表）。"
+                                "请确认名称，或直接给 6 位代码。"
+                                % "」「".join(cand[:3]))
+                    logger.info("[StockResolver] 零命中澄清反问: %s", question[:120])
+                    return ResolveResult(
+                        entities=[{"type": "entity_clarify", "question": question}],
+                        entity_code="", entity_name="", entity_type="entity_clarify",
+                        effective_input=f"{user_input} 【标的待澄清】{question}",
+                        clarify_question=question,
+                    )
             return None
 
         # 构建结果

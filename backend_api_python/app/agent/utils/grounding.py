@@ -14,6 +14,10 @@ observations 已被 _truncate_observations 截到 400 字符，拿它当语料�
 设计要点：
 - 保守触发（宁松勿卡）：少量无法溯源的数值多为推理衍生值（百分比/评分），全拦会误伤；
 - 语料含 print 输出（"print 过的数值也算可溯源"，见拒收提示语）。
+- **概率数字不再豁免**（P0-5 阶段 2，2026-12-28）：契约概率（`(把握65%)` /
+  `P(T+1涨)=0.62`）与非契约概率叙述（`上涨概率 62%`）必须对上语料里的概率源
+  （`"prob": …` / `概率 12.3%`）或带 `[算式:…]` 显式推算，见
+  `check_probability_grounding`；`_PROB_CTX_RE` 现在只豁免 span 标注要求。
 
 【2026-09-24 提智评审 C2：corpus 口径收窄】
 语料**只认"工具/数据来源槽位"**，不再无差别吞 `executor.state` 全量：
@@ -314,7 +318,160 @@ def _grounded_count(nums: list, corpus: str) -> int:
 
 _SPAN_RE = re.compile(r"\[([^\[\]]{1,60})\]")   # [工具名#N] / [算式:…]
 
-_PROB_CTX_RE = re.compile(r"(?:把握|置信|概率|p\s*=|P\s*\()")  # 概率上下文豁免
+# 概率上下文：**只豁免 span 标注要求**（不要求每个概率数字都带 [工具名#N]），
+# 不再意味着"概率数字可以不溯源"——概率数字另由 `check_probability_grounding`
+# 专项对账（P0-5 阶段 2，2026-12-28，见下方概率块）。
+_PROB_CTX_RE = re.compile(r"(?:把握|置信|概率|p\s*=|P\s*\()")
+
+# ── 契约概率对账（P0-5 阶段 2，2026-12-28）────────────────────────────────
+# 【为什么要单独一道】旧口径下 `_PROB_CTX_RE` 是**整体豁免**：数值附近只要出现
+# 「把握/置信/概率/p=/P(」，`check_grounding` 与 `verify_spans` 都直接跳过溯源。
+# 豁免本意是别误杀模型自报的把握度，但它顺带让**编造的概率**三道门全过——
+# 「P(T+1涨)=0.62」在工具输出里没有任何来源时也照发，而概率正是项目使命
+# 「历史→预测→决策」里预测部分的全部内容。概率可由模型自拟 ⇒ 预测退化成装饰。
+# 【口径】概率数字必须满足其一才放行：
+#   ① 与本轮观测语料里的**概率源数值**一致（`"prob": …` / `概率 12.3%` /
+#      `P(T+N涨)=…`；容差半个百分点，覆盖四舍五入）；
+#   ② 该数字带 `[算式:…]` 标注（算式输入与重算由 `verify_spans` 另核）。
+# 都不满足 ⇒ 违规，指引"改为情景推演/未获取"——**不逼数字**：删掉数字即可交付。
+# 【不查什么】"置信度偏高/偏低"这类**无数字**叙述、以及括号外的置信度口语
+# （"置信度尚可"）不在本检查范围：它们没有概率数字，不构成可追责的概率声明。
+# 【契约正则唯一真源】括号式合约概率由 `chain.claims.probability_mentions` 判定
+# （与 claim 登记/Brier 同口径），本模块只消费，**不复制第二套**。
+_PROB_TOL_ABS = 0.005      # 半个百分点：语料 0.6178 → 写 62% 可过；写 65% 拦
+_PROB_TOL_REL = 0.01
+
+# 语料侧概率源：只取**概率标记紧邻**的数，绝不按整行取数——工具输出多是一行
+# 大 JSON（`"prob": 0.0123, "close": 12.34`），整行取数会把 0.62% 的涨幅当成
+# 概率源，等于给编造开侧门。
+#   · `(?<![A-Za-z_])prob(?![A-Za-z_])` 防误吃 `probability_meaning`（那是说明文本，
+#     里面的 `P(次日涨幅>7%…)` 是语义注解，不是概率值）；
+#   · 字段别名（`"win_rate": 0.62` / `"confidence": 0.8`）是技能输出常见写法，不认
+#     就会把真概率判成编造（误杀方向）；
+#   · 契约格式（`P(T+1涨)=0.62`）**不在此正则里**——语料侧同样走
+#     `chain.claims.probability_mentions`（唯一真源，见 `_prob_values_in_corpus`）。
+_PROB_SRC_RE = re.compile(
+    r"(?:\"prob\"|(?<![A-Za-z_])prob(?![A-Za-z_])"
+    r"|\"(?:probability|win_rate|hit_rate|success_rate|p_up|confidence)\""
+    r"|(?:上涨概率|胜率|概率))"
+    r"\s*[\"']?\s*[:=：]?\s*(?:为|约|是)?\s*(\d+(?:\.\d+)?)\s*(%)?",
+    re.I)
+
+# 结论侧补充扫描：**非契约格式**的概率叙述（「上涨概率 62%」「胜率约 63%」）。
+# 契约格式（(把握65%)/P(T+1涨)=0.62）由 claims 判定；这里只补 概率/胜率 自由句式，
+# 否则"改个写法就绕过对账"。锚定匹配（标记后紧跟数字/约/为），不做窗口取数——
+# 窗口会把「尾部事件概率；不是上涨概率」这类语义注解里的数字误当概率。
+_PROB_FREETEXT_RE = re.compile(
+    r"(?:上涨概率|胜率|概率)\s*[:=：]?\s*(?:为|约|是|大约)?\s*"
+    r"(\d{1,3}(?:\.\d+)?)\s*(%)?")
+
+
+def _norm_prob(num: str, pct: str) -> float:
+    """概率数字串 → 0~1（`62%`→0.62；`0.62` 原样；无 % 且 >1 视为百分数）。"""
+    try:
+        v = float(str(num).strip())
+    except (TypeError, ValueError):
+        return -1.0
+    if pct or v > 1.0:
+        v /= 100.0
+    return v if 0.0 <= v <= 1.0 else -1.0
+
+
+def _prob_values_in_corpus(corpus: str) -> list:
+    """抽出语料里的概率源数值（0~1，去重保序）。空 = 本轮没有合法概率源。"""
+    out: list = []
+    text = str(corpus or "")
+    for m in _PROB_SRC_RE.finditer(text):
+        v = _norm_prob(m.group(1), m.group(2) or "")
+        if v >= 0.0 and v not in out:
+            out.append(v)
+    # 工具/技能输出里的**契约格式**概率（`P(T+1涨)=0.62`、`(把握65%)`）：正则唯一
+    # 真源在 claims（与 claim 登记/Brier 同口径），此处不复制第二套。
+    try:
+        from ..chain.claims import probability_mentions
+        for mm in probability_mentions(text) or []:
+            try:
+                v = float(mm.get("value"))
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= v <= 1.0 and v not in out:
+                out.append(v)
+    except Exception:      # 契约层不可用 ⇒ 只用语料标记源（不影响主判定）
+        pass
+    return out
+
+
+def _prob_close(a: float, b: float) -> bool:
+    return abs(a - b) <= _PROB_TOL_ABS + _PROB_TOL_REL * max(abs(a), abs(b))
+
+
+def _pct_text(v: float) -> str:
+    return "%g%%" % round(v * 100.0, 2)
+
+
+def check_probability_grounding(text: str, corpus: str) -> Tuple[bool, str]:
+    """契约概率对账：结论里的概率数字必须能对上本轮工具输出里的概率源。
+
+    P0-5 阶段 2（2026-12-28）：堵住 `_PROB_CTX_RE` 的 blanket 豁免。检查两类写法：
+      · 契约格式 —— `(把握65%)` / `(概率62%)` / `P(T+1涨)=0.62`（claims 同口径）；
+      · 非契约自由句式 —— `上涨概率 62%` / `胜率约 63%`（防"换写法绕过"）。
+    括号外的「置信度」叙述不查（无概率数字时没有可追责的声明，见文件头口径）。
+
+    放行条件：与语料概率源一致（±0.5pp）；或语料里根本没有概率源但数字带
+    `[算式:…]`（视为按工具数字显式推算，算式本身由 verify_spans 核）。
+
+    Returns:
+        (True, "") 通过；(False, 指引) 违规，指引是给模型重写用的（改为情景推演）。
+    """
+    if not text:
+        return True, ""
+    # 契约正则唯一真源在 claims（与 claim 登记/Brier 同口径），这里只消费。
+    try:
+        from ..chain.claims import probability_mentions
+        mentions = probability_mentions(text)
+    except Exception:      # 契约层不可用 ⇒ 不做本检查（fail-open，同数字溯源）
+        return True, ""
+    claimed = []
+    for _mm in mentions or []:
+        try:
+            v = float(_mm.get("value"))
+        except (TypeError, ValueError):
+            continue
+        label = str(_mm.get("horizon") or "").strip()
+        claimed.append((v, label))
+    for m in _PROB_FREETEXT_RE.finditer(text or ""):
+        # 「1/3」「3 成」「2 倍」不是概率百分数——按字面数值核对会误杀（如"上涨概率约
+        # 1/3"）：这类写法留给正文语义，不做概率对账。
+        tail = re.sub(r"\s+", "", (text or "")[m.end():m.end() + 3])
+        if tail[:1] in ("/", "／", "成", "倍"):
+            continue
+        v = _norm_prob(m.group(1), m.group(2) or "")
+        if v >= 0.0:
+            claimed.append((v, ""))
+    if not claimed:
+        return True, ""
+    srcs = _prob_values_in_corpus(corpus)
+    # 合法来源②：结论里通过校验的 [算式:…] 结果值（显式推算的概率）
+    derived = _formula_prob_values(text, corpus)
+    pools = srcs + [d for d in derived if d not in srcs]
+    bad: list = []
+    for v, label in claimed:
+        if any(_prob_close(v, s) for s in pools):
+            continue
+        bad.append((label + " " if label else "") + _pct_text(v))
+    # 去重保序（同一概率在正文/表格里出现多次只报一次）
+    seen: set = set()
+    bad = [x for x in bad if not (x in seen or seen.add(x))]
+    if not bad:
+        return True, ""
+    guide = (
+        "概率数字无来源（%s）：%s。预测概率只能来自本轮工具输出（如预测工具返回的 "
+        "prob / 概率字段，或工具已算好的胜率）。修复：① 删除概率数字，改为情景推演/"
+        "定性表述（如「偏多但幅度未获取」，并写清失效条件）；② 概率确由本轮工具数字"
+        "算出时给出算式标注 [算式:…]；③ 禁止自拟概率或标定分。"
+        % ("本轮工具输出无对应概率源" if not srcs else "与工具返回的概率都不一致",
+           "、".join(bad[:6])))
+    return False, guide
 
 # 非数据数字（2026-12-26 修）：日期/时间/年份/股票代码是**标识符**，不是数据声明，
 # 不参与「每个数字须可溯源」的覆盖要求。
@@ -327,8 +484,37 @@ _NON_DATA_NUM_RE = re.compile(
     r"|(?:19|20)\d{2}\s*年"                              # 2026年
     r"|\d{1,2}[-/]\d{1,2}(?!\d)"                         # 12-21（表格里的月-日）
     r"|\d{1,2}:\d{2}(?::\d{2})?"                         # 10:00 / 10:00:09
-    r"|(?<!\d)(?:00|30|60|68|83|87|88|92|43)\d{4}(?!\d)"  # 股票代码 300346
 )
+# 2026-12-28 去领域耦合：标识符型代码（原硬编码股票代码形态）改由域卡片
+# `policy.identifier_code_pattern` 声明，框架只做跨卡聚合（按注册表 epoch 缓存）。
+_IDENT_CODE_CACHE: dict = {"epoch": -1, "res": ()}
+
+
+def _identifier_code_res() -> tuple:
+    try:
+        from ..domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return ()
+    if _IDENT_CODE_CACHE.get("epoch") == ep:
+        return _IDENT_CODE_CACHE.get("res") or ()
+    res = []
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        pol = getattr(prof, "policy", None) or {}
+        pat = str(pol.get("identifier_code_pattern") or "").strip()
+        if not pat:
+            continue
+        try:
+            res.append(re.compile(pat))
+        except re.error:
+            continue
+    out = tuple(res)
+    _IDENT_CODE_CACHE.update(epoch=ep, res=out)
+    return out
 
 
 def _in_ranges(start: int, end: int, ranges: list) -> bool:
@@ -336,7 +522,11 @@ def _in_ranges(start: int, end: int, ranges: list) -> bool:
 
 
 def _non_data_ranges(text: str) -> list:
-    return [(m.start(), m.end()) for m in _NON_DATA_NUM_RE.finditer(text or "")]
+    t = str(text or "")
+    ranges = [(m.start(), m.end()) for m in _NON_DATA_NUM_RE.finditer(t)]
+    for rx in _identifier_code_res():
+        ranges.extend((m.start(), m.end()) for m in rx.finditer(t))
+    return ranges
 
 
 # —— [算式:…] 求值（P1-e 恢复 + 词法统一，2026-12-26）———————————————
@@ -483,25 +673,29 @@ def _operand_grounded(v: float, corpus_vals: list) -> bool:
     return False
 
 
-def _verify_formula(body: str, corpus_vals: list):
-    """核对 [算式:…]：输入在语料 + 重算相符。返回 None=通过，否则错误说明。"""
+def _eval_formula(body: str, corpus_vals: list):
+    """核对 [算式:…]：输入在语料 + 重算相符。返回 `(错误说明, 结果值)`。
+
+    通过时错误说明为 None、结果值是算式算出的那个数——概率对账
+    （`check_probability_grounding`）要用它判"概率是显式推算出来的"。
+    """
     toks = _f_tokenize(body or "")
     if not toks:
-        return "算式格式不支持或无效"
+        return "算式格式不支持或无效", None
     rel = [k for k, t in enumerate(toks) if t[0] == "rel"]
     if len(rel) != 1:
-        return "算式格式不支持或无效"
+        return "算式格式不支持或无效", None
     k = rel[0]
     left, right = toks[:k], toks[k + 1:]
     if not left or not right:
-        return "算式格式不支持或无效"
+        return "算式格式不支持或无效", None
     try:
         lv, li = _f_eval(left)
         rv, ri = _f_eval(right)
     except OverflowError:
-        return "算式格式不支持或无效"
+        return "算式格式不支持或无效", None
     except ValueError as e:
-        return str(e) if str(e) == "除数为零" else "算式格式不支持或无效"
+        return (str(e) if str(e) == "除数为零" else "算式格式不支持或无效"), None
     left_lit = len(left) == 1 and left[0][0] == "num"
     right_lit = len(right) == 1 and right[0][0] == "num"
     if left_lit and right_lit:                  # 单位换算：两侧互校
@@ -512,16 +706,44 @@ def _verify_formula(body: str, corpus_vals: list):
         result, inputs, calc = rv, li, lv
     else:
         if abs(lv - rv) > max(_F_REL_TOL_ABS, _F_REL_TOL_REL * max(abs(lv), abs(rv))):
-            return "重算偏差（%.4f vs %.4f）" % (lv, rv)
+            return "重算偏差（%.4f vs %.4f）" % (lv, rv), None
         result, inputs, calc = lv, li + ri, rv
     for v, is_scale in inputs:
         if is_scale or v == 1.0:
             continue
         if not _operand_grounded(v, corpus_vals):
-            return "输入操作数不在语料（%.6g）" % v
+            return "输入操作数不在语料（%.6g）" % v, None
     if abs(result - calc) > max(_F_REL_TOL_ABS, abs(result) * _F_REL_TOL_REL):
-        return "重算偏差（%.4f vs %.4f）" % (result, calc)
-    return None
+        return "重算偏差（%.4f vs %.4f）" % (result, calc), None
+    return None, result
+
+
+def _verify_formula(body: str, corpus_vals: list):
+    """核对 [算式:…]：返回 None=通过，否则错误说明（`_eval_formula` 的薄包装）。"""
+    return _eval_formula(body, corpus_vals)[0]
+
+
+def _formula_prob_values(text: str, corpus: str) -> list:
+    """结论里通过校验的 [算式:…] 结果值（归一成 0~1 的概率候选）。
+
+    概率对账的合法来源之一：模型用本轮工具数字显式推算概率（如 19÷30≈0.63）。
+    算式本身（输入在语料 + 重算相符）已在 `verify_spans` 另核，这里只取结果值。
+    """
+    cvals = _corpus_values(corpus)
+    out: list = []
+    for m in _SPAN_RE.finditer(text or ""):
+        s = m.group(1)
+        if not s.startswith("算式"):
+            continue
+        err, val = _eval_formula(s[len("算式:"):], cvals)
+        if err is not None or not isinstance(val, (int, float)):
+            continue
+        v = float(val)
+        if v > 1.0:
+            v /= 100.0
+        if 0.0 <= v <= 1.0 and v not in out:
+            out.append(v)
+    return out
 
 
 def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
@@ -533,7 +755,9 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
     ⇒ 表格类答复（日期/代码/整列数字）永远过不了 ⇒ 真数据答复被连拦到 grounding_failed。
     L2b：工具标注须与 corpus 对得上（有 `== tool=X ==` 分段时按段核，无分段时按整份语料核）；
     算式标注走 `_verify_formula`（输入在语料 + 重算相符）。
-    概率标注（(把握65%)、P(T+1涨)=0.62——claims.py:183 契约格式）与日期/代码等标识符豁免。
+    概率标注（(把握65%)、P(T+1涨)=0.62——claims.py 契约格式）与日期/代码等标识符
+    **只豁免 span 标注要求**；概率数字本身另由 `check_probability_grounding`
+    对账语料概率源（P0-5 阶段 2，2026-12-28：原 blanket 豁免 ⇒ 自拟概率无人核）。
     """
     if not text:
         return True, ""
@@ -562,6 +786,8 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
             continue
         ctx = (text or "")[max(0, m.start() - 30): m.end() + 10]
         if _PROB_CTX_RE.search(ctx):
+            # 概率语境的数字不要求 span 标注（概率由 check_probability_grounding
+            # 单独对账语料概率源；此处再要求 [工具名#N] 只会逼模型给概率编标注）。
             continue
         # 断点4修复（2026-12-16 fork 评审）：数字在任一 span 字符范围内（[算式:44.94 内）即已标注——
         # 原 pre-window 检查漏 span 起始数字（[算式:44.94 的 44.94 前 5 字是"算式:"无"]）→ 误标未标注。
@@ -649,6 +875,12 @@ def check_grounding(text: str, corpus: str, out_files=None) -> Tuple[bool, str]:
         return True, ""
     # 数值核验基准 = 交付正文（剥掉代码示例，见 `_strip_code`）
     scan_text = _strip_code(text)
+    # P0-5 阶段 2（2026-12-28）：契约概率专项对账**先于**比例门——编造的概率通常
+    # 只有 1~2 个数字，比例门（≥4 个数值才触发）永远拦不到；同批数字里若夹着
+    # 一个自拟概率，也必须先按概率口径拦（指引是"改情景推演"，不是笼统重写）。
+    _prob_ok, _prob_guide = check_probability_grounding(scan_text, corpus)
+    if not _prob_ok:
+        return False, _prob_guide
     # 唯一数字词法（P1-3，2026-12-19）：`12,345.6` 是一个数，不再被拆成 `345.6`。
     # 忽略 0/1/2 这类噪音数值（两位有效字符以下）。
     # H9 修复 2026-12-26：保留 `(raw, 归一值)` 对——比例门/未溯源清单都用归一值

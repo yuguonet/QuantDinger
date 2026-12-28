@@ -21,7 +21,7 @@ import time
 
 from ._base import ToolResult
 from ..runtime.artifacts import read_artifact_text, read_json_subtree
-from ..runtime.budget import obs_budget, read_default_bytes
+from ..agent_config import ObserveConfig as _ObserveConfig
 
 # 单次批量上限：防止模型把几十个路径塞进一次调用把上下文预算吃穿
 _MAX_BATCH_PATHS = 16
@@ -106,17 +106,11 @@ def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
     Returns:
         带 path/类型/真实 footer 的有界文本窗口；失败时返回 ToolResult(success=False)。
     """
-    def _env_int(name: str, default: int) -> int:
-        try:
-            v = int(os.getenv(name, "") or default)
-            return v if v > 0 else default
-        except (TypeError, ValueError):
-            return default
-
+    _oc = _ObserveConfig.from_env()
     if max_bytes is None:
-        max_bytes = _env_int("QD_ARTIFACT_READ_BYTES", 0) or int(read_default_bytes())
+        max_bytes = int(_oc.read_default_bytes)
     if not max_lines:
-        max_lines = int(obs_budget()["max_lines"]) or 2000
+        max_lines = int(_oc.max_lines) or 2000
     # 熔断键保留 max_bytes/offset：放宽窗口是**合法续读**（8KB 硬上限下必须放行），
     # 只拦「完全同参」的重复。
     _key = (str(path), int(offset), int(byte_offset), int(max_bytes), int(max_lines),

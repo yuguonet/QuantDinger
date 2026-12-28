@@ -53,6 +53,29 @@ def _table_labels(text: str) -> Dict[str, List[float]]:
 
 
 _DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
+# 预测语境（2026-12-28 E2E 实测）：预测型交付会合法写出「明日（YYYY-MM-DD）」
+# 「T+1 走势判断」这类**未来交易日标签**（不是数据幻象）。仅当行内有预测语境
+# 且日期落在近 20 个交易日内时才豁免；数据陈述式未来日期（如「2026-12-29 收盘…」
+# 无预测措辞）仍拦截。
+_FORECAST_CTX_RE = re.compile(
+    r"明日|明天|次日|后市|下周|本周|预测|展望|走势|判断|预计|目标|T\s*\+\s*\d|届时")
+_MAX_FUTURE_TRADING_DAYS = 20
+
+
+def _forecast_future_days(today) -> set:
+    """从 today 起往后 20 个交易日（字符串集合）；日历不可用 ⇒ 空集（不豁免）。"""
+    try:
+        from app.utils.trading_calendar import next_trading_day
+        out, cur = set(), today.isoformat()
+        for _ in range(_MAX_FUTURE_TRADING_DAYS):
+            nxt = next_trading_day(cur, n=1)
+            if not nxt or nxt <= cur:
+                break
+            out.add(nxt)
+            cur = nxt
+        return out
+    except Exception:
+        return set()
 # 期间标记：行内出现任一即视为"分位带期间"（近5日 / 20日 / 区间 / T+3 …）
 _PERIOD_MARKERS = ("近", "期间", "区间", "日", "周", "月", "T+", "分钟")
 # 「分位」不是统计分位的语境（2026-12-26 误报修复）：
@@ -72,11 +95,15 @@ def lint_future_dates(text: str, today=None, corpus: str = "") -> List[Dict[str,
     数据日；不豁免会把合规交付按「疑似超前/编造日期」误拦截（实测 2026-12-26：
     2026-12-25 收盘参考里的「下一交易日 2026-12-28」被拦）。
     corpus 取不到（空串）⇒ 不豁免（保守）。
+    预测语境豁免（2026-12-28 E2E）：行内有预测措辞（明日/T+1/走势/判断…）且日期
+    是近 20 个交易日内的交易日 ⇒ 属 horizon 标签，不拦（实测「明日（2026-12-29）
+    1日走势判断」被误拦成编造日期）。
     返回 [{kind, date, line}]。
     """
     from datetime import date as _date
     today = today or _date.today()
     corpus = str(corpus or "")
+    allowed = _forecast_future_days(today)
     out: List[Dict[str, Any]] = []
     for i, line in enumerate(str(text or "").splitlines(), 1):
         for m in _DATE_RE.finditer(line):
@@ -85,6 +112,9 @@ def lint_future_dates(text: str, today=None, corpus: str = "") -> List[Dict[str,
             except ValueError:
                 continue
             if d > today and m.group(1) not in corpus:
+                # 预测语境里的近端未来交易日（明日/T+1…）是 horizon 标签，不算编造
+                if m.group(1) in allowed and _FORECAST_CTX_RE.search(line):
+                    continue
                 out.append({"kind": "future_date", "date": m.group(1), "line": i})
     return out
 

@@ -20,6 +20,7 @@ mimo `base.run` 捕获后返回 `(type(e).__name__, str(e))`，`_run_inner` 的�
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 
 from .kernel.errors import LimitsExceeded
@@ -108,24 +109,31 @@ class BudgetService:
         """累计本请求成本，超预算即抛 LimitsExceeded（软收尾）。"""
         # 记账源 = 框架原生 `_last_request_tokens`（base.query 每次请求后写入
         # input+output 增量），因此覆盖主轮 + 空回复轻推轮 + 溯源重写轮。
-        self._host._qd_run_tokens += int(getattr(self._host, "_last_request_tokens", 0) or 0)
-        self._host._qd_run_steps_total += 1
-        self._host._qd_run_tool_calls += self._last_step_tool_calls()
+        # P1-3（2026-12-28）：三个计数器/闸判读收进运行态锁（并行工具 worker 场景）。
+        _lock_fn = getattr(self._host, "_qd_lock", None)
+        _lock = _lock_fn() if callable(_lock_fn) else contextlib.nullcontext()
+        with _lock:
+            self._host._qd_run_tokens += int(getattr(self._host, "_last_request_tokens", 0) or 0)
+            self._host._qd_run_steps_total += 1
+            self._host._qd_run_tool_calls += self._last_step_tool_calls()
+            _run_tool_calls = self._host._qd_run_tool_calls
+            _run_steps = self._host._qd_run_steps_total
+            _run_tokens = self._host._qd_run_tokens
         try:
             from .utils.budget import check_budget, budget_wrapup_hint
         except Exception:
             return  # 预算模块不可用时静默退化（fail-open，同本仓红线）
-        reason = check_budget(tool_calls=self._host._qd_run_tool_calls)
+        reason = check_budget(tool_calls=_run_tool_calls)
         if reason is None and self._host.config.run_step_cap > 0 \
-                and self._host._qd_run_steps_total >= self._host.config.run_step_cap:
-            reason = "run_steps:%d/%d" % (self._host._qd_run_steps_total, self._host.config.run_step_cap)
+                and _run_steps >= self._host.config.run_step_cap:
+            reason = "run_steps:%d/%d" % (_run_steps, self._host.config.run_step_cap)
         if reason is None:
             return
         if self._host.trace is not None:
             try:
                 self._host.trace.emit("budget_exceeded", reason=reason,
-                                run_tokens=self._host._qd_run_tokens,
-                                steps=self._host._qd_run_steps_total)
+                                run_tokens=_run_tokens,
+                                steps=_run_steps)
             except Exception:
                 pass
         raise LimitsExceeded(budget_wrapup_hint(reason))

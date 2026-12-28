@@ -81,6 +81,9 @@ QD_ANTI_HACK_PATH_FIELDS = {
     "edit": ("file_path",),
     "grep": ("pattern", "path"),
     "glob": ("pattern", "path"),
+    # 2026-12-28：ast_grep 同 grep（结构化搜索也能按 pattern/path 命中受保护面），
+    # 原漏登记使"发现面 ⊆ 扫描面"覆盖断言红。
+    "ast_grep": ("pattern", "path"),
 }
 
 

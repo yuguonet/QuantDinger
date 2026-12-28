@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """工具面服务 —— run 前域路由 + 续问内联；工具交模型自选。
 
 从 `qd_agent.py` 拆出（2026-10-13 P3 拆分）。
@@ -11,16 +11,17 @@
      把它 frontmatter 声明的工具补进本轮工具面（方法论合同，不该靠模型想起来）。
 
 【工具面归模型自选】预选 LLM（点名工具 → 确定性校正 → 直接激活）已退役：
-本轮报告 `selected` 恒空，工具由模型经 Layer 1 目录
-（`qd_tool_face.tool_directory_summary`）+ `search_resources` / `activate_tools`
-自行激活。
+报告只保留**活的字段**（domains/route_signal/route_ms/reason/task_mode…），
+预选时代的 `selected/skill/plan_text/plan_mode/reference_skills/parsed/llm_selected`
+**已删除**（P1-1 2026-12-28：契约留桩 = 恒空分叉，读侧无从判断"没人写"还是"写空了"）。
+工具由模型经 Layer 1 目录（`qd_tool_face.tool_directory_summary`）+
+`search_resources` / `activate_tools` 自行激活。
 
 【★ 输入必须剥掉 prefetch 注入块】见 `_preselect_query`：用加工后的文本做域判断，
 会被历史记忆带偏（问天气却点名 7 个股票工具 ⇒ token +136%）。
 """
 from __future__ import annotations
 import logging
-import os
 import time
 from typing import List
 
@@ -262,14 +263,15 @@ class PlanService:
         _run_message = _q
         _t_route0 = time.perf_counter()
         try:
-            if os.getenv("QD_DOMAIN_ROUTE_CHAT", "1").strip() != "0":
+            from .agent_config import RouteConfig
+            if RouteConfig.from_env().domain_route_chat:
                 from .domain_router import route_domains
                 # 带上最近几轮：区分「继续上文」与「纯应答/闲聊」。
                 _route = route_domains(_q, history=self._recent_history())
                 # source=off（总开关关/无卡片）不算“判空域”；
                 # 否则关掉路由会让所有消息都被当成闲聊直答。
                 if _route.get("source") != "off" and not _route.get("domains"):
-                    report = {"enabled": True, "selected": [],
+                    report = {"enabled": True,
                               "reason": "general_tools",
                               "catalog_size": 0, "unknown": [], "raw": "",
                               "query": _q[:200], "domains": [],
@@ -314,12 +316,10 @@ class PlanService:
         # 路由域即本轮域事实（卡片装配 / 域兜底激活集依赖它，方案 §6.5）。
         _doms = [str(d).strip() for d in ((_route or {}).get("domains") or [])
                  if str(d).strip()]
-        report = {"enabled": False, "selected": [], "unknown": [], "raw": "",
+        report = {"enabled": False, "unknown": [], "raw": "",
                   "reason": "模型自选工具", "catalog_size": 0, "query": _q[:200],
                   "plan_ms": 0.0, "domains": _doms, "route_signal": _route,
-                  "route_ms": _route_ms, "skill": "", "plan_text": "",
-                  "plan_mode": "", "task_mode": "数据", "reference_skills": [],
-                  "parsed": False, "llm_selected": []}
+                  "route_ms": _route_ms, "task_mode": "数据"}
         if _run_message != _q:
             report["run_message"] = _run_message
         self._host.last_plan_report = report

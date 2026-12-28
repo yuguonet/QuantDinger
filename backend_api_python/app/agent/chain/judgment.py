@@ -36,13 +36,68 @@ from ..log import logger
 
 HORIZONS: Tuple[str, ...] = ("T+1", "T+3", "T+5")
 
-# 方向词 → action（evaluator 的旧三态口径仍在，expect 缺失时用）
-_ACTION_BY_DIR = {"看多": "buy", "看空": "sell", "中性": "hold", "证据不足": "skip"}
-
-# A 股代码形状（沪/深/北）；只用于预筛与校验，不做业务推断
-_CODE_RE = re.compile(r"(?<!\d)((?:60|68|00|30|8[0-9]|4[0-9])\d{4})(?!\d)")
-
 _EXPECTS = ("up", "down", "either")
+
+# 2026-12-28 去领域耦合（约束第 2 条）：代码形态 / 方向词 / 抽取提示住域卡片
+# `policy.judgment`；框架只做跨卡聚合（按注册表 epoch 缓存）。无卡片声明 ⇒
+# 抽取关闭（looks_like_holds 恒 False / _sanitize_picks 全丢），不猜形态。
+_J_CFG_CACHE: dict = {"epoch": -1, "cfg": None}
+_J_CFG_EMPTY = {"py": (), "sql": (), "hint": "",
+                "up": "up", "down": "down", "neutral": "neutral", "actions": {}}
+
+
+def _judgment_cfg() -> Dict[str, Any]:
+    try:
+        from ..domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return _J_CFG_EMPTY
+    if _J_CFG_CACHE.get("epoch") == ep and _J_CFG_CACHE.get("cfg") is not None:
+        return _J_CFG_CACHE["cfg"]
+    py_res, sql_pats, hints = [], [], []
+    up = down = neutral = ""
+    actions: Dict[str, str] = {}
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        pol = getattr(prof, "policy", None) or {}
+        cfg = pol.get("judgment") or {}
+        if not hasattr(cfg, "get"):
+            continue
+        raw_py = str(cfg.get("code_python") or "").strip()
+        if raw_py:
+            try:
+                rx = re.compile(raw_py)
+                if all(rx.pattern != r.pattern for r in py_res):
+                    py_res.append(rx)
+            except re.error:
+                pass
+        raw_sql = str(cfg.get("code_sql") or "").strip()
+        if raw_sql and raw_sql not in sql_pats:
+            sql_pats.append(raw_sql)
+        h = str(cfg.get("prompt_code_hint") or "").strip()
+        if h and h not in hints:
+            hints.append(h)
+        up = up or str(cfg.get("direction_up") or "").strip()
+        down = down or str(cfg.get("direction_down") or "").strip()
+        neutral = neutral or str(cfg.get("direction_neutral") or "").strip()
+        act = cfg.get("direction_actions") or {}
+        if hasattr(act, "items"):
+            for k, v in act.items():
+                actions.setdefault(str(k), str(v))
+    cfg_out = {
+        "py": tuple(py_res),
+        "sql": tuple(sql_pats),
+        "hint": " ".join(hints),
+        "up": up or _J_CFG_EMPTY["up"],
+        "down": down or _J_CFG_EMPTY["down"],
+        "neutral": neutral or _J_CFG_EMPTY["neutral"],
+        "actions": actions,
+    }
+    _J_CFG_CACHE.update(epoch=ep, cfg=cfg_out)
+    return cfg_out
 
 
 def _num(v: Any) -> Optional[float]:
@@ -54,7 +109,7 @@ def _num(v: Any) -> Optional[float]:
 
 def looks_like_holds(text: str) -> bool:
     """回答里是否出现可能的标的代码（预筛：没命中就不必花一次 LLM）。"""
-    return bool(_CODE_RE.search(text or ""))
+    return any(rx.search(text or "") for rx in _judgment_cfg().get("py") or ())
 
 
 def record_judgments(items: Sequence[dict], exec_date: str = "", name: str = "agent",
@@ -113,7 +168,7 @@ def record_judgments(items: Sequence[dict], exec_date: str = "", name: str = "ag
                 if it.get("verdict"):
                     factors.setdefault("verdict", str(it["verdict"]))
                 factors.update({k: v for k, v in base.items() if v})
-                direction = str(it.get("direction") or "证据不足")
+                direction = str(it.get("direction") or _judgment_cfg()["neutral"])
                 for tf in HORIZONS:
                     if (code, tf) in seen:
                         continue
@@ -130,7 +185,8 @@ def record_judgments(items: Sequence[dict], exec_date: str = "", name: str = "ag
                                 %s, %s, %s, %s, %s, %s, %s::jsonb, 'ok', %s)
                     """, (exec_date, code, str(it.get("name") or ""), name,
                           _num(it.get("score")),
-                          direction, _ACTION_BY_DIR.get(direction, "skip"),
+                          direction,
+                          _judgment_cfg()["actions"].get(direction, "skip"),
                           text[:500], _num(it.get("confidence")), tf,
                           text[:2000],
                           json.dumps(factors, ensure_ascii=False), source))
@@ -145,17 +201,20 @@ def record_judgments(items: Sequence[dict], exec_date: str = "", name: str = "ag
 
 
 # ── 主链路：最终回答 → 标准 JSON（一次 LLM）──────────────────────────────
-_SYS = (
-    "你是结构化抽取器。从给定的回答中抽取**明确的选股/判断结论**，"
-    "输出一个 JSON 对象，不要任何解释。格式：\n"
-    '{"picks": [{"code": "600519", "name": "贵州茅台", "expect": "up",'
-    ' "verdict": "机会区", "reason": "一句话依据"}]}\n'
-    "规则：\n"
-    "· expect 只能是 up（看好/建议买入）、down（回避/风险/看跌）、either（中性）；\n"
-    "· 只抽**A股6位代码**且原文明确提到结论的标的；原文没给代码就不要猜；\n"
-    "· verdict 用原文的分档词（如 机会区/观察区/回避/风险），没有就留空；\n"
-    "· 最多 10 条，按重要性排序；没有可抽的就返回 {\"picks\": []}。"
-)
+def _sys_text() -> str:
+    """单条抽取 system prompt（代码形态提示来自域卡片 `policy.judgment`）。"""
+    hint = _judgment_cfg().get("hint") or "只抽原文明确给出的标的代码；原文没给代码就不要猜；"
+    return (
+        "你是结构化抽取器。从给定的回答中抽取**明确的标的判断结论**，"
+        "输出一个 JSON 对象，不要任何解释。格式：\n"
+        '{"picks": [{"code": "600519", "name": "示例名称", "expect": "up",'
+        ' "verdict": "机会区", "reason": "一句话依据"}]}\n'
+        "规则：\n"
+        "· expect 只能是 up（看好/建议买入）、down（回避/风险/看跌）、either（中性）；\n"
+        f"· {hint}\n"
+        "· verdict 用原文的分档词（如 机会区/观察区/回避/风险），没有就留空；\n"
+        "· 最多 10 条，按重要性排序；没有可抽的就返回 {\"picks\": []}。"
+    )
 
 
 def _sanitize_picks(raw: Any) -> List[dict]:
@@ -163,12 +222,16 @@ def _sanitize_picks(raw: Any) -> List[dict]:
     picks = raw.get("picks") if isinstance(raw, dict) else raw
     if not isinstance(picks, list):
         return []
+    cfg = _judgment_cfg()
+    py_res = cfg.get("py") or ()
+    if not py_res:
+        return []
     out, seen = [], set()
     for p in picks[:10]:
         if not isinstance(p, dict):
             continue
         code = str(p.get("code") or "").strip()
-        if not _CODE_RE.fullmatch(code) or code in seen:
+        if not any(rx.fullmatch(code) for rx in py_res) or code in seen:
             continue
         exp = str(p.get("expect") or "either").strip().lower()
         if exp not in _EXPECTS:
@@ -178,25 +241,28 @@ def _sanitize_picks(raw: Any) -> List[dict]:
                     "name": str(p.get("name") or "")[:32],
                     "expect": exp,
                     "verdict": str(p.get("verdict") or "")[:16],
-                    "direction": {"up": "看多", "down": "看空"}.get(exp, "证据不足"),
+                    "direction": {"up": cfg["up"], "down": cfg["down"]}.get(
+                        exp, cfg["neutral"]),
                     "analysis": str(p.get("reason") or "")[:200]})
     return out
 
 
 # ── 盘后批量解析（EvalWorker 调用；多条对话合并成一次 LLM）────────────────
-_SYS_BATCH = (
-    "你是结构化抽取器。下面给出若干条「对话最终回答」，逐条抽取**明确的选股/判断结论**。"
-    "只输出一个 JSON 对象，不要解释。格式：\n"
-    '{"results": [{"id": 123, "picks": [{"code": "600519",'
-    ' "name": "贵州茅台", "expect": "up", "verdict": "机会区", "reason": "一句话"}]}]}\n'
-    "规则：\n"
-    "· id 必须原样回传（用来对号入座）；\n"
-    "· expect 只能是 up（看好/建议买入）、down（回避/风险/看跌）、either（中性）；\n"
-    "· 只抽 A股6位代码且原文明确提到结论的标的；原文没给代码就不要猜；\n"
-    "· verdict 用原文分档词（机会区/观察区/回避/风险…），没有就留空；\n"
-    "· 每条最多 10 个 pick；该条没有可抽的就返回 \"picks\": [] —— **每条都要出现**，"
-    "漏掉的条会被当成未解析而重复处理。"
-)
+def _sys_batch_text() -> str:
+    hint = _judgment_cfg().get("hint") or "只抽原文明确给出的标的代码；原文没给代码就不要猜；"
+    return (
+        "你是结构化抽取器。下面给出若干条「对话最终回答」，逐条抽取**明确的标的判断结论**。"
+        "只输出一个 JSON 对象，不要解释。格式：\n"
+        '{"results": [{"id": 123, "picks": [{"code": "600519",'
+        ' "name": "示例名称", "expect": "up", "verdict": "机会区", "reason": "一句话"}]}]}\n'
+        "规则：\n"
+        "· id 必须原样回传（用来对号入座）；\n"
+        "· expect 只能是 up（看好/建议买入）、down（回避/风险/看跌）、either（中性）；\n"
+        f"· {hint}\n"
+        "· verdict 用原文分档词（机会区/观察区/回避/风险…），没有就留空；\n"
+        "· 每条最多 10 个 pick；该条没有可抽的就返回 \"picks\": [] —— **每条都要出现**，"
+        "漏掉的条会被当成未解析而重复处理。"
+    )
 
 
 def _sanitize_batch(raw: Any, wanted: Sequence[int]) -> Dict[int, List[dict]]:
@@ -265,6 +331,15 @@ def extract_pending(lookback_days: Optional[int] = None,
 
     if str(os.getenv("QD_JUDGMENT_EXTRACT", "1")).lower() in ("0", "false", "off"):
         return {"scanned": 0, "skipped": "QD_JUDGMENT_EXTRACT 已关闭"}
+    _cfg = _judgment_cfg()
+    _sql_pats = list(_cfg.get("sql") or ())
+    if not (_cfg.get("py") or _sql_pats):
+        return {"scanned": 0, "skipped": "no_judgment_code_pattern"}
+    _code_cond = ""
+    _params_prefix: List[str] = []
+    if _sql_pats:
+        _code_cond = "AND (" + " OR ".join("t.analysis ~ %s" for _ in _sql_pats) + ")"
+        _params_prefix = list(_sql_pats)
     try:
         from app.utils.db import get_db_connection
     except Exception as e:
@@ -274,24 +349,23 @@ def extract_pending(lookback_days: Optional[int] = None,
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            cur.execute(f"""
                 SELECT t.id, t.exec_date, t.analysis, t.user_query, t.name,
                         t.factors->'cards_injected' AS cards_injected
                   FROM qd_agent_traces t
                  WHERE t.parent_id IS NULL
                    AND COALESCE(t.stock_code, '') = ''
                    AND COALESCE(t.analysis, '') <> ''
-                   -- 预筛：回答里必须出现 A 股代码形状，否则不必花一次 LLM。
-                   -- 与 `looks_like_holds` 同口径（这里放在 SQL 层，避免把大量
-                   -- 与选股无关的对话读进内存再逐条丢弃）。
-                   AND t.analysis ~ '(^|[^0-9])(60|68|00|30|8[0-9]|4[0-9])[0-9]{4}([^0-9]|$)'
+                   -- 预筛：回答里必须出现域卡片声明的代码形状，否则不必花一次 LLM。
+                   -- 与 `looks_like_holds` 同口径（SQL 层，避免把大量无关对话读进内存）。
+                   {_code_cond}
                    AND t.exec_date >= (CURRENT_DATE - %s::int)
                    AND NOT EXISTS (
                        SELECT 1 FROM qd_agent_traces c
                         WHERE c.factors->>'extracted_from' = t.id::text)
                  ORDER BY t.id
                  LIMIT %s
-            """, (int(lookback_days), int(limit)))
+            """, (*_params_prefix, int(lookback_days), int(limit)))
             for r in cur.fetchall():
                 rows.append(dict(r) if isinstance(r, dict)
                             else {"id": r[0], "exec_date": r[1],
@@ -324,7 +398,7 @@ def extract_pending(lookback_days: Optional[int] = None,
         try:
             from ..llm import complete
             resp = complete([
-                {"role": "system", "content": _SYS_BATCH},
+                {"role": "system", "content": _sys_batch_text()},
                 {"role": "user", "content": "\n\n---\n\n".join(parts)},
             ])
             text = (resp.content or "").strip()

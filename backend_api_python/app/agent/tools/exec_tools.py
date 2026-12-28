@@ -242,9 +242,11 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
     """执行执行型技能流水线，返回结论预览。
     批量任务（全市场扫描、策略诊断等）用本工具，不要在主对话里逐步跑取数。
 
-    ★ 2026-10-23：**写结论只用 result 预览**。看到 full_path / preview_note
+    ★ 2026-10-23：**写结论只用 result 预览**。看到 artifact_path / preview_note
     **不要**去 read / grep / activate_tools 挖全量 —— 预览已按整条目裁好，
-    足够写结论；full_path 仅供人工复盘。工具调用到此为止，下一动作=写结论。
+    足够写结论；确需明细用 read_artifact(path=artifact_path)（artifact 根内指针），
+    job_result_path 仅供人工复盘（artifact 根外，read_artifact 会拒绝）。
+    工具调用到此为止，下一动作=写结论。
 
     ★ 空结果也是结论：返回的分析清单为空时，空本身就是答案——直接交付
     （说清清单为空与口径），至多换条件**再调一次本工具**，仍空即收尾；
@@ -263,8 +265,8 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
                    与 kwargs（传给入口的参数）；无参可传空
 
     Returns:
-        {"ok": True, "result": <预览>, "full_path": ..., "elapsed_s": ...,
-         "next_action": "写结论（勿读 full_path）", "job_dir": ...}
+        {"ok": True, "result": <预览>, "artifact_path": ..., "job_result_path": ...,
+         "elapsed_s": ..., "next_action": "写结论（勿读 job_result_path）", "job_dir": ...}
         或 {"error": ..., "job_dir": ...}。预览按**整条目**裁剪（合法 JSON）；
         被裁时多带 preview_note。next_action 是硬路标：预览即证据终点。
     """

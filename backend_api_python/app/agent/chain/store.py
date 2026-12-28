@@ -440,7 +440,7 @@ def query_pending_verify(days_old: int = 1, limit: int = 0) -> List[Dict[str, An
                     "stock_code": row['stock_code'], "stock_name": row['stock_name'],
                     "chain_id": row['name'], "action": row['action'],
                     "timeframe": row['timeframe'],
-                    # up/down/either 或 None（未声明 ⇒ 走旧方向三态）
+                    # up/down/either 或 None（缺省/either ⇒ 不判定，不进胜率）
                     "expect": row['expect'],
                 }
                 for row in cur.fetchall()
@@ -489,21 +489,30 @@ def update_verify_results(
         backfill_by_root(root_id, correct, t_plus_n=pnl_pct)
     except Exception as e:
         logger.warning("[Store] 案例标签回填跳过 root_id=%d: %s", root_id, e)
-def update_skill_verify(root_id: int, actual_direction: str):
-    """回溯时逐层验证：更新每个 skill 子节点的 correct。
+def update_skill_verify(root_id: int, correct):
+    """回溯时把**根节点判定**写进每个 skill 子节点的 correct。
 
-    三值逻辑：
-      - neutral 预测 → correct = NULL（不参与统计）
-      - correct/wrong → 正常写入
+    P0-2（2026-12-28，信号端根因修复）：旧实现按 skill 节点自身 `direction` 用
+    `is_direction_correct` 重算对错 —— 执行型技能的产出是分层档位（机会区/观察区/
+    hold/skip…），节点 direction 多为空或 neutral ⇒ 三值逻辑写 NULL ⇒
+    `qd_agent_weights(layer='skill')` 的样本恒 0（代码实测 237 行 correct 全 NULL），
+    技能权重永远 1.0、`maybe_revise` 无输入，自进化闭环断在信号端。
+
+    现口径：skill 产出的就是**该 run 的决策**，与根节点是同一笔 T+N 交易 ⇒ 直接
+    继承根判定（`correct=None` = 不判定，仍写 NULL 保持三值语义）。根判定本身只认
+    记录方显式声明的 `factors.expect`（见 `evaluator._judge_correct`）。
+
+    Args:
+        root_id: 根 trace 行 id。
+        correct: 根节点判定（True/False/None）。
     """
-    from .schema import is_direction_correct
     from app.utils.db import get_db_connection
 
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                SELECT id, direction, score
+                SELECT id, score
                 FROM qd_agent_traces
                 WHERE root_id = %s AND layer = 'skill' AND status = 'ok'
             """, (root_id,))
@@ -514,14 +523,7 @@ def update_skill_verify(root_id: int, actual_direction: str):
             #   结果 skill 层 correct **一条都没写进去**（实测 237 行 correct 全 NULL）。
             for _srow in cur.fetchall():
                 step_id = _srow["id"]
-                direction = _srow["direction"]
-                score = _srow["score"]
-                if not direction:
-                    continue
-
-                verdict = is_direction_correct(direction, actual_direction)
-
-                if verdict == "neutral":
+                if correct is None:
                     cur.execute("""
                         UPDATE qd_agent_traces SET
                             correct = NULL, calibration = 1.0
@@ -529,16 +531,16 @@ def update_skill_verify(root_id: int, actual_direction: str):
                     """, (step_id,))
                     continue
 
-                correct = verdict == "correct"
                 calibration = 1.0
+                score = _srow.get("score")
                 if score is not None:
-                    confidence = abs(score - 50) / 50.0
+                    confidence = abs(float(score) - 50) / 50.0
                     calibration = round(1.0 + confidence * 0.05, 4)
 
                 cur.execute("""
                     UPDATE qd_agent_traces SET correct = %s, calibration = %s
                     WHERE id = %s
-                """, (correct, calibration, step_id))
+                """, (bool(correct), calibration, step_id))
 
             conn.commit()
     except Exception as e:

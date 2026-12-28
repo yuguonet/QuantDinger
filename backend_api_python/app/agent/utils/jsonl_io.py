@@ -2,7 +2,7 @@
 """jsonl_io — JSONL 并发安全读写（S2，2026-12-10）。
 
 ## 为什么放 utils（叶子层）
-链路上多处追加/整写 JSONL（aggregator、context_frame、plan_stats、qd_aftercare、
+链路上多处追加/整写 JSONL（aggregator、context_frame、qd_aftercare、
 evaluator…；旧的 utils.tracing 已于 2026-12-19 退役），gunicorn 多 worker / 多进程
 并发写时「读全→改→整文件重写」会**静默丢行**。统一在此收口：跨线程 + 跨进程文件锁 + 原子写。
 

@@ -16,14 +16,15 @@ from pathlib import Path
 from typing import Optional
 
 from ..paths import AGENT_ROOT
-from .budget import obs_budget, read_max_bytes
+from .budget import obs_budget
 
 _UNSAFE_SEG = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 def artifact_root(root=None) -> Path:
     """返回 artifact 根；显式 root 优先，其次 QD_OBS_DIR，最后 agent 内默认目录。"""
-    value = root or os.getenv("QD_OBS_DIR") or str(AGENT_ROOT / "tmp" / "tool_output")
+    from ..agent_config import ObserveConfig
+    value = root or ObserveConfig.from_env().obs_dir
     return Path(value).resolve()
 
 
@@ -167,7 +168,8 @@ def read_artifact_text(path: str, *, offset: int = 1, byte_offset: int = -1,
     """JSONL/TXT 默认按行；显式 byte_offset 与其它文本按 UTF-8 边界字节读取。"""
     target = resolve_artifact(path, root)
     default_bytes = int(obs_budget()["window_bytes"])
-    hard_cap = max(1, int(read_max_bytes()))
+    from ..agent_config import ObserveConfig
+    hard_cap = max(1, int(ObserveConfig.from_env().read_max_bytes))
     requested = default_bytes if max_bytes is None else int(max_bytes)
     budget = max(1, min(requested, max(1, hard_cap)))
     raw = target.read_bytes()
@@ -250,7 +252,8 @@ def read_json_subtree(path: str, json_path: str, *, max_bytes: Optional[int] = N
     默认预算 = 读取硬上限（定向取数给足以减少轮次）；显式 `max_bytes` 仍受硬上限约束。
     """
     target = resolve_artifact(path, root)
-    hard_cap = max(1, int(read_max_bytes()))
+    from ..agent_config import ObserveConfig
+    hard_cap = max(1, int(ObserveConfig.from_env().read_max_bytes))
     requested = hard_cap if max_bytes is None else int(max_bytes)
     budget = max(1, min(requested, hard_cap))
     raw = target.read_bytes()
@@ -284,7 +287,8 @@ def json_block_paths(node, *, max_depth: int = 3, limit: int = 12) -> list:
     默认 8192）时生效：一次读就能连子块一起覆盖；超过硬上限的容器（如按码大 map）
     仍保留子块，供模型按码下钻。
     """
-    hard_cap = max(1, int(read_max_bytes()))
+    from ..agent_config import ObserveConfig
+    hard_cap = max(1, int(ObserveConfig.from_env().read_max_bytes))
     max_nodes = 256
     blocks: list = []          # [(path, compact_bytes)]
 

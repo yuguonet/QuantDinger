@@ -1,20 +1,21 @@
 id: prediction
-name: 预测契约读数（A股 T+N）
+name: 预测契约（A股 T+N）—— 口径读数 + 交付前预测件齐备性
 layer: eval
 generic: false
-version: 1
-kind: asset
+version: 2
+kind: online
 fail_mode: fail-open
 status: active
-idea: 统一读取 prediction_contract 版本/合法概率源/T+N 口径
-purpose: 让 prediction/calibration 的输出口径可审计
+idea: 汇总 prediction_contract 版本/合法概率源/T+N 口径；答案已给多空判断时，交付前确定性核对「方向/概率(条件)/时间窗/证伪/动作」
+purpose: 把预测从「可选项」变成可核对项——缺件 1 轮定向修复，修不好才贴横幅（不改原文）
 impl: app/agent/cards/prediction/module.py
-hooks: []
+hooks: [pre_deliver]
 depends: []
-metrics: [prediction_contract_version]
+metrics: [prediction_contract_version, prediction_structure_miss_rate, prediction_prob_untraced_rate]
 switch: {env: QD_CARD_PREDICTION, default: active}
+budget: {token: 0, calls: 0}
 anti_pattern:
-  strongest_objection: 资产卡没有行为，容易变成摆设；必须被 calibration/evaluator 消费
-  kill_criteria: 连续两季无消费 → 降级为文档
-  review_anchor: contract_version / 概率源一致性
+  strongest_objection: 只对已给多空判断的交付生效；概率件按工具语料条件化，避免把模型逼成编概率
+  kill_criteria: 修复后仍缺件比例 >30% 且判定词汇不可收敛 → QD_CARD_PREDICTION=shadow 即时降级
+  review_anchor: 抽检预测型问句交付的缺件条目与修复稿
 domains: [finance]   # K0 域标注（2026-12-18 TraeCode）：内容仅适配金融域，跨域装配时不加载

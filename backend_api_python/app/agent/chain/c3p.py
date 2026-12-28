@@ -96,8 +96,8 @@ _EV_SYSTEM = _load_prompt("evidence_extract")
 
 def enabled() -> bool:
     """总开关 `QD_C3P_ENABLED`（默认开）。"""
-    return str(os.getenv("QD_C3P_ENABLED", "1")).strip().lower() not in (
-        "0", "false", "no", "off", "")
+    from ..agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().c3p_enabled
 
 
 def max_claims() -> int:

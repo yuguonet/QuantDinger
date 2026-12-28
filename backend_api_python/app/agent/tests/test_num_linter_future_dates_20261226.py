@@ -43,6 +43,19 @@ def test_empty_corpus_does_not_exempt():
     assert lint_future_dates(_ANSWER, today=_TODAY, corpus="") != []
 
 
+def test_forecast_horizon_date_is_exempt_in_forecast_context():
+    """2026-12-28 E2E：预测型交付的「明日（YYYY-MM-DD）/T+1 走势判断」是 horizon 标签。"""
+    today = date(2026, 12, 28)
+    assert lint_future_dates(
+        "**明日（2026-12-29）1日走势判断：中性偏多（把握 55%）**", today=today) == []
+    # 无预测语境的数据陈述式未来日期仍拦（数据幻象）
+    assert [h["date"] for h in lint_future_dates(
+        "2026-12-29 收盘 1530", today=today)] == ["2026-12-29"]
+    # 超出近端交易日窗口的未来日期仍拦
+    assert [h["date"] for h in lint_future_dates(
+        "明日（2099-01-01）走势判断", today=today)] == ["2099-01-01"]
+
+
 def test_on_pre_deliver_uses_agent_corpus_for_exemption():
     # 用远未来日期，避免测试随本机时钟日期漂移（_on_pre_deliver 的 today 取 date.today()）
     far = "2099-01-01"

@@ -27,12 +27,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .runtime.antihack import QDAntiHackConfig
-from .runtime.budget import (
-    context_window_tokens as _budget_context_window,
-    compaction_threshold_tokens as _budget_compaction_threshold,
-    turn_compact_threshold_tokens as _budget_turn_compact_threshold,
-    tail_chars as _budget_tail_chars,
-)
+from .agent_config import (BudgetConfig as _AgentBudgetConfig,
+                           DeliveryConfig as _AgentDeliveryConfig)
 from .kernel.agent import MimocodeAgentConfig
 from .kernel.tools import MIMOCODE_CORE_TOOL_NAMES
 # env 解析单一源（2026-12-18 C7 收口）：本模块只做语义包装（min_value=None），
@@ -178,12 +174,12 @@ def _load_system_template() -> str:
 
 def _card_ctx_budget() -> int:
     """单轮 inject_context 总 token 预算（Phase A 默认 4000）。"""
-    return _safe_env_int("QD_CARD_CTX_BUDGET", 4000)
+    return _AgentBudgetConfig.from_env().card_ctx_budget
 
 
 def _card_calls_budget() -> int:
     """单轮能力卡 LLM 调用总预算（review/voi 等；Phase A 默认 4）。"""
-    return _safe_env_int("QD_CARD_CALLS_BUDGET", 4)
+    return _AgentBudgetConfig.from_env().card_calls_budget
 
 
 # 压缩摘要金融化定制（提智点 D）：compact 默认摘要偏通用，金融细节易丢。
@@ -306,7 +302,6 @@ TRANSIENT_CONTROL_MARKERS = (
     "（换参螺旋断路）",         # breakers/swap_spiral
     "（技能调用语句核对）",     # breakers/skill_deviation
     "（可行动失败）",           # cards/actionable_error（启用时）
-    "【路由·已知形状】",       # cards/route（启用时）
     "【A股口径（先声明再比较）】",  # cards/caliber（启用时）
     "【反模式·本轮】",         # cards/anti_pattern 统一 advise 前缀
     "（续跑第",                # qd_agent.run 回炉任务（含禁用/改路指令）
@@ -425,7 +420,7 @@ def _context_window() -> int:
 
     【为什么 OPENAI_MAX_TOKENS 不能当真值】它是单次输出上限，与输入窗口量纲不同。
     """
-    return _budget_context_window()
+    return _AgentBudgetConfig.from_env().context_window
 
 
 def _compaction_threshold() -> Optional[int]:
@@ -434,7 +429,7 @@ def _compaction_threshold() -> Optional[int]:
     由 `runtime/budget.py::compaction_threshold_tokens` 统一推导，并用
     `W - reserve(请求输出 + 系统/schema 开销)` 夹住，保证 prompt+输出不越窗。
     """
-    return _budget_compaction_threshold()
+    return _AgentBudgetConfig.from_env().compaction_threshold
 
 
 def _turn_compact_threshold() -> int:
@@ -443,7 +438,7 @@ def _turn_compact_threshold() -> int:
     优先级：QD_TURN_COMPACT_THRESHOLD > QD_TURN_COMPACT_RATIO*窗口 > 默认 0.40。
     QD_TURN_COMPACT=0 时返回 0（关闭）。推导/夹制在 `runtime/budget.py`。
     """
-    return _budget_turn_compact_threshold()
+    return _AgentBudgetConfig.from_env().turn_compact_threshold
 
 
 def _activate_priority_enabled() -> bool:
@@ -490,7 +485,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 生效路径已核实：DefaultAgent._format_observation → truncate_middle(out, 本值)。
     # 设 QD_MAX_OBSERVATION_CHARS>0 仅用于实验对照（默认 0）。
     max_observation_length: int = field(
-        default_factory=lambda: _safe_env_int("QD_MAX_OBSERVATION_CHARS", 0))
+        default_factory=lambda: _AgentBudgetConfig.from_env().max_observation_chars)
     # 成本硬预算（引入； 删 token 线）
     # 原为两条：run_token_budget（单 run token，默认 200k）+ run_tool_call_budget。
     # token 线按单轮问答量级标定，多阶段大任务（5 项计划、每步 input 复利）实测
@@ -503,25 +498,28 @@ class QDAgentConfig(MimocodeAgentConfig):
     # _context_window 同款纪律):非数字回落默认,不抛错。
     # fail-safe helper 见模块 _safe_env_int / _safe_env_float（新增）。
     run_tool_call_budget: int = field(
-        default_factory=lambda: _safe_env_int("AGENT_RUN_TOOL_CALL_BUDGET", 60))
+        default_factory=lambda: _AgentBudgetConfig.from_env().run_tool_call_budget)
     # 单轮步数上限（步数配置进 env）
     # 语义：**单个 run（一轮请求）内 agent 的 step 上限**。上游 base.py 默认 0 =
     #   不限制（`0 < step_limit <= steps_taken` 才拦）；本项目历史上靠 token/工具
     #   预算兜底，没有可调的单轮步数闸——「明天买什么股」类任务曾跑到 15 步。
     #   QD_STEP_LIMIT 精确控制（与旧 CodeAgent 路径 MAX_TOOL_ROUNDS 同源语义）。
     #   默认 0 = 保持既有行为（不新增硬停），设为正数才生效。
-    step_limit: int = field(default_factory=lambda: _safe_env_int("QD_STEP_LIMIT", 0))
+    step_limit: int = field(
+        default_factory=lambda: _AgentBudgetConfig.from_env().step_limit)
     # 是否由 QD_STEP_LIMIT 显式指定。`_run_inner` 的自适应步数预算只在**未显式指定**时
     # 才按规划步数放大：默认档 step_limit 会被 agent.py 的 MAX_TOOL_ROUNDS
     # （AGENT_MAX_STEPS × QD_STEP_SCALE）填成正数，不能用 `step_limit <= 0` 判断
     # 「用户没设」——2026-12-23 实测该条件恒不成立，放大从未生效。
     step_limit_explicit: bool = field(
-        default_factory=lambda: bool((os.getenv("QD_STEP_LIMIT") or "").strip()))
+        default_factory=lambda: _AgentBudgetConfig.from_env().step_limit_explicit)
     # 整个请求（含空回复轻推轮 + 溯源重写轮）的**累计步数**上限。
     # 0 = 自动取 step_limit + run_step_grace（给重试轮留几步，不让它们瞬死）；
     # step_limit 也为 0 ⇒ 保持 0（不限制）——不拿 grace 单独凑出一个人造上限。
-    run_step_cap: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_CAP", 0))
-    run_step_grace: int = field(default_factory=lambda: _safe_env_int("QD_RUN_STEP_GRACE", 3))
+    run_step_cap: int = field(
+        default_factory=lambda: _AgentBudgetConfig.from_env().run_step_cap)
+    run_step_grace: int = field(
+        default_factory=lambda: _AgentBudgetConfig.from_env().run_step_grace)
     # P2-b（2026-12-19）：运行期工具**异常**后的恢复纪律（kernel/step.py
     # `_TOOL_ERROR_DISCIPLINE`）。1=开（默认）/0=关。开关留给 A/B：kill 判据 =
     # 同工具同参重复调用率不降即撤（台账 calls.jsonl，不新建指标体系）。
@@ -545,7 +543,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   容量治理与优先级（点名 > 声明补位 > 域兜底）已由 F24 优先级栈实现
     #   （qd_tool_face._ACTIVATION_SOURCE_RANK，回退旋钮 QD_ACTIVATE_PRIORITY=0）。
     max_active_domain_tools: int = field(
-        default_factory=lambda: _safe_env_int("QD_MAX_ACTIVE_TOOLS", 20))
+        default_factory=lambda: _AgentBudgetConfig.from_env().max_active_tools)
     # 工具并行度（A 方案）
     # mimo 原版 `DefaultAgent._run_tool_calls` 用 ThreadPoolExecutor 并行执行同一
     # step 的多个 tool_calls，默认 workers=8；上游注释只管"别打爆推理服务"，
@@ -555,7 +553,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 默认降到 4：不同工具的独立取证仍并行，同批重工具的并发风暴收敛。
     # 0/1 ⇒ 串行（排查数据源限流时用）；QD_TOOL_PARALLEL_WORKERS 可调。
     tool_parallel_workers: int = field(
-        default_factory=lambda: max(0, _safe_env_int("QD_TOOL_PARALLEL_WORKERS", 4)))
+        default_factory=lambda: _AgentBudgetConfig.from_env().tool_parallel_workers)
     # 额外强制进必注入层的工具名（例：高频金融工具，避免每次都要激活一轮）
     extra_core_tools: List[str] = field(default_factory=lambda: [
         n.strip() for n in os.getenv("QD_EXTRA_CORE_TOOLS", "").split(",") if n.strip()])
@@ -583,8 +581,8 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   要单独把 bash 放回必注入层，用不含 bash 的名册覆盖即可（非 FnToolAdapter
     #   在 resident 分支恒必注入，见 qd_tool_face._partition_tools）。
     on_demand_tools: List[str] = field(default_factory=_tool_connect_defaults)
-    # ★ 域特征闸门（preselect_gate / preselect_hints，env QD_PRESELECT_GATE /
-    #   QD_PRESELECT_HINTS）已退役（用户裁定：简洁性优先）——词表属框架层领域
+    # ★ 域特征闸门（preselect_gate / preselect_hints）已退役（用户裁定：简洁性
+    #   优先）——词表属框架层领域
     #   硬编码（约束第 3 条）。工具面的域由路由 LLM 判定，工具交模型自选。
     # 上下文预算（2026-12-27 统一自动派生 → runtime/budget.py）
     # 只声明 QD_CONTEXT_WINDOW（模型窗口，>=64K；<64K 不支持并钳到 64K）：
@@ -596,7 +594,8 @@ class QDAgentConfig(MimocodeAgentConfig):
     compaction_threshold_tokens: Optional[int] = field(
         default_factory=_compaction_threshold)
     # 压缩后保留最近工具原文的总字节/字符预算（由工作窗口派生；legacy 8000）。
-    compaction_tail_max_chars: int = field(default_factory=_budget_tail_chars)
+    compaction_tail_max_chars: int = field(
+        default_factory=lambda: _AgentBudgetConfig.from_env().compact_tail_chars)
     # 服务级可用性事实（由启动装配层注入，如 {"search_knowledge": retriever is not None}）
     service_availability: dict = field(default_factory=dict)
     # 上下文感知：MimocodeAgent 原生 <context_usage> + Compact 已覆盖；
@@ -610,8 +609,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 追责入库总开关：关掉后整条旁路不跑，
     # 主对话行为完全不变（闸门/提取/落库全在 intake 里，fail-open）。
     accountability: bool = field(
-        default_factory=lambda: os.getenv("QD_ACCOUNTABILITY", "1").strip().lower()
-        not in ("0", "false", "no", "off"))
+        default_factory=lambda: _AgentDeliveryConfig.from_env().accountability)
 
     def __post_init__(self):
         # dict 配置同样补 QD 默认规则；显式空列表由 from_obj 原样保留。

@@ -315,9 +315,8 @@ def _is_tool_function(obj, module) -> bool:
     【判据只剩"函数本身"三条·2026-10-13 P10】
     此前还有两条**模块级逃生门**，都已作废：
 
-      - `_NOT_TOOLS`（模块级退出注册名单）：P9 把预选管线（tool_plan /
-        plan_cooc / plan_stats）迁出 `tools/` 后，**零模块声明它** ——
-        纯读取代码在空转。
+      - `_NOT_TOOLS`（模块级退出注册名单）：P9 把预选管线模块（已退役）迁出
+        `tools/` 后，**零模块声明它** —— 纯读取代码在空转。
       - `_ENTRY_NAME_DENY`（入口名黑名单 main/cli/serve…）：全 `tools/` 树唯一
         命中是 `mcp_bridge.serve`，而 mcp_bridge 本就在 `_SKIP_FILES` 里 ⇒
         双重冗余，挡了个寂寞。P10 连 mcp_bridge 一并删了。

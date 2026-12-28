@@ -77,13 +77,11 @@ def test_h2_no_external_plan_stub_and_delivery_check_uses_run_domains():
     assert "self._run_external_plan(" not in src
 
     class _CodeDomain:
-        _qd_task_spec = None
-
         def _run_domains(self):
             return ["code"]
 
     class _LegacyHost:
-        _qd_task_spec = None
+        pass
 
     assert QDAgent._delivery_check_enabled(_CodeDomain()) is False
     assert QDAgent._delivery_check_enabled(_LegacyHost()) is True

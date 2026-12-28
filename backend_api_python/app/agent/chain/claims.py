@@ -47,7 +47,7 @@ from . import label_spec
 from ..domain_profiles import ProfileCoverageError, epoch as _registry_epoch, load_profile, registered_domains
 from ..domain_profiles import _policy as _dom_policy
 # 词面域路由已下沉中性层（2026-12-19 P3 边界收口）：本文件薄再导出，
-# 历史调用方（qd_service / qd_grounding / intake / weight_hints / plan_cooc）零改动。
+# 历史调用方（qd_service / qd_grounding / intake / weight_hints）零改动。
 from ..routing import classify_domain, hit_domains
 from ..log import logger
 
@@ -141,6 +141,32 @@ def _pup_values(text: str) -> List[Tuple[str, float]]:
             continue
         if 0.0 <= v <= 1.0:
             out.append(("T+%s" % m.group(1), v))
+    return out
+
+
+def probability_mentions(text: str) -> List[Dict[str, Any]]:
+    """契约格式概率的结构化抽取（「(把握65%)」/「P(T+1涨)=0.62」）。
+
+    【为什么单独暴露（2026-12-28 P0-5 阶段 1）】预测件齐备性核对
+    （`cards/prediction`）与交付时追责登记（`chain/intake.record_delivery_claims`）
+    必须用**同一套**契约正则：各写一份必然漂移（历史教训：magnitude 判据三处并存）。
+
+    Returns:
+        [{"kind": "heuristic_confidence", "value": 0.65},
+         {"kind": "calibrated", "horizon": "T+1", "value": 0.62}]
+        抽不到返回 []（绝不填 0.5，同 confidence 口径）。
+    """
+    out: List[Dict[str, Any]] = []
+    t = text or ""
+    for m in _PNOTE_RE.finditer(t):
+        try:
+            v = int(m.group(1)) / 100.0
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= v <= 1.0:
+            out.append({"kind": "heuristic_confidence", "value": v})
+    for lab, v in _pup_values(t):
+        out.append({"kind": "calibrated", "horizon": lab, "value": v})
     return out
 
 

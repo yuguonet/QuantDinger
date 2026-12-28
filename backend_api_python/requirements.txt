@@ -38,6 +38,9 @@ ib_insync>=0.9.86
 pyarrow>=14.0.0
 pydantic>=2.0.0
 PyYAML>=6.0
+# lightgbm — finance 域尾部概率模型推理（app/agent/domain_packs/finance/tail_model.py）。
+# 模型 = 158 维 Alpha158 二分类，资产随 agent 子树发行；缺此依赖时预测工具不可用。
+lightgbm>=4.0.0
 # smolagents — ReAct agent framework (OpenAI-compatible)
 # 代码按 1.26 生命周期写并实测（max_steps 末步标记 AgentMaxStepsError，见 nodes._detect_max_steps）；
 # 曾声明 >=1.27 而实装 1.26.0（环境漂移）。升 1.27 前先复核该行为与 executor.state 生命周期。

@@ -30,8 +30,12 @@
       - **装配期**失败（import 卡片 / `load_profile` / resolver 构造）发生在**启动
         急切装配**时 = `ProfileCoverageError` 显性 raise，进程拒绝带病上线
         （故障前置，与 coverage_gap/环境门同一哲学）；
-      - **执行期**失败（`resolve()` 解析抛异常）= fail-open + warning（I5：永不抛，
-        不阻断主对话）。
+      - **执行期**失败（`resolve()` 解析抛异常）= 不抛异常、不阻断主对话（I5）；
+        但**不再静默 fail-open**（P0-4，2026-12-28）：结果带 `degraded` +
+        `degraded_domains`；若失败域在卡片里声明了 `subject_resolve_strict`
+        且问句带该域的**标代码形态**（无法核对代码/名称是否存在），则填
+        `clarify` 转澄清短路——"按错标的下单"比"多问一句"贵得多。未声明的域、
+        无代码形态的问句仍走 fail-open（不因解析抖动拦掉大盘类问题）。
     两哲学靠「装配期 vs 执行期」这条时机边界收口，不打架。启动急切装配的触发点
     见 `app/agent/__init__`（包导入即装配，错误在首请求之前暴露）。
   · Lock 保留为保险丝（启动装配本为单线程）。
@@ -39,9 +43,9 @@
 from __future__ import annotations
 
 import logging
-import os
+import re
 import threading
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +55,10 @@ _resolver: Optional[Dict[str, object]] = None   # 进程内单例表：domain �
 _resolver_built = False
 
 
-def _env_on(key: str, default: str = "1") -> bool:
-    return os.getenv(key, default).strip().lower() not in ("0", "false", "no", "off")
-
-
 def enabled() -> bool:
     """总开关 QD_RESOLVER=0 可整体关闭（排障时用）。"""
-    return _env_on("QD_RESOLVER")
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().resolver
 
 
 def clarify_enabled() -> bool:
@@ -66,7 +67,8 @@ def clarify_enabled() -> bool:
     关掉后仍会解析实体/时间（注入上下文），但**不阻断**执行 —— 用于澄清误伤
     过多时的降级，而不是默认姿势。
     """
-    return _env_on("QD_RESOLVER_CLARIFY")
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().resolver_clarify
 
 
 def _load_profile_or_raise(domain: str):
@@ -128,8 +130,14 @@ def _build():
 _build()
 
 
-def _selected_children():
-    """选用：实时读库判 enabled（§5.1，翻开关立即生效），组装本次执行的孩子表。"""
+def _selected_children(errs: Optional[list] = None):
+    """选用：实时读库判 enabled（§5.1，翻开关立即生效），组装本次执行的孩子表。
+
+    `errs`（P0-4，2026-12-28）：传入列表时，孩子被包成**域标签代理**——解析异常
+    除 CompositeResolver 的 skip 之外，还把**域名**记进 `errs`。CompositeResolver
+    只记类名，域归属会丢；而"哪个域的解析挂了"正是降级判定（是否转 clarify）要用的。
+    """
+    buckets = errs if errs is not None else []
     table = _build() or {}
     try:
         from ..domain_profiles import _policy
@@ -146,10 +154,70 @@ def _selected_children():
             if not cfg.get("enabled", False):
                 logger.debug("[resolver] 域 %s 已停用，跳过（实时选用）", dom)
                 continue
-        children.append(resolver)
+        children.append(_DomainChild(dom, resolver, buckets))
     if "__time__" in table:
-        children.append(table["__time__"])      # 时间殿后（顺序即语义）
+        children.append(_DomainFactory("__time__", table["__time__"], buckets))  # 时间殿后
     return children
+
+
+class _DomainChild:
+    """域标签代理：异常时记下**域**再原样抛出（skip/warning 仍由 CompositeResolver 做）。"""
+
+    def __init__(self, dom: str, resolver, errs: list) -> None:
+        self._dom, self._resolver, self._errs = dom, resolver, errs
+
+    def resolve(self, text):
+        try:
+            return self._resolver.resolve(text)
+        except Exception:
+            self._errs.append(self._dom)
+            raise
+
+
+class _DomainFactory:
+    """工厂型孩子的域标签包装（创建期失败同样记域，如时间解析器工厂）。"""
+
+    def __init__(self, dom: str, factory, errs: list) -> None:
+        self._dom, self._factory, self._errs = dom, factory, errs
+
+    def __call__(self, ctx):
+        try:
+            resolver = self._factory(ctx)
+        except Exception:
+            self._errs.append(self._dom)
+            raise
+        return _DomainChild(self._dom, resolver, self._errs)
+
+
+# 解析降级（P0-4，2026-12-28）：**只对声明了 `subject_resolve_strict` 的域**转澄清，
+# 且只在用户**给了代码形态标的**时触发（可确定性判断"这条问句依赖标的核对"）。
+# 为什么不是一律澄清：解析服务抖动时把"今天大盘怎么样"也拦下反问，属矫枉过正；
+# 而"600519 怎么看"解析失败意味着**没法核对代码是否存在/名称对不对**，照常出
+# 买卖建议的风险（按错标的下单）远大于多问一轮。
+_DEGRADED_CLARIFY = (
+    "【标的解析暂不可用】没能核对您提到的标的（解析服务异常），为避免按错误标的给"
+    "结论，本轮先不执行。请确认股票名称/代码无误后重发，或稍后重试。"
+)
+
+
+def _degraded_clarify(text: str, fails: List[str]) -> str:
+    """解析降级时是否需要转澄清：域声明 strict 且问句带该域的标代码形态。"""
+    for dom in fails or []:
+        try:
+            prof = _load_profile_or_raise(dom)
+        except Exception:          # 卡片缺失/装配失败 ⇒ 不据此拦截（fail-open）
+            continue
+        if not bool(prof.policy.get("subject_resolve_strict", False)):
+            continue
+        pat = str(getattr(prof.subject, "code_pattern", "") or "") if prof.subject else ""
+        if not pat:
+            continue
+        try:
+            if re.search(pat, text or ""):
+                return _DEGRADED_CLARIFY
+        except re.error:
+            continue
+    return ""
 
 
 def resolve(text: str) -> Dict[str, object]:
@@ -163,28 +231,46 @@ def resolve(text: str) -> Dict[str, object]:
           "domain": str,            # 由实体类型倒推（空 = 没推出来）
           "time_note": str,         # 时间口径说明（相对日/交易日口径）
           "effective_input": str,   # 扩写后的输入（含 名称(代码) 与默认参数）
+          "degraded": bool,         # P0-4：本次有子解析器失败（结果可能不完整）
+          "degraded_domains": list, # 失败子解析器所属域（不含 __time__/装配级）
         }
     """
     empty = {"ran": False, "clarify": "", "entity_code": "", "entity_name": "",
-             "entity_type": "", "domain": "", "time_note": "", "effective_input": ""}
+             "entity_type": "", "domain": "", "time_note": "", "effective_input": "",
+             "degraded": False, "degraded_domains": []}
     if not enabled():
         return empty
+
+    def _fill_degraded(out: dict, errs: List[str], resolver_obj=None) -> dict:
+        """把"本轮哪些域解析失败"写进结果（含 CompositeResolver 自记的类名）。"""
+        fails = [d for d in dict.fromkeys(errs or []) if d != "__time__"]
+        out["degraded"] = bool(errs or getattr(resolver_obj, "errors", None))
+        out["degraded_domains"] = fails
+        if fails:
+            logger.warning("[resolver] 解析降级（域失败：%s）", fails)
+        return out
+
+    errs: List[str] = []
     try:
         from .composite import CompositeResolver
-        r = CompositeResolver(_selected_children())
+        r = CompositeResolver(_selected_children(errs))
     except Exception as e:
-        logger.warning("[resolver] 装配失败（已忽略）: %s: %s", type(e).__name__, e)
-        return empty
+        logger.warning("[resolver] 装配失败: %s: %s", type(e).__name__, e)
+        return dict(empty, degraded=True)      # 装配失败 = 整轮降级（无域可归因）
     if r is None:
         return empty
     try:
         res = r.resolve(text or "")
     except Exception as e:
-        # fail-open：解析失败按"没解析出东西"处理，绝不阻断用户
-        logger.warning("[resolver] 解析异常（已忽略）: %s: %s", type(e).__name__, e)
-        return empty
+        # 执行期失败仍不阻断用户（I5），但**不再静默**：标记降级供调用方判定。
+        logger.warning("[resolver] 解析异常（降级）: %s: %s", type(e).__name__, e)
+        out = _fill_degraded(dict(empty, ran=True), errs, r)
+        out["degraded"] = True          # 整体解析异常：无域可归因也必须标记降级
+        return out
     if res is None:
-        return dict(empty, ran=True)
+        out = _fill_degraded(dict(empty, ran=True), errs, r)
+        out["clarify"] = _degraded_clarify(text or "", out["degraded_domains"])
+        return out
 
     out = dict(empty)
     out["ran"] = True
@@ -201,6 +287,10 @@ def resolve(text: str) -> Dict[str, object]:
             out["domain"] = str(entity_to_domain(out["entity_type"]) or "")
         except Exception:
             pass
+    _fill_degraded(out, errs, r)
+    if not out["clarify"]:
+        # P0-4：strict 域解析失败 + 问句带标代码形态 ⇒ 转澄清（不猜标的下结论）。
+        out["clarify"] = _degraded_clarify(text or "", out["degraded_domains"])
     return out
 
 

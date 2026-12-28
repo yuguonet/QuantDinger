@@ -43,6 +43,7 @@ import logging
 import os
 import re
 import time as _time
+import contextlib
 from typing import Any, Callable, Optional
 
 # ⚠ 本模块**没有**沿用项目 `from log import logger` 的写法：cli 直跑与单元测试两种
@@ -66,8 +67,8 @@ from .qd_config import (QDAgentConfig, CORE_TOOL_DOMAINS, _QD_COMPACT_NOTES,
                         _compaction_threshold, compute_run_step_cap,
                         is_transient_control, is_budget_wrapup,
                         _safe_env_int, _safe_env_float)
-from .runtime.budget import anchor_bytes as _budget_anchor_bytes
 from .run_context import RunContext
+from .qd_run_state import RunState, FIELDS as _RUN_STATE_FIELDS
 from .breakers import breaker_env as _breaker_env
 from .breakers.no_progress import check as _no_progress_check
 from .breakers.tool_fail import precheck as _tf_precheck
@@ -203,15 +204,20 @@ def _tool_fail_ban_enabled() -> bool:
 
     `QD_TOOL_FAIL_BAN=0` 回退旧行为（连败 ≥3 次提示一次）。
     """
-    return str(os.getenv("QD_TOOL_FAIL_BAN", "1")).strip().lower() not in ("0", "false", "off")
+    from .agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().tool_fail_ban
 
 
 def _plan_rounds_cap() -> int:
     """plan 轮次上限（默认 3；QD_PLAN_ROUNDS 可调；<=0 视为 1）。"""
-    try:
-        return max(1, int((os.getenv("QD_PLAN_ROUNDS") or "3").strip()))
-    except ValueError:
-        return 3
+    from .agent_config import BudgetConfig
+    return BudgetConfig.from_env().plan_rounds
+
+
+def _output_length_max_retries() -> int:
+    """超字数重写最多尝试次数（QD_OUTPUT_LENGTH_MAX_RETRIES，默认 2）。"""
+    from .agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().output_length_max_retries
 
 
 class QDAgent(MimocodeAgent):
@@ -225,6 +231,8 @@ class QDAgent(MimocodeAgent):
                  config=None, **kwargs):
         # Phase A：能力卡在 super().__init__ 之前装载——system 组装
         # （qd_config._load_system_template）要拿 prompt 卡的 active 文本。
+        # P1-3（2026-12-28）：运行态单一容器（先于任何 `_qd_*` 属性访问创建）。
+        self._qd_state = RunState()
         from .cards.runtime import get_runtime, load_cards
         self._tool_face = ToolFaceService(self)
         self._plan = PlanService(self)
@@ -472,28 +480,14 @@ class QDAgent(MimocodeAgent):
     def _run_domains(self) -> list:
         """本轮域集合（K4 卡片按域装配；空 = 域未知 ⇒ 通用卡照跑）。
 
-        【2026-12-20 修正】原来只认 `_qd_task_spec`：spec 每 run 清空且 plan 之后
-        才有值 ⇒ `pre_plan`（plan 之前）恒拿不到域（首轮空列表；会话复用则把
-        **上一轮** spec.domain 混进来）。现在：
-          1. `_qd_run_domains` = 本 run 的路由域事实（run() 重置；plan_prerun 写入，
-             pre_plan 即可用）；
-          2. spec 存在时再补 plan 自声明域（spec 仍以本轮为准，已不再跨 run 残留）。
+        唯一事实源 = `_qd_run_domains`（run 前路由写入，pre_plan 即可用；
+        成功工具调用经 `_observe_tool_domain` 事后并集）。
+        【E（2026-12-28 缺陷分析 P1-1）】旧 `_qd_task_spec` 分支已删——外部规划
+        退役后 spec 恒 None，该分支只剩"每 run 清空/读取恒空"的僵尸契约；
+        域事实只认路由 + 事后观测两条活链路。
         """
-        out = [str(d).strip() for d in (getattr(self, "_qd_run_domains", None) or [])
-               if str(d).strip()]
-        spec = getattr(self, "_qd_task_spec", None)
-        if isinstance(spec, dict):
-            rep = getattr(self, "last_plan_report", None) or {}
-            doms = rep.get("domains")
-            if isinstance(doms, (list, tuple)):
-                for d in doms:
-                    d = str(d).strip()
-                    if d and d not in out:
-                        out.append(d)
-            d0 = str(spec.get("domain") or "").strip()
-            if d0 and d0 not in out:
-                out.insert(0, d0)
-        return out
+        return [str(d).strip() for d in (getattr(self, "_qd_run_domains", None) or [])
+                if str(d).strip()]
 
     def _observe_tool_domain(self, tool_name: str) -> None:
         """B'（2026-12-26 用户裁定）：以**成功调用的工具所属域**兜底并入本轮域集合。
@@ -571,21 +565,14 @@ class QDAgent(MimocodeAgent):
         代码审查的交付是自由文本清单，词面比对天然误判（实测交付物写
         "严重等级"、表头写"等级" ⇒ 判未覆盖 ⇒ 回炉重读全文）。代码域在
         `domain_profiles/code.py` 声明 False：只记录，不驱动续跑/回炉。
+
+        域事实取自 `_run_domains()`（E 2026-12-28：旧 `_qd_task_spec` 读取已删，
+        spec 恒 None ⇒ code 卡 delivery_check=False 只经此路径生效）。
         """
-        spec = getattr(self, "_qd_task_spec", None) or {}
-        doms = spec.get("domains")
-        if not isinstance(doms, (list, tuple)) or not doms:
-            _d = str(spec.get("domain") or "").strip()
-            doms = [_d] if _d else []
-        if not doms:
-            # H2 修复 2026-12-26：spec 已恒 None（外部规划退役）；域事实改从
-            # `_run_domains()` 取（plan_prerun 路由落 `_qd_run_domains`），否则
-            # code 卡 delivery_check=False 永不生效。
-            _rd = getattr(self, "_run_domains", None)
-            try:
-                doms = list(_rd()) if callable(_rd) else []
-            except Exception:  # noqa: BLE001
-                doms = []
+        try:
+            doms = list(self._run_domains())
+        except Exception:  # noqa: BLE001
+            doms = []
         if not doms:
             return True
         try:
@@ -653,6 +640,9 @@ class QDAgent(MimocodeAgent):
         """
         block = None
         injects = []
+        _block_msgs: list = []
+        _block_cards: list = []
+        _block_repair = False
         _active, _injected = set(), set()
         # 注入是否被消费：post_deliver/on_trace 的返回串无人接收（run() 忽略
         # 返回值），这些 hook 的 inject 不算「已注入」。
@@ -690,13 +680,15 @@ class QDAgent(MimocodeAgent):
                 elif e.kind == "block" and e.terminal:
                     msg = (e.payload.get("message") if isinstance(e.payload, dict)
                            else str(e.payload)) or f"card {getattr(card, 'id', '')} blocked"
-                    _bmeta = {"card": getattr(card, "id", "")}
                     # 2026-12-26：block payload 可带 `repair: True`（可定向修复标记）。
                     # 宿主 run() 的 pre_deliver 处理会先试 1 轮定向修复再决定是否贴横幅；
                     # 不透传时 block 里只剩 metadata.card，宿主无从判断是否值得修。
+                    # 2026-12-28（E2E 审核）：多卡同 hook 都 block 时此前后者覆盖前者
+                    # （只保留最后一个卡的报告）；现聚合全部 block 文案 + repair 取并。
+                    _block_msgs.append(msg)
+                    _block_cards.append(getattr(card, "id", ""))
                     if isinstance(e.payload, dict) and e.payload.get("repair"):
-                        _bmeta["repair"] = True
-                    block = {"output": msg, "success": False, "metadata": _bmeta}
+                        _block_repair = True
                 elif e.kind == "annotate":
                     if self.trace is not None:
                         try:
@@ -721,11 +713,68 @@ class QDAgent(MimocodeAgent):
                 set(getattr(self, "_qd_cards_injected", None) or []) | _injected)
         except Exception:
             pass
+        if _block_msgs:
+            _bmeta = {"card": _block_cards[0] if _block_cards else ""}
+            if len(_block_cards) > 1:
+                _bmeta["cards"] = list(_block_cards)
+            if _block_repair:
+                _bmeta["repair"] = True
+            block = {"output": "\n\n".join(_block_msgs), "success": False,
+                     "metadata": _bmeta}
         return block, ("\n\n".join(x for x in injects if x) if injects else "")
 
     def _card_dispatch(self, hook: str, **ctx):
         ems = self._card_emit(hook, **ctx)
         return self._card_apply(ems, phase=hook)
+
+    def _register_delivery_claims(self, message: str) -> str:
+        """交付时确定性登记预测 claim，返回交付尾注（无登记返回空串）。
+
+        【P0-5 阶段 1（2026-12-28 用户裁定）】预测句必须在交付当场进入追责闭环：
+        零 LLM 规则通道（`claims.extract_claims`）⇒ 同输入同结果；claim_id 当场
+        拿到才能给用户核对。任何异常 fail-open——追责是旁路，run 收尾的
+        `record_decision` 仍是未登记时的原链路。
+        """
+        try:
+            if not bool(getattr(self.config, "accountability", True)):
+                return ""
+            from .chain.intake import record_delivery_claims
+            from .qd_hooks import current_run_id, current_session_id
+            try:
+                from datetime import date as _d
+                from app.utils.trading_calendar import current_data_day as _cdd
+                _exec = _d.fromisoformat(_cdd())
+            except Exception:
+                _exec = None
+            _acc = record_delivery_claims(
+                user_query=str(getattr(self, "last_user_query", "") or ""),
+                answer=str(message or ""),
+                session_id=str(current_session_id() or ""),
+                run_id=str(current_run_id() or ""),
+                model=str(getattr(getattr(self.model, "config", None),
+                                  "model_name", "") or ""),
+                exec_date=_exec)
+            # 收尾链据此跳过重复抽取（见 qd_aftercare._intake_accountability）
+            self._qd_delivery_acc = _acc if _acc.get("tracked") else None
+            if not self._qd_delivery_acc:
+                return ""
+            _ids = [i for i in (self._qd_delivery_acc.get("claim_ids") or []) if i]
+            if not _ids:
+                return ""
+            # claim 编号放方括号内（本系统的「标注」口径）：数字溯源门不把它当数据声明
+            _note = ("【预测登记】本轮预测已入追责库（T+N 到期回评）："
+                     + " ".join(f"[claim#{i}]" for i in _ids))
+            _why = self._grounding.guard_deliver_segment(
+                _note, base_len=len(str(message or "")),
+                max_total=int(getattr(self, "_qd_output_char_limit", 0) or 0))
+            if _why:
+                self._emit("claim_note_rejected", reason=str(_why)[:60])
+                return ""
+            return _note
+        except Exception as e:
+            logger.debug("[claims] 交付时登记失败(fail-open): %s: %s",
+                         type(e).__name__, e)
+            return ""
 
     def execute_action(self, action: dict) -> dict:
         # Phase A：pre_action 能力卡（shadow 只观测；active 可 block/advise）
@@ -763,6 +812,15 @@ class QDAgent(MimocodeAgent):
         except Exception:
             pass
 
+    def _qd_lock(self):
+        """运行态锁（P1-3）：并行工具 worker 改共享状态时串行化。
+
+        QDAgent 上 = `RunState.lock`（RLock）；stub 宿主无 `_qd_state` ⇒ nullcontext。
+        """
+        st = getattr(self, "_qd_state", None)
+        lk = getattr(st, "lock", None)
+        return lk if lk is not None else contextlib.nullcontext()
+
     # ── 换参回炉（2026-12-17）：helper 抽到 _execute_action_impl 外，保持调度体精简 ──
     def _spiral_gate(self, action: dict, name: str):
         """run_skill 换参回炉闸：已禁用技能直接拒；同名换参连续 K ⇒ 判死禁用 + 置回炉理由。
@@ -778,7 +836,7 @@ class QDAgent(MimocodeAgent):
         if _sk and _sk in banned:
             return {"output": (
                 f"[已禁用·换参回炉] 本轮已判定 run_skill({_sk}) 换参死螺旋，禁止再调——"
-                "直接据已取结果写结论，或改走别的工具/技能；已有 full_path 请据其读明细。"),
+                "直接据已取结果写结论，或改走别的工具/技能；已有 artifact_path 可用 read_artifact 读明细。"),
                 "success": False,
                 "metadata": {"tool": _SKILL_DISPATCH_TOOL, "spiral_banned": True, "skill": _sk}}
         _sr = _spiral_replan_check(action, self._qd_run_ctx)
@@ -841,10 +899,12 @@ class QDAgent(MimocodeAgent):
         与 `run_step_cap` 硬闸**同一计数器**；不用 `_steps_taken`，后者在空回复轻推
         轮会被归零，算出来的"剩余"会虚高）。`cap=0`（未设上限）时不注入。
 
-        env：`QD_PLAN_REFLOW=0` 关闭（连同计划角色切换一起回退旧行为）。
+        env：`QD_PLAN_REFLOW=0` 关闭 step_budget 注入（历史开关名；计划角色切换
+        已随预选退役删除，本开关现只控制本段步数预算回注）。
         """
         ctx = super().get_tool_context()
-        if not _safe_env_int("QD_PLAN_REFLOW", 1):
+        from .agent_config import BudgetConfig
+        if not BudgetConfig.from_env().plan_reflow:
             return ctx
         cap = int(getattr(self.config, "run_step_cap", 0) or 0)
         if cap > 0:
@@ -855,11 +915,28 @@ class QDAgent(MimocodeAgent):
         return ctx
 
     def _capture_skill_fp(self, name: str, result) -> None:
-        """记录最近一次成功 run_skill 的 full_path（回炉 hint 复用锚点，勿整段重跑）。"""
-        if name == _SKILL_DISPATCH_TOOL and isinstance(result, dict):
-            _fp = result.get("full_path")
-            if _fp:
-                self._qd_last_skill_fp = str(_fp)
+        """记录最近一次成功 run_skill 的结果句柄（回炉 hint 复用锚点，勿整段重跑）。
+
+        P2-1（2026-12-28）：skill_run 信封早已把不可读的作业目录 `full_path` 降级为
+        `job_result_path`、并新增 artifact 根内指针 `artifact_path`（read_artifact 可读）。
+        旧实现读 `result.get("full_path")` ⇒ 恒空（且 `result` 是 `ToolOutput.to_dict()`：
+        信封在 `output` 字符串里，不在顶层）⇒ 回炉 hint 的"已有结果落盘"段从不出现。
+        现解析 `output` 的 JSON 信封，优先取 `artifact_path`，缺则回落 `job_result_path`。
+        """
+        if name != _SKILL_DISPATCH_TOOL or not isinstance(result, dict):
+            return
+        payload = None
+        out = result.get("output")
+        if isinstance(out, str) and out.lstrip().startswith("{"):
+            try:
+                payload = json.loads(out)
+            except Exception:
+                payload = None
+        if not isinstance(payload, dict):
+            payload = result if isinstance(result, dict) else {}
+        _fp = payload.get("artifact_path") or payload.get("job_result_path")
+        if _fp:
+            self._qd_last_skill_fp = str(_fp)
 
     # ── 压缩证据锚点（2026-12-27 修正版①）：压缩后由程序直插，不经 LLM 摘要 ──
     _QD_ANCHOR_LINE_RES = (
@@ -978,7 +1055,8 @@ class QDAgent(MimocodeAgent):
             lines = st.get("lines") or []
             if not (files or pointers or lines):
                 return ""
-            cap = max(256, int(_budget_anchor_bytes()))  # 预算自动派生（legacy=QD_COMPACT_ANCHOR_BYTES|2000）
+            from .agent_config import BudgetConfig
+            cap = max(256, int(BudgetConfig.from_env().compact_anchor_bytes))
             out = ["【证据锚点（压缩固化·机器生成·非 LLM 摘要）】",
                    "锚点是位置索引不是原文：引用行号/数值前按指针重读磁盘（read / read_artifact），"
                    "不要用 code_call 重跑取同一内容。"]
@@ -1027,33 +1105,36 @@ class QDAgent(MimocodeAgent):
         """在工具返回/抛错原位置发通知；具体旁路由统一注册表订阅。"""
         self._card_dispatch("on_tool_call", action=action, result=result,
                             elapsed_ms=(_time.perf_counter() - started) * 1000, error=error)
-        self._qd_note_anchor(action, result)
-        # 域工具契约提示（2026-12-26）：某工具**真实成功调用一次**后，注入该域声明的
-        # 一句话契约（每轮每工具至多一次）。原先这些口径常驻在域纪律散文里，只有真
-        # 用到该工具时才有意义 ⇒ 改成按需。框架只经 wiring 查表，不认工具名/域名。
-        try:
-            name = str((action or {}).get("tool") or "")
-            if error or not name:
-                return
-            seen = getattr(self, "_qd_tool_hints", None)
-            if seen is None:
-                seen = self._qd_tool_hints = set()
-            if name in seen:
-                return
-            from .domain_packs import wiring as _wiring
-            hint = _wiring.tool_hint(name)
-            if hint:
-                seen.add(name)
-                self.add_message("user", hint)
-        except Exception:  # noqa: BLE001 —— 提示面 fail-open，不影响主链
-            pass
-        # B'（2026-12-26）：工具真实成功调用后，以工具所属域兜底并入**本轮**域集合。
-        # 只认成功（error 为空）且域非 common；不改路由初值、不写会话级持久域。
-        try:
-            if not error:
-                self._observe_tool_domain(str((action or {}).get("tool") or ""))
-        except Exception:  # noqa: BLE001 —— 观测面 fail-open
-            pass
+        # P1-3（2026-12-28）：并行工具 worker 会并发进入本方法 ⇒ 共享状态改写收进
+        # 运行态锁（锚点候选 / 工具提示集合 / 域观测集合）。
+        with self._qd_lock():
+            self._qd_note_anchor(action, result)
+            # 域工具契约提示（2026-12-26）：某工具**真实成功调用一次**后，注入该域声明的
+            # 一句话契约（每轮每工具至多一次）。原先这些口径常驻在域纪律散文里，只有真
+            # 用到该工具时才有意义 ⇒ 改成按需。框架只经 wiring 查表，不认工具名/域名。
+            try:
+                name = str((action or {}).get("tool") or "")
+                if error or not name:
+                    return
+                seen = getattr(self, "_qd_tool_hints", None)
+                if seen is None:
+                    seen = self._qd_tool_hints = set()
+                if name in seen:
+                    return
+                from .domain_packs import wiring as _wiring
+                hint = _wiring.tool_hint(name)
+                if hint:
+                    seen.add(name)
+                    self.add_message("user", hint)
+            except Exception:  # noqa: BLE001 —— 提示面 fail-open，不影响主链
+                pass
+            # B'（2026-12-26）：工具真实成功调用后，以工具所属域兜底并入**本轮**域集合。
+            # 只认成功（error 为空）且域非 common；不改路由初值、不写会话级持久域。
+            try:
+                if not error:
+                    self._observe_tool_domain(str((action or {}).get("tool") or ""))
+            except Exception:  # noqa: BLE001 —— 观测面 fail-open
+                pass
 
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
@@ -1082,53 +1163,56 @@ class QDAgent(MimocodeAgent):
             self._emit("methodology_gate", tool=name,
                         domain=_mg["metadata"]["domain"], step=self._steps_taken)
             return _mg
-        # P1（2026-12-10 审计）技能调用语句偏离检测——已迁 breakers/skill_deviation.py
-        _sd = _sd_check(action, getattr(self, "_qd_declared_calls", None),
-                        getattr(self, "_qd_deviation_count", {}))
-        if _sd["block"] is not None:
-            self._emit("skill_call_deviation", tool=name,
-                        step=self._steps_taken,
-                        deviations=[],
-                        occurrence=_sd["block"]["metadata"]["occurrence"])
-            return _sd["block"]
-        if _sd["advise"]:
-            self.add_message("user", _sd["advise"])
-        # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
-        _np = _no_progress_check(action, self._qd_run_ctx, getattr(self, "_disabled_names", None))
-        if _np is not None:
-            return self._no_progress_block(name, _np)
-        # 工具失败熔断（严格，1 次失败即本轮禁用）——判据已迁 breakers/tool_fail.py
-        _tf = _tf_precheck(action, self._qd_banned_tools)
-        if _tf is not None:
-            self._emit("tool_banned", tool=name, error=_tf["metadata"]["error"],
-                       step=self._steps_taken, rehit=True)
-            return _tf
-        # 螺旋回炉闸（禁用拦截 + run_skill 同名换参连续 K → 判死禁用+置回炉理由）
-        _sg = self._spiral_gate(action, name)
-        if _sg is not None:
-            return _sg
-        #  收尾（评审切片，署名：Loomy agent）：update_plan 触达
-        if name == "update_plan":
-            self._qd_plan_touched = True
-        if (self.config.tool_tier_mode == "tiered" and name in self._defs_by_name
-                and name not in self._core_names and name not in self._activated):
-            self.activate_tools([name])
-        # bash 螺旋断路器（2026-12-10 升级·真短路）——递进阶梯已迁 breakers/bash_spiral.py
-        _bs = _bash_spiral_check(action, self._qd_run_ctx,
-                                 getattr(self, "_disabled_names", None))
-        if _bs["block"] is not None:
-            if _bs["kill"]:
-                self._emit("bash_spiral_disable",
-                           step=self._steps_taken, streak=self._qd_run_ctx.bash_streak)
-                # bash 末级：disable 已生效（bash_spiral 已把 bash 摘出工具面）+ 置回炉理由
-                self._note_bash_kill_replan()
-            return _bs["block"]
-        if _bs["advise"]:
-            self.add_message("user", _bs["advise"])
-        # 换参螺旋断路（补盲区）——判据/文案已迁 breakers/swap_spiral.py
-        _sp_msg = _swap_spiral_check(action, self._qd_run_ctx)
-        if _sp_msg:
-            self.add_message("user", _sp_msg)
+        # P1-3（2026-12-28）：并行工具 worker 会并发执行本段 ⇒ 所有共享运行态
+        # （RunContext 断路器计数 / 偏离计数 / 熔断台账 / 提示集合）收进运行态锁。
+        with self._qd_lock():
+            # P1（2026-12-10 审计）技能调用语句偏离检测——已迁 breakers/skill_deviation.py
+            _sd = _sd_check(action, getattr(self, "_qd_declared_calls", None),
+                            getattr(self, "_qd_deviation_count", {}))
+            if _sd["block"] is not None:
+                self._emit("skill_call_deviation", tool=name,
+                            step=self._steps_taken,
+                            deviations=[],
+                            occurrence=_sd["block"]["metadata"]["occurrence"])
+                return _sd["block"]
+            if _sd["advise"]:
+                self.add_message("user", _sd["advise"])
+            # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
+            _np = _no_progress_check(action, self._qd_run_ctx, getattr(self, "_disabled_names", None))
+            if _np is not None:
+                return self._no_progress_block(name, _np)
+            # 工具失败熔断（严格，1 次失败即本轮禁用）——判据已迁 breakers/tool_fail.py
+            _tf = _tf_precheck(action, self._qd_banned_tools)
+            if _tf is not None:
+                self._emit("tool_banned", tool=name, error=_tf["metadata"]["error"],
+                           step=self._steps_taken, rehit=True)
+                return _tf
+            # 螺旋回炉闸（禁用拦截 + run_skill 同名换参连续 K → 判死禁用+置回炉理由）
+            _sg = self._spiral_gate(action, name)
+            if _sg is not None:
+                return _sg
+            #  收尾（评审切片，署名：Loomy agent）：update_plan 触达
+            if name == "update_plan":
+                self._qd_plan_touched = True
+            if (self.config.tool_tier_mode == "tiered" and name in self._defs_by_name
+                    and name not in self._core_names and name not in self._activated):
+                self.activate_tools([name])
+            # bash 螺旋断路器（2026-12-10 升级·真短路）——递进阶梯已迁 breakers/bash_spiral.py
+            _bs = _bash_spiral_check(action, self._qd_run_ctx,
+                                     getattr(self, "_disabled_names", None))
+            if _bs["block"] is not None:
+                if _bs["kill"]:
+                    self._emit("bash_spiral_disable",
+                               step=self._steps_taken, streak=self._qd_run_ctx.bash_streak)
+                    # bash 末级：disable 已生效（bash_spiral 已把 bash 摘出工具面）+ 置回炉理由
+                    self._note_bash_kill_replan()
+                return _bs["block"]
+            if _bs["advise"]:
+                self.add_message("user", _bs["advise"])
+            # 换参螺旋断路（补盲区）——判据/文案已迁 breakers/swap_spiral.py
+            _sp_msg = _swap_spiral_check(action, self._qd_run_ctx)
+            if _sp_msg:
+                self.add_message("user", _sp_msg)
         t0 = _time.perf_counter()
         try:
             result = super().execute_action(action)
@@ -1136,20 +1220,22 @@ class QDAgent(MimocodeAgent):
             self._notify_tool_called(action, None, t0, error=str(e))
             raise
         self._notify_tool_called(action, result, t0)
-        self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill full_path 供回炉复用
-        # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
-        _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
-                                            self._qd_banned_tools,
-                                            _tool_fail_ban_enabled())
+        with self._qd_lock():
+            self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill artifact_path 供回炉复用
+            # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
+            _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
+                                                self._qd_banned_tools,
+                                                _tool_fail_ban_enabled())
+            _ban_err = self._qd_banned_tools.get(name) or "执行失败"
         if _tf_banned:
-            self._emit("tool_banned", tool=name,
-                       error=self._qd_banned_tools.get(name) or "执行失败",
+            self._emit("tool_banned", tool=name, error=_ban_err,
                        step=self._steps_taken, rehit=False)
         if _tf_msg:
             self.add_message("user", _tf_msg)
         # 每步调试输出：P0-1（2026-12-14）从 stdout 改 stderr+env 开关，
         _obs = str(result.get("output", "")) if isinstance(result, dict) else str(result)
-        if os.getenv("QD_STEP_DEBUG", "").strip() not in ("", "0", "false"):
+        from .agent_config import ObserveConfig
+        if ObserveConfig.from_env().step_debug:
             sys.stderr.write(
                 f"[STEP] tool={name} | args={json.dumps(action.get('params', {}), ensure_ascii=False, default=str)[:200]} | obs={_obs[:500]}\n")
         return result
@@ -1183,18 +1269,22 @@ class QDAgent(MimocodeAgent):
         name = str(fn.get("name") or (call or {}).get("tool") or "")
         if not name:
             return
-        streak = getattr(self, "_qd_format_streak", None) or {}
-        n = int(streak.get(name, 0)) + 1
-        streak[name] = n
-        self._qd_format_streak = streak
-        # ⑦ 文案收敛已迁 breakers/format_error.py（方案 P4-1 步 5：首败给
-        # 正确 schema、二偏熔断——台账登记/trace emit 留本方法薄接线）
-        _ban_on = _fe_should_ban(n, _tool_fail_ban_enabled())
-        head = _fe_build_correction(name, exc, n,
-                                    self._qd_render_params(name),
-                                    _tool_fail_ban_enabled())
+        # P1-3（2026-12-28）：并行工具 worker 会并发写 _qd_format_streak /
+        # _qd_banned_tools ⇒ 收进运行态锁。
+        with self._qd_lock():
+            streak = getattr(self, "_qd_format_streak", None) or {}
+            n = int(streak.get(name, 0)) + 1
+            streak[name] = n
+            self._qd_format_streak = streak
+            # ⑦ 文案收敛已迁 breakers/format_error.py（方案 P4-1 步 5：首败给
+            # 正确 schema、二偏熔断——台账登记/trace emit 留本方法薄接线）
+            _ban_on = _fe_should_ban(n, _tool_fail_ban_enabled())
+            head = _fe_build_correction(name, exc, n,
+                                        self._qd_render_params(name),
+                                        _tool_fail_ban_enabled())
+            if _ban_on:
+                self._qd_banned_tools[name] = str(exc)[:200]
         if _ban_on:
-            self._qd_banned_tools[name] = str(exc)[:200]
             self._emit("tool_banned", tool=name, error=str(exc),
                        step=self._steps_taken, rehit=False)
         self.add_message("user", head)
@@ -1315,7 +1405,7 @@ class QDAgent(MimocodeAgent):
         original_chars = len(str(message or "").strip())
         if original_chars <= body_limit:
             return status, message
-        max_attempts = max(1, _safe_env_int("QD_OUTPUT_LENGTH_MAX_RETRIES", 2))
+        max_attempts = max(1, _output_length_max_retries())
         current = str(message or "")
         delivered_chars = original_chars
         attempts_made = 0
@@ -1389,30 +1479,27 @@ class QDAgent(MimocodeAgent):
         # `delivery_check` trace——续跑前后各落一次（第二次 = 续跑后的最终状态），
         # 覆盖率可按 run 聚合进 evaluator。
         if result is None:
-            spec = getattr(self, "_qd_task_spec", None)
-            # v2 双源（2026-12-24 提智）：spec 空（预选退役恒空）⇒ 问句确定性抽取
-            # 期望交付物——「Idle 但交付未覆盖 ⇒ 回炉」质量护栏以零 LLM 成本恢复
-            #（AGENT_FLOW_v2 §2.4 自陈下线代价）。域词在 finance 拔插点；泛问句
-            # 返回 [] 不核对（防误拦）。
-            _dels = (spec or {}).get("deliverables") or []
-            if not _dels:
-                # B1（2026-12-26）：交付物抽取改走组合根（domain_packs.wiring 的
-                # `deliverables` 绑定 + 本轮域门控）——主框架不再直连 finance pack。
-                # step() 无 task 参——从 messages 的 user 段提取 [用户问题] 标记。
-                try:
-                    from .domain_packs import wiring as _wiring
-                    _q = None
-                    for _m in reversed(self.messages or []):
-                        if _m.get("role") == "user":
-                            _c = str(_m.get("content") or "")
-                            _qm = re.search(r"\[用户问题\]\s*\n(.+?)(?:\n\n|\Z)", _c, re.S)
-                            if _qm:
-                                _q = _qm
-                                break
-                    _dels = _wiring.deliverables(
-                        self._run_domains(), (_q.group(1) if _q else "") or "")
-                except Exception:
-                    _dels = []
+            # v2 单源（2026-12-24 提智；E 2026-12-28 收口）：期望交付物一律由
+            # 问句确定性抽取——「Idle 但交付未覆盖 ⇒ 回炉」质量护栏以零 LLM 成本
+            # 恢复（AGENT_FLOW_v2 §2.4 自陈下线代价）。域词在 finance 拔插点；
+            # 泛问句返回 [] 不核对（防误拦）。
+            # B1（2026-12-26）：抽取改走组合根（domain_packs.wiring 的
+            # `deliverables` 绑定 + 本轮域门控）——主框架不再直连 finance pack。
+            # step() 无 task 参——从 messages 的 user 段提取 [用户问题] 标记。
+            try:
+                from .domain_packs import wiring as _wiring
+                _q = None
+                for _m in reversed(self.messages or []):
+                    if _m.get("role") == "user":
+                        _c = str(_m.get("content") or "")
+                        _qm = re.search(r"\[用户问题\]\s*\n(.+?)(?:\n\n|\Z)", _c, re.S)
+                        if _qm:
+                            _q = _qm
+                            break
+                _dels = _wiring.deliverables(
+                    self._run_domains(), (_q.group(1) if _q else "") or "")
+            except Exception:
+                _dels = []
             if _dels:
                 verdicts = delivery_verdicts(
                     _last_assistant_text(self.messages), _dels)
@@ -1504,36 +1591,14 @@ class QDAgent(MimocodeAgent):
             #   Idle（成功）⇒ 结束；非 Idle（失败/截断）⇒ 带摘要回炉重新规划。
             #   上限 QD_PLAN_ROUNDS（默认 3）。
             self._replan_hint = ""       # 每条消息只带本轮产生的回炉摘要（防跨消息残留）
-            self._qd_force_s_name = ""   # R4：锻造成功后，下一轮强制用新技能走 S（机器强制，不等 LLM 判）
-            self._qd_forged_name = None  # 本轮锻造产物技能名（跨轮消费一次）
-            # 换参回炉（2026-12-17）：run 级、跨回炉轮存活，新请求重置
-            self._qd_spiral_banned_skills = set()   # 本轮判死禁用的 run_skill 技能名
-            self._qd_force_replan = ""              # 换参回炉理由（拼进 hint 后消费一次清空）
-            self._qd_last_skill_fp = ""             # 最近成功 run_skill 的 full_path 锚点（复用）
-            # 自适应步数预算：显式 QD_STEP_LIMIT（>0）优先；否则由
-            # `_run_inner` 按「## 执行阶段」步骤数设 5×step+4（上限 QD_PLAN_STEP_CAP=64），
-            # run 结束在 `_run_inner` 的恢复点还原原值。
-            self._qd_step_limit_orig = int(getattr(self.config, "step_limit", 0) or 0)
+            # P1-3（2026-12-28）：请求级状态统一由 RunState.reset_for_run 重置
+            # （含跨回炉存活的 banned_tools/format_streak 与三成本计数器；见 qd_run_state）。
+            self._qd_state.reset_for_run(
+                step_limit=int(getattr(self.config, "step_limit", 0) or 0))
             _cap = _plan_rounds_cap()
-            # H10 修复（2026-12-17 审计）：三成本计数器按**请求**归零（此前每回炉轮
-            # 清零 ⇒ 实际预算 = 标称 × 回炉轮数）——单请求内跨回炉轮累计，预算语义真实。
-            self._qd_run_tokens = 0
-            self._qd_run_steps_total = 0
-            self._qd_run_tool_calls = 0
-            # W-04（2026-12-26）：工具失败熔断台账**按请求**归零。
-            # 原来它们在 `_run_inner` 开头清零，而 `_run_inner` 每个回炉轮都调用一次
-            # ⇒ 回炉把已判死的工具复活，同一个坏工具最多被反复试 QD_PLAN_ROUNDS 次
-            # （熔断形同虚设）。现在跨回炉轮存活，只在新请求起点重置。
-            self._qd_banned_tools = {}
-            self._qd_format_streak = {}
-            # 注：_qd_anchor_state 不在请求起点清空——轮界压缩压的是历史消息，锚点须覆盖
-            # 上一请求留在会话里的已读证据（会话级滚动，封顶见 _qd_note_anchor）。
             # 原始用户问题的最终总字数硬约束；续跑/回炉不得改用摘要重新解析。
             self._qd_output_char_limit = answer_char_limit(
                 str(getattr(self, "last_user_query", "") or task))
-            # §16 A：卡片生效/注入集合按 run 累计（_card_apply 并集写入），此处重置
-            self._qd_cards_active = []
-            self._qd_cards_injected = []
             # K4（2026-12-20）：本 run 的路由域事实（plan_prerun 写入；pre_plan 前即可用）
             # 【H1 修复 2026-12-26】plan_prerun 在 service 侧先跑（并写 _qd_run_domains
             # 供直读断言）；这里从 pending 一次性转移，不能无条件清 []——否则刚路由
@@ -1622,13 +1687,8 @@ class QDAgent(MimocodeAgent):
                 if _round >= _cap:
                     break
                 # 回炉：带完成摘要 / 错误 / 未覆盖项，让规划层重新规划。
-                # 框架结构携带（2026-12-10）：首轮规划的维度/步骤框架原文带进回炉
-                # 提示——否则规划器从零重规划，首轮六维框架漂成五维（1.log seq21）。
-                try:
-                    _prior_text = str(((getattr(self, "_qd_task_spec", None) or {})
-                                       .get("plan_text") or ""))[:1500]
-                except Exception:
-                    _prior_text = ""
+                # E（2026-12-28 缺陷分析 P1-1）：「上一轮规划框架 plan_text」段已删
+                # ——外部规划退役后 plan_text 恒空串，该分支从未产出过内容。
                 self._plan_prerun = False
                 _rec, _rinj = self._card_dispatch("on_replan", round=_round,
                                                      status=status,
@@ -1648,11 +1708,7 @@ class QDAgent(MimocodeAgent):
                     self._replan_hint = (
                         f"第{_round}轮状态={status}；\n"
                         f"上一轮结论摘要：{(message or '')[:1500]}")
-                if _prior_text:
-                    self._replan_hint += (
-                        "\n上一轮规划框架（保持其维度结构，勿漂移）：\n"
-                        + _prior_text[:1200])
-                # 换参回炉（2026-12-17）：把失败手段 + 禁用 + full_path 锚点带进下一轮 task，
+                # 换参回炉（2026-12-17）：把失败手段 + 禁用 + 结果句柄锚点带进下一轮 task，
                 # 让规划层真改路、执行层真禁用（否则回炉复读同一 skill）。
                 _fr = str(getattr(self, "_qd_force_replan", "") or "")
                 if _fr:
@@ -1664,7 +1720,8 @@ class QDAgent(MimocodeAgent):
                     _fp = str(getattr(self, "_qd_last_skill_fp", "") or "")
                     if _fp:
                         self._replan_hint += (
-                            f"\n已有结果落盘(full_path)：{_fp}；据其读明细，勿整段重跑技能。")
+                            f"\n已有结果落盘(artifact_path)：{_fp}；"
+                            "需要明细用 read_artifact(path=…)，勿整段重跑技能。")
                     self._qd_force_replan = ""   # 消费一次（禁用名单/锚点跨轮保留）
                 # 纠偏用计划（2026-12-26 用户裁定：update_plan 的主用途是纠偏，不做开局仪式）：
                 # 回炉 = 已确认跑偏（失败 / 交付未覆盖 / 换参回炉），此时才要求把清单重写为
@@ -1752,6 +1809,13 @@ class QDAgent(MimocodeAgent):
                                reason=_why, chars=len(str(dinj)))
                 else:
                     message = ((message or "") + "\n\n" + dinj)
+            # P0-5 阶段 1（2026-12-28）：交付定稿后**确定性**登记预测 claim（零 LLM），
+            # 成功则附 claim 编号尾注供用户核对；收尾链检测到已登记就只补成本/快照。
+            # 只在 Idle（正常交付）登记——非 Idle 交的是安全文案，不是预测。
+            if status == _RunStatus.IDLE.value:
+                _cnote = self._register_delivery_claims(message)
+                if _cnote:
+                    message = ((message or "") + "\n\n" + _cnote)
             # 收尾只在**最后一轮**（多轮 run 不重复写案例/决策树/trace）
             try:
                 self.trace.emit("tool_face_final", **tool_face_snapshot(self))
@@ -1819,10 +1883,8 @@ class QDAgent(MimocodeAgent):
                 self.trace.emit("purge_transient_control", removed=purged)
             except Exception:
                 pass
-        # K4（2026-12-20）：任务规格必须**在 pre_plan 之前**清空——否则 pre_plan
-        # 的 `_run_domains()` 会读到上一轮残留 spec.domain，把金融卡串进本轮
-        # code/闲聊（域隔离 K4 被绕过）。本轮域事实走 `_qd_run_domains`。
-        self._qd_task_spec = None
+        # E（2026-12-28 缺陷分析 P1-1）：旧 K4 注释里的 `_qd_task_spec = None`
+        # 清零已删（字段本身已移除，域事实只走 `_qd_run_domains`，见 run() 上方转移）。
         # 轮界主动压缩必须在 pre_plan 注入之前（H11 修复 2026-12-26）：原位在
         # pre_plan 之后 ⇒ 刚注入的本轮 advise/工作记忆会被 _do_compact 摘要掉。
         self._qd_budget._maybe_turn_compact()   # F12 轮界主动压缩（fail-open 见 BudgetService）
@@ -1840,45 +1902,28 @@ class QDAgent(MimocodeAgent):
                 "【工作记忆注入】\n" + pinj + "\n"
                 "以上为外置工作记忆参考——据当前任务选取有用条目，不重复上面已记录的探索；"
                 "以本轮工具取数为准。")
-        # 阶段 1（外部规划）已随 v2 预选退役删除（H2 修复 2026-12-26）：旧
-        # `_run_external_plan` 空桩恒返回空 report ⇒ 下游 plan 分支整组恒死、
-        # `_qd_task_spec` 永为 None。本轮域事实改由 `_qd_run_domains` 提供。
+        # 阶段 1（外部规划）已随 v2 预选退役删除（H2 修复 2026-12-26）；
+        # E（2026-12-28）：任务规格字段 `_qd_task_spec` 一并删除，本轮域事实
+        # 只由 `_qd_run_domains` 提供（run() 入口从 pending 一次性转移）。
         # H10 修复（2026-12-17 审计）：三**成本计数器**（tokens/steps_total/
         # tool_calls）**不在此处归零**——_run_inner 每回炉轮调用，开头清零 ⇒
         # 实际预算 = 标称 × QD_PLAN_ROUNDS（3 轮回炉 ⇒ 步数/工具上限放 3 倍）。
         # 它们按**请求**归零（chat→run 入口，见 run() 循环前）——回炉轮内累计，
         # 单 run 预算语义不被回炉放大。只有 `_steps_taken`（mimo 单轮预算）按轮归零。
-        self._qd_run_ctx = RunContext()   # P4-1 步0：轮内断路器状态容器（每 run 新建，
-        # 回炉重置=对象生命周期；替代 _qd_* 手工清零）
+        # P1-3（2026-12-28）：轮次级状态统一由 RunState.reset_for_round 重置
+        # （RunContext/断路器/未覆盖/交付登记/提示集合…；W-04 跨回炉存活的
+        #  banned_tools/format_streak 与按请求累计的成本计数器不在此清）。
+        self._qd_state.reset_for_round()
         # W-04（2026-12-26）：两个熔断台账**不**在此清零（run 级存活）。
         #   `_qd_banned_tools`    = 已判死工具（execute_action 拒用）
         #   `_qd_format_streak`   = 参数级连败计数（write 螺旋）
         # 清零会随回炉复活已熔断工具；按请求归零见 `run()` 入口。
-        # 用 hasattr 判断而非 `or {}`：空 dict 是合法状态（本轮尚无熔断）。
         if not hasattr(self, "_qd_banned_tools"):
             self._qd_banned_tools = {}
         if not hasattr(self, "_qd_format_streak"):
             self._qd_format_streak = {}
-        # Step 0（2026-12-13）：技能偏离计数此前不在重置块里 → 跨轮累计，
-        # 第二次偏离即提前熔断（评审实测）。这里按 run 清零；declared_calls
-        # 在 qd_service._run_sync 预选前清零（它由 prefetch 注入，不能在此清）。
-        self._qd_deviation_count = {}
         self.tool_call_errors = []
         self.current_plan = None       # 计划是 per-run 的（与步数同生命周期）
-        self._qd_task_mode = "数据"    # 任务类型（方法论|数据）：方法论轮走轻路径
-        self._qd_future_date_notified = False  # 日期编造纠偏（每 run 至多一次）
-        self._qd_step_wrapup_notified = False   # 步数将尽收尾守卫（每 run 至多一次）
-        self._qd_uncovered = None      # 本轮闭合核对发现的未覆盖 deliverable（供案例记忆）
-        self._qd_continuation_used = False  # 交付核对续跑闸（每轮至多一次）
-        self._qd_plan_touched = False   # update_plan 是否被模型用过（每轮重置）
-        self._qd_tool_hints = set()     # 本轮已注入契约提示的工具（域包 tool_hints，每轮重置）
-        self._qd_run_ctx.tool_fail_streak = {}     # 同工具连续失败计数（每轮重置）
-        self._qd_run_ctx.tool_fail_notified = {}    # 本轮已提示过的工具（防反复骚扰）
-        self._qd_run_ctx.bash_streak = 0                  # bash 螺旋断路器（每轮重置）
-        self._qd_run_ctx.bash_spiral_notified = False     # 本轮已断路提示（每轮至多一次）
-        self._qd_run_ctx.last_tool = ""                   # 连续同名工具追踪（换参螺旋断路·每轮重置）
-        self._qd_run_ctx.last_tool_streak = 0
-        self._qd_run_ctx.spiral_notified = set()        # 每轮重置（容器字段）
         if self.trace is not None:
             try:
                 self.trace.emit("tool_plan", **self.last_plan_report)
@@ -1909,12 +1954,10 @@ class QDAgent(MimocodeAgent):
         try:
             from .chain.weight_hints import snapshot as _ws
             _dc = (_ws() or {}).get("domain_calib") or {}
-            _dom = str((getattr(self, "_qd_task_spec", None) or {}).get("domain") or "").strip()
-            if not _dom:
-                try:
-                    _rds = self._run_domains()
-                    _dom = str(_rds[0]) if _rds else ""
-                except Exception:  # noqa: BLE001
+            try:
+                _rds = self._run_domains()
+                _dom = str(_rds[0]) if _rds else ""
+            except Exception:  # noqa: BLE001
                     _dom = ""
             _dm = _dc.get(_dom) if _dom else None
             if _dm is not None:
@@ -1965,7 +2008,12 @@ class QDAgent(MimocodeAgent):
             self._steps_taken = 0
             status, message = super().run("请用文字直接给出本轮结论（不要再调用工具）。")
             if not (message or "").strip():
-                status, message = "empty", "（模型未返回文字内容，请重试或换个问法）"
+                # P2-5（2026-12-28）：带 run_key 便于排查（CLI/队列调用方至少可据此定位
+                # 本轮 trace/日志）；前缀保持 `（模型未返回文字内容` 以命中瞬态控制表。
+                _rk = str(getattr(self, "_qd_run_key", "") or "")
+                status, message = "empty", (
+                    "（模型未返回文字内容，请重试或换个问法；run_key=%s）" % (_rk or "无")
+                )
 
         # TODO(结果格式化)·**已摘除**，原因：延迟
         # 这里原先挂 `formatters/`（FinanceFormatter 等）。实测它每次答复后**多发一整轮
@@ -2057,3 +2105,32 @@ class QDAgent(MimocodeAgent):
     # 原因：每次答复多发一整轮 LLM（实测稳态 11.7s），用户裁定去掉。
     # 实现归档在 del/agent_formatters_20261001/；恢复前先读 `_run_inner` 里那个
     #   TODO(结果格式化) 标记的三条前置条件（超时 / 轻量模型 / 可选触发）。
+
+# ── P1-3（2026-12-28）：`_qd_*` 属性统一映射到 RunState 容器 ──────────────────
+# 外部/测试仍按 `agent._qd_xxx` 读写（访问方式不变），但存储只在一处（RunState）；
+# tail_host 的 `_qd_state` 被替换为 frozen TailSnapshot ⇒ 后台写 `_qd_*` 直接报错。
+_MISSING = object()
+
+
+def _install_run_state_properties(cls, names):
+    for _n in names:
+        def _get(self, _n=_n):
+            st = self.__dict__.get("_qd_state")
+            if st is not None:
+                return getattr(st, _n)
+            fb = self.__dict__.get("_qd_fb_" + _n, _MISSING)
+            if fb is _MISSING:
+                raise AttributeError(_n)
+            return fb
+
+        def _set(self, value, _n=_n):
+            st = self.__dict__.get("_qd_state")
+            if st is not None:
+                setattr(st, _n, value)
+            else:
+                self.__dict__["_qd_fb_" + _n] = value
+
+        setattr(cls, _n, property(_get, _set))
+
+
+_install_run_state_properties(QDAgent, _RUN_STATE_FIELDS)

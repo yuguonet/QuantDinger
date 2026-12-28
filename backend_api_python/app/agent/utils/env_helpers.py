@@ -78,7 +78,22 @@ def _env_float(name: str, default: float, *, min_value: float | None = 0.0,
 
 
 def _warn_once(key: str, msg: str, *args: Any) -> None:
-    """同类消息只警告一次（key 去重）。调用方可用日期前缀实现按天去重。"""
+    """同类消息只警告一次（key 去重）；**每次调用都累计 degraded 计数**（P1-5）。
+
+    缺陷分析 P1-5：warn-once 后持续性故障只剩一声告警、之后静默；观测链路自身
+    故障不可察觉。现改为「warn-once + 计数」：日志仍只响一次（防刷屏），但
+    `utils.health.record_degraded` 每次调用都累计，健康度落 `tmp/health.json`。
+    """
+    try:
+        from . import health as _health
+        _detail = ""
+        try:
+            _detail = (msg % args) if args else str(msg)
+        except Exception:
+            _detail = str(msg)
+        _health.record_degraded("warn_once:" + str(key)[:80], _detail)
+    except Exception:
+        pass
     if key in _WARNED:
         return
     _WARNED.add(key)

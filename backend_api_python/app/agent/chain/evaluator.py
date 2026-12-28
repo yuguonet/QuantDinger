@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional
 from contextlib import contextmanager
 
 from app.utils.trading_calendar import CalendarUnavailable, nth_trading_day
-from .schema import DIRECTION_THRESHOLD, Direction, classify_return, is_direction_correct
+from .schema import classify_return
 from . import store
 from . import label_spec as _ls
 from ..utils.env_helpers import _env_int as _env_int_impl
@@ -288,6 +288,26 @@ def _get_actual_return(
         return None
 # 评估执行
 
+def _judge_correct(item: Dict[str, Any],
+                   actual: Dict[str, Any]) -> Optional[bool]:
+    """T+N 回评的**唯一**对错判定点（P0-2，2026-12-28）。
+
+    口径：只认记录方显式声明的 `factors.expect`（up/down）；缺省/either ⇒ None
+    （不进胜率）。旧实现的"按 action 三态方向兜底判定"已删除——它把**没有预测
+    方向声明**的样本也计成对错，污染胜率/权重/酿造三处消费方。
+
+    Args:
+        item: `store.query_pending_verify` 的一行（含 `expect`）。
+        actual: `_get_actual_return` 的产出（含 `pnl_pct`）。
+    """
+    expect = str((item or {}).get("expect") or "").strip().lower()
+    pnl = (actual or {}).get("pnl_pct")
+    if expect not in ("up", "down") or pnl is None:
+        return None
+    p = float(pnl)
+    return (p > 0) if expect == "up" else (p < 0)
+
+
 def _bump_eval_failure(root_id: int):
     """累计单条记录的评估失败次数（写 qd_agent_traces.error，'eval_failed:N' 前缀）。
 
@@ -387,40 +407,22 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock",
                 stats["truncated"] += 1
                 continue
 
-            # 方向映射
-            action_to_dir = {
-                "buy": Direction.BULLISH.value,
-                "sell": Direction.BEARISH.value,
-                "hold": Direction.NEUTRAL.value,
-                "skip": Direction.NEUTRAL.value,
-            }
-            predicted_dir = action_to_dir.get(action, Direction.NEUTRAL.value)
-            actual_dir = actual["direction"]
-
-            # 对错判定（2026-12-21，TraeCode：命中率信号断点修复）
+            # 对错判定（2026-12-21 新口径；2026-12-28 P0-2 收口到单一判定点）
             #
             # 【旧行为为什么判不出】只按 action 的三态方向判：hold/skip ⇒ neutral ⇒
             #   `correct=NULL`。执行型技能的产出是**分层档位**（机会区/观察区/偏空区/
             #   深亏高发区），落库时 action 多为 hold/skip ⇒ 实测 117 行逐票 trace
             #   只有 1 行有 correct，T+N 拿了 pnl 也进不了胜率统计。
             #
-            # 【新口径】记录方（技能）在 `factors.expect` 显式声明期望方向：
-            #   up   ⇒ pnl > 0 为对（选的票确实赚了）
-            #   down ⇒ pnl < 0 为对（该跌的确实跌了，避开即命中）
-            #   either / 缺省 ⇒ 不判定（correct=None，不参与胜率）
+            # 【口径】记录方（技能）在 `factors.expect` 显式声明期望方向：
+            #   up   ⇒ pnl > 0 为对；down ⇒ pnl < 0 为对；either/缺省 ⇒ 不判定。
+            # P0-2（2026-12-28）修复：旧 else 分支仍按 action 方向兜底判对错——
+            #   未声明预测方向的样本被**错误计入胜率**（反馈信号端污染，权重/胜率/
+            #   酿造三处都跟着偏）。现缺省一律 `correct=None`（不进胜率）。
             # 阈值取 0 而非 DIRECTION_THRESHOLD：命中率问的是「赚没赚钱」，
             #   不是「方向有没有超过 0.3% 的成本线」（后者是 agent 看多/看空的口径）。
             # evaluator 不认任何技能名/领域词 —— 只认这个通用字段。
-            _expect = str(item.get("expect") or "").strip().lower()
-            if _expect in ("up", "down") and actual.get("pnl_pct") is not None:
-                _pnl = float(actual["pnl_pct"])
-                correct = (_pnl > 0) if _expect == "up" else (_pnl < 0)
-            else:
-                verdict = is_direction_correct(predicted_dir, actual_dir)
-                if verdict == "neutral":
-                    correct = None
-                else:
-                    correct = verdict == "correct"
+            correct = _judge_correct(item, actual)
 
             from datetime import datetime
             exit_date = None
@@ -440,7 +442,9 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock",
             )
 
             # 写入 skill 子节点验证结果
-            store.update_skill_verify(root_id, actual_dir)
+            # P0-2（2026-12-28）：skill 行**继承根节点判定**（同一笔 T+N 交易），
+            # 不再按 skill 节点自身 direction 重算——那是 skill 层样本恒 0 的根因。
+            store.update_skill_verify(root_id, correct)
 
             # 注：原此处调用 store.update_path_cache(root_id)，但 chain/store.py 中
             # 并不存在该函数（疑似旧版遗留接口），导致每条评估在收尾时抛 AttributeError，
@@ -648,10 +652,7 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 cur.execute("""
                     SELECT t.name as skill_name, t.factors, r.pnl_pct,
                            r.hold_days, t.correct, r.exec_date,
-                           r.id AS root_id,
-                           (SELECT COUNT(*) FROM qd_agent_traces s
-                             WHERE s.root_id = r.id AND s.layer = 'skill'
-                           ) AS skill_node_count
+                           r.id AS root_id
                     FROM qd_agent_traces t
                     JOIN qd_agent_traces r ON r.id = t.root_id
                     WHERE t.layer = 'skill'
@@ -679,19 +680,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                     _rev = _revisions.get(skill_name)
                     if _rev and _rev.get("revised_at") and exec_date < _rev["revised_at"]:
                         continue
-    
-                    # ★ 阶段4（影子）：成熟标签 → 技能选择事件链。
-                    #   只喂数据不换排序（§6.5 排序消费在阶段 5 才接）。归因纪律
-                    #   （唯一注入+执行+单技能节点）在 skill_events.ingest_trace_labels
-                    #   内执行：多技能 root 标 unattributable 排除，不计失败。
-                    try:
-                        from ..skill_state.skill_events import ingest_trace_labels
-                        ingest_trace_labels(row["root_id"], skill_name, correct,
-                                            skill_node_count=int(
-                                                row.get("skill_node_count") or 1))
-                    except Exception as _ev_e:
-                        logger.debug("[Evaluator] 技能事件标签入库跳过(fail-soft): %s",
-                                     _ev_e)
     
                     # 聚合 skill 交易数据
                     if skill_name not in skill_trades:
@@ -869,17 +857,6 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
                 stats["revised"] = sum(1 for r in _rev_results if r.get("status") == "revised")
         except Exception as _re:
             logger.warning("[Evaluator] 技能修订调度跳过: %s", _re)
-
-    # ★ 阶段4（影子）：版本级技能反馈聚合（幂等重算，只写
-    #   qd_skill_feedback 新表，不碰 qd_agent_weights 任何层）。低于样本门槛
-    #   权重恒 1.0 ⇒ 与无反馈基线一致；阶段 5 才把 weight_of 接进排序。
-    try:
-        from ..skill_state.skill_events import aggregate_feedback
-        _fb = aggregate_feedback()
-        if _fb:
-            stats["skill_feedback_versions"] = len(_fb)
-    except Exception as _fb_e:
-        logger.debug("[Evaluator] 技能反馈聚合跳过(fail-soft): %s", _fb_e)
 
     return stats
 

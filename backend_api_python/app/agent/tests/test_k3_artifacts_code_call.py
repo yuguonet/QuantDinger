@@ -97,6 +97,14 @@ def test_read_artifact_env_default_and_hard_cap(artifact_env, monkeypatch):
     write_artifact_text(run / "long2.txt", "x" * 300)
     # read_artifact 的默认窗口自 2026-12-21 起由 QD_ARTIFACT_READ_BYTES 控制
     # （QD_OBS_MAX_BYTES 只负责 observe 初显的 2KB 窗口，两处语义已分离）。
+    # ★ 2026-12-28：本用例验的是 **LEGACY/env 口径**（默认窗口取 env、硬上限
+    #   QD_OBS_READ_MAX_BYTES 夹取）。2026-12-27 的预算单一来源后，声明了
+    #   QD_CONTEXT_WINDOW（本项目 .env 有 512000）即 AUTO 模式、读取预算按模型
+    #   窗口比例派生、比例型 QD_OBS_* env 被设计性忽略 ⇒ 不断言窗口声明就跑偏。
+    #   故先显式清掉窗口声明，回到 LEGACY 前提再验 env 语义（AUTO 派生见
+    #   test_budget_profile_20261227）。
+    monkeypatch.delenv("QD_CONTEXT_WINDOW", raising=False)
+    monkeypatch.delenv("QD_COMPACT_WINDOW", raising=False)
     monkeypatch.setenv("QD_ARTIFACT_READ_BYTES", "32")
     monkeypatch.setenv("QD_OBS_READ_MAX_BYTES", "8192")
     assert "byte_offset=32" in read_artifact(str(run / "long.txt"))
@@ -336,9 +344,11 @@ def test_metrics_readout_preselection_utility_pairs_each_trace_stream(tmp_path, 
 
     assert result["rounds"] == 3
     assert result["rounds_with_candidates"] == 3
-    assert result["selected_tool_rounds"] == 4
-    assert result["selected_tool_rounds_used"] == 2
-    assert result["selected_tool_rounds_unused"] == 2
+    # 2026-12-28：指标键随 `_preselection_utility` 重构改名（按 task_mode 分桶、
+    # 口径统一为 candidate_pairs*），语义不变，这里同步键名。
+    assert result["candidate_pairs"] == 4
+    assert result["candidate_pairs_used"] == 2
+    assert result["candidate_pairs_unused"] == 2
     assert result["candidate_use_rate"] == 0.5
     assert result["selected_share_of_used_tools"] == 0.6667
     assert result["discovered_unselected_tool_names"] is None

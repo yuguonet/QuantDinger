@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """交付前校验命中的「定向修复」回合（validate → repair → revalidate，2026-12-26）。
 
 【为什么要有】
@@ -21,7 +21,6 @@ num_linter 卡在 pre_deliver 命中确定性 lint 后会给交付文本前置�
 """
 from __future__ import annotations
 
-import os
 import re
 from typing import Optional
 
@@ -52,8 +51,8 @@ _CODE_FENCE_RE = re.compile(r"^```[^\n]*\n?(.*?)\n?```\s*$", re.S)
 
 
 def repair_enabled() -> bool:
-    v = (os.getenv(_REPAIR_ENV) or "").strip().lower()
-    return v not in ("0", "false", "off", "no")
+    from .agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().deliver_repair
 
 
 def _strip_fence(s: str) -> str:

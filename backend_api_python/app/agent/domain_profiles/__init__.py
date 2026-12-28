@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "SubjectProfile", "TimeProfile", "DomainProfile", "ProfileCoverageError",
     "load_profile", "load_profiles", "registered_domains", "kind_to_domain",
-    "register", "epoch", "snapshot", "restore",
+    "subject_code_patterns", "register", "epoch", "snapshot", "restore",
 ]
 
 
@@ -319,3 +319,30 @@ def registered_domains() -> Tuple[str, ...]:
 def kind_to_domain(kind: str) -> str:
     """实体类型 → 领域名（各卡 subject.kind 派生）；未知返回空。"""
     return _KIND_TO_DOMAIN.get((kind or "").strip().lower(), "")
+
+
+_CODE_PAT_CACHE: dict = {"epoch": -1, "pats": ()}
+
+
+def subject_code_patterns() -> Tuple[str, ...]:
+    """聚合各卡 `subject.code_pattern`（去重保序；无卡/无 subject ⇒ ()）。
+
+    供框架侧做"代码形态"通用聚合（避免在 utils/chain 里硬编码 A 股 6 位正则）：
+    调用方按需编译/拼接，领域新增/删除代码形态只改卡片。
+    """
+    ep = epoch()
+    if _CODE_PAT_CACHE.get("epoch") == ep:
+        return _CODE_PAT_CACHE.get("pats") or ()
+    out: list = []
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        subj = prof.subject
+        pat = str(getattr(subj, "code_pattern", "") or "").strip() if subj is not None else ""
+        if pat and pat not in out:
+            out.append(pat)
+    pats = tuple(out)
+    _CODE_PAT_CACHE.update(epoch=ep, pats=pats)
+    return pats

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from ...log import logger
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Literal
+from typing import Any, Dict, List, Optional, Literal, Union
 from ...utils.md_format import _to_md
 from .._provider import ToolResult
 # 显式依赖检查

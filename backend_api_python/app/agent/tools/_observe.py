@@ -40,27 +40,27 @@ from ..runtime.artifacts import (
 # 自动派生：声明窗口（>=64K、工作上限 256K）时 window/inline/summary/preview/表格
 # 行字段/读取/锚点/尾快照按比例放大；未声明时 LEGACY 回退旧默认（2048/0/1024/...）
 # 保持 envless 调用方与既有测试零漂移。模块级常量保留为可变属性（测试可 monkeypatch）。
-from ..runtime.budget import obs_budget as _obs_budget
+from ..agent_config import ObserveConfig as _ObserveConfig
 
-_B = _obs_budget()
-MAX_BYTES = _B["window_bytes"]            # 初显窗口（legacy 2048；AUTO 0.06·W，8~16KB）
-MAX_LINES = _B["max_lines"]               # 同源 read.py max_view_lines（默认 2000）
-PREVIEW_BYTES = _B["preview_bytes"]       # 大结果预览（legacy 1024；AUTO 1~2KB）
-SUMMARY_KEY_BYTES = _B["summary_key_bytes"]
-SUMMARY_BYTES = _B["summary_bytes"]       # 摘要预算（legacy 1024；AUTO 1~8KB）
-SPILL_BYTES = _B["spill_bytes"]
-NAME_RAND = int(os.getenv("QD_OBS_NAME_RAND", "6"))
-SPILL_ALWAYS = os.getenv("QD_OBS_SPILL_ALWAYS", "1").strip().lower() not in ("0", "false", "off")
-RETENTION_DAYS = int(os.getenv("QD_OBS_RETENTION_DAYS", "7"))
+_OC = _ObserveConfig.from_env()
+MAX_BYTES = _OC.window_bytes             # 初显窗口（legacy 2048；AUTO 0.06·W，8~16KB）
+MAX_LINES = _OC.max_lines                # 同源 read.py max_view_lines（默认 2000）
+PREVIEW_BYTES = _OC.preview_bytes        # 大结果预览（legacy 1024；AUTO 1~2KB）
+SUMMARY_KEY_BYTES = _OC.summary_key_bytes
+SUMMARY_BYTES = _OC.summary_bytes        # 摘要预算（legacy 1024；AUTO 1~8KB）
+SPILL_BYTES = _OC.spill_bytes
+NAME_RAND = _OC.obs_name_rand
+SPILL_ALWAYS = _OC.obs_spill_always
+RETENTION_DAYS = _OC.obs_retention_days
 # 小结果整份内联（2026-12-26）：全量 ≤ INLINE_MAX_BYTES 的结果直接整份进上下文；
 # 阈值从工作窗口派生（0.16·W token ×3B/token，8k~24k token → 24~72KB），不再手工配。
-INLINE_MAX_BYTES = _B["inline_max_bytes"]
+INLINE_MAX_BYTES = _OC.inline_max_bytes
 # 落盘与台账基座锚定到模块位置 app/agent（与 final_answers.jsonl 同源），
 # 不随 cwd 漂移：否则从 backend_api_python/ 跑 CLI 会把台账写进 backend_api_python/traces，
 # 与对拍脚本默认读取的 app/agent/traces 错位、新样本装配不到 corpus（根因修复，非补丁）。
 _ARTIFACT_BASE = AGENT_ROOT   # app/agent
-OBS_DIR = os.getenv("QD_OBS_DIR", str(_ARTIFACT_BASE / "tmp" / "tool_output"))
-LEDGER_DIR = os.getenv("QD_OBS_LEDGER_DIR", str(_ARTIFACT_BASE / "traces" / "tool_io"))
+OBS_DIR = _OC.obs_dir
+LEDGER_DIR = _OC.obs_ledger_dir
 
 # footer 文案（§5：标签照抄 read.py，文案按记录语义）
 _F_CAP = "(Output capped at {kb} KB. Showing records {a}-{b} of {total}. Use offset={nxt} to continue.)"
@@ -278,7 +278,7 @@ def _disk_low_error() -> "Optional[str]":
     否则 None。纯读 stat、fail-open——探测失败/路径不存在一律放行（绝不因此阻断工具链）。"""
     try:
         import shutil
-        min_mb = int(os.getenv("QD_OBS_MIN_FREE_MB", "100"))
+        min_mb = int(_ObserveConfig.from_env().obs_min_free_mb)
         if min_mb <= 0:
             return None
         probe = Path(OBS_DIR)
@@ -408,7 +408,7 @@ def _sweep_once() -> None:
         # 下次会重建当前文件）。
         try:
             _trc = Path(_ARTIFACT_BASE) / "traces" / "qd_agent_runs.jsonl"
-            _cap = int(os.getenv("QD_TRACE_MAX_BYTES", "20000000"))
+            _cap = int(_ObserveConfig.from_env().trace_max_bytes)
             if _trc.is_file() and _trc.stat().st_size > _cap:
                 from ..utils.jsonl_io import file_lock
                 with file_lock(_trc):
@@ -481,9 +481,9 @@ def _project_summary(tool_name: Optional[str], payload: Any) -> str:
 # 通用表格投影的确定性上限（与领域无关）：行数 / 每行额外字段数 / 短字符串长度。
 # 三者只影响摘要形状，不改语义：超出行数只标「还有 N 行」，超长字符串整项丢弃
 # （正文仍在 artifact 里，可用 json_paths 定向取回）。
-_GENERIC_MAX_ROWS = _B["table_rows"]
-_GENERIC_MAX_FIELDS = _B["table_fields"]
-_GENERIC_STR_MAX = _B["table_str_max"]
+_GENERIC_MAX_ROWS = _OC.table_rows
+_GENERIC_MAX_FIELDS = _OC.table_fields
+_GENERIC_STR_MAX = _OC.table_str_max
 
 
 def _fmt_num(value: Any) -> str:
@@ -788,6 +788,12 @@ def observe(tool_name: str, args: dict, payload: Any, run_id: Optional[str] = No
         return _observe_impl(tool_name, args, payload, run_id,
                              out_dir=out_dir, ledger_dir=ledger_dir)
     except Exception as e:
+        try:
+            from ..utils.health import record_degraded
+            record_degraded("observe:" + str(tool_name or "unknown")[:60],
+                            f"{type(e).__name__}: {e}")
+        except Exception:
+            pass
         try:
             base = _dump_text(payload, form)
         except Exception:

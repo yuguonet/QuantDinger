@@ -41,8 +41,13 @@ class CompositeResolver(EntityResolver):
 
     def __init__(self, children: List[Union[EntityResolver, Callable]]):
         self._children = [c for c in (children or []) if c]
+        # 本轮回解析失败的子解析器（类名/标签）。P0-4（2026-12-28）：
+        # 失败不再只留一行 warning——调用方（`bridge.resolve`）要拿它判"解析降级"，
+        # 金融域降级时转 clarify，而不是静默按空实体继续。
+        self.errors: List[str] = []
 
     def resolve(self, user_input: str) -> Optional[ResolveResult]:
+        self.errors = []
         results: List[ResolveResult] = []
         ctx = {"entities": [], "entity_types": []}
         for child in self._children:
@@ -50,6 +55,7 @@ class CompositeResolver(EntityResolver):
                 resolver = child(ctx) if callable(child) else child
             except Exception as e:
                 logger.warning("[CompositeResolver] 解析器创建失败，跳过: %s", e)
+                self.errors.append(type(child).__name__)
                 continue
             if resolver is None:
                 continue
@@ -58,6 +64,7 @@ class CompositeResolver(EntityResolver):
             except Exception as e:
                 logger.warning("[CompositeResolver] %s 解析失败，跳过: %s",
                                type(resolver).__name__, e)
+                self.errors.append(type(resolver).__name__)
                 continue
             if r is None:
                 continue

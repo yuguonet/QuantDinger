@@ -94,3 +94,28 @@ def test_card_apply_passes_repair_flag_through_block_metadata():
     block, _inj = QDAgent._card_apply(host, [em], phase="pre_deliver")
     assert block and block["metadata"].get("repair") is True
     assert "【交付前校验·拦截】" in block["output"]
+
+
+def test_card_apply_aggregates_multiple_blocks():
+    """2026-12-28 E2E 审核：多卡同 hook block 不再后者覆盖前者（报告须合并）。"""
+    def _card(cid, prio=0):
+        return CardSpec(id=cid, name=cid, layer="eval", generic=True,
+                        version=1, kind="online", fail_mode="fail-open",
+                        status="active", impl="", hooks=["pre_deliver"],
+                        metrics=[], switch_env="", switch_default="")
+
+    ems = [
+        Emission(card=_card("prediction"), status="active", effects=[
+            Effect("block", {"message": "【预测件不完整】缺动作建议", "repair": True},
+                   terminal=True)]),
+        Emission(card=_card("num_linter"), status="active", effects=[
+            Effect("block", {"message": "【交付前校验·拦截】第1行", "repair": True},
+                   terminal=True)]),
+    ]
+    host = types.SimpleNamespace(trace=None, _qd_cards_active=[],
+                                 _qd_cards_injected=[])
+    block, _inj = QDAgent._card_apply(host, ems, phase="pre_deliver")
+    assert block["metadata"].get("repair") is True
+    assert block["metadata"].get("cards") == ["prediction", "num_linter"]
+    assert "【预测件不完整】" in block["output"]
+    assert "【交付前校验·拦截】" in block["output"]

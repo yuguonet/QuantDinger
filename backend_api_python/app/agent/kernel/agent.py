@@ -336,7 +336,11 @@ class MimocodeAgent(DefaultAgent):
         # user 快照，见 _recent_tool_tail）。原实现把 tool 消息全丢 ⇒ 压缩后数字溯源
         # 语料为空（grounding 误拦）、<path> 锚点丢失（重复取数）；同日修正：不再原样
         # 保留 assistant(tool_calls) 组（会被模型复读重放）与页脚 <context_usage>（过期信号）。
-        keep = int(os.getenv("QD_COMPACT_KEEP_TOOL", "6") or "6")
+        try:
+            from ..agent_config import BudgetConfig
+            keep = int(BudgetConfig.from_env().compact_keep_tool)
+        except Exception:
+            keep = int(os.getenv("QD_COMPACT_KEEP_TOOL", "6") or "6")
         tail_chars = int(getattr(self.config, "compaction_tail_max_chars", 8000) or 8000)
         recent = _recent_tool_tail(self.messages, keep, max_chars=tail_chars)
         # Reassigning self.messages bypasses add_message's file dump; write the

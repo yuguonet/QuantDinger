@@ -269,6 +269,24 @@ def _probe_tool_deps() -> tuple[bool, str]:
     return True, ""
 
 
+def _probe_web_search_engines() -> tuple[bool, str]:
+    """web_search 断言的数据前提：至少一个检索引擎可用（Key/URL 已配）。
+
+    2026-12-28：M8 口径下引擎全缺时 `ToolFaceService._partition_tools` 会把
+    web_search 标 `unavailable` 并**从工具面摘除**（设计如此：探测说不可用就别
+    下发 schema）。此时"不在必注入层"属环境缺件，不是分层回归；环境齐时照常要求
+    它落在必注入层（用真探测判，不搞名字黑名单）。
+    """
+    try:
+        from app.agent.tools._availability import probe_tools
+        info = (probe_tools() or {}).get("web_search") or {}
+        if bool(info.get("available")):
+            return True, ""
+        return False, str(info.get("reason") or "web_search 引擎不可用")[:120]
+    except Exception as e:  # noqa: BLE001 —— 探测自身故障不得误报缺件
+        return True, f"{type(e).__name__}: {e}"
+
+
 _ENV_PROBES = {
     "pg": _probe_pg,
     "stock_directory": _probe_stock_directory,
@@ -276,6 +294,7 @@ _ENV_PROBES = {
     "archive_returns": _probe_archive_returns,
     "posix_shell": _probe_posix_shell,
     "tool_deps": _probe_tool_deps,
+    "web_search_engines": _probe_web_search_engines,
 }
 _ENV_PROBE_CACHE: dict = {}
 
@@ -366,7 +385,11 @@ def test_4_grounding_gate():
         {"content": "结论：贵州茅台现价 1999.0 元，涨幅 99.99%，成交 8888 万股，主力净流入 77.7 亿元。"},
         {"content": "结论：贵州茅台现价 1688.0 元（来源：get_demo_quotes）"},   # 重写
     ])
-    status, result = agent.run("茅台现在多少钱")
+    # ★ 2026-12-28：问法必须命中 finance 域词面（「股票/行情」）——溯源门按
+    #   用户裁定只在显式声明 evidence_review 的域生效（qd_grounding.review_applies），
+    #   「茅台现在多少钱」只命中路由词「多少钱」→ 判 data（无卡片）⇒ 门不适用。
+    #   这不是能力回退，是域门收紧后的口径同步：用域词问法仍须拦住编造数字。
+    status, result = agent.run("贵州茅台股票行情怎么样")
     check("编造数字被拦截重写", agent.model.n_calls == 3)
     check("最终结论用真实数字", "1688.0" in result and "1999.0" not in result)
     check("拦截话术进上下文", any(
@@ -592,7 +615,9 @@ def test_12_retry_independent_budget():
     ])
     svc = QDAgentService(model=model, agent_config={
         "tools": [], "tool_functions": [get_demo_quotes], "step_limit": 2})  # 主轮刚好耗尽
-    resp = asyncio.run(svc.chat("茅台现在多少钱", "s13"))
+    # ★ 2026-12-28：同 test_4——溯源门只对 finance 域生效，问法须含域词
+    #   （「股票/行情」），否则判 data 不触发重写，测不到"重写轮独立预算"本身。
+    resp = asyncio.run(svc.chat("贵州茅台股票行情怎么样", "s13"))
     check("重写轮拿到独立预算", "1688.0" in resp.content and "1999.0" not in resp.content)
     check("重写不被截断文案顶替", "被截断" not in resp.content)
 
@@ -688,7 +713,8 @@ def test_17_tool_tiering():
     check("有按需层工具", bool(on_demand), str(sorted(on_demand))[:200])
     check("按需工具默认不下发", not (on_demand & set(agent.active_tool_names())),
           str(sorted(on_demand & set(agent.active_tool_names()))))
-    check("web_search 属必注入层", "web_search" in core)
+    check("web_search 属必注入层", "web_search" in core,
+          str(sorted(set(core) - {"activate_tools"})[:10]), env="web_search_engines")
     kw = agent.get_model_query_kwargs()
     check("tools 走分层通道", len(kw.get("tools", [])) == len(agent.active_tool_names()))
     # 激活后进入下发清单
@@ -725,8 +751,10 @@ def test_17_tool_tiering():
                            "tool_calls": [{"function": {"name": "code_call",
                                                         "arguments": "{}"}}]}]
         agent.last_user_query = "写一个跑马灯的代码并运行,显示结果"
+        # ★ 2026-12-28：能力已下沉到 GroundingService（qd_grounding.py），
+        #   宿主不再直接持有该方法；走服务实例（旧调用点会 AttributeError）。
         check("代码任务不触发数字溯源门（公共域不计证据）",
-              agent._evidence_review_applies(agent.last_user_query) is False, "")
+              agent._grounding._evidence_review_applies(agent.last_user_query) is False, "")
     except Exception as e:
         check("代码任务不触发数字溯源门", False, f"{type(e).__name__}: {e}")
     finally:
@@ -897,9 +925,9 @@ def test_20b_prefetch_injected_truth():
 def test_21_tool_preselect():
     """run 前只做域路由，工具交模型自选（预选 LLM 已退役）。
 
-    契约：`plan_prerun` 产出的报告 `enabled=False / selected=[] /
-    reason="模型自选工具"`，`plan_text`/`skill` 恒空串；预选实现在
-    PlanService 上**不存在**（防回潮）。工具靠 Layer 1 目录 +
+    契约：`plan_prerun` 产出的报告 `enabled=False / reason="模型自选工具"`，
+    预选时代字段（selected/skill/plan_text/plan_mode）**已删除**、不得复活；
+    预选实现在 PlanService 上**不存在**（防回潮）。工具靠 Layer 1 目录 +
     `search_resources`/`activate_tools` 由模型自行激活。
     """
     print("test 21: 工具面归模型自选（域路由仍在，预选 LLM 已退役）")
@@ -912,10 +940,11 @@ def test_21_tool_preselect():
                         tool_functions=[get_demo_quotes])
         report = agent.plan_prerun("帮我看看茅台的资金流")
         check("报告 enabled=False（无预选 LLM）", report["enabled"] is False, str(report)[:200])
-        check("selected 恒空", report["selected"] == [], str(report["selected"]))
+        check("预选时代字段已删除（selected/skill/plan_text/plan_mode）",
+              not any(k in report for k in
+                      ("selected", "skill", "plan_text", "plan_mode")),
+              str(sorted(report))[:200])
         check("reason 标明模型自选", report["reason"] == "模型自选工具", report["reason"])
-        check("plan_text 为空串", report["plan_text"] == "", str(report["plan_text"]))
-        check("skill 为空串", report["skill"] == "", str(report["skill"]))
         check("QDAgent 上无 _run_external_plan（预选空桩已删）",
               hasattr(agent, "_run_external_plan") is False, "")
         check("报告已落宿主（下游读同一份）",
@@ -1601,93 +1630,6 @@ def test_31_startup_bare_imports():
           not _bad, "不可解析: " + ",".join(_bad))
 
 
-def test_32_skill_injection_progressive():
-    """技能注入：渐进式加载 + 会话级去重 + 路标真实性（2026-10-02 防复发）。
-
-    缺陷回放（审查 `tmp/qd_service.py` 时**实测**发现，非推测）：
-      F1 `resource=` 路标无条件给出，但现网 5 个技能里 **4 个 `list_resources()`
-         为空** ⇒ 诱导模型做一次必然失败的调用（返回 `{"error":"无资源"}`）。
-      F2 指针文案写"（见上方历史）"，而上下文压缩（阈值 `_compaction_threshold`，
-         默认 65536×0.55≈36k）会改写历史、`_skill_seen` 却对此不知情 ⇒
-         压缩后正文永久只剩指针。修法：指针改给 `read_skill(name=...)`
-         不带参数 = 全文（`skill_tools.py` 实测走 `load_body`），模型可自取，
-         不再依赖历史是否还在。
-
-    判据：① 超阈值技能注入块必须带 [技能大纲] + [按需读取]
-          （2026-10-20：注入层改「使用场景 + 小节可选」，标记 [技能目录]→[技能大纲]）
-          ② resource 路标必须与 `list_resources()` 实况一致（防指向空气）
-          ③ 指针必须给出"完整正文"自取方式（防压缩后正文消失）
-          ④ 同会话二次命中→指针；换 session→重新注入（知识型=正文 / 执行型=分发卡片，不串味）
-            （2026-10-14 修正：执行型二次注入是**分发卡片**，
-              不再是「相关技能」正文——旧断言跟 2026-10-10 分叉前行为）
-    """
-    print("\n[test_32] 技能注入渐进式加载（F1/F2 防复发）")
-    try:
-        from app.agent.qd_service import QDAgentService as _Svc, _skill_block as _blk, _SKILL_BODY_CAP as _CAP
-        from app.agent.skills_adapter import QDSkillAdapter
-    except Exception as e:
-        check("可导入 qd_service / qd_skills", False, f"{type(e).__name__}: {e}")
-        return
-
-    _sk = QDSkillAdapter()
-    _big = []
-    for _s in (_sk.list_skills() or []):
-        _n = _s.get("name") if isinstance(_s, dict) else str(_s)
-        try:
-            _b = _sk.load_body(_n) or ""
-        except Exception:
-            _b = ""
-        if len(_b) > _CAP:
-            _big.append((_n, _b))
-    if not _big:
-        # 技能被删/都很小时不误报：本项判据依赖"存在超阈值技能"这一前提
-        check("存在超阈值技能（无则跳过本项判据）", True,
-              f"当前无 >{_CAP} 字符的技能，①②③ 跳过")
-        return
-
-    #  注入层改「使用场景 + 小节可选」后标记改名 [技能大纲]（原 [技能目录]）
-    _no_ol = [_n for _n, _b in _big if "[技能大纲]" not in _blk(_n, _b, _sk)]
-    check(f"超阈值技能注入块含 [技能大纲]（{len(_big)} 个）", not _no_ol, ",".join(_no_ol))
-    _no_rd = [_n for _n, _b in _big if "[按需读取]" not in _blk(_n, _b, _sk)]
-    check("超阈值技能注入块含 [按需读取] 路标", not _no_rd, ",".join(_no_rd))
-
-    _mm = []
-    for _n, _b in _big:
-        try:
-            _has = bool(_sk.list_resources(_n))
-        except Exception:
-            _has = False
-        if ("resource=" in _blk(_n, _b, _sk)) != _has:
-            _mm.append(f"{_n}(有资源={_has})")
-    check("resource 路标与 list_resources 实况一致（防指向空气·F1）",
-          not _mm, ",".join(_mm))
-
-    _svc = _Svc(skills=_sk, agent_config={})
-    # ★ 2026-12-17：换到能真正过注入阈值的现役问法。旧问法「帮我做个选股筛选」
-    #   在技能集重构后掉进 rank 段（只给一行名单，不注正文/卡片）⇒ 没有"首次注入"
-    #   自然也没有"二次指针"，测的就不再是去重。用执行型 market-prediction 的典型
-    #   问法（高分 ⇒ 首次注入分发卡片）。
-    _q = "大盘择时仓位建议"
-    try:
-        _t1, _ = _svc._prefetch(_q, "__t32a__")
-        _t2, _ = _svc._prefetch(_q, "__t32a__")   # 同 session 同问 ⇒ 应去重
-        _t3, _ = _svc._prefetch(_q, "__t32b__")   # 换 session ⇒ 应重注正文
-    except Exception as e:
-        check("_prefetch 可执行", False, f"{type(e).__name__}: {e}")
-        return
-
-    _ptr = "技能指针" in _t2
-    check("同会话二次命中同一技能 → 指针（去重生效）", _ptr, _t2[:120])
-    if _ptr:
-        check("指针给出完整正文自取方式（不依赖历史·F2）",
-              "要完整正文" in _t2, _t2[:160])
-        check("指针不再写'见上方历史'（压缩后会失效）", "见上方历史" not in _t2)
-    check("换 session 重新注入（知识型正文/执行型分发卡片，不串味）",
-          ("相关技能" in _t3 or "技能分发卡片" in _t3) and "技能指针" not in _t3,
-          _t3[:120])
-
-
-
 def test_34_case_memory_wiring():
     """few-shot 金例接线（2026-10-10）：写入侧 record_case + 注入侧 format_case_injection。
 
@@ -2086,151 +2028,21 @@ def test_37_dispatch_ab_harness():
           rc_fail == 1 and rc_pass == 0, f"{rc_fail}/{rc_pass}")
 
 
-def test_38_exec_skill_dispatch_card():
-    """执行型技能注入分叉（2026-10-10）：分发卡片，不注方法论正文。
-
-    事故回放（设计层缺陷，非推测）：渐进式加载对**所有**命中技能一视同仁注正文，
-    包括执行型技能——① 正确姿势是 run_skill 一行
-    派活，正文全量进上下文违背 B 的「O(摘要)」；② 分步方法论诱导模型在主对话
-    硬跑，与 system_template §重活分发抢方向盘。判据：
-      ① 白名单单一真源可读（skill_run.EXECUTABLE_SKILLS，按路径加载防 sys.path 错序）；
-      ② 卡片内容：run_skill 签名 + 入口 + 结果读法 + read_skill 兜底，且短；
-      ③ 集成：执行型命中→卡片且无正文；知识型命中→仍注正文（渐进式加载不被误伤）；
-      ④ 防再断线：_prefetch 必须带执行型分叉。
-    """
-    print("\n[test_38] 执行型技能分发卡片（不注正文）")
-    try:
-        from app.agent.qd_service import _executable_skills, _dispatch_card, QDAgentService as _Svc
-    except Exception as e:
-        check("可导入 qd_service 分发卡片件", False, f"{type(e).__name__}: {e}")
-        return
-
-    # -A3迁移守卫（前置：不依赖磁盘技能目录，删除态也能跑）
-    # 裁定（用户）：qd_system.txt §重活分发只留通用派活指引；空/非空
-    # 结果纪律属技能运行细节 → run_skill 工具说明（工具级契约）+ 分发卡片（技能层）。
-    try:
-        import os as _os_a3
-        _sys_txt = open(_os_a3.path.join(_os_a3.path.dirname(_os_a3.path.abspath(__file__)),
-                                          "..", "prompts", "qd_system.txt"),
-                        encoding="utf-8").read()
-        _sec = _sys_txt.split("## 重活分发", 1)[1].split("\n## ", 1)[0]
-        check("qd_system §重活分发已迁出空/非空纪律细则（P1-A3）",
-              all(w not in _sec for w in ("空结果纪律", "analyzed", "pool_size",
-                                          "report_guide", "≤1", "行情类")),
-              _sec[:200])
-        from app.agent.tools.exec_tools import run_skill as _rs_a3
-        _doc = _rs_a3.__doc__ or ""
-        check("run_skill 工具说明承接空/非空纪律（工具级契约）",
-              "空结果也是结论" in _doc and "再调一次本工具" in _doc
-              and "重验" in _doc and "≤1" in _doc, _doc[:200])
-        _card_md = open(_os_a3.path.join(_os_a3.path.dirname(_os_a3.path.abspath(__file__)),
-                                          "..", "prompts", "dispatch_card.md"),
-                        encoding="utf-8").read()
-        check("dispatch_card.md 空结果条款自持（无 §重活分发 回指）",
-              "空结果" in _card_md and "§重活分发" not in _card_md, _card_md[:160])
-    except Exception as _e_a3:
-        check("P1-A3 迁移守卫可读", False, f"{type(_e_a3).__name__}: {_e_a3}")
-
-    # ① 白名单单一真源
-    wl = _executable_skills()
-    check("执行型白名单可读（返回 skill→(…入口…) 映射）",
-          isinstance(wl, dict), str(type(wl)))
-
-    # ② 卡片内容（对白名单中任一执行型技能取卡片断言；拔插化——动态选取，不硬编码技能名）
-    _any_card_name = sorted(wl)[0] if wl else None
-    if _any_card_name:
-        card = _dispatch_card(_any_card_name, wl[_any_card_name])
-        check(f"卡片含 run_skill 调用签名与结果读法({_any_card_name})",
-              f'run_skill(name="{_any_card_name}"' in card and "full_path" in card, card[:120])
-        check(f"卡片含入口清单与 read_skill 兜底({_any_card_name})",
-              "入口：" in card and f'read_skill(name="{_any_card_name}")' in card, card[:120])
-
-    # ②b/②c 依赖卡片实例——无任何执行型技能时跳过（拔插化：目录不在不算违约）
-    if _any_card_name:
-        # ②b 空结果纪律（补；  迁移）：D-18 的「run_skill 空结果
-        # → 模型回退主对话硬跑 6 个取数工具」老账——原锁 qd_system §重活分发+卡片两处；
-        # 现框架提示词只留通用派活指引，纪律的家=分发卡片（技能层）+ run_skill 工具说明
-        # （前置守卫已锁，不依赖磁盘技能目录）。
-        check("卡片含空结果纪律（analyzed 为空 ⇒ 直接收尾，不回退主对话硬跑）",
-              all(t in card for t in ("空结果", "analyzed", "主对话")), card[-160:])
-
-        # ②c 非空结果纪律（补；  迁移）：run_skill 证据齐后
-        # 主 agent 逐只重拉（实测 11 步/21 万 token/budget_wrapped）的护栏——非空细则
-        # 的家=卡片（report_guide 落笔/只调一次/禁止重验），qd_system 侧已迁出。
-        check("卡片含非空结果纪律（证据齐 ⇒ 直接写结论，禁止逐只重拉 quote/flow/tech）",
-              all(t in card for t in ("非空结果", "禁止", "run_skill")), card[-200:])
-
-    # ③ 集成：技能命中路径的分叉（用假技能注册表 + 直接调 _prefetch，不跑模型）
-    class _FakeSkills:
-        def __init__(self, items):
-            self.items = items            # {name: (description, body)}
-
-        def list_skills(self):
-            return [{"name": n, "description": d} for n, (d, b) in self.items.items()]
-
-        def load_body(self, name):
-            return self.items.get(name, ("", ""))[1]
-
-        def list_resources(self, name=None):
-            return []
-
-        def get_section_headings(self, name):
-            return []
-
-    try:
-        # 2026-12-17：执行型白名单已换（技能集可拔插）——假技能名必须取自
-        # 当前白名单，否则会被当知识型技能注正文（旧用例固定 market-screener，
-        # 该技能目录已不在 ⇒ 误红）。
-        _wl38 = sorted(_executable_skills() or {})
-        if not _wl38:
-            check("执行型技能存在（分叉集成前置）", False, "白名单为空")
-            return
-        _exec38 = _wl38[0]
-        _svc38 = _Svc(model=ScriptedModel([{"content": "ok"}]),
-                      skills=_FakeSkills({
-                          _exec38: ("从a股全市场筛选短线标的的批量流水线",
-                                     "METHOD_BODY_MARKET_SCANNER_V1 步骤一…步骤九"),
-                          "auto-stock-analyze": ("对单只a股标的开展多周期技术面资金面基本面综合诊断",
-                                                  "METHOD_BODY_STOCK_ANALYZE_V1 第一步…"),
-                      }), agent_config={"tools": []})
-        task1, rep1 = _svc38._prefetch("帮我从a股全市场筛选短线标的", "s38a", None)
-        check("执行型命中→分发卡片且正文不注入",
-              f"技能分发卡片：{_exec38}" in task1
-              and "METHOD_BODY_MARKET_SCANNER" not in task1, task1[:200])
-        check("留痕记录技能块（kind=skill，含卡片）",
-              any(b.get("kind") == "skill" and b.get("injected")
-                  for b in (rep1.get("blocks") or [])), str(rep1)[:160])
-        task2, _ = _svc38._prefetch("帮我分析一下贵州茅台600519技术面资金面基本面",
-                                    "s38b", None)
-        check("知识型命中→仍注正文（渐进式加载不被误伤）",
-              "相关技能：auto-stock-analyze" in task2
-              and "METHOD_BODY_STOCK_ANALYZE" in task2, task2[:200])
-    except Exception as e:
-        check("分叉集成可跑", False, f"{type(e).__name__}: {e}")
-
-    # ④ 防再断线
-    import inspect as _inspect
-    _src = _inspect.getsource(_Svc._prefetch)
-    check("_prefetch 带执行型分叉（防回退成一律注正文）",
-          "_dispatch_card(" in _src and "_executable_skills(" in _src, "")
-
-
 def test_39_skill_weight_multiplier():
     """差距 G 验收（2026-10-10）→ 阶段 5 改制（2026-10-19，方案 §14.3）。
 
-    【改制说明】原验收钉「_rank_skills 权重乘子」——该乘子的数据源
-    `qd_agent_weights.layer='skill'` 已实锤为死链（权重全 1.0 且 n=0、
-    键名错配，阶段 0 基线），且 §14.3 要求技能候选排序的反馈收敛到新链
-    唯一读口 `skill_events.weight_of()`（qd_skill_feedback），旧读口摘除、
-    避免排序双账本。
+    【改制说明】原验收钉「_rank_skills 权重乘子」——该乘子随阶段 5 摘除，
+    排序回归纯确定性（不乘任何权重）。
+    2026-12-28（P0-2 方案 A）：版本级影子链 `qd_skill_feedback` 读/写侧**整体
+    下线**（读口零调用方），`skill_events` 不再有 `weight_of`/`aggregate_feedback`。
 
-    本用例改守摘除后的三条不变量（静态/行为均可证）：
+    本用例守摘除后的三条不变量（静态/行为均可证）：
       ① 冷启动（无反馈）⇒ _rank_skills 纯词典分序，2 元组 (分, 名)；
       ② 注入阈值仍消费 _rank_skills 的原始分（_prefetch 源码防回退）；
-      ③ 旧 layer='skill' 排序读口确已摘除（qd_service 无 _skill_weight /
-         weight_hints / 旧读调用）——排序仅读新反馈 API（§14.3 验收原文）。
+      ③ 旧 layer='skill' 排序读口确已摘除，且**禁止回接**已下线的影子链符号
+         （weight_of / snapshot / feedback_detail）。
     """
-    print("\n[test_39] 技能排序：旧权重乘子摘除 + 新反馈唯一读口（G→阶段5）")
+    print("\n[test_39] 技能排序：纯确定性（无权重乘子，无影子反馈链回接）")
     try:
         from app.agent import qd_service as QS
     except Exception as e:
@@ -2262,11 +2074,11 @@ def test_39_skill_weight_multiplier():
         check("注入阈值取分量（ranked_pairs[0][0]，无乘子、不过滤）",
               "ranked_pairs[0][0]" in _src and "_rank_skills(" in _src, "")
 
-        # ③ 旧 layer='skill' 排序读口摘除（§14.3 验收原文）。
-        #    判据取调用/导入级（非字样）：docstring 说明「旧链保留」是文档，
-        #    文本断言会把文档误判成回接。⚠ 相对导入的 ImportFrom.module 属性
-        #    是 "chain.weight_hints"（无前导点）⇒ 必须 endswith 匹配；
-        #    别名回接（import weight_of as _whw）改不掉 module 与原名。
+        # ③ 旧 layer='skill' 排序读口摘除（§14.3），且不回接已下线的影子链符号
+        #    （2026-12-28 方案 A）。判据取调用/导入级（非字样）：docstring 说明
+        #    「旧链保留」是文档，文本断言会把文档误判成回接。⚠ 相对导入的
+        #    ImportFrom.module 属性是 "chain.weight_hints"（无前导点）⇒ 必须
+        #    endswith 匹配；别名回接（import weight_of as _whw）改不掉 module 与原名。
         import ast as _ast
         _qs_src = _inspect.getsource(QS)
         _tree = _ast.parse(_qs_src)
@@ -2278,7 +2090,7 @@ def test_39_skill_weight_multiplier():
                      if isinstance(n, _ast.ImportFrom)
                      and (n.module or "").endswith("weight_hints")
                      for a in n.names}
-        check("qd_service 不再读 qd_agent_weights.layer='skill' 排序",
+        check("qd_service 不读旧 skill 权重层，也不回接已下线影子链符号",
               "_skill_weight" not in _qs_src
               and not any(m.endswith("weight_hints") for m in _mods)
               and not _wh_names
@@ -2859,12 +2671,10 @@ if __name__ == "__main__":
               test_29_module_single_instance,
               test_30_toolface_import_health,
               test_31_startup_bare_imports,
-              test_32_skill_injection_progressive,
               test_34_case_memory_wiring,
               test_35_returns_contract_archive,
               test_36_capability_bench,
               test_37_dispatch_ab_harness,
-              test_38_exec_skill_dispatch_card,
               test_39_skill_weight_multiplier,
               test_40_c3p_wiring_and_r2_guard,
               test_42_env_keys_conservative_audit,

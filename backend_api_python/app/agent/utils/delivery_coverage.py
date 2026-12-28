@@ -13,6 +13,11 @@
 （纯中文关键词短语如"资金流向"按纯定性跳过——沿原实现拍板的边界）。
 参与后再分两种可判形态：
   A 计数型（"含10只具体代码"/"3个候选工具"）：答案里 distinct 6 位代码数 ≥ N；
+  A2 条目型（2026-12-28 P0-3 新增，"3 条要点"）：单位**条** = 条目计数，
+    判定 = 答案里的编号/项目符号行数（或中文序数"第一/第二…"）≥ N。
+    与 A 分开的理由：清单型交付（"给三条理由"）数的是**条目**，不是标的代码；
+    沿用 A 会把"3 条理由"错判成"要 3 只股票"（恒 missing ⇒ 误触发回炉）。
+    单位"只/个"保持 A 口径**冻结**（历史 deliverables 里"3 个代码"依赖它）；
   B 关键词型（仅对**自带锚点**的 deliverable 生效，如"近5日资金流向"）：
     deliverable 的中文二元组滑窗任一出现在答案里，且命中处 ±40 字符内有
     数字 ⇒ covered；有词无数字同样 missing（只有数字不算交付——那可能
@@ -45,8 +50,52 @@ _ID_TOKEN_RE = re.compile(
     r"|\b[\w-]+\.[\w-]+\b"
 )
 
-_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")
-_COUNT_RE = re.compile(r"(\d+)\s*[只个条目]")
+_CODE_RE_FALLBACK = re.compile(r"(?<!\d)\d{6}(?!\d)")
+_CODE_RE_CACHE: dict = {"epoch": -1, "re": None}
+
+
+def _code_re():
+    """标的代码正则：聚合各域卡片 `subject.code_pattern`（按注册表 epoch 缓存）。
+
+    2026-12-28 去领域耦合：原硬编码 6 位数字；卡片未声明时回落旧形态（行为不变）。
+    """
+    ep = -1
+    try:
+        from ..domain_profiles import epoch, subject_code_patterns
+        ep = epoch()
+        if _CODE_RE_CACHE.get("epoch") == ep and _CODE_RE_CACHE.get("re") is not None:
+            return _CODE_RE_CACHE["re"]
+        pats = subject_code_patterns()
+    except Exception:
+        pats = ()
+    rx = _CODE_RE_FALLBACK
+    if pats:
+        try:
+            rx = re.compile("|".join("(?:%s)" % p for p in pats))
+        except re.error:
+            rx = _CODE_RE_FALLBACK
+    try:
+        if ep >= 0:
+            _CODE_RE_CACHE.update(epoch=ep, re=rx)
+    except Exception:
+        pass
+    return rx
+# 计数单位参与口径：只/个 = 标的代码计数（冻结）；条 = 条目计数（P0-3）
+_COUNT_RE = re.compile(r"(\d+)\s*([只个条])")
+# 条目计数代理（框架通用、领域无关）：行首编号 / 项目符号 / 中文序数
+_ITEM_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*•·]|\(?\d{1,2}[.、)）]|（\d{1,2}）|[一二三四五六七八九十]{1,3}[、.])")
+_ITEM_ORDINAL_RE = re.compile(r"第[一二三四五六七八九十]{1,3}")
+
+
+def _count_items(text: str) -> int:
+    """答案里的**条目数**（编号/项目符号行 与 中文序数 取大者）。
+
+    为什么取 max：模型可能写"1. … 2. …"也可能写"第一…第二…"，两种都是显式清单；
+    纯散文（无任何标记）计 0 ⇒ 判 missing，属刻意保守（漏交付比多一次有界续跑更贵）。
+    """
+    t = str(text or "")
+    return max(len(_ITEM_LINE_RE.findall(t)), len(_ITEM_ORDINAL_RE.findall(t)))
 
 
 def _deliverable_covered(d: str, text: str) -> str:
@@ -60,7 +109,9 @@ def _deliverable_covered(d: str, text: str) -> str:
     m = _COUNT_RE.search(d)
     if m:
         n = max(1, int(m.group(1)))
-        return "covered" if len(set(_CODE_RE.findall(t))) >= n else "missing"
+        if m.group(2) == "条":
+            return "covered" if _count_items(t) >= n else "missing"
+        return "covered" if len(set(_code_re().findall(t))) >= n else "missing"
     # 关键词型：deliverable 的中文 2 字组合（二元组滑窗）任一出现在答案里，
     # 且命中处 ±40 字符内有数字 ⇒ covered。中文交付措辞不逐字复现答案
     # （"资金流向" vs 答案写"资金今日净流入"），精确子串过严；二元组+邻近数字
@@ -88,7 +139,7 @@ def delivery_verdicts(text: str, deliverables: list) -> List[Dict]:
     契约要求中文短语）沿用原实现语义判 missing，kind 记 "other"。
 
     Returns:
-        [{"deliverable": str, "kind": "count"|"keyword"|"other",
+        [{"deliverable": str, "kind": "count"|"items"|"keyword"|"other",
           "verdict": "covered"|"missing", "required": Optional[int],
           "found": Optional[int]}]
     """
@@ -101,7 +152,13 @@ def delivery_verdicts(text: str, deliverables: list) -> List[Dict]:
         m = _COUNT_RE.search(d)
         if m:
             n = max(1, int(m.group(1)))
-            found = len(set(_CODE_RE.findall(t)))
+            if m.group(2) == "条":     # 条目型（P0-3）：数编号/序数条目，不数代码
+                found = _count_items(t)
+                out.append({"deliverable": d, "kind": "items",
+                            "verdict": "covered" if found >= n else "missing",
+                            "required": n, "found": found})
+                continue
+            found = len(set(_code_re().findall(t)))
             out.append({"deliverable": d, "kind": "count",
                         "verdict": "covered" if found >= n else "missing",
                         "required": n, "found": found})

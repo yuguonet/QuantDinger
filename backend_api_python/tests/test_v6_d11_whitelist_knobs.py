@@ -124,16 +124,6 @@ def _reset_cache():
     sys.modules.pop("app.agent.scripts.skill_run", None)
 
 
-def test_executable_skills_matches_single_source(_reset_cache):
-    """真源 = 技能目录（自动发现）⇒ 两处读到的映射必须完全一致。"""
-    from app.agent.scripts.skill_run import EXECUTABLE_SKILLS as WL
-    got = qs._executable_skills()
-    assert got == dict(WL), "取到的白名单必须等于真源（不是抄一份）"
-    assert got, "可执行技能名单为空（技能目录自动发现失效）"
-    assert all("_" not in k for k in got), (
-        f"EXECUTABLE_SKILLS 键应为连字符口径（与目录名统一）：{sorted(got)}")
-
-
 def test_qd_service_does_not_read_skill_run(_reset_cache):
     """qd_service 不得回读 skill_run 的懒导出（否则真源又分叉成两处）。
 
@@ -255,24 +245,6 @@ def test_canonical_skill_name_tolerates_none_info():
             return None
 
     assert qs._canonical_skill_name(_NoneSkills(), "x") == "x"
-
-
-def test_executable_lookup_hits_after_normalization():
-    """核心回归：白名单键与显示名同口径 kebab；归一化幂等且必命中。
-
-    改名（2026-10-14 kebab）后键==显示名，原"直查必 miss"前提已失效；本守卫改为
-    钉住：①白名单键就是连字符口径；②归一化后的名字仍是白名单里的有效键。
-    """
-    wl = qs._executable_skills()
-    assert wl, "EXECUTABLE_SKILLS 为空（技能目录自动发现失效）"
-    _name = sorted(wl)[0]
-    assert "_" not in _name, (
-        f"EXECUTABLE_SKILLS 键应为连字符口径（与显示名/目录名统一）：{sorted(wl)}")
-    fk = _FakeSkillsNames({_name: _name})
-    canon = qs._canonical_skill_name(fk, _name)
-    assert canon == _name, "归一化应幂等（显示名==目录名）"
-    assert wl.get(canon) is not None, (
-        "归一化后未命中 EXECUTABLE_SKILLS ⇒ _prefetch 会退化为灌正文（分发卡片功能失效）")
 
 
 # ── ④ 技能卡片 ↔ 工具激活解耦（2026-10-14）────────────────────────

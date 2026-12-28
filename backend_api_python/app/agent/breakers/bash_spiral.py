@@ -60,7 +60,7 @@ def check(action: dict, ctx: RunContext,
     ctx.bash_streak = streak
     # H12 修复（2026-12-17 审计）：阈值**单一源**——YAML 声明（anti_pattern
     # common.yaml bash_spiral trigger 的 advise_gte/block_gte/disable_gte）
-    # 为默认，env QD_BASH_* 仅作覆盖。此前 YAML（4/7/10）与 breaker env
+    # 为默认，各阈值 env 仅作覆盖。此前 YAML（4/7/10）与 breaker env
     # 双阈值并存 ⇒ 调参漂移（改一边另一边静默不同步）。声明即默认，覆写走 env。
     _kill = breaker_env("QD_BASH_DISABLE_STREAK", _yaml_thresholds()[2])
     _block = breaker_env("QD_BASH_BLOCK_STREAK", _yaml_thresholds()[1])

@@ -142,6 +142,11 @@ def test_run_sync_real_serializes_same_session(monkeypatch):
 
     def _make_agent(sid):
         class _FA:
+            def plan_prerun(self, task):
+                # P0-6（2026-12-28）：桩必须实现预跑接口——缺它会让 `_run_sync` 走
+                # 降级重路由（真实 domain_router 网络调用），把跨会话并行断言拖成串行。
+                return {}
+
             def run(self, task):
                 with ev_lock:
                     events.append(("enter", sid, time.perf_counter()))

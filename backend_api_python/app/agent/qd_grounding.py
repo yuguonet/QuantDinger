@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 #   固定文案，用户拿不到任何答案（重写链同样只看到被截断的语料，成功率被压死）。
 #   现口径：hold 只在原结论前加【未通过证据自审·理由】标注，**不再二次重写、不再
 #   隐藏原文**——数字已由 grounding 门核过溯源，证据强弱属判断问题，交用户裁决。
+# 【P0-5 阶段 2（2026-12-28）预测句分流】见下方 `forecast_exempt_from_hold`：
+#   已按契约格式写出预测（`T+1看多(把握65%)` / `P(T+1涨)=0.62`）的交付把
+#   「暂不判断」hold 降为 pass —— 避免自审把弱预测推成不判断、模型只交历史盘点。
+#   概率本身的可溯源性由 `utils/grounding.check_probability_grounding` 另核。
 # 【fail-open 纪律】任何异常(模型调用失败 / 解析失败 / 输出为空) ⇒ 静默
 #   跳过让 original status/message 原样返回,不阻塞主链。
 _EVIDENCE_REVIEW_ENV_KEY = "QD_EVIDENCE_REVIEW"
@@ -62,8 +66,8 @@ def evidence_review_enabled() -> bool:
     A/B 实测（达标者开）：20 条存量真实答案过审查回合,
     判定分布 暂不判断 17/20（85%）——审查对弱结论拦截信号强 ⇒ 达标默认开。
     env QD_EVIDENCE_REVIEW=0/off/false 回退（增量成本 1 次 LLM 调用/答案）。"""
-    v = (os.getenv(_EVIDENCE_REVIEW_ENV_KEY) or "").strip().lower()
-    return v not in ("0", "false", "off", "no")
+    from .agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().evidence_review
 
 
 #  审查适用域（2026-12-17 真实链路复测后加）：只审**事实/判定类**交付。
@@ -171,6 +175,29 @@ _HOLD_ASK_PREFIX_RE = re.compile(r"是否\s*(?:需要|需)?\s*$")
 _HOLD_YES_ANSWER_RE = re.compile(r"\s*(?:是|需要|需|要(?!点))(?![不没])")
 
 
+def forecast_exempt_from_hold(answer: str, verdict: dict) -> dict:
+    """P0-5 阶段 2（2026-12-28）：含契约格式预测句的交付豁免「暂不判断」hold。
+
+    背景：证据自审 prompt 的 ③ 把「置信度<0.5 / 证据链<2」推成「暂不判断」，
+    而项目使命要求交付**前瞻判断**——弱预测被自审推成不判断，模型学乖就只交
+    可溯源历史盘点（缺陷分析 P0-5 第 3 条）。口径（用户 2026-12-28 裁定）：
+    答案里已按契约格式写出预测（`T+1看多(把握65%)` / `P(T+1涨)=0.62`）⇒ 豁免
+    「暂不判断」闸（hold 降为 pass），置信低由交付层降级为情景推演而非静默。
+    非 hold 原样返回；契约解析不可用 fail-open（不改变原 verdict）。
+    """
+    if not isinstance(verdict, dict) or verdict.get("verdict") != "hold":
+        return verdict
+    try:
+        from .chain.claims import extract_horizon_directions, probability_mentions
+        if probability_mentions(answer) or extract_horizon_directions(answer):
+            return {"verdict": "pass",
+                    "reason": "contract_forecast_exempt",
+                    "original_reason": str(verdict.get("reason") or "")[:120]}
+    except Exception:
+        pass
+    return verdict
+
+
 def parse_evidence_verdict(text: str) -> dict:
     """从自审文本解析 verdict（§12 A 改动，纯函数可单测）。
 
@@ -218,11 +245,9 @@ _NUM_RE = re.compile(r"\d")
 
 def _digest_budget() -> int:
     """审查摘要总字符预算（env QD_EVIDENCE_CORPUS_CHARS，非法值回落默认）。"""
-    raw = (os.getenv("QD_EVIDENCE_CORPUS_CHARS") or "").strip()
-    try:
-        return max(_DIGEST_MIN_PER_PART, int(raw)) if raw else _DIGEST_DEFAULT_CHARS
-    except ValueError:
-        return _DIGEST_DEFAULT_CHARS
+    from .agent_config import DeliveryConfig
+    return max(_DIGEST_MIN_PER_PART,
+               DeliveryConfig.from_env().evidence_corpus_chars)
 
 
 _JSON_EXPAND_MIN = 400      # 单行 JSON 正文超过此长度才摊平（小 JSON 原样够读）
@@ -663,7 +688,9 @@ class GroundingService:
                 resp2 = _complete(messages, max_tokens=400, timeout=60.0,
                                   model_kwargs={"thinking": {"type": "disabled"}})
                 content = getattr(resp2, "content", "") or ""
-            return parse_evidence_verdict(str(content).strip())
+            # P0-5 阶段 2：契约格式预测句豁免「暂不判断」hold（见 forecast_exempt_from_hold）
+            return forecast_exempt_from_hold(
+                answer, parse_evidence_verdict(str(content).strip()))
         except Exception as e:
             try:
                 logger.warning("[evidence-review] 反问轮失败(fail-open unknown): %s: %s",
@@ -676,9 +703,10 @@ class GroundingService:
     # 用户实测：复杂问题答案段 95 秒、期间零工具调用 ⇒ 需分辨
     # "规则判定慢" 还是 "重写轮（注入的内核 run 带全上下文）慢"。
     def _g_mark(self, tag: str, t0: float, extra: str = "") -> None:
-        import os as _os, time as _time, logging as _lg
-        if (_os.getenv("QD_GROUND_TIMING") or "").strip() in ("", "0", "false", "False"):
+        from .agent_config import ObserveConfig
+        if not ObserveConfig.from_env().ground_timing:
             return
+        import time as _time, logging as _lg
         try:
             _lg.getLogger("app.agent.grounding").warning(
                 "[GROUND] %s 耗时 %.1fs %s", tag, _time.perf_counter() - t0, extra)

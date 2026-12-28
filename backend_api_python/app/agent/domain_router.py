@@ -45,7 +45,6 @@ plan 直接 chat」，该判定必须先于 plan LLM（`qd_plan.plan_prerun`）�
 from __future__ import annotations
 
 import json
-import os
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -55,12 +54,9 @@ _SYSTEM_HEAD = ("你是任务域路由器。只判断用户消息涉及下列哪
                 "不输出解释。")
 
 
-def _env_on(key: str, default: str = "1") -> bool:
-    return os.getenv(key, default).strip().lower() not in ("0", "false", "no", "off")
-
-
 def enabled() -> bool:
-    return _env_on("QD_DOMAIN_ROUTE")
+    from .agent_config import RouteConfig
+    return RouteConfig.from_env().domain_route
 
 
 def _routes() -> Dict[str, dict]:
@@ -231,12 +227,14 @@ def route_domains(query: str, hint: str = "",
     # 确定性优先（2026-12-20）：正则**单域**命中即定域，省掉一次路由 LLM。
     # 多域命中仍交 LLM——正则没有 primary/多标签优先级信息；无命中同理（含
     # 「闲聊 vs 隐式任务」的判定，必须问 LLM）。
-    if len(hits) == 1 and _env_on("QD_DOMAIN_ROUTE_PATTERN_FIRST", "1"):
+    from .agent_config import RouteConfig
+    _rc = RouteConfig.from_env()
+    if len(hits) == 1 and _rc.domain_route_pattern_first:
         return {"domains": hits, "primary": hits[0], "source": "pattern",
                 "degraded": False}
 
     degraded = False
-    if _env_on("QD_DOMAIN_ROUTE_LLM"):
+    if _rc.domain_route_llm:
         try:
             doms, prim, _raw = _llm_route(text, routes, history=history)
             return {"domains": doms, "primary": prim, "source": "llm",

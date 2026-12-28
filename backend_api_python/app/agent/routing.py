@@ -19,7 +19,7 @@ chain 都只向下依赖。
 
 调用面：
   · chain/claims（薄再导出，历史调用方零改动）
-  · plan/plan_cooc（离线基线的域面）
+  · plan 层（预选退役后已瘦身；路由判定仍是唯一词面域源）
 """
 from __future__ import annotations
 

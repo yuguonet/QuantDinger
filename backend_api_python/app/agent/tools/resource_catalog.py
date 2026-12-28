@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 #  AP.7 并入：旧发现动词内部实现（原 tool_discovery / skill_tools，
 #  函数体逐字保真，仅改 _ 前缀）

@@ -180,6 +180,31 @@ def refresh_decision_summary(decision_id: int) -> None:
         logger.debug("[AccountStore] 反算 decision 汇总失败: %s", e)
 
 
+def update_decision_cost(decision_id: int, *, model: str = "",
+                         total_tokens: int = 0, latency_ms: int = 0) -> None:
+    """补写决策行的成本字段（交付时登记的决策用，2026-12-28 P0-5 阶段 1）。
+
+    【为什么单独 UPDATE】交付时登记发生在主链（claim_id 要立刻给用户核对），
+    此刻拿不到 total_tokens / latency_ms；若那时写 0，事后就无法区分「真实 0」
+    与「未知」⇒ 交付时只写已知字段，成本由 run 收尾一次性补列。
+    fail-open：成本是观测字段，丢了不阻断追责闭环。
+    """
+    if not decision_id:
+        return
+    try:
+        with _conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE qd_agent_decisions SET model = %s, total_tokens = %s,"
+                " latency_ms = %s WHERE id = %s",
+                (model or "", int(total_tokens or 0), int(latency_ms or 0),
+                 int(decision_id)))
+            conn.commit()
+    except Exception as e:
+        logger.debug("[AccountStore] 补写决策成本失败(fail-open): %s: %s",
+                     type(e).__name__, e)
+
+
 def query_due_claims(limit: int = 50, as_of: Optional[date] = None) -> List[Dict[str, Any]]:
     """取到期未判的 claim（含决策上下文，供 judge 看原话）。
 

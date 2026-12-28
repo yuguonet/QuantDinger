@@ -422,7 +422,8 @@ def get_kline(codes, timeframe: str = "1D", days: int = 30, adj: str = "qfq",
 
 # ═══════════════════════════════════════════════════════════
 #  技术面因子（2026-12-27 代码下沉：自 skills/market-prediction/scripts/_factors.py
-#  迁入聚合；评分口径零漂移，金丝雀见 tests/test_factor_migration_parity.py）
+#  迁入聚合；评分口径零漂移由本侧实现自身断言覆盖（原计划的金丝雀从未落地，
+#  技能侧源已移除、无法对拍；2026-12-28 修正幻觉引用））
 # ═══════════════════════════════════════════════════════════
 # 【双模式】rows 传入 = 复用已有序列（get_kline 主路径，取数+评分同源零二次取数）；
 #   rows 缺省 = 自取（技能薄壳路径，market_cn.index.get_index_daily_kline 120 根，

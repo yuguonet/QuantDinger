@@ -7,8 +7,11 @@ chain（隐藏反向依赖，P2-3/P3）；下沉到本包后两边都只向下�
 
 内容职责（无编排/决策逻辑）：
   · `skill_registry` —— 稳定身份 / 生命周期 / 验证门禁 / 事务性发布；
-  · `skill_events`   —— 技能选择事件链 + 版本级效果反馈（`weight_of` 唯一读口）。
+  · `skill_events`   —— 技能选择事件链 + 漏斗观测（selection/injected/executed）。
+
+2026-12-28（方案 A）：`qd_skill_feedback` 版本级反馈影子链已下线（读口零调用方），
+`skill_events` 不再有 aggregate/weight_of；表保留但不再写入。
 
 指令示例：
-    python -m app.agent.skill_state.skill_events --aggregate
+    python -m app.agent.skill_state.skill_events --funnel
 """

@@ -21,9 +21,10 @@
   ② evaluator chain 查询模板经 PostgresCursor 全链路后占位符数与参数数
      一致（不抛 IndexError）；模板里的日期参数必须写成 ``%%s``（防呆：
      有人把 ``%%s`` "简化" 回 ``%s`` 会重新引入 3 占位符 bug）。
-  ③ 无 id 列表（qd_skill_feedback，PK=(skill_id, version)）的 upsert 必须
-     自带 RETURNING，抑制兼容层自动追加的 ``RETURNING id``（与 evaluator
-     qd_agent_weights 各 INSERT 同款约定）。
+  ③ upsert 兼容层语义：ON CONFLICT DO UPDATE 且自带 RETURNING 的模板不被
+     追加 ``RETURNING id``；简单 INSERT…VALUES 仍自动追加（填 lastrowid）。
+     注：原「qd_skill_feedback 无 id 列」专项守卫已随该表写侧于 2026-12-28
+     整体下线（方案 A）删除，表保留但不再写入。
 
 另附源码禁令：evaluator/skill_brewer 不得再出现硬编码
 ``package_prefix="tools"``（2026-10-19 同批修复的工具扫描前缀问题）。
@@ -40,7 +41,6 @@ from app.utils.db_postgres import PostgresCursor
 
 BACKEND = Path(__file__).resolve().parents[1]
 EVALUATOR = BACKEND / "app" / "agent" / "chain" / "evaluator.py"
-SKILL_EVENTS = BACKEND / "app" / "agent" / "skill_state" / "skill_events.py"
 SKILL_BREWER = BACKEND / "app" / "agent" / "chain" / "skill_brewer.py"
 
 
@@ -168,36 +168,9 @@ class TestChainQueryThroughCursor:
             "chain 查询模板的日期参数应为 %%s（转义写法），防 % 格式化错位")
 
 
-# ── ③ 无 id 列表的 upsert 必须自带 RETURNING ──────────────────
+# ── ③ upsert 兼容层语义（RETURNING 追加规则）──────────────────
 
-class TestSkillEventsUpsertReturning:
-    @staticmethod
-    def _strip_line_comments(sql: str) -> str:
-        """剥掉 -- 行注释后再做 RETURNING 断言（注释里提到字样不算数）。"""
-        return "\n".join(
-            line.split("--", 1)[0] for line in sql.splitlines())
-
-    def test_source_has_explicit_returning(self):
-        """skill_events 写 qd_skill_feedback 的 INSERT 必须自带 RETURNING。"""
-        cands = _sql_constants(SKILL_EVENTS, "INSERT INTO qd_skill_feedback")
-        assert cands, "skill_events 中未找到 qd_skill_feedback INSERT"
-        assert all("RETURNING" in c for c in cands), (
-            "qd_skill_feedback 无 id 列，必须自带 RETURNING 抑制兼容层"
-            "自动追加的 RETURNING id（2026-10-19 UndefinedColumn 事故）")
-
-    def test_upsert_not_auto_appended_returning_id(self):
-        """ON CONFLICT DO UPDATE + 自带 RETURNING ⇒ 不再被追加 RETURNING id。"""
-        tmpl = [c for c in _sql_constants(SKILL_EVENTS,
-                                          "INSERT INTO qd_skill_feedback")][0]
-        raw = _FakeRawCursor(insert_row={"skill_id": "auto-agent"})
-        cur = PostgresCursor(raw)
-        cur.execute(tmpl, tuple(["s"] * 10))
-        sql, _ = raw.queries[-1]
-        body = self._strip_line_comments(sql)
-        assert "RETURNING skill_id" in body
-        assert not re.search(r"RETURNING\s+id\b", body), (
-            "兼容层不应再给无 id 列的表追加 RETURNING id")
-
+class TestUpsertReturningCompat:
     def test_simple_insert_still_gets_returning_id(self):
         """反向不变量：简单 INSERT...VALUES 仍自动追加 RETURNING id。
 
@@ -249,18 +222,44 @@ class TestNoHardcodedToolsPrefix:
 
         2026-10-19：这三处自建扫描（sys.path 时代写法）导致 24 个工具模块 +
         2 个元工具全部导入失败。现统一走 ToolProvider.get_or_build()。
+        2026-12-28：evaluator 已无工具面取用（回评取价走 kline_feed/domain_adapter），
+        本用例仍守"不得回退成硬编码扫描"；取用口径见下一个用例。
         """
         assert not self._hardcoded_tools_prefix_calls(path), (
             f"{path.name} 存在硬编码 package_prefix=\"tools\" 的扫描调用，"
             "应改走 ToolProvider.get_or_build()")
 
-    def test_brewer_and_evaluator_use_get_or_build(self):
-        """两处扫描必须走 get_or_build()（前缀从 __module__ 推导）。"""
-        for path in (EVALUATOR, SKILL_BREWER):
+    def test_tool_face_access_goes_through_get_or_build(self):
+        """工具面取用口径：有取用必须 `get_or_build()`；无取用的文件允许为空。
+
+        2026-12-28 定性（守卫脱节修复）：旧断言要求 **evaluator 与 skill_brewer
+        都必须**出现 `get_or_build` 调用。实际 evaluator 的回评取价已迁到
+        `kline_feed` / `domain_adapter`，全文件**零** `ToolProvider` 取用——旧断言
+        是"代码早迁走、声明没跟上"的留桩，不是代码缺陷（同文件上一个用例
+        `test_no_package_prefix_tools` 已守住"不得回退成硬编码扫描"）。
+
+        现口径：任取用点只准 `ToolProvider.get_or_build()`（统一构建口径、前缀由
+        `__module__` 推导）；禁 `get_default()` 绕过与裸实例化。skill_brewer 当前
+        确有取用（酿造校验声明工具），单独钉住。
+        """
+        def _calls_of(path):
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            calls = [
-                n.func.attr for n in ast.walk(tree)
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-            ]
-            assert "get_or_build" in calls, (
-                f"{path.name} 应经 ToolProvider.get_or_build() 取工具面")
+            calls = [n.func.attr for n in ast.walk(tree)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+            ctor = [n for n in ast.walk(tree)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                    and n.func.id == "ToolProvider"]
+            return path.read_text(encoding="utf-8"), calls, ctor
+
+        for path in (EVALUATOR, SKILL_BREWER):
+            src, calls, ctor = _calls_of(path)
+            assert "get_default" not in calls, (
+                f"{path.name} 不得用 get_default() 绕过统一构建口径")
+            assert not ctor, f"{path.name} 不得裸实例化 ToolProvider"
+            if "ToolProvider" in src:
+                assert "get_or_build" in calls, (
+                    f"{path.name} 取工具面必须走 ToolProvider.get_or_build()")
+
+        _, brewer_calls, _ = _calls_of(SKILL_BREWER)
+        assert "get_or_build" in brewer_calls, (
+            "skill_brewer 的酿造/校验扫描应经 ToolProvider.get_or_build() 取工具面")

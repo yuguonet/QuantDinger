@@ -10,7 +10,7 @@
 因此不参与数字溯源；结尾显式禁止引用其中数字——网络数字若被当数据用，
 仍会被溯源门拦下（这正是期望行为）。
 
-【开关】`QD_WEB_REF` = off | shadow | active（默认 active，**一处管三路**）
+【开关】`QD_WEB_REF` = off | shadow | active（默认 off，2026-12-24 用户裁定；一处管三路）
   · off    ：完全关闭（不检索、不注入）
   · shadow ：照常检索并留痕（日志 + 调用方 metric/trace），但**不注入**
               ⇒ 用于对照观测"会注入什么、命中率多少"，不影响线上行为
@@ -24,7 +24,6 @@
 """
 from __future__ import annotations
 
-import os
 import re
 import threading
 import time
@@ -77,8 +76,8 @@ def mode() -> str:
     注意与 `cards/web_ref/card.yaml` 的 `switch.default` 保持同值——两处不一致会
     出现「卡片 active、服务路径不注入」的错位。
     """
-    raw = (os.getenv("QD_WEB_REF") or "").strip().lower()
-    return raw if raw in ("off", "shadow", "active") else "off"
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().web_ref
 
 
 def enabled() -> bool:
@@ -91,28 +90,19 @@ def active() -> bool:
 
 
 # ── 参数旋钮 ──────────────────────────────────────────────────────────
-def _env_int(name: str, default: int) -> int:
-    raw = (os.getenv(name) or "").strip()
-    try:
-        return max(1, int(raw)) if raw else default
-    except ValueError:
-        return default
-
-
 def count() -> int:
-    return _env_int("QD_WEBREF_COUNT", _DEFAULT_COUNT)
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().web_ref_count
 
 
 def max_chars() -> int:
-    return _env_int("QD_WEBREF_MAX_CHARS", _DEFAULT_MAX_CHARS)
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().web_ref_max_chars
 
 
 def _ttl() -> float:
-    raw = (os.getenv("QD_WEB_REF_TTL") or "").strip()
-    try:
-        return float(raw) if raw else _DEFAULT_TTL
-    except ValueError:
-        return _DEFAULT_TTL
+    from ..agent_config import RouteConfig
+    return RouteConfig.from_env().web_ref_ttl
 
 
 # ── query 拼装 ────────────────────────────────────────────────────────

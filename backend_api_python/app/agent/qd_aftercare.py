@@ -41,6 +41,7 @@ from .qd_hooks import current_session_id
 from .utils.jsonl_io import append_jsonl
 from .kernel.model import read_cache_tokens, read_token_stats
 from .qd_config import _safe_env_float as _safe_env_float
+from .agent_config import DeliveryConfig as _DeliveryConfig
 import os
 from concurrent.futures import ThreadPoolExecutor
 
@@ -122,8 +123,8 @@ def _skill_dispatch_name(action: dict) -> str:
 # C3P 证据提取在本网关实测需 80~155 秒（成功）/更久（重试）⇒ 用户干等。
 # 移入后台后答案立刻返回；每 agent 一个**单线程** executor ⇒ 同会话收尾串行、
 # 不重叠，但**不阻塞** run() 返回。`QD_TAIL_ASYNC=0` 可回退同步。
-_TAIL_ASYNC_ON = (os.getenv("QD_TAIL_ASYNC") or "1").strip() not in ("0", "false", "False")
-_TAIL_WAIT_S = _safe_env_float("QD_TAIL_WAIT_S", 300)
+_TAIL_ASYNC_ON = _DeliveryConfig.from_env().tail_async
+_TAIL_WAIT_S = _DeliveryConfig.from_env().tail_wait_s
 
 
 def _tail_executor(agent):
@@ -242,7 +243,7 @@ def wait_tail_grace(grace_s: float = None) -> bool:
     evs = [ev for ev, _f in list(_TAIL_INFLIGHT)]
     # 只等**落库阶段**（flush+intake+案例，实测 ≤1s），不等 C3P（80~155s）。
     g = float(grace_s if grace_s is not None else
-              (os.getenv("QD_TAIL_EXIT_GRACE_S") or 30))
+              _DeliveryConfig.from_env().tail_exit_grace_s)
     deadline = _time.monotonic() + max(0.0, g)
     # 轮询：即使此刻 `_spawn_tail` 还没执行（集合暂空），也给它一段宽限窗口，
     # 因为收尾通常在本函数进入后毫秒级内被提交（run 的异步边界）。
@@ -269,7 +270,7 @@ _ABNORMAL_RUN_STATUS = tuple(s.value for s in (
     _RunStatus.STEP_WRAPPED, _RunStatus.ERROR))
 
 
-_PLAN_DIAG_KEYS = ("reason", "enabled", "parsed", "empty_face", "prerun_retry",
+_PLAN_DIAG_KEYS = ("reason", "enabled", "empty_face", "prerun_retry",
                    "reference", "retry", "route_signal", "domains", "fallback",
                    "route_ms", "plan_ms")
 
@@ -296,12 +297,10 @@ def _plan_diag(report) -> dict:
     """
     if not isinstance(report, dict) or not report:
         return {}
-    out = {k: report.get(k) for k in _PLAN_DIAG_KEYS if report.get(k) not in (None, "", [], {})}
-    try:
-        out["selected_n"] = len(report.get("selected") or [])
-    except Exception:
-        pass
-    return out
+    # P1-1（2026-12-28）：`parsed`/`selected` 随预选退役已从报告删除（恒空桩），
+    # 这里不再摘取——诊断列只留仍由路由真实产出的判据。
+    return {k: report.get(k) for k in _PLAN_DIAG_KEYS
+            if report.get(k) not in (None, "", [], {})}
 
 
 class AftercareService:
@@ -420,11 +419,19 @@ class AftercareService:
         tail_host._collector = collector
         tail_host._steps_taken = _snap["steps"]
         tail_host.tool_call_errors = list(_snap["err"])
-        tail_host._qd_cards_active = list(_snap["cards_active"])
-        tail_host._qd_cards_injected = list(_snap["cards_injected"])
+        # P1-3（2026-12-28）：QDAgent 的运行态收口在 `_qd_state` 对象里 —— 浅拷贝会把
+        # 同一个可变容器共享给后台线程（下轮 run() 重置/append 与 tail 竞争）。
+        # 这里把 tail_host 的 `_qd_state` 换成 frozen 的 TailSnapshot（构造时深拷贝），
+        # 后台只读；若它试图写 `_qd_*` 会直接 FrozenInstanceError（纪律从注释变强制）。
+        _state = getattr(self._host, "_qd_state", None)
+        if _state is not None and hasattr(_state, "snapshot_tail"):
+            tail_host._qd_state = _state.snapshot_tail()
+        else:
+            # stub 宿主（测试）：沿用逐字段复制
+            tail_host._qd_cards_active = list(_snap["cards_active"])
+            tail_host._qd_cards_injected = list(_snap["cards_injected"])
+            tail_host._qd_uncovered = list(getattr(self._host, "_qd_uncovered", None) or [])
         tail_host.current_plan = _deepcopy(getattr(self._host, "current_plan", None))
-        tail_host._qd_task_spec = _deepcopy(getattr(self._host, "_qd_task_spec", None))
-        tail_host._qd_uncovered = list(getattr(self._host, "_qd_uncovered", None) or [])
         tail_host.last_accountability = {}
         tail_host.last_c3p = {}
         tail_service = AftercareService(tail_host)
@@ -591,13 +598,10 @@ class AftercareService:
                     _unc = [str(u) for u in
                             (getattr(self._host, "_qd_uncovered", None) or []) if str(u)]
                     if _unc:
-                        _spec = getattr(self._host, "_qd_task_spec", None) or {}
-                        _dels = [str(d) for d in
-                                 (_spec.get("deliverables") or []) if str(d)]
+                        # E（2026-12-28）：交付清单总量改由问句抽取产出（旧 spec 已删）
+                        # ⇒ 这里只能报"已知未覆盖项"，不再给 N/M 分母。
                         failures.append(
-                            "交付未覆盖 %d/%d 项：%s" % (
-                                len(_unc), max(len(_dels), len(_unc)),
-                                "、".join(_unc[:3])))
+                            "交付未覆盖 %d 项：%s" % (len(_unc), "、".join(_unc[:3])))
                 except Exception:
                     pass
             cost = {
@@ -622,9 +626,8 @@ class AftercareService:
                 cost=cost,
                 confidence=getattr(root, "confidence", None),
                 evidence=_ev if isinstance(_ev, dict) else None,
-                # 任务规格与闭合核对结果随案例入库——
-                # 下一轮同类任务召回时能看到"上次承诺了什么、漏了什么"。
-                task_spec=getattr(self._host, "_qd_task_spec", None),
+                # 闭合核对结果随案例入库——下一轮同类任务召回时能看到"上次漏了什么"。
+                # （E 2026-12-28：task_spec 列保留（历史数据兼容），新案例不再写入规格）
                 uncovered=list(getattr(self._host, "_qd_uncovered", None) or []),
             )
         except Exception as e:
@@ -661,19 +664,35 @@ class AftercareService:
                         str(getattr(collector, "session_id", "") or ""))
             except Exception as _e:
                 logger.debug("[snapshot_context] 曝光上下文跳过: %s", _e)
-            self._host.last_accountability = record_decision(
-                user_query=str(getattr(collector, "user_query", "") or ""),
-                answer=answer,
-                session_id=str(getattr(collector, "session_id", "") or ""),
-                trace_root_id=root_id,
-                run_id=str(getattr(getattr(self._host, "trace", None), "run_id", "") or ""),
-                model=str(getattr(getattr(self._host.model, "config", None), "model_name", "") or ""),
-                total_tokens=int(snapshot["tokens"]),
-                latency_ms=int(getattr(getattr(collector, "_root", None),
-                                       "elapsed_ms", 0) or 0),
-                exec_date=_exec_date,
-                snapshot_context=_snap_ctx,
-            )
+            _pre = getattr(self._host, "_qd_delivery_acc", None)
+            if isinstance(_pre, dict) and _pre.get("tracked") and _pre.get("decision_id"):
+                # P0-5 阶段 1（2026-12-28）：交付时已零 LLM 确定性登记 ⇒ 只补成本与
+                # 冻结快照，**不再抽 claim**（同一预测入库两次会让 T+N 回评与权重双计）。
+                # 注意：这里不能 return——后面的 decision 回填与 skill 事件回填对本路径
+                # 同样适用（2026-12-28 审核修正：早期 return 会让两条旁路被整段跳过）。
+                from .chain.intake import finalize_decision
+                self._host.last_accountability = finalize_decision(
+                    acc=_pre, exec_date=_exec_date,
+                    model=str(getattr(getattr(self._host.model, "config", None),
+                                      "model_name", "") or ""),
+                    total_tokens=int(snapshot["tokens"]),
+                    latency_ms=int(getattr(getattr(collector, "_root", None),
+                                           "elapsed_ms", 0) or 0),
+                    snapshot_context=_snap_ctx)
+            else:
+                self._host.last_accountability = record_decision(
+                    user_query=str(getattr(collector, "user_query", "") or ""),
+                    answer=answer,
+                    session_id=str(getattr(collector, "session_id", "") or ""),
+                    trace_root_id=root_id,
+                    run_id=str(getattr(getattr(self._host, "trace", None), "run_id", "") or ""),
+                    model=str(getattr(getattr(self._host.model, "config", None), "model_name", "") or ""),
+                    total_tokens=int(snapshot["tokens"]),
+                    latency_ms=int(getattr(getattr(collector, "_root", None),
+                                           "elapsed_ms", 0) or 0),
+                    exec_date=_exec_date,
+                    snapshot_context=_snap_ctx,
+                )
         except Exception as e:
             logger.debug("[accountability] 入库跳过(fail-open): %s: %s",
                          type(e).__name__, e)

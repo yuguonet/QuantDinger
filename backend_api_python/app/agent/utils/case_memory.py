@@ -73,44 +73,72 @@ CASE_SCAN_LIMIT = 2000
 CASE_INJECT_TOP_K = int(os.getenv("CASE_INJECT_TOP_K", "3") or "3")
 
 # 任务 taxonomy（改进路线 E / 方案评估 §2.4：金例按任务类型选例的前提）
-# 六类枚举固定顺序（诊断 → 选股 → 板块 → 大盘 → 交易 → 风控），分类结果按此序输出。
-CASE_TAGS: Tuple[str, ...] = (
-    "诊个股", "选股", "板块复盘", "大盘研判", "交易确认", "止损复核",
-)
+# 2026-12-28 去领域耦合（约束第 2 条）：标签枚举与规则词表住域卡片
+# `policy.case_tags` / `policy.case_tag_rules`，框架只做跨卡聚合（按注册表
+# epoch 缓存）。无卡片声明 ⇒ 空（能力降级，不写领域词）。
+_TAXONOMY_CACHE: dict = {"epoch": -1, "tags": (), "rules": ()}
 
-# 规则式分类（零成本、可解释、可回归）：命中即入标签，允许多标签。
-# 为什么不走 LLM 分类：这是**入库侧**的高频路径，加一轮生成等于每个 run 多花一次钱和时延；
-# 词面规则漏一点没关系——标签只做选例加权（检索侧 bonus），不做硬过滤，误分类不会丢案例。
-_TAG_RULES: Tuple[Tuple[str, "re.Pattern"], ...] = (
-    ("止损复核", re.compile(
-        r"止损|割肉|被套|套牢|扛单|补仓|亏损|风控|回撤|要不要卖|还能持有")),
-    ("交易确认", re.compile(
-        r"买入|卖出|加仓|减仓|建仓|清仓|止盈|抄底|下单|挂单|成交|做T|调仓|仓位|进场|入场|出手")),
-    ("选股", re.compile(
-        r"选股|筛选|挑股|金股|潜力股|标的池|股票池|涨停池|哪些(股|标的|票)|"
-        r"什么(股|标的|票)|推荐.{0,4}(股|标的|票)|短线.{0,4}(股|标的|票)")),
-    ("板块复盘", re.compile(
-        r"板块|行业|概念|题材|复盘|情绪周期|梯队|轮动|涨停.{0,2}(家|梯队)")),
-    ("大盘研判", re.compile(
-        r"大盘|上证|沪指|深成指|创业板指|科创|指数|两市|市场情绪|牛熊|行情(走向|趋势)")),
-    ("诊个股", re.compile(
-        r"个股|这只|该股|这只票|技术面|基本面|资金面|筹码|走势|诊断|"
-        r"分析.{0,6}(股票|标的|个股|股|票)|\d{6}")),
-)
+
+def _case_taxonomy():
+    """跨卡聚合 (tags 有序元组, [(tag, compiled_regex), ...])。"""
+    try:
+        from ..domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return (), ()
+    if _TAXONOMY_CACHE.get("epoch") == ep:
+        return _TAXONOMY_CACHE["tags"], _TAXONOMY_CACHE["rules"]
+    tags: list = []
+    rules: list = []
+    for dom in registered_domains():
+        try:
+            prof = load_profile(dom)
+        except Exception:
+            continue
+        pol = getattr(prof, "policy", None) or {}
+        for t in (pol.get("case_tags") or ()):
+            s = str(t or "").strip()
+            if s and s not in tags:
+                tags.append(s)
+        for item in (pol.get("case_tag_rules") or ()):
+            try:
+                tag, pat = item
+            except Exception:
+                continue
+            tag = str(tag or "").strip()
+            if not tag or not pat:
+                continue
+            try:
+                rules.append((tag, re.compile(str(pat))))
+            except re.error:
+                continue
+    out = (tuple(tags), tuple(rules))
+    _TAXONOMY_CACHE.update(epoch=ep, tags=out[0], rules=out[1])
+    return out
+
+
+def __getattr__(name):
+    """兼容旧属性 `CASE_TAGS`（动态取卡片聚合，见 `_case_taxonomy`）。"""
+    if name == "CASE_TAGS":
+        return _case_taxonomy()[0]
+    raise AttributeError(name)
 
 
 def classify_case_tags(query: str, answer: str = "") -> List[str]:
-    """问法 → 任务类型标签（taxonomy 六类，按 CASE_TAGS 固定序返回）。
+    """问法 → 任务类型标签（taxonomy 按卡片声明序返回）。
 
     主判 query；query 判不出时退化用 answer 兜底（短问句"那现在呢"这类
     无信息问法不至于贴空标签）。无命中返回 []——不硬塞"其他"，避免噪声标签
     参与选例加权。
     """
+    tags_all, rules = _case_taxonomy()
+    if not tags_all or not rules:
+        return []
     text = (query or "").strip()
-    tags = [t for t, pat in _TAG_RULES if pat.search(text)]
+    tags = [t for t, pat in rules if pat.search(text)]
     if not tags and (answer or "").strip():
-        tags = [t for t, pat in _TAG_RULES if pat.search(str(answer)[:800])]
-    return [t for t in CASE_TAGS if t in tags]
+        tags = [t for t, pat in rules if pat.search(str(answer)[:800])]
+    return [t for t in tags_all if t in tags]
 # 信号④：聚类最小出现次数 / 最小已验证样本 / correct 率门槛
 CASE_CLUSTER_MIN = 3
 CASE_CLUSTER_MIN_LABELED = 2

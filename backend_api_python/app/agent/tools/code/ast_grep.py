@@ -276,7 +276,7 @@ class AstGrepTool(BaseTool):
                 self._sg_ready_envs.add(env_key)
                 return
             try:
-                host_sg = resolve_host_ast_grep()
+                host_sg = _resolve_host_ast_grep()
             except AstGrepUnavailable as e:
                 raise ToolException(
                     f"ast-grep is not installed in this environment and no binary could be resolved on the "
@@ -379,8 +379,11 @@ def _download(url: str, dest: Path) -> None:
         os.replace(staged, dest)
 
 
-def resolve_host_ast_grep(*, download: bool = True) -> Path:
+def _resolve_host_ast_grep(*, download: bool = True) -> Path:
     """Return a runnable ``ast-grep`` binary on the host, downloading it if needed.
+
+    Args:
+        download: 本地无缓存/无 PATH 命中时是否允许联网下载（False 只查现成件）。
 
     Raises :class:`AstGrepUnavailable` with instructions when no binary can be
     obtained (offline hosts: set ``MIMOAGENT_AST_GREP_PATH``).

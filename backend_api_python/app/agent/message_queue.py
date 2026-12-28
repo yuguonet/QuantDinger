@@ -47,6 +47,12 @@ def _settle(future: Future, result=None, exc: Optional[BaseException] = None) ->
         pass  # 竞态下终态已被别处落下，目的已达成
 
 
+def _wall_timeout_text(timeout) -> str:
+    """墙钟超时的用户可见文案（P0-1：join 超时与内层 TimeoutError 共用一份，避免漂移）。"""
+    return (f"（本轮执行超过墙钟上限 {timeout}s，已中止；"
+            "已取到的数据可继续追问或用于下一步。）")
+
+
 # F4 续跑凭据识别（修 E7 读侧）
 # 已文档化事故：resume.py 落队的凭据 JSON 此前被 worker 当普通用户文本
 # 跑全新任务（finalize_failed 时 nodes.py 主动 enqueue），产出垃圾回复。
@@ -271,78 +277,90 @@ def _worker_loop():
         task["message"] = _rewrite_resume_message(str(task.get("message") or ""))
 
         try:
-            loop = asyncio.new_event_loop()
-            try:
-                # event_cb/step_checks/中断探针统一走 task_agent 会话钩子表
-                # （ 提智 0.7 并发槽位收编：旧 _current_event_cb 全局槽 +
-                # save/restore 模式多 worker 互踩，审计 B1）。
+            # P0-1（2026-12-28）：协程交专用线程自带 loop 执行，本 worker 只 join(timeout)。
+            # 不再自建 loop + wait_for + finally close：超时后 close 会把 chat 内
+            # `to_thread(_run_sync)` 的完成回调打到已关闭的 loop 上（Event loop is closed），
+            # 且取消并不能中断那个工作线程（它仍写记忆/决策）。
+            # event_cb/step_checks/中断探针统一走 task_agent 会话钩子表
+            # （ 提智 0.7 并发槽位收编：旧 _current_event_cb 全局槽 +
+            # save/restore 模式多 worker 互踩，审计 B1）。
 
-                # 协作取消（Ctrl+C 修复）：worker 线程收不到 SIGINT，
-                # 主线程只能置 future 取消位；agent.run 的 step callback 是天然检查点——
-                # 每个 step 边界看一眼 future.cancelled()，命中即中止 run，
-                # 每个 step 边界检查取消位，避免已中断任务继续烧 token。
-                def _cancel_check(_step_data, _t=task):   # bug5 修复：默认参定义时捕获
-                    # 触发源：本 run 的停止位（任意终端 request_stop；CLI Ctrl+C 也归一到此）。
-                    # 不再查 future.cancelled()——Future.cancel 对运行中任务返回 False
-                    # 且不置位（concurrent.futures 语义），查它是坏开关。
-                    # ★ A-02 止血①：按 run_id 查，不是 session——同会话并发的
-                    #   另一个 run 不会被"误杀邻居"。
+            # 协作取消（Ctrl+C 修复）：worker 线程收不到 SIGINT，
+            # 主线程只能置 future 取消位；agent.run 的 step callback 是天然检查点——
+            # 每个 step 边界看一眼 future.cancelled()，命中即中止 run，
+            # 每个 step 边界检查取消位，避免已中断任务继续烧 token。
+            def _cancel_check(_step_data, _t=task):   # bug5 修复：默认参定义时捕获
+                # 触发源：本 run 的停止位（任意终端 request_stop；CLI Ctrl+C 也归一到此）。
+                # 不再查 future.cancelled()——Future.cancel 对运行中任务返回 False
+                # 且不置位（concurrent.futures 语义），查它是坏开关。
+                # ★ A-02 止血①：按 run_id 查，不是 session——同会话并发的
+                #   另一个 run 不会被"误杀邻居"。
+                if is_stop_requested_run(str(_t["run_id"])):
+                    raise _UserInterruptError("user interrupted")
+
+            async def _run_with_events(_t=task):   # bug5 修复：默认参数在定义时捕获 task——
+                #  提智 0.7：并发槽位收编——原 _current_event_cb /
+                # _user_step_callbacks / _INTERRUPT_CHECKS 均“赋值 + finally 恢复”，
+                # 多 worker 并发互踩（A 收尾抹掉 B 的注册 / 陈旧探针串会话误杀，审计 B1）。
+                # 现按 session 注册到 task_agent 会话钩子表 + 线程局部绑定当前 run。
+                from . import qd_agent as _ta_mod
+                _sid = str(_t["session_id"])
+                _ta_mod.bind_run_session(_sid)
+                # P1-1（2026-12-15）：worker 绑本轮 run_id（uuid4，submit 时生成）——
+                # register/unregister 按 run_id 键，run B 注销不伤同会话 run A（B1 根治）。
+                _ta_mod.bind_run_id(str(_t.get("run_id") or ""))
+
+                # 立即停止：工具级中断探针，触发源——会话停止位
+                # （任意终端 request_stop，CLI Ctrl+C 归一到此）。工具守卫每次工具调用进入前执行探针 → step 内即停。
+                def _interrupt_probe():
+                    # 只查本 run 停止位 + interrupt_switch
+                    # （future.cancelled() 对运行中任务恒 False）
                     if is_stop_requested_run(str(_t["run_id"])):
                         raise _UserInterruptError("user interrupted")
+                    _ca = _ta_mod._hooks_now().get("active_agent")
+                    if _ca is not None and getattr(_ca, "interrupt_switch", False):
+                        raise _UserInterruptError("user interrupted")
 
-                async def _run_with_events(_t=task):   # bug5 修复：默认参数在定义时捕获 task——
-                    #  提智 0.7：并发槽位收编——原 _current_event_cb /
-                    # _user_step_callbacks / _INTERRUPT_CHECKS 均“赋值 + finally 恢复”，
-                    # 多 worker 并发互踩（A 收尾抹掉 B 的注册 / 陈旧探针串会话误杀，审计 B1）。
-                    # 现按 session 注册到 task_agent 会话钩子表 + 线程局部绑定当前 run。
-                    from . import qd_agent as _ta_mod
-                    _sid = str(_t["session_id"])
-                    _ta_mod.bind_run_session(_sid)
-                    # P1-1（2026-12-15）：worker 绑本轮 run_id（uuid4，submit 时生成）——
-                    # register/unregister 按 run_id 键，run B 注销不伤同会话 run A（B1 根治）。
-                    _ta_mod.bind_run_id(str(_t.get("run_id") or ""))
+                _ta_mod.register_run_hooks(
+                    _sid,
+                    event_cb=_t.get("event_cb"),
+                    step_checks=[_cancel_check],
+                    probes=[_interrupt_probe],
+                )
+                try:
+                    return await agent.chat(_t["message"], session_id=_t["session_id"])
+                except _UserInterruptError:
+                    raise
+                finally:
+                    # A-02 ③：**先置停止位、再处理钩子**（顺序，双保险）。
+                    # 超时取消（CancelledError）：置停止位让孤儿 run 协作自停，并**保留**钩子
+                    # （方向2，`_run_sync` 真正结束时清理，不在此注销）；正常/用户停止路径：
+                    # 照常注销（避免泄漏）。
+                    # ★ 顺序保证：`request_stop_run` 必须出现在 `unregister_run_hooks` 之前，
+                    #   否则孤儿 run 在钩子断掉后才收到停止位 ⇒ 读不到、停不下来（A-02 缺口）。
+                    import sys
+                    if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                        request_stop_run(str(_t["run_id"]))   # ← 先置停止位
+                    else:
+                        _ta_mod.unregister_run_hooks(_sid)          # ← 仅非超时路径注销
 
-                    # 立即停止：工具级中断探针，触发源——会话停止位
-                    # （任意终端 request_stop，CLI Ctrl+C 归一到此）。工具守卫每次工具调用进入前执行探针 → step 内即停。
-                    def _interrupt_probe():
-                        # 只查本 run 停止位 + interrupt_switch
-                        # （future.cancelled() 对运行中任务恒 False）
-                        if is_stop_requested_run(str(_t["run_id"])):
-                            raise _UserInterruptError("user interrupted")
-                        _ca = _ta_mod._hooks_now().get("active_agent")
-                        if _ca is not None and getattr(_ca, "interrupt_switch", False):
-                            raise _UserInterruptError("user interrupted")
-
-                    _ta_mod.register_run_hooks(
-                        _sid,
-                        event_cb=_t.get("event_cb"),
-                        step_checks=[_cancel_check],
-                        probes=[_interrupt_probe],
-                    )
-                    try:
-                        return await agent.chat(_t["message"], session_id=_t["session_id"])
-                    except _UserInterruptError:
-                        raise
-                    finally:
-                        # A-02 ③：**先置停止位、再处理钩子**（顺序，双保险）。
-                        # 超时取消（CancelledError）：置停止位让孤儿 run 协作自停，并**保留**钩子
-                        # （方向2，`_run_sync` 真正结束时清理，不在此注销）；正常/用户停止路径：
-                        # 照常注销（避免泄漏）。
-                        # ★ 顺序保证：`request_stop_run` 必须出现在 `unregister_run_hooks` 之前，
-                        #   否则孤儿 run 在钩子断掉后才收到停止位 ⇒ 读不到、停不下来（A-02 缺口）。
-                        import sys
-                        if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                            request_stop_run(str(_t["run_id"]))   # ← 先置停止位
-                        else:
-                            _ta_mod.unregister_run_hooks(_sid)          # ← 仅非超时路径注销
-
-                resp = loop.run_until_complete(asyncio.wait_for(_run_with_events(), timeout=task["timeout"]))
-                _settle(future, result=resp.content or "")
-            finally:
-                # 不 close 共享 LLM 客户端（审计）：客户端绑定 event loop 且全局共享，
-                # 任务级 close 会误杀并发 worker 的在途请求，且下一个任务在新 loop 上复用
-                # 已关闭的客户端会随机报 "Event loop is closed"。连接池随进程存活。
-                loop.close()
+            from .utils.async_run import run_coro_blocking
+            _done, _resp, _err = run_coro_blocking(
+                _run_with_events, timeout=float(task.get("timeout") or 0),
+                thread_name="mq-run")
+            if not _done:
+                logger.warning("[MQ] Worker 墙钟超时（%ss），软收尾中止本轮",
+                               task.get("timeout"))
+                try:
+                    request_stop_run(str(task["run_id"]))
+                except Exception as se:
+                    logger.warning("[MQ] 超时后置停止位失败: %s: %s",
+                                   type(se).__name__, se)
+                _settle(future, result=_wall_timeout_text(task.get("timeout")))
+            elif _err is not None:
+                raise _err
+            else:
+                _settle(future, result=_resp.content or "")
         except (Exception, asyncio.CancelledError) as e:
             if isinstance(e, asyncio.CancelledError):
                 logger.warning("[MQ] Worker 任务超时被取消（放行）")
@@ -371,9 +389,7 @@ def _worker_loop():
                 except Exception as se:
                     logger.warning("[MQ] 超时后置停止位失败: %s: %s",
                                    type(se).__name__, se)
-                _settle(future, result=(
-                    f"（本轮执行超过墙钟上限 {task.get('timeout')}s，已中止；"
-                    "已取到的数据可继续追问或用于下一步。）"))
+                _settle(future, result=_wall_timeout_text(task.get("timeout")))
             elif isinstance(e, _UserInterruptError):  # P4-3：字符串匹配契约脆性改 isinstance
                 # 用户停止（CLI Ctrl+C / Web request_stop）：安静收尾。
                 # set_result('') 让仍阻塞在 result() 的调用方立刻解除（不抛给无人等的场景）。

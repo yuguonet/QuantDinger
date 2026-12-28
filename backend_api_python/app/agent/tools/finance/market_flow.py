@@ -457,7 +457,8 @@ def market_flow_daily(days: int = 30, with_factor: bool = False) -> dict:
 
 # ═══════════════════════════════════════════════════════════
 #  资金面因子（2026-12-27 代码下沉：自 skills/market-prediction/scripts/_factors.py
-#  迁入聚合；评分口径零漂移，金丝雀见 tests/test_factor_migration_parity.py）
+#  迁入聚合；评分口径零漂移由本侧实现自身断言覆盖（原计划的金丝雀从未落地，
+#  技能侧源已移除、无法对拍；2026-12-28 修正幻觉引用））
 # ═══════════════════════════════════════════════════════════
 # 【数据路径（用户约束：数据尽量走 data_sources）】flow 摘要经
 #   market_cn.fund_flow_api.market_flow_summary（本地 kline_1m 聚合，底层 data_sources）；

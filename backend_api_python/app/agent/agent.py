@@ -68,9 +68,10 @@ DATABASE_URL      = os.getenv("DATABASE_URL", "")
 # mimo 语义 = 模型查询次数（一次查询可带多个工具调用）。1 轮 ≈ 2~3 次查询,
 # 线性放大 QD_STEP_SCALE（默认 3）；精确控制用 QD_STEP_LIMIT 直接覆盖。
 # （fail-safe）QD_STEP_LIMIT/QD_STEP_SCALE 非数字时回落默认(不抛错)。
-_step_scale = _safe_int("QD_STEP_SCALE", 3)
-_step_limit_raw = (os.getenv("QD_STEP_LIMIT") or "").strip()
-_step_limit = _safe_int("QD_STEP_LIMIT", 0) if _step_limit_raw else 0
+from .agent_config import BudgetConfig as _BudgetConfig
+_bc = _BudgetConfig.from_env()
+_step_scale = _bc.step_scale
+_step_limit = _bc.step_limit
 MAX_TOOL_ROUNDS = _step_limit or max(1, get_agent_max_steps() * max(1, _step_scale))  # 统一常量源 constants.py（审计 B2）
 #历史共享会话名（仅作兼容常量保留；新写入一律经 session_names.normalize_session_id
 #分桶，空值/legacy 'default' 会派生独立桶 —— 见 ，）。
@@ -378,33 +379,33 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
     # 超时停止位此前按 session_id 翻译（_active 仅 worker 路径登记）⇒ 直调
     # 孤儿 run 翻不出目标、全程烧 token 不自停；且会话粒度会误杀同会话邻居 run。
     from app.agent.qd_hooks import ensure_run_id
-    from app.agent.message_queue import _register_active, _clear_active
+    from app.agent.message_queue import _register_active, _clear_active, clear_stop_run
     _run_id = ensure_run_id(session_id)
     _register_active(_run_id, session_id)
-    import asyncio
-    loop = asyncio.new_event_loop()
+    # P0-1 残余（2026-12-28）：直调路径启动时必须清残留停止位（与 MQ worker 的
+    # `clear_stop_run` 对齐）。否则上一轮超时/停止留下的位会被本轮 `ensure_run_id`
+    # 复用到（Flask 请求线程的 ContextVar 会跨请求保留 run_id）⇒ `_run_sync` 的
+    # 步边界探针第一步就抛中断，用户看到的是"再问一次直接空答复"。
+    clear_stop_run(_run_id)
+    from .utils.async_run import run_coro_blocking
     try:
-        coro = agent.chat(message, session_id=session_id)
-        if timeout > 0:
-            try:
-                resp = loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
-            except asyncio.TimeoutError:
-                # P1-3（2026-12-14）+ CR-2：wait_for 超时只取消等待侧协程——worker
-                # 线程仍跑完整轮（继续烧 token）。置**run 级**停止位让 run 在步边界
-                # 协作自停（qd_service 步边界探针读 current_run_id 查 is_stop_requested_run）。
-                from app.agent.message_queue import request_stop_run
-                request_stop_run(_run_id)
-                return "[run_error] 超过 %ss 未完成" % timeout
-        else:
-            resp = loop.run_until_complete(coro)
-        return resp.content or ""
+        # P0-1（2026-12-28）：协程交专用线程自带 loop 执行，本线程只 join(timeout)——
+        # 不再在调用线程 `new_event_loop()+wait_for+close`（超时后 close 会把
+        # `chat` 里 `to_thread(_run_sync)` 的完成回调打到已关闭的 loop 上）。
+        _done, _resp, _err = run_coro_blocking(
+            lambda: agent.chat(message, session_id=session_id),
+            timeout=float(timeout or 0), thread_name="agent-run")
+        if not _done:
+            # P1-3 + CR-2：超时只置**本 run**停止位，让仍在跑的 run 在步边界协作自停；
+            # 提前返回与旧版完全一致的文案（契约不变）。
+            from app.agent.message_queue import request_stop_run
+            request_stop_run(_run_id)
+            return "[run_error] 超过 %ss 未完成" % timeout
+        if _err is not None:
+            raise _err
+        return _resp.content or ""
     finally:
         _clear_active(_run_id)
-        # 不再 close 共享 LLM 客户端（审计）：全局唯一 OpenAILLM 的 AsyncOpenAI
-        # 客户端绑定创建它的 event loop，任务级 close/复用会造成跨 loop 竞态与并发误杀。
-        # 连接池随进程存活，进程退出由 OS 回收； 记录的 "Event loop is closed"
-        # 其根源正是跨 loop 复用 + 任务级 close 的组合，close 只会加重而非解决。
-        loop.close()
 
 
 # ---------- 盘后回溯评估 Worker ----------

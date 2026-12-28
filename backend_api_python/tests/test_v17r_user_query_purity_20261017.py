@@ -10,10 +10,10 @@
 全部以 `[当前时间]` 开头（qd_smoke 直调路径不经 `_prefetch`，故没有
 `[用户问题]` 标记可剥），而 F9 之前的 256 条干净。
 
-【影响面】`collector.user_query` 是两条下游的唯一来源：
-  ① `qd_agent_traces.user_query`（人工复盘"用户到底问了什么"）；
-  ② `plan_stats.record_task_calls` → pairs JSONL（共现权重训练数据 + held-out 召回）。
-⇒ 污染会静默劣化预选权重与召回归因。
+【影响面】`collector.user_query` 是下游唯一来源：`qd_agent_traces.user_query`
+（人工复盘"用户到底问了什么"）。⇒ 污染会静默劣化复盘与按 query 的对账。
+（原文还列了 `plan_stats.record_task_calls` → pairs JSONL：该函数与共现权重支已在
+预选退役时整体删除（2026-12-28 核验全库零命中），不再是本守卫的消费者。）
 
 【根因修法】让 `_make_collector` 在 `_dynamic_context_text` **之前** 拿到原始 task
 （一行重排，零净增行）。`trace.run_start` 仍用 F9 后的 task（审计"模型看到了什么"）。

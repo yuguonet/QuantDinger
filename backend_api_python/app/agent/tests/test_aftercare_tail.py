@@ -121,7 +121,6 @@ def test_async_tail_case_uses_submission_snapshot(monkeypatch):
     host.model.token_stats = SimpleNamespace(total_tokens=7, cache_read_tokens=3)
     host.current_plan = [{"step": "old", "status": "pending"}]
     host._qd_plan_touched = True
-    host._qd_task_spec = {"goal": "old", "deliverables": ["old-deliverable"]}
     host._qd_uncovered = ["old-missing"]
     host._qd_task_mode = "数据"
     host.tool_call_errors = ["old-error"]
@@ -133,7 +132,6 @@ def test_async_tail_case_uses_submission_snapshot(monkeypatch):
     host.model.token_stats.total_tokens = 999
     host.model.token_stats.cache_read_tokens = 999
     host.current_plan = [{"step": "new", "status": "pending"}]
-    host._qd_task_spec = {"goal": "new", "deliverables": ["new-deliverable"]}
     host._qd_uncovered = ["new-missing"]
     host.tool_call_errors = ["new-error"]
     release.set()
@@ -144,10 +142,9 @@ def test_async_tail_case_uses_submission_snapshot(monkeypatch):
     assert row["cost"]["steps"] == 1
     assert row["cost"]["tokens"] == 7
     assert row["cost"]["cached"] == 3
-    assert row["task_spec"]["goal"] == "old"
     assert row["uncovered"] == ["old-missing"]
     assert row["failure_modes"] == [
         "计划未清账：old",
         "工具调用错误：old-error",
-        "交付未覆盖 1/1 项：old-missing",
+        "交付未覆盖 1 项：old-missing",
     ]

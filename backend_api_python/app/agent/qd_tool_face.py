@@ -536,11 +536,12 @@ class ToolFaceService:
         否则等于把全量定义又塞回上下文。
         """
         try:
-            from .qd_config import _safe_env_int
-            if (os.getenv("QD_TOOL_DIRECTORY", "1") or "1").strip() in ("0", "false", "False"):
+            from .agent_config import ObserveConfig
+            _oc = ObserveConfig.from_env()
+            if not _oc.tool_directory:
                 return ""
-            max_tools = _safe_env_int("QD_TOOL_DIRECTORY_MAX", max_tools)
-            max_desc = _safe_env_int("QD_TOOL_DIRECTORY_DESC", max_desc)
+            max_tools = _oc.tool_directory_max
+            max_desc = _oc.tool_directory_desc
             source = list(names if names is not None
                           else (getattr(self._host, "_on_demand_names", None) or []))
             shown = source[:max_tools] if max_tools > 0 else source

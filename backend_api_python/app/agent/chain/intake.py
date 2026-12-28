@@ -33,7 +33,7 @@ from __future__ import annotations
 import os
 import time as _time
 from datetime import date
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from ..log import logger
 
@@ -155,6 +155,54 @@ def _freeze_snapshot(*, decision_id: int, domain: str, model: str,
         return None
 
 
+def _persist_decision(*, session_id: str = "", trace_root_id: Optional[int] = None,
+                      run_id: str = "", domain: str = "", intent: str = "",
+                      user_query: str = "", answer: str = "", model: str = "",
+                      total_tokens: int = 0, latency_ms: int = 0,
+                      gate_reason: str = "", claims: Optional[List[Dict[str, Any]]] = None,
+                      extractor_ver: str = "", exec_date: Optional[date] = None,
+                      snapshot_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """闸门后的统一落库段（decision → claims → 快照 → 汇总）。
+
+    `record_decision`（收尾，LLM 优先）与 `record_delivery_claims`（交付时，
+    规则通道零 LLM）共用本段——两处各写一遍必然漂移（等长同序契约、快照冻结、
+    汇总反算都在这里）。
+    """
+    from . import claims as _claims
+    from . import account_store as _as
+    extracted = list(claims or [])
+    decision_id = _as.save_decision(
+        session_id=session_id, trace_root_id=trace_root_id, run_id=run_id,
+        domain=domain, intent=intent, user_query=user_query, answer=answer,
+        model=model, total_tokens=total_tokens, latency_ms=latency_ms,
+        gate_ver=_claims.GATE_VER, gate_reason=gate_reason)
+    if not decision_id:
+        return {"tracked": False, "reason": "save_decision_failed",
+                "decision_id": None, "claim_ids": [], "claims": extracted,
+                "snapshot_sha": ""}
+    ids = _as.save_claims(decision_id, extracted, extractor_ver=extractor_ver)
+    snapshot_sha = ""
+    if exec_date is not None:
+        snapshot_sha = _freeze_snapshot(
+            decision_id=int(decision_id), domain=domain, model=model,
+            exec_date=exec_date, context=snapshot_context or {},
+            claim_ids=ids, claims=extracted) or ""
+    try:
+        _as.refresh_decision_summary(decision_id)
+    except Exception:
+        pass
+    logger.info("[Intake] 入库 decision=%s domain=%s claims=%d",
+                decision_id, domain, len(ids))
+    # claim_ids 与 claims 等长同序；None 位＝该条未落库，下游 c3p 会跳过归因。
+    # 这里必须显式记一笔——否则"抽取成功但没入库"会完全静默。
+    _miss = sum(1 for i in ids if i is None)
+    if _miss:
+        logger.warning("[Intake] decision=%s 有 %d/%d 条 claim 未落库(跳过归因)",
+                       decision_id, _miss, len(ids))
+    return {"tracked": True, "reason": gate_reason, "decision_id": decision_id,
+            "claim_ids": ids, "claims": extracted, "snapshot_sha": snapshot_sha}
+
+
 def record_decision(*, user_query: str, answer: str, session_id: str = "",
                     trace_root_id: Optional[int] = None, run_id: str = "",
                     model: str = "", total_tokens: int = 0, latency_ms: int = 0,
@@ -185,7 +233,6 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
                            "elapsed_ms": 0.0}
     try:
         from . import claims as _claims
-        from . import account_store as _as
         pol = _policy()
         domain = _claims.classify_domain(user_query, answer)
         out["domain"] = domain
@@ -256,37 +303,111 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
                 }])
         except Exception:
             pass
-        decision_id = _as.save_decision(
+        _persisted = _persist_decision(
             session_id=session_id, trace_root_id=trace_root_id, run_id=run_id,
             domain=domain, intent=intent, user_query=user_query, answer=answer,
             model=model, total_tokens=total_tokens, latency_ms=latency_ms,
-            gate_ver=_claims.GATE_VER, gate_reason=reason)
-        if not decision_id:
-            out["reason"] = "save_decision_failed"
-            return out
-        ids = _as.save_claims(decision_id, extracted,
-                              extractor_ver=extractor_ver)
-        out["snapshot_sha"] = _freeze_snapshot(
-            decision_id=int(decision_id), domain=domain, model=model,
-            exec_date=exec_date, context=snapshot_context or {},
-            claim_ids=ids, claims=list(extracted or [])) or ""
-        try:
-            _as.refresh_decision_summary(decision_id)
-        except Exception:
-            pass
-        out.update({"tracked": True, "decision_id": decision_id,
-                    "claim_ids": ids, "claims": list(extracted or [])})
-        logger.info("[Intake] 入库 decision=%s domain=%s claims=%d",
-                    decision_id, domain, len(ids))
-        # claim_ids 与 claims 等长同序；None 位＝该条未落库，下游 c3p 会跳过归因。
-        # 这里必须显式记一笔——否则"抽取成功但没入库"会完全静默。
-        _miss = sum(1 for i in ids if i is None)
-        if _miss:
-            logger.warning("[Intake] decision=%s 有 %d/%d 条 claim 未落库(跳过归因)",
-                           decision_id, _miss, len(ids))
+            gate_reason=reason, claims=extracted, extractor_ver=extractor_ver,
+            exec_date=exec_date, snapshot_context=snapshot_context)
+        out.update(_persisted)
     except Exception as e:                      # 旁路永不阻断主链
         out["reason"] = f"error:{type(e).__name__}"
         logger.warning("[Intake] 追责入库失败(忽略): %s: %s", type(e).__name__, e)
     finally:
         out["elapsed_ms"] = round((_time.perf_counter() - t0) * 1000, 2)
+    return out
+
+
+def record_delivery_claims(*, user_query: str, answer: str, session_id: str = "",
+                           run_id: str = "", model: str = "",
+                           exec_date: Optional[date] = None,
+                           intent: str = "") -> Dict[str, Any]:
+    """交付时**确定性**登记预测 claim（零 LLM，2026-12-28 P0-5 阶段 1）。
+
+    【为什么单独入口】预测句必须可靠进入追责闭环，不能只靠 run 收尾的 LLM 抽取
+    （被动、晚一层、可能漏）。本入口只用 `claims.extract_claims` 规则通道 ⇒
+    同输入同结果（可复测），且**只在契约格式出现时**登记：
+      · `T+1看多(把握65%)`（多周期方向 + 把握括注）
+      · `P(T+1涨)=0.62`（标定概率）
+    没有契约格式 ⇒ 不写库（reason=`no_contract_forecast`），交回 run 收尾的
+    `record_decision`（LLM 优先）按原逻辑处理——避免与非预测类交付抢写。
+
+    【不重复】调用方把返回 acc 交给 `finalize_decision`：收尾链检测到本轮已登记
+    就只补成本/冻结快照，不再抽 claim（同一预测入库两次会污染 T+N 回评权重）。
+
+    Returns:
+        {"tracked", "reason", "domain", "decision_id", "claim_ids", "claims",
+         "snapshot_sha", "elapsed_ms"}
+    """
+    t0 = _time.perf_counter()
+    out: Dict[str, Any] = {"tracked": False, "reason": "", "domain": "",
+                           "decision_id": None, "claim_ids": [], "claims": [],
+                           "snapshot_sha": "", "elapsed_ms": 0.0}
+    try:
+        from . import claims as _claims
+        domain = _claims.classify_domain(user_query, answer)
+        out["domain"] = domain
+        # 契约格式闸：无「T+N 方向」也无「契约概率」⇒ 不是可登记的预测句，交回收尾链
+        if not (_claims.extract_horizon_directions(answer)
+                or _claims.probability_mentions(answer)):
+            out["reason"] = "no_contract_forecast"
+            return out
+        pol = _policy()
+        allow, reason = _claims.intake_gate(user_query, answer, domain, pol)
+        out["reason"] = reason
+        if not allow:
+            return out
+        if exec_date is None:
+            # 同 record_decision：无基准日 ⇒ 到期日无法定义 ⇒ 宁可漏掉不入库
+            out["reason"] = "exec_date_unknown"
+            return out
+        extracted = _claims.extract_claims(user_query, answer, domain,
+                                          exec_date=exec_date, policy=pol)
+        if not extracted:
+            out["reason"] = "no_claim_extracted"
+            return out
+        out.update(_persist_decision(
+            session_id=session_id, run_id=run_id, domain=domain, intent=intent,
+            user_query=user_query, answer=answer, model=model,
+            gate_reason=reason, claims=extracted,
+            extractor_ver=_claims.EXTRACTOR_VER, exec_date=exec_date))
+    except Exception as e:                      # 旁路永不阻断主链
+        out["reason"] = f"error:{type(e).__name__}"
+        logger.warning("[Intake] 交付时登记失败(忽略): %s: %s", type(e).__name__, e)
+    finally:
+        out["elapsed_ms"] = round((_time.perf_counter() - t0) * 1000, 2)
+    return out
+
+
+def finalize_decision(*, acc: Dict[str, Any], exec_date: Optional[date],
+                      model: str = "", total_tokens: int = 0, latency_ms: int = 0,
+                      snapshot_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """交付时已登记的决策：补成本 + 冻结快照（**不重复抽 claim**）。
+
+    【为什么需要】交付时（主链）拿不到 token/耗时与经验曝光上下文，它们只在
+    run 收尾可得；收尾链若再走 `record_decision` 会重复抽 claim ⇒ 同一预测入库
+    两次，T+N 回评与权重统计被双计。本函数把收尾侧该补的两件事补齐后原样返回
+    acc（供 C3P 继续消费 decision_id/claim_ids/claims）。
+    """
+    out = dict(acc or {})
+    decision_id = out.get("decision_id")
+    if not decision_id:
+        return out
+    try:
+        from . import account_store as _as
+        _as.update_decision_cost(int(decision_id), model=model,
+                                 total_tokens=total_tokens, latency_ms=latency_ms)
+    except Exception as e:
+        logger.debug("[Intake] 补写决策成本失败(fail-open): %s: %s",
+                     type(e).__name__, e)
+    if exec_date is not None:
+        try:
+            out["snapshot_sha"] = _freeze_snapshot(
+                decision_id=int(decision_id), domain=str(out.get("domain") or ""),
+                model=model, exec_date=exec_date, context=snapshot_context or {},
+                claim_ids=list(out.get("claim_ids") or []),
+                claims=list(out.get("claims") or [])) or ""
+        except Exception as e:
+            logger.debug("[Intake] 冻结快照失败(fail-open): %s: %s",
+                         type(e).__name__, e)
     return out

@@ -38,7 +38,7 @@ from ..utils.env_helpers import _warn_once
 __all__ = [
     "PACK_BINDINGS", "PackBindingError",
     "blocks", "resolve", "require", "scan_targets", "summary_projector",
-    "deliverables", "outcome_extra_keys",
+    "deliverables", "soft_notes", "outcome_extra_keys",
 ]
 
 
@@ -68,6 +68,9 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         "tool_hints": "finance.tool_hints:TOOL_HINTS",
         # 问句 → 期望交付物抽取器（qd_agent delivery_check 输入源；按域门控）
         "deliverables": "finance.query_deliverables:extract_deliverables",
+        # 问句 → **软提醒**（只提醒不拦，2026-12-28 P0-3）：无法确定性核对的
+        # 交付意图（如中文名对比），拼进任务文本的【交付提醒】块，不进 uncovered。
+        "soft_notes": "finance.query_deliverables:soft_notes",
         # outcome 扩展字段键（evaluation_store adapter_data 过滤；B4 2026-12-26 迁入）
         "outcome_extra_keys": "finance.outcome_keys:OUTCOME_EXTRA_KEYS",
     },
@@ -157,7 +160,11 @@ def deliverables(domains: Any, query: str) -> List[str]:
     结果去重保序。
     """
     keys: List[str] = []
-    if isinstance(domains, (list, tuple, set)):
+    if isinstance(domains, str):
+        # 单域传字符串是自然写法：必须按"仅该域"处理（旧实现落进 else 分支
+        # ⇒ 静默扩成全域，属限域失效；2026-12-28 一并修正）
+        keys = [domains.strip()] if domains.strip() else []
+    elif isinstance(domains, (list, tuple, set)):
         keys = [str(d).strip() for d in domains if str(d or "").strip()]
     if not keys:
         keys = [str(d) for d in PACK_BINDINGS if str(d or "").strip()]
@@ -178,6 +185,37 @@ def deliverables(domains: Any, query: str) -> List[str]:
         except Exception as e:      # noqa: BLE001 —— 单域抽取失败不拖累其他域
             _warn_once(f"wiring.deliverables:{dom}",
                        "[wiring] deliverables 抽取失败（该域跳过）%s: %s: %s",
+                       dom, type(e).__name__, e)
+    return out
+
+
+def soft_notes(domains: Any, query: str) -> List[str]:
+    """按域集合取「**软提醒**」（2026-12-28 P0-3：只提醒不拦）。
+
+    与 `deliverables` 的区别只在下游用法：deliverables 进 `delivery_verdicts`
+    做 uncovered 判定（可触发回炉）；soft_notes 只拼进任务文本【交付提醒】块，
+    不做核对。无声明/未声明该绑定/异常 ⇒ 返回 []（运行期降级，不阻断主链）。
+    """
+    keys: List[str] = []
+    if isinstance(domains, str):
+        keys = [domains.strip()] if domains.strip() else []
+    elif isinstance(domains, (list, tuple, set)):
+        keys = [str(d).strip() for d in domains if str(d or "").strip()]
+    if not keys:
+        keys = [str(d) for d in PACK_BINDINGS if str(d or "").strip()]
+    out: List[str] = []
+    for dom in dict.fromkeys(keys):
+        fn = resolve(dom, "soft_notes")
+        if not callable(fn):
+            continue
+        try:
+            for it in (fn(str(query or "")) or []):
+                s = str(it).strip()
+                if s and s not in out:
+                    out.append(s)
+        except Exception as e:      # noqa: BLE001 —— 软提醒失败不影响主链
+            _warn_once(f"wiring.soft_notes:{dom}",
+                       "[wiring] soft_notes 抽取失败（该域跳过）%s: %s: %s",
                        dom, type(e).__name__, e)
     return out
 

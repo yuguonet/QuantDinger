@@ -20,7 +20,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from . import mimo_boot
 
@@ -132,10 +132,46 @@ def _mask_excerpt(text: str) -> str:
 # 【2026-12-24 用户实证】`写一段跑马灯代码并运行` 被拼成 `…（标的 002292）`
 #   ⇒ RAG/FTS 与记忆检索按股票口径召回，整轮被跨域污染。根因：旧判据只有
 #   「无 6 位码 ∧ resolver 未解析」，把**与股票无关的新问句**也当成指代追问。
-_FOLLOWUP_RE = re.compile(
-    r"它|该股|该票|这只|那只|这支|那支|这个股|那个股|上面|刚才|之前|上轮|"
-    r"再|继续|接着|还有呢|怎么样|如何|还能|还会|能否"
+# 2026-12-28（去领域耦合，约束第 2 条）：本文件只留**域中性**指代/追问词；
+# 实体专属说法（"该股/这只/那个股"…）由卡片 `policy.followup_reference_words`
+# 声明，框架跨卡聚合成并集（范式同 `_subject_code_re` 聚合 `subject.code_pattern`）。
+_FOLLOWUP_CORE_RE = re.compile(
+    r"它|上面|刚才|之前|上轮|再|继续|接着|还有呢|怎么样|如何|还能|还会|能否"
 )
+_FOLLOWUP_RE_CACHE = {"epoch": -1, "re": _FOLLOWUP_CORE_RE}
+
+
+def _followup_re():
+    """指代/追问词正则 = 域中性核心词 ∪ 各卡片 `policy.followup_reference_words`。
+
+    按注册表 epoch 缓存（同 `_subject_code_re`）；无卡片声明 ⇒ 只有核心词，
+    行为退化为"只认中性指代"（宁可不补码，也不跨标的污染检索）。
+    """
+    try:
+        from .domain_profiles import epoch, load_profile, registered_domains
+        ep = epoch()
+    except Exception:
+        return _FOLLOWUP_CORE_RE
+    if _FOLLOWUP_RE_CACHE.get("epoch") == ep:
+        return _FOLLOWUP_RE_CACHE.get("re") or _FOLLOWUP_CORE_RE
+    pats = []
+    for dom in registered_domains():
+        try:
+            pol = getattr(load_profile(dom), "policy", None) or {}
+        except Exception:
+            continue
+        w = str((pol or {}).get("followup_reference_words") or "").strip()
+        if w:
+            pats.append(w)
+    rx = _FOLLOWUP_CORE_RE
+    if pats:
+        try:
+            rx = re.compile("|".join([_FOLLOWUP_CORE_RE.pattern]
+                                     + ["(?:%s)" % p for p in pats]))
+        except re.error:
+            rx = _FOLLOWUP_CORE_RE     # 卡片给了坏正则 ⇒ 退回核心词（不阻断主链）
+    _FOLLOWUP_RE_CACHE.update(epoch=ep, re=rx)
+    return rx
 
 
 def _followup_allows_code(message: str) -> bool:
@@ -145,7 +181,8 @@ def _followup_allows_code(message: str) -> bool:
       ① 域闸：分类器判出的域必须是 `NO_DOMAIN`（未判出域）或卡片声明了
          `policy.followup_code_patch=True` 的域（B2 修复 2026-12-26：旧硬编码
          finance 改为卡片声明；其它具体域直接拒绝——跑马灯类代码任务在这里被挡）。
-      ② 词面闸：问句须含指代/追问词（"它/那只/再分析/继续…"）。新问句即使属于
+      ② 词面闸：问句须含指代/追问词（"它/再分析/继续…"；实体专属说法如"那只/该股"
+         由卡片 `policy.followup_reference_words` 声明）。新问句即使属于
          同类域（"明天买什么股?"）也不补码——那是全市场筛选，不是问上一只票。
     分类器异常按"不放行"处理（宁可不补，也不能跨标的污染检索）。
     """
@@ -165,7 +202,7 @@ def _followup_allows_code(message: str) -> bool:
                 return False
         except Exception:
             return False
-    return bool(_FOLLOWUP_RE.search(message))
+    return bool(_followup_re().search(message))
 
 
 _LT_MEM_HEAD = "[长期记忆·需本轮复核]"
@@ -240,14 +277,19 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None,
     # 实测 2026-12-20："分析惠威科技"已被解析成 002888，旧实现只判"无 6 位码"，
     # 仍从历史取到上一标的 600376 拼进查询 ⇒ 3 条召回全部跑偏。
     _rag_query = message
-    _has_code = bool(re.search(r"(?<!\d)\d{6}(?!\d)", message or ""))
+    # 2026-12-28 去领域耦合：标的代码形态由卡片 `subject.code_pattern` 聚合（原硬编码 6 位数字）
+    _subj_rx = _subject_code_re()
+    _has_code = bool(_subj_rx.search(message or "")) if _subj_rx is not None else False
     _resolved_code = str((resolve_info or {}).get("entity_code") or "").strip()
     if (memory is not None and not _has_code and not _resolved_code
             and _followup_allows_code(message)):
         try:
             _hist = _mem_read("hist", memory.get_history(session_id, limit=6)) or []
-            _codes = re.findall(r"(?<!\d)(\d{6})(?!\d)", " ".join(
-                str(getattr(m, "content", "") or "") for m in _hist))
+            _hist_text = " ".join(
+                str(getattr(m, "content", "") or "") for m in _hist)
+            _codes = ([m.group(1) if (m.groups() or [None])[0] else m.group(0)
+                       for m in _subj_rx.finditer(_hist_text)]
+                      if _subj_rx is not None else [])
             if _codes:
                 _rag_query = message + "（标的 " + _codes[-1] + "）"
         except Exception:
@@ -421,15 +463,15 @@ def _should_store_assistant(text: str) -> bool:
 #   ① 范围信号：由 resolvers 解析出的**标的**决定——有标的 → 个股类技能加分；
 #      无标的 → 全市场筛选类技能加分（这条正是"贵州茅台"类问法缺的那 2 分）。
 #   ② 意图信号：query 里的动作词（分析/查询/策略）与技能描述里的同类词对应加分。
-#   ③ 历史权重乘子（G）**已摘除**（阶段 5，§14.3）：
-#      其数据源 `qd_agent_weights.layer='skill'` 实锤为死链（权重全 1.0 且
-#      n=0、键名错配，阶段 0 基线）⇒ 乘子恒 1.0、白占一次快照查询。技能
-#      效果反馈收敛到新链唯一读口 `skill_events.weight_of()`
-#      （qd_skill_feedback，版本隔离 + 样本门槛 + 限幅 [0.9,1.1]），由预选
-#      Top-K 池消费（`candidate_index.apply_feedback_rerank`，final = base ×
-#      weight，只调序不过滤）——避免排序双账本。旧治理链（evaluator 写入 /
-#      skill_brewer.maybe_revise / weight_hints 其余层）保留不动
-#      （tool 层已于 2026-12-24 退役，weight_hints 现存 skill/chain/domain/domain_calib）。
+#   ③ 历史权重乘子（G）**已摘除**（阶段 5，§14.3）：排序保持纯确定性，不乘权重。
+#      数据源现状（2026-12-28 P0-2）：`qd_agent_weights.layer='skill'` 的 n=0 已在
+#      **信号端**修好（skill 子节点继承根节点 expect 口径判定，见 evaluator._judge_correct
+#      / store.update_skill_verify），该层现由 skill_brewer.maybe_revise 消费；
+#      版本级影子链 qd_skill_feedback 已按方案 A **下线写/读侧**（读口零调用方），
+#      排序暂不消费版本级反馈（属待接线缺口，重启需按 §6.4/§6.5 重建，勿复活死代码）。
+#      旧治理链（evaluator 写入 / skill_brewer.maybe_revise / weight_hints
+#      其余层）保留不动（tool 层已于 2026-12-24 退役，weight_hints 现存
+#      skill/chain/domain/domain_calib）。
 #      本函数（关键词回落路径）回归纯确定性：注入阈值看本函数的原始分。
 # B2 修复 2026-12-26：技能匹配的范围/意图词表移到域卡片
 # （policy.skill_scope_terms / skill_intent_rules），框架只做跨卡聚合 + 缓存。
@@ -806,15 +848,12 @@ def _skill_score(desc_l: str, keys, msg_l: str, has_entity: bool) -> int:
 def _rank_skills(cands: list, keys, msg_l: str, has_entity: bool) -> list:
     """候选技能排序（纯确定性：词典分 + 范围/意图信号，无 LLM、无权重乘子）。
 
-    2026-10-19 阶段 5（§14.3）：历史权重乘子摘除——数据源
-    `qd_agent_weights.layer='skill'` 是死链（权重全 1.0 且 n=0，阶段 0
-    实锤），且技能候选排序的反馈来源必须收敛到新链唯一读口
-    `skill_events.weight_of()`（由预选 Top-K 池 `apply_feedback_rerank`
-    消费：final = base × weight，只调序不过滤、冷启动恒等、限幅 [0.9,1.1]）。
+    2026-10-19 阶段 5（§14.3）：历史权重乘子摘除——排序不乘权重（纯确定性基线）。
+    2026-12-28 P0-2：数据源 `qd_agent_weights.layer='skill'` 的 n=0 已在信号端修复
+    （skill 行继承根判定），该层由 skill_brewer.maybe_revise 消费；版本级影子链
+    qd_skill_feedback 已按方案 A 下线（读口零调用方），排序暂不消费版本级反馈。
     本函数是**预选不可用时的关键词回落路径**，保持纯确定性基线：排序稳定、
-    可复现，也是反馈重排出问题时的对照基准。旧治理链（evaluator 写入 /
-    skill_brewer.maybe_revise / weight_hints 其余层）保留不动
-    （tool 层已于 2026-12-24 退役）。
+    可复现，也是反馈重排出问题时的对照基准。
 
     返回 [(分, name), ...] 按分降序、同名按 name；注入阈值
     （_SKILL_INJECT_MIN）消费本函数的原始分。
@@ -913,12 +952,9 @@ class QDAgentService:
         # 只发一行指针，不再每轮重复灌正文（5 轮 × 3000 字的重复实测存在）
         # D-12：改为**带容量上限的 LRU**。OrderedDict 的键顺序即热度
         # （尾=最近访问）；写入与淘汰一律经 `_skill_seen_for()`，不要在这里直接
-        # setdefault —— 那会绕过上限，把 D-12 改回没做（有 AST 守卫盯着，见
-        # tests/test_v6_skill_seen_lru.py::test_prefetch_does_not_use_bare_setdefault）。
+        # setdefault —— 那会绕过上限，把 D-12 改回没做（原 AST 守卫
+        # test_v6_skill_seen_lru 已于 2026-12-28 随技能守卫清理一并移除）。
         self._skill_seen: "OrderedDict[str, set]" = OrderedDict()
-        # P1-5（2026-12-13）：plan 状态位按 session 隔离（此前 self._qd_plan_g/_f
-        # 跨会话共享——两会话并发 G/S 混合互相污染）。
-        self._qd_plan_flags: Dict[str, dict] = {}
         self._lock = threading.Lock()
         # A-01（更正）：per-session 串行化锁，用 **threading.Lock** 且
         # 串行化点下沉到 `_run_sync`（to_thread 的 T2 工作线程）内。
@@ -929,6 +965,11 @@ class QDAgentService:
         # （正常 / 超时孤儿 / 后续重入）；不同会话拿不同锁 ⇒ 并行不误伤吞吐。
         # 字典本身由 `self._lock` 保护（瞬态加锁，不跨 await 持有）。
         self._session_locks: dict[str, threading.Lock] = {}
+        # P1-2（2026-12-28）：会话在途计数（refcount）。`_session_lock()` 返回锁对象到
+        # `acquire()` 之间锁尚未 locked，`_evict_sessions_locked` 单看 locked() 会误判
+        # "空闲"而淘汰 ⇒ 本次 run 拿着已移出字典的锁，与新实例并发（同会话两实例）。
+        # 故在 acquire **之前**登记，释放后递减；淘汰/去重表 LRU 一律按它判活跃。
+        self._session_inflight: dict[str, int] = {}
 
     # 会话级串行化锁（A-01）
     def _session_lock(self, session_id: str) -> threading.Lock:
@@ -946,6 +987,94 @@ class QDAgentService:
                 lk = threading.Lock()
                 self._session_locks[key] = lk
             return lk
+
+    # 会话在途计数（P1-2）
+    def _session_active_locked(self, key: str) -> bool:
+        """该会话是否活跃（调用方须已持 `self._lock`）。
+
+        活跃判据 = 有在途 run（refcount>0）**或** 串行化锁被占用。前者覆盖
+        `_session_lock()→acquire()` 之间的窗口，后者覆盖孤儿 run 仍持锁的时段。
+        """
+        if self._session_inflight.get(key, 0) > 0:
+            return True
+        lk = self._session_locks.get(key)
+        return bool(lk is not None and lk.locked())
+
+    def _session_inflight_dec(self, key: str) -> None:
+        with self._lock:
+            n = self._session_inflight.get(key, 0) - 1
+            if n > 0:
+                self._session_inflight[key] = n
+            else:
+                self._session_inflight.pop(key, None)
+
+    def _acquire_session_lock(self, session_id: str,
+                              run_id: str = "") -> Optional[threading.Lock]:
+        """登记在途 + 获取会话串行化锁（本类唯一入口，替代裸 `lk.acquire()`）。
+
+        返回锁对象；未拿到返回 None（此时**不**保留在途登记）。两种放弃原因：
+          · `QD_SESSION_LOCK_TIMEOUT` 用尽（上一个 run 卡死）；
+          · 本 run 的停止位被置（调用方墙钟超时 / 用户停止）。
+
+        【P0-1 残余（2026-12-28）：为什么切片轮询而不是一次性 acquire】旧实现
+        `lk.acquire(timeout=600)` 是**不可打断**的阻塞：调用方（`run_agent` 默认
+        300s、MQ 任务 timeout）早已 `join` 超时返回并置了本 run 停止位，等待线程
+        却还要傻等满 600s。MQ 只有 4 个 worker ⇒ 几个弃等线程就能把队列饿死
+        （任务排队无人消费）。改为按 `_LOCK_POLL_S` 切片轮询，每片检查停止位：
+        放弃方一置位，这里 ≈1 片内退出，复用既有停止位通道（不新增 deadline 参数，
+        同时覆盖墙钟超时与用户停止两种来源）。
+        """
+        import time as _time        # 仅本方法用（切片轮询计时）；模块级不引入以减噪音
+        key = str(session_id)
+        lk = self._session_lock(key)
+        with self._lock:
+            self._session_inflight[key] = self._session_inflight.get(key, 0) + 1
+        try:
+            _lock_to = _safe_env_float("QD_SESSION_LOCK_TIMEOUT", 600)
+        except Exception:
+            _lock_to = 600.0
+        _poll = 0.5                     # 单片等待上限（停止位检查粒度）
+        _deadline = (_time.monotonic() + _lock_to) if _lock_to > 0 else None
+
+        def _abandoned() -> bool:
+            """本 run 是否已被放弃（停止位置位）。无 run_id ⇒ 无从判断，恒 False。"""
+            if not run_id:
+                return False
+            try:
+                from .message_queue import is_stop_requested_run
+                return is_stop_requested_run(str(run_id))
+            except Exception:
+                return False            # 停止位通道不可用 ⇒ 退回纯超时语义（fail-open）
+
+        try:
+            while True:
+                if _abandoned():
+                    self._session_inflight_dec(key)
+                    logger.info("[session] 等待会话锁期间本 run 已被放弃（超时/停止），"
+                                "不再排队：%s run=%s", key, run_id)
+                    return None
+                if _deadline is None:
+                    _slice = _poll
+                else:
+                    _left = _deadline - _time.monotonic()
+                    if _left <= 0:
+                        self._session_inflight_dec(key)
+                        logger.warning("[session] 会话锁等待超时 %ss，拒绝本轮：%s",
+                                       _lock_to, key)
+                        return None
+                    _slice = min(_poll, _left)
+                if lk.acquire(timeout=_slice):
+                    return lk
+        except BaseException:
+            self._session_inflight_dec(key)
+            raise
+
+    def _release_session_lock(self, session_id: str, lk: threading.Lock) -> None:
+        """释放串行化锁并递减在途登记（与 `_acquire_session_lock` 成对使用）。"""
+        try:
+            lk.release()
+        finally:
+            self._session_inflight_dec(str(session_id))
 
     # 会话
     def _get_agent(self, session_id: str) -> QDAgent:
@@ -975,13 +1104,11 @@ class QDAgentService:
         for k in list(self._sessions.keys()):
             if len(self._sessions) <= cap:
                 break
-            lk = self._session_locks.get(k)
-            if lk is not None and lk.locked():
-                continue                      # 活跃会话不逐
+            if self._session_active_locked(k):
+                continue                      # 活跃会话不逐（P1-2：含 acquire 前的在途窗口）
             self._sessions.pop(k, None)
             self._session_locks.pop(k, None)
             self._skill_seen.pop(k, None)
-            self._qd_plan_flags.pop(k, None)  # 与 _sessions 同键、同 owner、同淘汰点
 
     def _skill_seen_for(self, session_id: Any) -> set:
         """取（并刷新）某会话的技能去重集合——`_skill_seen` 的**唯一**入口。
@@ -1001,15 +1128,16 @@ class QDAgentService:
             self._skill_seen.move_to_end(key)
             cap = _skill_seen_max()
             while len(self._skill_seen) > cap:
-                # last=False ⇒ 淘汰队首（最久未访问）
-                self._skill_seen.popitem(last=False)
+                victim = next((k for k in self._skill_seen
+                               if k != key and not self._session_active_locked(k)), None)
+                if victim is None:
+                    break       # P1-2：全是活跃会话 ⇒ 宁可暂时超上限，也不驱逐在跑的
+                self._skill_seen.pop(victim, None)   # 队首即最久未访问（OrderedDict 序）
             return seen
 
     # 自动预取（功能对账：RAG/记忆注入体验等价）
     def _prefetch(self, message: str, session_id: str,
-                  resolve_info: Optional[dict] = None,
-                  skill_hint: str = "",
-                  forge_refs=None) -> tuple[str, dict]:
+                  resolve_info: Optional[dict] = None) -> tuple[str, dict]:
         """拼装上下文并返回 (注入后任务文本, 留痕报告)。
 
         留痕报告（2026-10-01）记录每个候选块：注入/丢弃 + 字符数 + 原因，
@@ -1020,9 +1148,9 @@ class QDAgentService:
         ③F2 返工（2026-10-17）：其 effective_input 含相对日就地标注（如「后天(2026-10-19)」），
         作为**模型看到的用户问题**下发，禁止模型自行口算相对日 ⇒ 消除日期幻觉。
 
-        skill_hint（2026-10-17 新增，skill 进预选）：预选器 LLM 从**技能目录**
-        里点名的技能名，作强提示覆盖 `_rank_skills` 的关键词 top-1。空串 =
-        没有提示 ⇒ 与改造前完全一致（关键词选择仍是唯一路径）。
+        ★ 2026-12-28（P1-1 恒空契约清理）：`skill_hint`/`forge_refs` 两个入参已删——
+        它们只由预选报告喂（`skill`/`reference_skills` 恒空）⇒ 永为空值。
+        技能选择恢复为**单一来源**：BM25/关键词相关性（+ 显式点名），见下方 skill 块。
         """
         import time as _time
         _t0 = _time.perf_counter()
@@ -1042,6 +1170,15 @@ class QDAgentService:
         # 澄清（clarify）不在这里处理——它在 _run_sync 里**短路反问**，不进执行。
         # ★ 2026-12-26：原 [PLANNER_ONLY] resolve 块随外部规划器退役一并无消费者，
         #   已删除；实体/时间口径改由 effective_input（下方 _user_q）承载。
+        # P0-4（2026-12-28）：解析降级要**可见**（fail-open ≠ 静默）——本轮标的/时间
+        # 口径没核对上时落一条 trace 诊断项（injected=False，不进提示词、不改交付），
+        # 事后可从 trace_prefetch 对账"这轮结论的标的是不是没核过"。
+        if (resolve_info or {}).get("degraded"):
+            blocks.append({
+                "kind": "resolver_degraded", "injected": False, "chars": 0,
+                "reason": "实体解析降级（域：%s）" % (
+                    "、".join(str(d) for d in (resolve_info.get("degraded_domains") or []))
+                    or "整轮")})
         _dom = str((resolve_info or {}).get("domain") or "").strip().lower()
         if not _dom:
             try:
@@ -1112,6 +1249,7 @@ class QDAgentService:
         #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
         #    内联区域已与其它三块隔离,主流程可读。
         _skill_resolved = ""
+        _skill_candidates: list = []   # P1-1：技能漏斗候选快照（零 LLM，见 report）
         if self.skills is not None:
             try:
                 cands = self.skills.list_skills() or []
@@ -1152,17 +1290,8 @@ class QDAgentService:
                 _bm25_used = bool(_engine_used and _bm25)
                 best = ranked_pairs[0][1] if ranked_pairs else None
                 best_score = ranked_pairs[0][0] if ranked_pairs else 0
-                hint_used = False
-                if skill_hint:
-                    _hint = str(skill_hint).strip()
-                    if _hint in {c.get("name") for c in cands if isinstance(c, dict)}:
-                        best, hint_used = _hint, True
-                        tier_of_best = "hint"
-                    else:
-                        logger.debug("[prefetch] 预选技能名不在目录，回落关键词选择: %s",
-                                     _hint)
                 hit = False
-                # 注入判据：hint 指定 / BM25 高置信（tier=auto 且过量纲阈值）/
+                # 注入判据：BM25 高置信（tier=auto 且过量纲阈值）/
                 # 回落路径旧阈值（词典分 ≥2）。中置信（tier=rank）不自动注入，
                 # 记 blocks 留痕由报告层观察。
                 # 域闸门（旧跑马灯抗性， 同步到 BM25 通道）：BM25
@@ -1176,30 +1305,24 @@ class QDAgentService:
                 #   正则本身是**写在主框架里的金融域知识**，违反"主框架不带领域"；
                 #   技能相关性应由技能自己的描述（BM25/alias）判定。
                 _bm25_auto = (tier_of_best == "auto" and best_score >= _SKILL_INJECT_MIN)
-                # ★ 2026-12-23 口径（用户裁定）：**plan 是总规划器，没点名 = 不可用**。
-                #   G 模式下 BM25 auto 不注入技能正文——12-22 去掉 `not g` 属错误裁定：
-                #   它让技能正文与动态 plan_text 并存（同一个 run 两套执行指导），
-                #   还会经 `_qd_declared_calls` 把 planner 没选中的技能参数当成偏离基线。
-                #   保留的是"可发现"而非"可用"：不进正文，只落一行候选名单（见 _rank_hint），
-                #   模型确需时自行 read_skill 取正文。
-                _g = bool((self._qd_plan_flags.get(session_id) or {}).get("g", False))
-                _primary_ok = bool(best) and (hint_used or (
-                    not _g and (_bm25_auto or
-                                (not _engine_used and best_score >= _SKILL_INJECT_MIN))))
+                # P1-1（2026-12-28 恒空契约清理）：原「plan 是总规划器，没点名 = 不可用」
+                # 的 G 门已删——它读的 `report["skill"]` 随预选退役恒空 ⇒ 门恒关 ⇒
+                # BM25 auto 段的技能正文**永不注入**（只剩"显式点名 + 可发现目录"），
+                # 与"关键词自然命中"的设计目标相反。现恢复单一来源：相关性达标即注入。
+                _primary_ok = bool(best) and (
+                    _bm25_auto or (not _engine_used and best_score >= _SKILL_INJECT_MIN))
                 if not _primary_ok:
                     # 未注入时的判据快照（观测用）：没有这行就无法区分"没匹配到"
                     # 与"匹配到了被某道门拦下"，历史排查全靠猜（2026-12-22）。
                     logger.info("[prefetch] 技能未注入：best=%s tier=%s score=%.1f "
-                                "hint=%s bm25_used=%s bm25_auto=%s plan_g=%s gate=%s",
+                                "bm25_used=%s bm25_auto=%s gate=%s",
                                 best or "-", tier_of_best or "-", float(best_score or 0),
-                                hint_used, _bm25_used, _bm25_auto,
-                                bool((self._qd_plan_flags.get(session_id) or {}).get("g", False)),
-                                _domain_ctx)
+                                _bm25_used, _bm25_auto, _domain_ctx)
                 seen = self._skill_seen_for(session_id)
 
                 # 多技能候选编排（MiMo-Code skill-multi-injection
                 #    语义）。三路汇成单一候选列表（保序去重，优先级 = 意图强度）：
-                #    ① hint/高置信主技能（LLM 语义选择或 BM25 auto 段）
+                #    ① 高置信主技能（BM25 auto 段）
                 #    ② **显式点名扫描**：消息文本中出现技能目录里的完整技能名
                 #       （词边界整词匹配）。用户点名 = 明确意图，**绕过金融闸门**
                 #       （BM25 相关才需要闸门，点名不需要——"用某技能分析我的
@@ -1212,12 +1335,6 @@ class QDAgentService:
                 _inject_list: list = []
                 if _primary_ok and best:
                     _inject_list.append(best)
-                # 边①（模式F）：注入参考技能卡——锻造轮要读参考正文借方法论；
-                #   不受 _qd_plan_g 门限制（F 无单一选中技能，但要参考集）。
-                for _rf in (forge_refs or []):
-                    _rn = str(_rf or "").strip()
-                    if _rn and _rn not in _inject_list:
-                        _inject_list.append(_rn)
                 for c in cands:
                     if not isinstance(c, dict):
                         continue
@@ -1230,7 +1347,9 @@ class QDAgentService:
                             _inject_list.append(_cn)
                     except re.error:
                         continue
-                if (not _g) and _bm25_used and _domain_ctx:
+                # 边③：BM25 其余 auto 段候选（域闸门内）。原 `not _g` 前置条件随 G 门
+                # 一起删除（P1-1 2026-12-28），否则 `_g` 未定义触发 fail-open。
+                if _bm25_used and _domain_ctx:
                     for m in _bm25:
                         _mn = str(m.get("name") or "")
                         if (not _mn or _mn in _inject_list
@@ -1377,18 +1496,38 @@ class QDAgentService:
                                           "chars": len(_rank_hint),
                                           "source_ref": "skill:directory"})
                 _skill_resolved = best if hit else ""
+                # P1-1（2026-12-28）：候选快照 = 目录全集（可用技能）+ 真实排序分 +
+                # 曝光标记（本轮被注入正文 或 进入 [技能目录]）。旧实现读预选 report 的
+                # `skill_catalog.candidates`——该字段随预选退役已无写点 ⇒ 恒空，漏斗
+                # 指标永久空转且 fail-soft 静默。这里直接由 prefetch 已有数据组装（零 LLM）。
+                _score_of = {str(n): float(s) for s, n in (ranked_pairs or [])}
+                _exposed = set(_injected_names) | set(_rank_names)
+                _seen_cand: set = set()
+                for _c in (cands or []):
+                    if not isinstance(_c, dict):
+                        continue
+                    _nm = str(_c.get("name") or "").strip()
+                    if not _nm or _nm in _seen_cand or not _c.get("available", True):
+                        continue
+                    _seen_cand.add(_nm)
+                    _reasons = []
+                    if _nm in _injected_names:
+                        _reasons.append("injected")
+                    elif _nm in _rank_names:
+                        _reasons.append("directory")
+                    _skill_candidates.append({
+                        "skill_id": _nm, "version": "",
+                        "base_score": round(float(_score_of.get(_nm, 0.0)), 3),
+                        "exposed": _nm in _exposed, "reasons": _reasons})
                 blocks.append({"kind": "skill", "injected": hit,
                                "chars": _skill_chars if hit else 0,
                                "_probe": _skill_probe,
                                "relevance": best_score,
                                "name": best or "", "names": list(_injected_names),
-                               "hint": str(skill_hint or ""),
-                               "hint_used": hint_used, "tier": tier_of_best or "",
+                               "tier": tier_of_best or "",
                                "rank_hint": list(_rank_names),
                                "reason":
-                                   (f"候选管线指定技能 {best}（外部规划器选择，绕过关键词阈值）"
-                                    if (hit and hint_used and len(_injected_names) <= 1)
-                                    else (f"多技能注入 {len(_injected_names)} 个："
+                                   (f"多技能注入 {len(_injected_names)} 个："
                                           f"{'、'.join(_injected_names)}（编排提醒已附）"
                                           if len(_injected_names) >= 2
                                     else (f"命中技能 {best}（BM25 {tier_of_best} 段 "
@@ -1400,7 +1539,7 @@ class QDAgentService:
                                                 f"{tier_of_best or '-'} 段得分 "
                                                 f"{float(best_score or 0):.1f}）；"
                                                 f"[技能目录] 已列 "
-                                                f"{len(_rank_names)} 个可 read_skill 的技能")))))})
+                                                f"{len(_rank_names)} 个可 read_skill 的技能"))))})
             except Exception as e:
                 logger.debug("[prefetch] 技能匹配失败（fail-open）: %s", e)
                 blocks.append({"kind": "skill", "injected": False, "chars": 0,
@@ -1428,6 +1567,22 @@ class QDAgentService:
             blocks.append(_rag_blk)
         if _rag_cap:
             capture_items.append(_rag_cap)
+        # 只提醒不拦（2026-12-28 P0-3）：对比型中文名这类"该覆盖但无法零成本确定性
+        # 核对"的意图（无代码锚 ⇒ delivery_verdicts 无法参与），拼一条【交付提醒】
+        # 块提醒模型两侧分别覆盖。**不进** deliver_verdicts/uncovered ⇒ 不触发回炉。
+        # 2026-12-28 审核修正：按本轮域门控（`_dom` 为空才回退全声明域）——原先
+        # 传 None 恒走全域，代码域问句（"对比 Python 和 Go"）也会被塞入金融交付提醒。
+        try:
+            from .domain_packs import wiring as _wiring_sn
+            _sn_items = _wiring_sn.soft_notes(_dom or None, _user_q)
+        except Exception:
+            _sn_items = []
+        if _sn_items:
+            _sn_txt = "【交付提醒】\n" + "\n".join(f"- {_x}" for _x in _sn_items)
+            parts.append(_sn_txt)
+            blocks.append({"kind": "delivery_note", "injected": True,
+                           "chars": len(_sn_txt), "_probe": _sn_txt,
+                           "reason": "软提醒（只提醒不拦，不参与回炉判定）"})
         # W-26（2026-12-26）：trace 里 `injected=True` 必须是**真值**——块的正文
         # 必须真出现在最终 task 文本里，否则一律回写 False 并记原因。
         # 背景：块构造点与 parts 入盘点分散在七八处，历史上有"块标注入但正文没进
@@ -1456,6 +1611,7 @@ class QDAgentService:
             "elapsed_ms": round((_time.perf_counter() - _t0) * 1000, 2),
             "skill_force_tools": list(dict.fromkeys(force_tools)),
             "skill_resolved": _skill_resolved,
+            "skill_candidates": _skill_candidates,
             "capture_items": [
                 {**{k: v for k, v in c.items() if k != "text"},
                  "text": _mask_excerpt(c.get("text") or ""),
@@ -1479,20 +1635,10 @@ class QDAgentService:
         # 释放锁 + 清理会话钩子表。超时取消时 message_queue 的 `_run_with_events`
         # 已跳过 unregister（保留钩子让 step 探针读到本 run 停止位协作自停），此处是
         # 最终清理点，避免钩子泄漏被后续线程误读（误停止）。try/finally 覆盖所有路径。
-        lk = self._session_lock(session_id)
-        # H1：加超时，防"孤儿 run"永久持锁把同会话后续 run 挂死（白占一个 worker）。
-        # 孤儿 run 自身由 step 探针读本 run 停止位协作自停；此处兜住"锁永不释放"的极端。
-        try:
-            _lock_to = _safe_env_float("QD_SESSION_LOCK_TIMEOUT", 600)
-        except Exception:
-            _lock_to = 600.0
-        if _lock_to > 0:
-            _got_lock = lk.acquire(timeout=_lock_to)
-        else:
-            lk.acquire()
-            _got_lock = True
-        if not _got_lock:
-            logger.warning("[session] 会话锁等待超时 %ss，拒绝本轮：%s", _lock_to, session_id)
+        # A-01（更正）+ P1-2（2026-12-28）：取锁统一走 `_acquire_session_lock` —— 它在
+        # acquire **之前**登记在途，淘汰侧据此跳过本会话；超时/异常都会回滚在途登记。
+        lk = self._acquire_session_lock(session_id, run_id=_run_id)
+        if lk is None:
             try:
                 unregister_run_hooks(session_id)
             except Exception:
@@ -1528,6 +1674,19 @@ class QDAgentService:
         except Exception:
             pass
         try:
+            # P0-1 残余（2026-12-28）：等锁期间调用方可能已放弃（墙钟超时/用户停止）
+            # 并置了本 run 停止位。旧行为是"拿到锁就照跑整轮"——prefetch + 首个 LLM
+            # 全部白烧，返回值也没人接。这里先看一眼停止位，命中即安静收尾
+            # （锁仍由 finally 释放；返回空串与"用户停止"语义一致）。
+            if _run_id:
+                try:
+                    from .message_queue import is_stop_requested_run as _stop_req
+                    if _stop_req(_run_id):
+                        logger.info("[session] 本 run 在等锁期间已被放弃，跳过执行: %s",
+                                    _run_id)
+                        return ""
+                except Exception:
+                    pass
             # 实体解析（接线）：chat 阶段等价物，取数之前
             # 澄清优先（base.ResolveResult 契约）：拿不到准确信息就**反问**，绝不猜着执行。
             # 代价不对称——猜错标的/猜错时间窗 ⇒ 整份结论作废甚至据此下单；反问只花一轮。
@@ -1585,72 +1744,92 @@ class QDAgentService:
             #   随外部规划器退役整体删除——构造出的 5 类块会被下方剥离，任何 LLM 都
             #   读不到（纯检索浪费 + trace 谎报 injected）。现只有 RAG 在 _prefetch 内
             #   直接注入主任务（见 _prefetch 尾部的 _rag_block）。
-            # ★★ skill 进预选：**预选先于 prefetch**。
-            #    预选这一次 LLM 调用同时产出「技能 + 工具」；技能要当强提示传进
-            #    _prefetch 覆盖 _rank_skills 的关键词 top-1 ⇒ 必须早于它。
-            #    reset+预选整体前移（历史 `_run_inner` 曾经 `_plan_prerun_done()`
-            #    跳过重跑；外部规划退役后该消费点已不存在，见 qd_plan M1 注释）。
-            #    fail-open：任一步抛异常 ⇒ flag 不置位 ⇒ 预选照常只是没有技能提示。
-            skill_hint = ""
+            # ★★ 2026-12-28（P1-1）：原「skill 进预选：预选先于 prefetch，技能当强提示
+            #    覆盖关键词 top-1」随预选退役删除——`report["skill"]` 已不产出，
+            #    skill_hint 恒空 ⇒ 该强提示通道不存在。技能选择回到 prefetch 内的
+            #    BM25/关键词相关性（+ 显式点名），单一来源。
             _run_message = message
             try:
                 _pre = agent.plan_prerun(message) or {}
-                skill_hint = str(_pre.get("skill") or "")
                 # 短追问（继续/接着…）已被 plan_prerun 内联上一轮目标：
                 # 进 agent 的任务用内联文本，模型才知道"继续什么"。
                 _run_message = str(_pre.get("run_message") or message)
             except Exception as e:
+                # P0-6（2026-12-28）：预跑失败不再"裸跑"。
+                # plan_prerun 同时承担 reset_run_activation + 域路由 + 续问内联；任一步
+                # 抛异常都会让本轮**无域事实、上轮按需层激活残留**（挤占 FIFO 名额），
+                # 卡片装配/交付清单按空域退化，而此前只有一条 warn-once。兜底只重建
+                # 可确定性完成的两件事（reset + 路由），续问内联依赖路由结论，失败时
+                # 无法安全重建；降级事实落 trace 供事后对账（不加用户可见尾注）。
                 _warn_once("preselect",
-                           "[preselect] run 前预选失败（fail-open，转 _run_inner 原路径）"
+                           "[preselect] run 前预跑失败（降级重建 reset+路由）"
                            ": %s: %s", type(e).__name__, e)
+                try:
+                    agent._tool_face.reset_run_activation()
+                except Exception as _re:
+                    logger.debug("[preselect] 降级 reset 失败: %s: %s",
+                                 type(_re).__name__, _re)
+                _doms: list = []
+                try:
+                    from .domain_router import route_domains
+                    _route = route_domains(message) or {}
+                    _doms = [str(d).strip() for d in (_route.get("domains") or [])
+                             if str(d).strip()]
+                except Exception as _re:
+                    logger.debug("[preselect] 降级路由失败，按空域继续: %s: %s",
+                                 type(_re).__name__, _re)
+                try:
+                    agent._qd_run_domains = list(_doms)
+                    agent._qd_pending_run_domains = list(_doms)
+                    agent._plan_prerun = True
+                    # 审核修正（2026-12-28）：预跑中途失败时 last_plan_report 可能仍是
+                    # 上一轮的旧报告（含旧 domains/route_signal），会污染本轮 trace/诊断。
+                    agent.last_plan_report = {}
+                except Exception:
+                    pass
+                try:
+                    if getattr(agent, "trace", None) is not None:
+                        agent.trace.emit("plan_prerun_degraded", domains=list(_doms),
+                                         error=f"{type(e).__name__}: {e}"[:200])
+                except Exception:
+                    pass
             # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
-            #   候选快照 = 预选 report 的 skill_catalog.candidates（eligible 全集 +
-            #   分数 + 曝光标记，漏斗 eligible_but_not_exposed 的判据源）；选中技能
-            #   版本在**选择时刻冻结**（registry active_version），后续文件变更
-            #   不改写历史事件（§6.2）。注入/执行状态由 prefetch 与收尾回填。
+            #   P1-1（2026-12-28）：候选快照必须等 prefetch 产出（目录全集 + 真实排序分 +
+            #   曝光标记）后再落——旧实现在 prefetch **之前**读预选 report 的
+            #   `skill_catalog.candidates`（随预选退役已无写点）⇒ 恒空、漏斗永久空转。
+            #   选择事件移到 `_prefetch` 之后（见下），版本在选择时刻冻结（§6.2）。
             agent._skill_event_id = None
+            # P1-1（2026-12-28 恒空契约清理）：原 `_qd_plan_flags`（g/f 两态）与
+            # `forge_refs`（F 模式参考卡）已删——它们读的 `report["skill"]/["plan_mode"]/
+            # ["reference_skills"]` 预选退役后不再产出（恒空/恒 False）⇒ g 恒 True
+            # 会永久关掉 BM25 auto 技能注入、f 恒 False 让参考卡分支永不执行。
+            # 状态位本身也失去意义（plan 已不产技能结论），删字段而非留恒空桩。
+            task, prefetch_report = self._prefetch(_run_message, session_id, resolve_info)
+            task = re.sub(r'\n{3,}', '\n\n', task).strip()
+            # ★ 阶段4（P1-1 2026-12-28）：选择事件在 prefetch 之后落——候选快照取
+            #   prefetch 产出的 `skill_candidates`（目录全集 + 真实排序分 + 曝光标记，
+            #   零 LLM），"选中"= 本轮实际注入的技能（预选退役后无 planner 点名）。
             try:
                 import uuid as _uuid
                 from .skill_state import skill_events as _se
                 from .skill_state import skill_registry as _sr
-                _sk_rep = getattr(agent, "last_plan_report", None) or {}
-                _sk_cat = _sk_rep.get("skill_catalog") or {}
-                _sel = str(_sk_rep.get("skill") or "")
+                _sel_name = str(prefetch_report.get("skill_resolved") or "")
+                _sel = ""
                 _sel_ver = ""
-                if _sel:
-                    _sel_id = _sr.resolve_skill_id(getattr(agent, "skills", None), _sel)
-                    _sel_ver = _sr.get_active_version(_sel_id) or ""
+                if _sel_name:
+                    _sel = _sr.resolve_skill_id(getattr(agent, "skills", None), _sel_name)
+                    _sel_ver = _sr.get_active_version(_sel) or ""
                 agent._skill_event_id = _se.record_selection(
                     request_id=_uuid.uuid4().hex,
                     session_id=session_id,
                     query=message,
-                    candidates=_sk_cat.get("candidates") or [],
+                    candidates=prefetch_report.get("skill_candidates") or [],
                     selected_skill_id=_sel, selected_version=_sel_ver)
             except Exception as e:
                 logger.debug("[skill-events] 选择事件记录跳过(fail-open): %s: %s",
                              type(e).__name__, e)
-            # F（2026-12-07）：plan 判无（skill=""）⇒ 本轮 prefetch 降级 rank-only，不再因
-            #   BM25/关键词近似自动注入技能卡片；否则「模式G 动态 skill」与「近似技能卡片」
-            #   双技能并存、架空 plan 的"唯一技能选择器"地位。
-            # P1-5（2026-12-13）：plan 状态位从 service self（跨会话共享）挪到
-            # **session 键控字典**——两会话并发跑 plan=G/S 混合时，此前 self._qd_plan_g
-            # 互相污染（会话 B 的 G 覆盖会话 A 的 S 门）。session_id 在场 ⇒ 按会话隔离。
-            self._qd_plan_flags = getattr(self, "_qd_plan_flags", None) or {}
-            _lp_rep = getattr(agent, "last_plan_report", None) or {}
-            self._qd_plan_flags[session_id] = {
-                "g": not str((_lp_rep or {}).get("skill") or "").strip(),
-                "f": (str(_lp_rep.get("plan_mode") or "").strip() == "F"),
-            }
-            _pf = self._qd_plan_flags[session_id]
-            # 边①（模式F 三态）：G 不注 / F 注参考卡 / S 注选中（skill_hint 已覆盖 S）。
-            _forge_refs = ([str(x) for x in (_lp_rep.get("reference_skills") or []) if str(x).strip()]
-                           if _pf["f"] else [])
-            task, prefetch_report = self._prefetch(_run_message, session_id, resolve_info,
-                                                   skill_hint=skill_hint,
-                                                   forge_refs=_forge_refs)
-            task = re.sub(r'\n{3,}', '\n\n', task).strip()
-            # ★ 阶段4（续）：实际注入的技能（可能是关键词回落 top-1，非 planner
-            #   点名）标记到事件——选中与注入是两个状态（§6.2 漏斗第③段）。
+            # ★ 阶段4（续）：实际注入的技能标记到事件——选中与注入是两个状态
+            #   （§6.2 漏斗第③段）。
             try:
                 _ev = getattr(agent, "_skill_event_id", None)
                 _inj = str(prefetch_report.get("skill_resolved") or "")
@@ -1781,7 +1960,7 @@ class QDAgentService:
 # 语义已随 run_id 键消除）
             # 误读才会「误停止」，故此处无脑清理优于泄漏）。
             try:
-                lk.release()
+                self._release_session_lock(session_id, lk)
             except Exception:
                 pass
             # 清一次性标记（skill 进预选）：run 中途异常/用户停止时

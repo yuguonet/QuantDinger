@@ -41,6 +41,8 @@ _LIVE_BINDING_KEYS = {
     "summary_projectors": "tools/_observe",
     "tool_hints": "qd_agent._notify_tool_called",
     "deliverables": "qd_agent.step",
+    # 2026-12-28（P0-3）：软提醒（只提醒不拦）——消费方是任务拼装处
+    "soft_notes": "wiring.soft_notes ← qd_service._prefetch",
     "outcome_extra_keys": "chain/evaluation_store",
 }
 
