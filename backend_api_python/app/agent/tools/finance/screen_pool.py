@@ -24,7 +24,7 @@
     昨日首板：原始昨日涨停池去 lhb_gate_drop 股票 → 今日涨停移出 prev_zt；其余需 MA空头或MA20下弯（只过滤，不产生 drop/failed/计数/rejected 链路）；
     连板池（平级）：原始 limit_up_pool 连续涨停>=2 去 lhb_gate_drop 股票 → universe；不设额外池闸。
     打标：按各池“胜率分组”条件直接写 `t3_win_rate`（如 "69.0%"）；打标与闸是两套独立规则，不再输出普通/优秀。
-    公共 _apply_filter 不执行任何池闸；MA 多头闸与换手≥4% 闸已于 2026-12-24 退役，原因与回测数字见 `_apply_filter` docstring
+    公共过滤层已退役（MA 多头闸与换手≥4% 闸 2026-12-24 退役）；所有池闸在 `_collect` 进入 universe 前执行
   · 池来源：涨停池/炸板池/龙虎榜/人气榜/连板/昨日首板（六池聚合；昨日炸板池已按用户裁定移除）
     连板池口径（2026-12-22 改）：当日连续涨停天数 >= QD_SCR_LB_MIN（默认 2），即 continuous_zt_days
 """
@@ -40,6 +40,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from app.utils.logger import get_logger
 from ...utils.env_helpers import _env_int as _env_int_impl, _env_float as _env_float_impl
 from .._provider import ToolResult
+# 市场/板块分析（market / sector_focus / regime）归 market_breadth() 工具（2026-12-27
+# 迁出，本文件不再产出）；这里只 import 数据日/时段/缓存/标签去噪几个共用 helper。
+from .market_breadth import (
+    _settled_day, _session, _safe, _cget, _cput,
+    _CACHE_TTL_INTRADAY, _tag_noise, _is_noise_tag)
 
 def _env_int(name, default):
     return _env_int_impl(name, default, min_value=None, log=True)
@@ -67,32 +72,6 @@ def _norm_code(raw: Any) -> str:
 
 
 
-
-
-def _settled_day(day: str = "") -> str:
-    """数据日归一：盘中（未到 15:00）不把"正在形成"的当日当数据日。
-
-    【根因】涨停/炸板池与日线都在**收盘后**才定稿，而 `current_data_day()` 在
-    09:15 之后就把锚点翻到"今天"。此时向 `limit_pool` 要今天的池 → 库内必然空
-    → 回落远端 akshare → 超时（实测 8s×三池）→ `limit_pool` 按纪律抛 RuntimeError
-    → 整条 screen_pool 失败（2026-12-18 09:30 实测：候选池全空）。
-    盘中要选股，正确锚点就是**上一个已完结交易日**（当日池还在变）。
-    15:00 之后不再改锚——那时当日的池/日线开始落库。
-    """
-    d = str(day or "").strip()[:10]
-    today = datetime.now().strftime("%Y-%m-%d")
-    if d and d != today:
-        return d
-    try:
-        from app.utils.trading_calendar import is_trading_day_today, prev_trading_day
-        from app.utils.trading_calendar import current_data_day
-        d = d or str(current_data_day())[:10]
-        if (d == today and datetime.now().strftime("%H:%M") < "15:00"
-                and is_trading_day_today()):
-            return str(prev_trading_day(d, 1) or d)[:10]
-    except Exception:
-        return d
-    return d
 
 
 def _load_lhb(day: str) -> Dict[str, Dict[str, Any]]:
@@ -245,7 +224,7 @@ def _wave_for_code(code: str, bars: List[dict], *, min_density: float,
                    break_days: int, tol: float) -> Optional[Dict[str, Any]]:
     """单票「N天M板」断波统计（纯计算、不取数）。口径见 `_zt_wave_stats`。
 
-    独立成纯函数是为了让 `_apply_filter` 能复用已取到的日线补算候选票高度，
+    独立成纯函数是为了让标注层复用已取到的日线补算候选票高度，
     不新增第二次 `kline_batch`（候选票不在当日涨停池里，拿不到 `_load_zt` 的波次）。
     """
     arr = sorted((b for b in (bars or []) if float(b.get("close") or 0) > 0),
@@ -673,7 +652,7 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
       · 人气榜：原始人气榜 → 去掉 lhb_gate_drop 股票 → `_hot_prev_gate_filter` 人气榜闸 → universe；
       · 昨日首板：原始昨日涨停池 → 去掉 lhb_gate_drop 股票 → `_hot_prev_gate_filter` prev_zt 闸 → universe；
       · 连板池（平级）：原始 limit_up_pool 中连续涨停>=2 → 去掉 lhb_gate_drop 股票 → universe；不设额外池闸。
-      打标与闸是两套独立规则：闸决定进 universe；进入 universe 后由 `_apply_filter` 按各池分组条件直接写 `t3_win_rate`（历史 T+3 胜率），不再输出普通/优秀。
+      打标与闸是两套独立规则：闸决定进 universe；进入 universe 后由 `_annotate_universe` 按各池分组条件直接写 `t3_win_rate`（历史 T+3 胜率），不再输出普通/优秀。
 
     Args:
         day: 目标交易日 YYYY-MM-DD
@@ -767,7 +746,7 @@ def _collect(day: str, *, with_lhb: bool = True) -> Dict[str, Any]:
 
 
 def _is_high_position(pos20: Any, dist_ma20_pct: Any) -> Optional[bool]:
-    """高位判定（唯一口径：`_apply_filter` 与 `_compact` 共用，勿各写一份）。
+    """高位判定（唯一口径：标注层与 `_derive_universe_marks` / detail 共用，勿各写一份）。
 
     `pos20>85`（近 20 日振幅分位）或 `dist_ma20_pct>15`（偏离 20 日线超 15%）= 高位。
     两者都缺失 → None（未获取，不猜）；只要有一个有值就按有值的判。
@@ -1075,175 +1054,207 @@ def _hot_prev_gate_filter(day: str, *,
     return hot_keep, prev_keep
 
 
-def _apply_filter(universe: Dict[str, Dict[str, Any]], day: str,
-                  zt_all: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """第二步过滤（2026-12-25：所有池闸已在 `_collect` 进入 universe 之前完成；
-    闸与打标是两套独立规则：闸决定进 universe，打标直接把各池分组历史 T+3 胜率写到
-    `t3_win_rate`，不再输出普通/优秀），返回 {kept, rejected, daily, meta}。
+def _compute_daily(universe: Dict[str, Dict[str, Any]], day: str
+                   ) -> Dict[str, Dict[str, Any]]:
+    """取一次日线 → 算每票 daily facts（ma/pos/dist/structure/ta）。
 
-    universe 来自 `_collect()["universe"]`（已过全部池闸）。取数失败的代码进 rejected，
-    不静默丢弃（宁可漏掉不能错）。
-
-【闸门口径（全部前移至 _collect，进入 universe 之前）】
-    · 涨停池：去连板股票、去 lhb 闸未命中股票 → 首板闸 → 高位+KDJ → universe；打标：KDJ金叉→69.0%，否则→50.5%。
-    · 炸板池：去 lhb 闸未命中股票 → 炸板专属闸（MACD近5日金叉+KDJ超买剔除）→ universe；
-      打标：close<=MA20+KDJ金叉+RSI30~50 →69.7%，否则→46.9%。
-    · 龙虎榜：M/T1/T4 正向并行闸 → universe（未命中六池同步剔除）；打标：KDJ金叉+MACD零轴下
-      +RSI>=50 →77.3%，否则→52.9%。
-    · 人气榜：MA20下弯 + (KDJ金叉+K20~50 / MA5下穿MA20 / MA空头) → universe；打标：MA空头+
-      MA5下穿MA20+RSI30~50 →73.9%，否则→53.4%。
-    · 昨日首板：今日涨停移出；其余需 MA空头或MA20下弯 → universe；打标：KDJ K20~50→70.4%，
-      否则→48.0%（prev_zt_grade="优" 保留原逻辑）。
-    · 连板池：无额外池闸（剔除 lhb 闸未命中者）；打标：RSI14 30~50→80.0%，否则→57.9%。
-    · 多池取所属池中最高的适用分组历史 T+3 胜率；`t3_win_rate` 为字符串如 "69.0%"。
-    · 本函数不再执行池闸与公共高位/KDJ 过滤。
+    独立于标注层：daily facts 是重计算（kline_batch + 指标），只跑一次、结果
+    整个返回供标注与筛选共用。不塞回 universe 记录。
     """
-
-    # 【旧口径已退役】2026-10-20~12-17 40 个决策日实测旧两道闸（MA多头 + 换手≥4%）反向：
-    #   MA10>MA20 且双双上翘 kept 44.7%（深亏 22.0%），被拦下反而 49.9%（深亏 12.4%）；
-    #   换手≥4% kept 47.4%（深亏 16.9%），被拦下 49.7%（深亏 8.4%）；基线 47.9%。
-    # 早期待验证口径；高位/KDJ 已按用户严格流程前移至 zt/broken 池闸（_collect）
     slow = _env_int("QD_SCR_MA_SLOW", 20)
-
     codes = sorted(universe)
     if not codes:
-        return {"kept": {}, "rejected": {}, "daily": {},
-                "meta": {"caliber": "empty", "count": 0}}
-
+        return {}
     from app.data_sources.screen_query import kline_batch_qfq as kline_batch
-    # 波次统计要 wave_lookback 根（默认 60），比均线所需的 slow+12 长；一次取够，
-    # 后续 _apply_filter 用同一份 bars 补算候选高度，不再第二次 kline_batch。
-    # 2026-12-22 用户裁定「全部使用前复权」：过滤/波次/日线事实统一走 qfq 视图。
     wave_lookback = _env_int("QD_SCR_WAVE_LOOKBACK", 60)
     kd = kline_batch(codes, days=max(slow + 12, wave_lookback), as_of=day)
     bars_map = kd["codes"]
-    daily: Dict[str, Dict[str, Any]] = {}
+    out: Dict[str, Dict[str, Any]] = {}
     for _code in codes:
         _f = _daily_facts(bars_map.get(_code) or [])
         if _f:
-            daily[_code] = _f
+            out[_code] = _f
+    return out
 
-    kept: Dict[str, Dict[str, Any]] = {}
-    rejected: Dict[str, str] = {}
+
+def _annotate_universe(universe: Dict[str, Dict[str, Any]],
+                       daily: Dict[str, Dict[str, Any]], day: str
+                       ) -> Dict[str, Any]:
+    """原地标注 universe 每票的轻量派生字段；返回 meta（不返回 universe，已原地改）。
+
+    · 按各池打标条件写 t3_win_rate（优秀/普通双数取最高池）
+    · 连板池 DIF 0~2 → t3_risk="T+3差"（仅标记，不加闸）
+    · 换手缺失走 cross_section 快照补
+    · 用 daily 对应的 bars 补 wave_zt 高度（断波口径）
+
+    调用方已持有 universe 引用，标注完直接用。
+    """
     turnover_snapshot_needed: Set[str] = set()
-
     for code, rec in universe.items():
         f = daily.get(code) or {}
         ta = f.get("ta") or {}
-        bars = bars_map.get(code) or []
-        closes = [float(b.get("close") or 0) for b in bars if float(b.get("close") or 0) > 0]
-        if len(closes) < slow + 1:
-            rejected[code] = f"kline不足({len(closes)}<{slow + 1})"
-            continue
-        # 日线事实 + 标签（先对全部 universe 计算）
         pools = set(rec.get("pools") or [])
         is_lianban = int(_num(rec.get("lianban_days")) or 0) >= 2
-        # 打标与闸是两套独立规则：闸决定谁进 universe；这里按各池打标条件映射到
-        # 对应分组的历史 T+3 胜率（多池取最高适用分组），不再输出普通/优秀。
         _rates = [r for p in pools for r in [_pool_t3_win_rate(p, f, ta)] if r is not None]
         t3_win_rate = _t3_win_rate_text(max(_rates)) if _rates else None
-        # 连板池 DIF%=0~2：仅标记 T+3 差，不加闸（用户 2026-12-25）
         dif_pct = _num(ta.get("macd_dif_pct"))
         t3_risk = ("T+3差" if (is_lianban and dif_pct is not None
                               and 0 <= dif_pct < 2) else None)
         rec.pop("grade", None)
         rec["t3_win_rate"] = t3_win_rate
         rec["t3_risk"] = t3_risk
-        # 所有池闸均在 _collect 进入 universe 前完成
         turn = float(rec.get("turnover_rate") or 0)
         if turn <= 0:
             turnover_snapshot_needed.add(code)
-
-        out = dict(rec)
-        out.update({"turnover_rate": turn, "t3_win_rate": t3_win_rate, "t3_risk": t3_risk})
-        kept[code] = out
+        else:
+            rec["turnover_rate"] = turn
 
     caliber = "kline_1d_final"
     if turnover_snapshot_needed:
         try:
             from app.data_sources.screen_query import cross_section
-            cs = cross_section(features=["turnover_pct"], codes=list(turnover_snapshot_needed),
-                               end_day=day)
+            cs = cross_section(features=["turnover_pct"],
+                               codes=list(turnover_snapshot_needed), end_day=day)
             for row in cs["rows"]:
                 code = row.get("code")
                 if code not in turnover_snapshot_needed:
                     continue
                 turn = row.get("turnover_pct")
-                if turn is None:
-                    rejected[code] = "换手率快照缺失"
-                    kept.pop(code, None)
-                else:
-                    kept[code]["turnover_rate"] = float(turn)
+                if turn is not None:
+                    universe[code]["turnover_rate"] = float(turn)
             for code in turnover_snapshot_needed:
-                if code in kept and kept[code].get("turnover_rate", 0) > 0:
+                if universe.get(code, {}).get("turnover_rate", 0) > 0:
                     continue
-                if code not in rejected:
-                    rejected[code] = "换手率快照缺失"
             caliber = "kline_1d_final+snapshot_turnover"
         except Exception as e:
             logger.warning("[SCR] 换手率快照补充失败: %s", e)
-            for code in turnover_snapshot_needed:
-                rejected[code] = f"换手率缺失且快照失败: {type(e).__name__}"
             caliber = "kline_1d_final+snapshot_failed"
 
-    # 波次高度补到候选（2026-12-21 修根因）：`wave_zt` 原本只挂在当日涨停池记录上，
-    # 而选人层按规则⑤把封板票整体剔除 ⇒ 候选池里 `wave_zt` 结构性缺席，排序键
-    # `|2−连板|` 的高度退化成「昨日首板/连板池」二值。这里用上面已取到的日线顺手
-    # 补齐（同一份 bars，不新增取数），让高度对所有候选都成立。
     wave_filled = 0
-    if kept:
-        _tol = _env_float("QD_SCR_LB_TOL", 0.2)
-        _density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
-        _break = max(1, _env_int("QD_SCR_WAVE_BREAK_DAYS", 3))
-        for code, rec in kept.items():
-            w = _wave_for_code(code, bars_map.get(code) or [],
-                               min_density=_density, break_days=_break, tol=_tol)
-            if w:
-                rec.update(w)
-                wave_filled += 1
+    _tol = _env_float("QD_SCR_LB_TOL", 0.2)
+    _density = _env_float("QD_SCR_WAVE_MIN_DENSITY", 0.5)
+    _break = max(1, _env_int("QD_SCR_WAVE_BREAK_DAYS", 3))
+    from app.data_sources.screen_query import kline_batch_qfq as kline_batch
+    _kd = kline_batch(sorted(universe), days=_env_int("QD_SCR_WAVE_LOOKBACK", 60),
+                      as_of=day)
+    bars_map = _kd["codes"]
+    for code, rec in universe.items():
+        w = _wave_for_code(code, bars_map.get(code) or [],
+                           min_density=_density, break_days=_break, tol=_tol)
+        if w:
+            rec.update(w)
+            wave_filled += 1
 
-    return {
-        "kept": kept,
-        "rejected": rejected,
-        "daily": daily,
-        "meta": {"caliber": caliber, "input": len(universe),
-                 "kept": len(kept), "slow": slow,
-                 "day": day,
-                 "kline_adj": "qfq", "kline_caliber": kd.get("caliber"),
-                 "daily_filled": len(daily),
-                 # 换手口径披露（2026-12-15）：turnover_rate 为 0 的票走了盘中快照补，
-                 # 早盘（<10:00）快照换手未累积、会系统性低估候选池；下游交付层据此披露。
-                 "turnover_snapshot_used": caliber.endswith("+snapshot_turnover"),
-                 "turnover_snapshot_count": len(turnover_snapshot_needed),
-                 # 候选波次高度补齐数（0 表示该日候选均无有效波次，高度退回旧口径）
-                 "wave_filled": wave_filled},
-    }
+    return {"caliber": caliber, "input": len(universe), "day": day,
+            "kline_adj": "qfq", "daily_filled": len(daily),
+            "turnover_snapshot_used": caliber.endswith("+snapshot_turnover"),
+            "turnover_snapshot_count": len(turnover_snapshot_needed),
+            "wave_filled": wave_filled}
 
 
-def screen_pool(day: str) -> Dict[str, Any]:
-    """全市场选股管道（六池加载 → 均线/换手过滤），Agent/技能直调。
+def _derive_universe_marks(universe: Dict[str, Dict[str, Any]],
+                           daily: Dict[str, Dict[str, Any]],
+                           pools: Dict[str, Any]) -> None:
+    """把 SKILL.md §二 的派生标记写回 universe 每票记录（原地）。
 
-    普通全量返回（2026-12-23 用户裁定 A 方案）：不再自建文件落盘、不返回 path，
-    返回体全量直接交给观测层（_observe）统一落盘与分窗。返回 dict 含：
-      · universe：全市场六池合并记录（每票带 pools 归属、各池字段与 lhb_reason）
-      · filtered：{kept, rejected, meta}（过滤后的候选/拒绝原因/过滤口径）
-      · daily：全 universe 的日线事实（**前复权**：close/ma5/ma10/ma20/high_20d/
-        low_20d/vol_ratio/ret5_pct/pos20/dist_ma20_pct/structure）+ `ta`（均线/MACD 形态标签）
-      · pools：六池成员表（所有池闸已在 `_collect` 进入 universe 前执行：zt 首板+高位/KDJ、
-          broken 炸板闸、lhb 正向并行闸、hot/prev_zt 正向闸；连板池剔除 lhb 未命中者）；
-          `t3_win_rate` 直接标各池分组历史 T+3 胜率（闸与打标是两套规则，见 `_apply_filter` docstring）；
-          counts：{universe, kept, pools, boards 列式表}；不输出任何 gate drop 数据
-      · filtered_meta、source、missing。
+    `universe` 直出（screen_pool / screen_candidates pool 模式）时这些字段必须在场，
+    否则 §3.3 资金闸（`flow_double_negative`/`flow_still_out`）、§3.7 准入
+    （`limit_up`/`high_position`）、§3.2 排序（`zt_streak`/`seal_yi`）拿不到原料；
+    detail 模式也从同一条 universe 记录取 `zt_streak`/`seal_yi`。
+    口径与 SKILL.md §二 一致，缺失一律 None（不猜）。
+    """
+    zt = pools.get("zt") or {}
+    for code, rec in universe.items():
+        if not isinstance(rec, dict):
+            continue
+        f = daily.get(code) or {}
+        rec["high_position"] = _is_high_position(f.get("pos20"), f.get("dist_ma20_pct"))
+        fl = rec.get("flow") or {}
+        r1, r5, r20 = _num(fl.get("r1")), _num(fl.get("r5")), _num(fl.get("r20"))
+        rec["flow_double_negative"] = (None if (r5 is None or r20 is None)
+                                       else bool(r5 < 0 and r20 < 0))
+        rec["flow_still_out"] = (None if r1 is None else bool(r1 < 0))
+        rec["limit_up"] = code in zt
+        raw = rec.get("seal_amount")
+        if raw is None:
+            raw = rec.get("y1_seal_amount")
+        rec["seal_yi"] = (round(float(raw) / 1e8, 2) if raw is not None else None)
+        base = _num(rec.get("wave_zt"))
+        if base is None:
+            base = _num(rec.get("continuous_zt_days"))
+        if base is None:
+            base = _num(rec.get("y1_zt_days"))
+        streak = int(base or 0)
+        if "broken" in (rec.get("pools") or []):
+            streak += 1
+        rec["zt_streak"] = streak
+
+
+def screen_pool(day: str = "") -> Dict[str, Any]:
+    """全市场选股管道 — 数据层（universe + daily + pools + counts + 时段/日历），不下结论。
+
+    **选股数据入口**：universe/daily 从这取。市场语境三块（market / sector_focus / regime）
+    在 `market_breadth()`（2026-12-27 迁）；**盘中数据**（live_watch、分钟分段/实时位置）
+    在 `screen_candidates()`（2026-12-28 起它只出盘中）。
+
+    各段相对独立、各有参考面：
+      · day / next_trade_day / session / valid_to：数据日 / 下一交易日 / 时段 / 持有截止日
+      · universe：每票池归属 + 原始/标注字段（t3_win_rate / t3_risk / wave_zt / turnover…）
+      · daily：每票技术指标事实（ma/pos/dist/structure/ta）+ 日线细节（buy_zone/stop、
+        states 离散形态、chip 筹码分布；2026-12-28 并入），独立 dict 不塞 universe
+      · pools：六池成员表（所有池闸已在 `_collect` 进入 universe 前执行）
+      · counts：{universe, pools, boards 列式表}
+      · source / missing：数据来源 / 未获取维度
 
     Args:
-        day: 目标交易日 YYYY-MM-DD
+        day: 目标交易日 YYYY-MM-DD；空 = 当前数据日（盘前/盘中锚上一交易日）
     """
     day = _settled_day(day)
     if not day:
         return ToolResult(success=False, error="无法解析数据日（交易日历不可用）")
     collected = _collect(day)
-    filtered = _apply_filter(collected["universe"], day,
-                             zt_all=collected.get("zt_all") or {})
+    daily = _compute_daily(collected["universe"], day)
+    _annotate_universe(collected["universe"], daily, day)
+    # 龙头认定（盘后日线口径）：板块分组 + 最先涨停时间序 → 写入 universe 记录。
+    # 盘中量价齐升重排（_live_quotes）依赖实时快照，留上层——screen_pool 以日线定稿为基准。
+    _universe_codes = sorted(collected["universe"])
+    _zt_map = (collected.get("pools", {}) or {}).get("zt") or {}
+    _brk_map = (collected.get("pools", {}) or {}).get("broken") or {}
+    _lead = _theme_map(_universe_codes, _touch_map(_zt_map, _brk_map), intraday=False)
+    for _code, _info in _lead.items():
+        if _code in collected["universe"]:
+            collected["universe"][_code].update(
+                {k: v for k, v in _info.items()
+                 if k not in ("live_change_pct", "live_fund_ratio")})
+    # 个股日线资金事实（r1/r5/r20/heavy）：写进 universe 记录（§3.3 资金闸原料）
+    _flow1, _e_f1, _ = _fetch_stock_flow_daily(_universe_codes, day)
+    for _code, _rec in collected["universe"].items():
+        _rec["flow"] = _flow_facts(_flow1.get(_code))
+    # 派生标记（SKILL.md §二）：universe 直出也必须带 limit_up / high_position /
+    # flow_double_negative / flow_still_out / zt_streak / seal_yi（§3.2/§3.3/§3.7 的原料）
+    _derive_universe_marks(collected["universe"], daily,
+                           collected.get("pools") or {})
+    # 日线口径的「每票细节事实」入 daily（2026-12-28）：日线筹码分布 chip、buy_zone/stop、
+    # states（离散形态）→ 归日线事实，常驻；盘中专属（分段 seg / 实时 live）才在 detail 里。
+    _chip_map, _e_chip, _ = _fetch_chip(_universe_codes, day)
+    if _e_chip:
+        collected.setdefault("missing", []).append("chip_distribution: %s" % _e_chip)
+    for _code, _f in daily.items():
+        if not isinstance(_f, dict):
+            continue
+        _rec = collected["universe"].get(_code) or {}
+        _fd = _flow1.get(_code) or {}
+        _crec = _chip_map.get(_code)
+        _bz = _buy_zone(_f)
+        _f["buy_zone"] = _bz["zone"]
+        _f["stop"] = _bz["stop"]
+        _f["chip"] = _chip_block(_crec, _f.get("close"))
+        _st = _states({k: v for k, v in _f.items() if k != "ta"}, _fd, _crec,
+                      _f.get("close"),
+                      ta=_f.get("ta") if isinstance(_f.get("ta"), dict) else None)
+        if _rec.get("lead_rank"):
+            _st["theme_rank"] = "%s/%s" % (_rec["lead_rank"], _rec.get("theme_zt_count") or 0)
+        _f["states"] = _st
     # 板块统计前移（2026-12-11 用户裁定；2026-12-22 注释纠偏；2026-12-23 合并成列式表）：
     # 三度量（涨停只数 / 炸板只数 / 封单额亿）仍然全部保留，但返回值由三个 map 合并为
     # 一个 {columns, rows} 列式表 —— 键名只写一次、板块键按并集出现一次：
@@ -1295,25 +1306,24 @@ def screen_pool(day: str) -> Dict[str, Any]:
                  for k in _board_keys],
     }
 
-    # universe 按排序分降序输出（2026-12-23 用户裁定；同分按代码稳定）
+    # universe 按排序分降序输出（同分按代码稳定）
     _uni = collected["universe"]
     _uni_sorted = dict(sorted(_uni.items(),
                              key=lambda kv: (-_universe_rank_score(kv[1]), str(kv[0]))))
+
     return {
         "day": day,
+        "next_trade_day": _next_day(day),
+        "session": _session(day),
+        "valid_to": _valid_to_map(day),
         "source": (collected.get("source")
                    or "screen_pool六池管道(cn_stock_ext+dragon_tiger_local+screen_query)"),
         "counts": {"universe": len(collected["universe"]),
-                   "kept": len(filtered["kept"]),
                    "pools": {k: len(v) for k, v in collected["pools"].items()},
                    "boards": _boards_table},
         "universe": _uni_sorted,
+        "daily": daily,
         "pools": collected["pools"],
-        # 2026-12-23 用户裁定 A：不再单独写 tmp 文件/返回 path；全量直接进返回体，
-        # 由 _observe 统一落盘与分窗。daily 提为顶层避免与 filtered 重复。
-        "filtered": {k: v for k, v in filtered.items() if k != "daily"},
-        "daily": filtered.get("daily") or {},
-        "filtered_meta": filtered["meta"],
         "missing": collected.get("missing") or [],
     }
 
@@ -1322,33 +1332,22 @@ def screen_pool(day: str) -> Dict[str, Any]:
 
 def screen_candidates(day: str = "", max_candidates: int = 10,
                       codes: Optional[List[str]] = None) -> Dict[str, Any]:
-    """六池 → 候选全集 → 每票事实与形态（取数 + 算术；定档/排序/否决在 SKILL.md）。
+    """盘中数据入口（`screen_candidates`，2026-12-28 起只出盘中数据）。
 
-    提示型技能 `market-screener` 的数据入口。只产出**可复核的事实**：池归属、龙头时间序、
-    连板/封单/开板、结构/位置/资金/筹码/量价形态、买点区间与止损、盘中实时快照、
-    日线资金三项净占比（`r1/r5/r20`）与盘中分钟分段。
+    · `codes` 为空 → `{"live_watch": [...]}`：盘中资金为王前列（六池全量按实时资金
+      流通比降序；非盘中为 `[]`）。
+    · `codes=[...]` → `{"details": {code: {seg1_yi, seg2_yi, rt_as_of, live}}, "missing": [...]}`：
+      盘中分钟分段 + 实时位置（`live` 仅盘中；盘后 seg 为 null、无 live）。
 
-    ⚠ 明确不做的三件事（迁移口径，2026-12-23 用户裁定）：**不定档、不排序、不否决**。
-    定档分层、排序优先级、资金闸否决口径、三视界方向、范围调节与报告结构，
-    全部写在 `skills/market-screener/SKILL.md`，由模型按事实判断。
-
-    两段式（`mode` 字段区分）：
-      · `codes` 为空 → `mode="pool"`：返回**全池紧凑事实行**（`candidates`，每只一行），
-        模型自行挑选与排序；另有 market/sector_focus/regime/live_watch。
-      · `codes=[...]` → `mode="detail"`：只对这些代码补明细（`details[code]`：
-        states 形态、筹码、盘中分钟分段 seg1/seg2 与 VWAP/实时位置 live）。
+    数据本体（universe/daily/counts/session/valid_to…）在 `screen_pool(day)`；
+    市场语境三块（market/sector_focus/regime）在 `market_breadth()`；
+    日线细节（buy_zone/stop/states/chip）已并入 screen_pool 的 `daily`。
+    定档/排序/否决在 `skills/market-screener/SKILL.md`（代码只出事实）。
 
     Args:
         day: 目标交易日 YYYY-MM-DD；空 = 当前数据日（盘前/盘中锚上一交易日）
-        max_candidates: 明细模式可点名的代码上限（默认 10），也是「买几只」的提示
-        codes: 需要明细的股票代码（6 位裸码）；空 = 只返回全池紧凑事实
-
-    Returns:
-        pool 模式：{ok, mode, day, next_trade_day, session, valid_to, market, sector_focus,
-                    candidates, live_watch, counts, unknowns,
-                    source_errors, cache_hits}
-        detail 模式：{ok, mode, day, next_trade_day, session, valid_to, details, missing,
-                      counts, unknowns, source_errors, cache_hits}
+        max_candidates: 明细模式可点名的代码上限（默认 10）
+        codes: 需要盘中明细的股票代码（6 位裸码）；空 = 只回盘中资金前列 live_watch
     """
     return _run_candidates(day=day, max_candidates=max_candidates, codes=codes)
 
@@ -1379,7 +1378,7 @@ def screen_candidates(day: str = "", max_candidates: int = 10,
      本文件只按池内自然序输出，保证可复现，**不代表优先级**。
   ④ 分钟分段（仅盘中）：只输出原始段1 [T−5min,T] / 段2 09:30~T−5min 净额（seg1_yi/seg2_yi）；
      不做加权评分，段1/段2/段3 的取舍在 SKILL.md；盘后段1/段2 为空属正常。
-  ⑤ 封板票：代码只标事实 `limit_up`/（盘中）`tradable`；
+  ⑤ 封板票：代码只标事实 `limit_up`；
      「涨停≠可买、封板票不给买点」的口径写在 SKILL.md。
   ⑥ 两道资金闸：本文件只给**事实**——日线 r1/r5/r20（`flow`）+ 盘中分钟分段
      （`seg1_yi/seg2_yi`）；「双负且数据日仍流出→挡」的否决口径写在 SKILL.md。
@@ -1389,7 +1388,7 @@ def screen_candidates(day: str = "", max_candidates: int = 10,
   ⑨ 盘中加强：盘中**不重筛池**，而是在 `screen_pool` 的六池全量
      上用实时 `fund_circ_ratio`（净额÷流通市值）排序，输出 `live_watch`「资金为王」
      前列（`QD_SCR_LIVE_TOPN`，默认 30）——只作观察面，`tradeable=false`（昨日不在
-     kept 池内，即昨日为高位票）不给买点；买点判据单源仍在 `kept`。
+     candidates 池内，即昨日为高位票）不给买点；买点判据单源仍在 daily 非缺失子集。
 
 【数据源（全部复用既有工具/数据源，不另建取数链）】
 · screen_pool          六池 + MA/换手过滤（候选宇宙；全量直接返回，由观测层统一落盘/分窗；
@@ -1403,7 +1402,7 @@ def screen_candidates(day: str = "", max_candidates: int = 10,
   · get_kline            候选日线（summary 已给 ma5/10/20、vol_ratio、high/low_20d）
 
 【易错点】
-  · 封板票**在候选内**（给了 `limit_up`/盘中 `tradable=false`）——代码不删票，
+  · 封板票**在候选内**（给了 `limit_up`）——代码不删票，
     「涨停≠可买、封板票不给买点」由 SKILL.md 判；
   · 段1/段2 只在盘中有意义、只给原始净额；盘后不提供分钟分段（无加权评分）；
   · 盘中数据日仍是**上一交易日**（当日池/日线未定稿），段3 一律止于数据日收盘；
@@ -1450,20 +1449,6 @@ def _yi(v: Any) -> Optional[float]:
     return round(f / 1e8, 2) if f is not None else None
 
 
-def _safe(label: str, fn, *args, **kwargs) -> Tuple[Optional[dict], Optional[str]]:
-    """调用数据源：成功返回 (dict, None)，失败返回 (None, "label: 原因")。"""
-    try:
-        r = fn(*args, **kwargs)
-    except Exception as e:  # 数据源失败绝不拖垮整轮：显式记录，交给 unknowns
-        return None, f"{label}: {type(e).__name__}: {e}"
-    if not isinstance(r, dict):
-        err = getattr(r, "error", "") or type(r).__name__
-        return None, f"{label}: {err}"
-    if r.get("error") and not r.get("data"):
-        return None, f"{label}: {r.get('error')}"
-    return r, None
-
-
 def _resolve_day(day: str) -> str:
     """数据日 = **已完结**交易日（盘中不锚"正在形成的今天"）。
 
@@ -1493,40 +1478,6 @@ def _next_day(day: str) -> str:
         return ""
 
 
-def _session(day: str) -> Dict[str, Any]:
-    """执行时点判定：只有 intraday 才有盘中分钟分段与实时资金闸（规则④⑥）。
-
-    按**墙钟**判，不按数据日：盘中数据日仍是上一交易日，两者必须分开看。
-    非交易日一律 postmarket（周末 10:00 也拿不到当日实时快照）。
-    """
-    now = datetime.now()
-    hhmm = now.strftime("%H:%M")
-    try:
-        from ....utils.trading_calendar import is_trading_day_today
-        trading = bool(is_trading_day_today())
-    except Exception:
-        trading = now.weekday() < 5
-    if not trading:
-        mode = "postmarket"
-    elif hhmm < "09:15":
-        mode = "premarket"
-    elif hhmm < "09:30":
-        mode = "auction"
-    elif hhmm < "15:00":
-        mode = "intraday"
-    else:
-        mode = "postmarket"
-    note = {
-        "premarket": "开盘前：无盘中分钟分段，只有数据日日线事实",
-        "auction": "集合竞价中：分钟净额未成形，只有数据日日线事实",
-        "intraday": "盘中：提供分钟分段 seg1(最近5分钟)/seg2(09:30→T−5min) 原始净额",
-        "postmarket": "收盘后：无盘中分钟分段，只有数据日日线事实",
-    }.get(mode, "")
-    return {"mode": mode, "is_intraday": mode == "intraday",
-            "now": now.strftime("%Y-%m-%d %H:%M"), "hhmm": hhmm,
-            "data_day": day, "note": note}
-
-
 def _lhb_ready(day: str, hhmm: str, today: str) -> bool:
     """龙虎榜是否已发布：D 日榜 17:00-17:30 才出（规则⑦）。"""
     if day < today:
@@ -1536,49 +1487,10 @@ def _lhb_ready(day: str, hhmm: str, today: str) -> bool:
 
 # ── 缓存（规则⑦）────────────────────────────────────────────────────────
 
-_CACHE_TTL_INTRADAY = 60
-
-# 过滤口径指纹（懒计算后缓存）：`_apply_filter` 源码 hash。缓存键带上它，
+# 口径指纹（懒计算后缓存）：标注层源码 hash。缓存键带上它，
 # 任何人改过滤逻辑（哪怕只改一个阈值）旧缓存都自动失效 —— 不再依赖人工维护
-# "v4/v5" 这类版本号（2026-12-24 实测：改 kept 口径忘升版本，旧缓存继续吐 kept=22）。
+# 不再依赖人工维护版本号——改口径自动失效旧缓存。
 _FILTER_FP = ""
-
-
-def _root_dir() -> str:
-    """定位 backend_api_python（cwd 无关）：向上找含 app/agent/tools 的祖先。"""
-    f = os.path.abspath(__file__)
-    for _ in range(8):
-        f = os.path.dirname(f)
-        if os.path.isdir(os.path.join(f, "app", "agent", "tools")):
-            return f
-    return os.getcwd()
-
-
-def _cache_dir() -> str:
-    d = os.path.join(_root_dir(), "tmp", "market_screener")
-    os.makedirs(d, exist_ok=True)
-    return d
-
-
-def _cget(name: str, ttl: Optional[int] = None) -> Optional[Any]:
-    """读缓存：ttl 秒内才有效（盘中类 60s）；文件缺失/损坏 → None（重新取数）。"""
-    p = os.path.join(_cache_dir(), name)
-    try:
-        if ttl is not None and (time.time() - os.path.getmtime(p)) > ttl:
-            return None
-        with open(p, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        return None
-
-
-def _cput(name: str, obj: Any) -> None:
-    """写缓存。失败只影响下次是否命中，不影响本轮结论，故不抛出。"""
-    try:
-        with open(os.path.join(_cache_dir(), name), "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False)
-    except Exception:
-        pass
 
 
 def _ckey(codes: List[str]) -> str:
@@ -1601,7 +1513,14 @@ def _fetch_screen(day: str, with_lhb: bool
     global _FILTER_FP
     if not _FILTER_FP:
         _FILTER_FP = hashlib.md5((
-            inspect.getsource(_apply_filter)
+            inspect.getsource(_compute_daily)
+            + inspect.getsource(_states)
+            + inspect.getsource(_buy_zone)
+            + inspect.getsource(_chip_block)
+            + "daily-states-chip-20261228"
+            + inspect.getsource(_annotate_universe)
+            + inspect.getsource(_derive_universe_marks)
+            + inspect.getsource(_wave_for_code)
             + inspect.getsource(_is_high_position)
             + inspect.getsource(_high_kdj_eval)
             + inspect.getsource(_pool_high_kdj_filter)
@@ -1629,14 +1548,11 @@ def _fetch_screen(day: str, with_lhb: bool
         ).encode("utf-8")).hexdigest()[:8]
     name = f"screen_{day}_lhb{int(with_lhb)}_{_FILTER_FP}.json"
     hit = _cget(name)
-    if isinstance(hit, dict) and hit.get("kept") is not None:
+    if isinstance(hit, dict) and hit.get("universe") is not None:
         return hit, None, True
     res, err = _safe("screen_pool", screen_pool, day)
     if res is None:
         return None, err, False
-    # 2026-12-23 A 方案：screen_pool 普通全量返回，直接消费返回体（不再走 path 文件）。
-    filtered = res.get("filtered") or {}
-    kept: Dict[str, Any] = filtered.get("kept") or {}
     universe = res.get("universe") or {}
     pools: Dict[str, Any] = res.get("pools") or {}
     if not pools and isinstance(universe, dict):
@@ -1651,77 +1567,12 @@ def _fetch_screen(day: str, with_lhb: bool
                 else:
                     _val = _rec
                 pools.setdefault(str(_tag), {})[_code] = _val
-    daily = res.get("daily") or filtered.get("daily") or {}
-    out = {"kept": kept, "pools": pools, "daily": daily,
+    daily = res.get("daily") or {}
+    out = {"universe": universe, "pools": pools, "daily": daily,
            "counts": res.get("counts") or {},
-           "meta": res.get("filtered_meta") or filtered.get("meta") or {},
            "missing": res.get("missing") or []}
     _cput(name, out)
     return out, None, False
-
-
-def _fetch_limit(day: str) -> Tuple[Optional[dict], Optional[str], bool]:
-    name = f"limit_{day}.json"
-    hit = _cget(name)
-    if isinstance(hit, dict):
-        return hit, None, True
-    from .stock_rank_tools import stock_rank
-    res, err = _safe("stock_rank", stock_rank, view="limit", date=day)
-    if res is not None:
-        _cput(name, res)
-    return res, err, False
-
-
-def _fetch_flow_rt(detail: bool, day: str, intraday: bool
-                   ) -> Tuple[Optional[dict], Optional[str], bool]:
-    """大盘实时资金：detail（state 块）只在盘中取。
-
-    state 要跑两次全市场板块聚合（实测 30s+），盘后取它是纯浪费；盘后需要的
-    「板块资金聚焦」改用 sector_flow_daily（DB 读，便宜）。
-    """
-    name = f"market_rt_{day}_{int(detail)}.json"
-    hit = _cget(name, ttl=_CACHE_TTL_INTRADAY if intraday else None)
-    if isinstance(hit, dict):
-        return hit, None, True
-    from .market_flow import market_flow_realtime
-    res, err = _safe("market_flow_realtime", market_flow_realtime,
-                     with_overview=False, with_state=detail)
-    if res is not None:
-        _cput(name, res)
-    return res, err, False
-
-
-def _fetch_flow_daily(days: int, day: str) -> Tuple[Optional[dict], Optional[str], bool]:
-    name = f"market_daily_{day}_{days}.json"
-    hit = _cget(name)
-    if isinstance(hit, dict):
-        return hit, None, True
-    from .market_flow import market_flow_daily
-    res, err = _safe("market_flow_daily", market_flow_daily, days=days)
-    if res is not None:
-        _cput(name, res)
-    return res, err, False
-
-
-def _fetch_sector_daily(day: str, days: int) -> Tuple[Dict[str, dict], Dict[str, str]]:
-    """板块日线资金（行业+概念）：盘后「板块资金聚焦」的唯一来源，按 day 定稿。"""
-    out: Dict[str, dict] = {}
-    errs: Dict[str, str] = {}
-    for kind in ("industry", "concept"):
-        name = f"sector_{kind}_{day}_{days}.json"
-        hit = _cget(name)
-        if isinstance(hit, dict):
-            out[kind] = hit
-            continue
-        from .fund_flow_tools import sector_flow_daily
-        res, err = _safe(f"sector_flow_daily[{kind}]", sector_flow_daily,
-                         board_type=kind, days=days)
-        if res is None:
-            errs[kind] = err or "未获取"
-            continue
-        out[kind] = res
-        _cput(name, res)
-    return out, errs
 
 
 def _fetch_stock_flow_daily(codes: List[str], day: str
@@ -1754,7 +1605,7 @@ def _fetch_stock_flow_daily(codes: List[str], day: str
     return got, err, len(codes) - len(miss)
 
 
-def _live_watch(pools: Dict[str, Any], kept: Dict[str, Any]
+def _live_watch(pools: Dict[str, Any], candidates: Dict[str, Any]
                 ) -> Tuple[List[dict], Optional[str]]:
     """盘中"资金为王"前列：在**六池全量大池**上按实时资金排序，不死守昨天过关的十几只。
 
@@ -1766,8 +1617,7 @@ def _live_watch(pools: Dict[str, Any], kept: Dict[str, Any]
     【明确放弃只按当下就能判定的两条】无涨幅（停牌/无 tick）、无资金流通比
     （无流通股本或当日无净额）——不在盘中补算日线指标，避免为了"全"而多等十几秒。
 
-    【不改判据】`tradeable=False` = 昨日不在 `kept` 池内（2026-12-24 起 kept 只剔高位，
-    不再有 MA/换手闸）：只作盘中异动提示，**不给买点**；买点仍只给 kept 内的票（判据单源在 `kept`）。
+    【不改判据】`tradeable=False` = 昨日不在 `candidates` 里（日线事实缺失挡下的高位票）：只作盘中异动提示，**不给买点**；买点仍只给 `candidates` 内的票。
     `limit_up=True` 用**实时涨幅**判当日封板（`nominal_up_pct` 按板块幅 −0.2% 容差）——
     不能用 `pools["zt"]`：盘中数据日是上一交易日，那份池子是**昨天**的封板名单
     （实测把昨天封过、今天开板走人的票标成"已封板"，会误导）。
@@ -1800,7 +1650,7 @@ def _live_watch(pools: Dict[str, Any], kept: Dict[str, Any]
             sealed = False
         rows.append({"code": c, "name": name_of.get(c) or "",
                      "change_pct": chg, "fund_ratio": fr,
-                     "tradeable": c in kept, "limit_up": bool(sealed),
+                     "tradeable": c in candidates, "limit_up": bool(sealed),
                      "pools": src_of.get(c) or []})
     rows.sort(key=lambda x: (-(x["fund_ratio"] or 0), -(x["change_pct"] or 0), x["code"]))
     return rows, None
@@ -1821,58 +1671,6 @@ def _fetch_stock_flow_rt(codes: List[str], day: str, intraday: bool
     data = {str(c): r for c, r in (res.get("data") or {}).items() if isinstance(r, dict)}
     _cput(name, {"data": data})
     return data, err, False
-
-
-def _trim_kline_to_day(res: dict, day: str) -> dict:
-    """把 get_kline 结果裁到**数据日**，重算 summary（同 `_kline_summary` 口径）。
-
-    【为什么必须裁】`get_kline` 盘中会给当日补一根 snapshot 合成根（open/high/low=None，
-    close=最新价）。数据日取上一交易日时，这根"今天"的半截日线会被算进 ma10/ma20/
-    pos20 → 同一数据日两次运行给出不同乖离（实测 09:07 与 09:43 的 603232：25.01%
-    vs 24.48%），报告却写着"截至 12-17 收盘"。裁掉后指标严格止于数据日收盘。
-    """
-    if not day or not isinstance(res, dict):
-        return res
-    from ._analysis_utils import _kline_summary
-    data = res.get("data") or {}
-    kept: Dict[str, list] = {}
-    changed = False
-    for code, rows in data.items():
-        lst = list(rows or [])
-        keep = [r for r in lst if str(r.get("t") or "")[:10] <= day]
-        if len(keep) != len(lst):
-            changed = True
-        kept[code] = keep
-    if not changed:
-        return res
-    out = dict(res)
-    out["data"] = kept
-    summ: Dict[str, Any] = {}
-    for code, rows in kept.items():
-        try:
-            summ[code] = _kline_summary(rows, timeframe="1D")
-        except Exception:
-            summ[code] = ((res.get("summary") or {}).get(code) or {})
-    out["summary"] = summ
-    out["as_of"] = day
-    return out
-
-
-def _fetch_kline(codes: List[str], day: str
-                 ) -> Tuple[Optional[dict], Optional[str], bool]:
-    if not codes:
-        return None, "get_kline: 无候选代码", False
-    name = f"kline_{day}_{_ckey(codes)}.json"
-    hit = _cget(name)
-    if isinstance(hit, dict):
-        return hit, None, True
-    from .kline_tools import get_kline
-    res, err = _safe("get_kline", get_kline, codes=",".join(codes[:20]),
-                     timeframe="1D", days=_envi("QD_SCR_KLINE_DAYS", 30))
-    if res is not None:
-        res = _trim_kline_to_day(res, day)
-        _cput(name, res)
-    return res, err, False
 
 
 def _vwap_intraday(codes: List[str], hhmm: str,
@@ -2018,80 +1816,6 @@ def _height(rec: Dict[str, Any]) -> int:
         if v:
             return int(v)
     return 0
-
-
-def _kept_rows(kept: Dict[str, Any], zt_map: Dict[str, Any],
-               broken_map: Dict[str, Any], include_zt: bool = False) -> List[dict]:
-    """候选池：kept（均线多头+换手）∪ 炸板未回封；`include_zt` 时并入当日封板票。
-
-    【规则⑤】"涨停≠可买"只约束**盘中**（已封住买不到）；盘前/盘后是 T+1 买入，
-    封板票同样有买入机会，所以只在盘中剔除。
-    """
-    rows: List[dict] = []
-    seen = set()
-    for src in (kept, broken_map) + ((zt_map,) if include_zt else ()):
-        for code, rec in (src or {}).items():
-            if not isinstance(rec, dict) or code in seen:
-                continue
-            seen.add(code)
-            rows.append({"_code": str(code), **rec})
-    out: List[dict] = []
-    broken_map = broken_map or {}
-    for rec in rows:
-        code = str(rec.get("stock_code") or rec.get("_code") or "")[:6]
-        if not code or (code in zt_map and not include_zt):
-            continue
-        # 炸板票当日**触及过涨停**，高度要 +1（未封住也算这一板）；它同时是昨日
-        # 首板时 y1_zt_days=1、合计 2 板。昨日 2 板以上的真实高度取不到（炸板池
-        # 不带 continuous_zt_days），此处不猜：宁可低估，不虚报高度。
-        streak = _height(rec) + (1 if code in broken_map else 0)
-        pools = [str(x) for x in (rec.get("pools") or [])][:4]
-        # 炸板票可能只存在于炸板池（universe 没记录 ⇒ pools 为空），补回来源，
-        # 否则表格里显示"池 —"，看不出它其实是炸板未回封
-        if code in broken_map and "broken" not in pools:
-            pools = (["broken"] + pools)[:4]
-        if code in zt_map and "zt" not in pools:
-            pools = (["zt"] + pools)[:4]
-        hot_rank = _num(rec.get("hot_rank"))
-        wd = _num(rec.get("wave_days"))
-        wz = _num(rec.get("wave_zt"))
-        out.append({
-            "code": code,
-            "name": str(rec.get("stock_name") or ""),
-            "t3_win_rate": rec.get("t3_win_rate"),
-            "t3_risk": rec.get("t3_risk"),
-            "prev_zt_grade": rec.get("prev_zt_grade"),
-            "pools": pools,
-            "pool_count": int(_num(rec.get("pool_count")) or 0),
-            "turnover": _num(rec.get("turnover_rate")),
-            "seal_yi": _yi(rec.get("seal_amount") or rec.get("y1_seal_amount")),
-            "zt_streak": streak,
-            "wave_days": int(wd) if wd is not None else None,
-            "wave_zt": int(wz) if wz is not None else None,
-            "hot_rank": int(hot_rank) if hot_rank is not None else None,
-            "open_count": int(_num(rec.get("open_count")) or 0),
-            "limit_up": code in zt_map,
-        })
-    return out
-
-
-#: 非题材标签（属性/指数/地域/财报类）：它们成分动辄上千，不能当"板块效应"。
-#: 可用 `QD_SCR_TAG_NOISE`（逗号分隔）整体覆盖；后缀规则见 `_is_noise_tag`。
-_TAG_NOISE_DEFAULT = (
-    "融资融券,沪股通,深股通,专精特新,次新股,证金持股,机构重仓,基金重仓,社保重仓,"
-    "预盈预增,转债标的,ST板块,标普道琼斯A股,MSCI中国,富时罗素,HS300_,上证50_,中证500_"
-)
-
-
-def _tag_noise() -> set:
-    raw = os.getenv("QD_SCR_TAG_NOISE") or _TAG_NOISE_DEFAULT
-    return {t.strip() for t in raw.split(",") if t.strip()}
-
-
-def _is_noise_tag(tag: str, noise: set) -> bool:
-    """属性/地域/财报类标签：不构成"题材板块"。"""
-    return (tag in noise or tag.endswith("板块") or tag.endswith("自贸区")
-            or "新区" in tag or tag.endswith("预增") or tag.endswith("重仓"))
 
 
 def _hhmmss(t: str) -> Optional[int]:
@@ -2380,39 +2104,7 @@ def _theme_map(codes: List[str], touch_map: Dict[str, Any], *,
     return out
 
 
-def _facts(code: str, kline: Optional[dict]) -> Dict[str, Any]:
-    """单票事实：只读 get_kline 的 summary/明细尾根，不重算指标。"""
-    rows = ((kline or {}).get("data") or {}).get(code) or []
-    summ = ((kline or {}).get("summary") or {}).get(code) or {}
-    closes = [float(x.get("c") or 0) for x in rows if float(x.get("c") or 0) > 0]
-    close = closes[-1] if closes else None
-    ma5, ma10, ma20 = summ.get("ma5"), summ.get("ma10"), summ.get("ma20")
-    high20, low20 = summ.get("high_20d"), summ.get("low_20d")
-    vol_ratio = summ.get("vol_ratio")
-    ret5 = (round((close / closes[-6] - 1) * 100, 2)
-            if close and len(closes) >= 6 else None)
-    pos20 = (round((close - low20) / (high20 - low20) * 100, 1)
-             if None not in (close, high20, low20) and high20 != low20 else None)
-    dist_ma20 = round((close / ma20 - 1) * 100, 2) if close and ma20 else None
-    if None in (close, ma5, ma10):
-        structure = "未知"
-    elif close > ma5 > ma10:
-        structure = "多头"
-    elif close < ma10 and (ma20 is None or close < ma20):
-        structure = "空头"
-    else:
-        structure = "震荡"
-    return {
-        "close": round(close, 2) if close else None,
-        "ma5": ma5, "ma10": ma10, "ma20": ma20,
-        "ret5_pct": ret5, "pos20": pos20, "dist_ma20_pct": dist_ma20,
-        "vol_ratio": vol_ratio, "structure": structure,
-        "high_20d": high20, "low_20d": low20,
-    }
-
-
 # ── 资金事实与分钟分段（规则④⑥）────────────────────────────────────────
-
 def _flow_facts(rec: Optional[dict]) -> Dict[str, Any]:
     """个股日线资金**事实**：20日/5日累计净占比 + 数据日单日净占比 + 累计偏大标注。
 
@@ -2482,211 +2174,6 @@ def _chip_block(rec: Optional[dict], close: Optional[float]) -> Optional[dict]:
 
 
 # ── 判读（确定性） ──────────────────────────────────────────────────────
-
-def _market_view(limit_res: Optional[dict], flow_rt: Optional[dict],
-                 flow_daily: Optional[dict]) -> Dict[str, Any]:
-    """市场资金：涨停/跌停/炸板计数 + 炸板率 + 当日方向 + 5 日序列。"""
-    counts = (limit_res or {}).get("counts") or {}
-    broken_rate = (limit_res or {}).get("broken_rate")
-    summary = (flow_rt or {}).get("summary") or {}
-    series = [x for x in ((flow_daily or {}).get("series") or []) if isinstance(x, dict)]
-    # direction 是 flow_daily 的**并列序列**（series 元素只有净额），不能从 series 里取
-    seq = [str(x) for x in ((flow_daily or {}).get("direction_seq") or []) if x][-5:]
-    nets = [_num(x.get("main_net_yi")) for x in series[-5:]]
-    nets = [x for x in nets if x is not None]
-    frt = flow_rt or {}
-    st = frt.get("state") or {}
-    mk = st.get("market") or {}
-    net_as_of = (mk.get("as_of") or mk.get("timestamp")
-                 or frt.get("as_of") or frt.get("timestamp"))
-    return {
-        "zt": counts.get("zt"), "dt": counts.get("dt"),
-        "broken": counts.get("broken"), "broken_rate": broken_rate,
-        "main_net_yi": summary.get("main_net_yi"),
-        "intraday_direction": summary.get("direction"),
-        # 主力净额来自**当日盘中快照**（与数据日不是同一天）：必须写明时点
-        "main_net_as_of": net_as_of,
-        "main_net_caliber": "当日盘中累计快照（非数据日收盘）",
-        "direction_seq_5d": seq,
-        "net5_sum_yi": round(sum(nets), 2) if nets else None,
-        "last_net_yi": nets[-1] if nets else None,
-        "cautious": bool(broken_rate is not None
-                         and broken_rate > _envf("QD_SCR_BROKEN_RATE_CAUTION", 30.0)),
-    }
-
-
-def _names(rows: Optional[List[dict]], n: int = 5) -> List[dict]:
-    """板块榜行归一：盘中源给 `main_net_yi`（亿），盘后给 `net_yi`（亿），两套都接。
-
-    【易错】盘中 boards 用的是 `main_net_yi`，旧版只读 `net_yi` → 全为 null，
-    写作层只能拿 `change_pct` 顶替，于是"资金前三"被写成"涨幅前三"（12-21 实测）。
-    """
-    out = []
-    for r in (rows or []):
-        if not (isinstance(r, dict) and r.get("name")):
-            continue
-        net = _num(r.get("net_yi"))
-        if net is None:
-            net = _num(r.get("main_net_yi"))
-        if net is None:
-            mn = _num(r.get("main_net"))
-            net = round(mn / 1e8, 2) if mn is not None else None
-        out.append({"name": r.get("name"), "net_yi": net,
-                    "change_pct": _num(r.get("change_pct", r.get("pct")))})
-        if len(out) >= n:
-            break
-    return out
-
-
-def _sector_focus(flow_rt: Optional[dict], sector: Dict[str, dict],
-                  intraday: bool) -> Dict[str, Any]:
-    """板块资金聚焦（规则⑧）：只给板块资金事实（top/集中度等）；强弱/主线判断归 SKILL.md。
-
-    盘中读 market_flow_realtime.state.boards（已取，零额外成本）；盘后读
-    sector_flow_daily 的 3/5/20 日累计（DB，便宜）。两套口径不混比数值。
-    """
-    out: Dict[str, Any] = {"caliber": ("盘中=当日板块资金榜（state.boards，双源并列）"
-                                       if intraday else
-                                       "盘后=板块日线定稿（qd_fund_flow_sector，3/5/20日累计）"),
-                           "industry": {}, "concept": {}, "concentration": None}
-    if intraday:
-        boards = ((flow_rt or {}).get("state") or {}).get("boards") or {}
-        noise = _tag_noise()
-        for kind in ("industry", "concept"):
-            v = boards.get(kind) or {}
-            rows = [x for x in (_names(v.get("inflow_top") or v.get("top"), n=20) or [])
-                    if not _is_noise_tag(str(x.get("name") or ""), noise)]
-            out[kind] = {
-                "available": bool(v.get("available")),
-                "top": rows[:5],
-                "breadth_in_pct": _num(v.get("breadth_in_pct")),
-                "conservation_ratio": _num(v.get("conservation_ratio")),
-                "skewed": bool(v.get("skewed")),
-                "source": v.get("source"),
-            }
-        out["concentration"] = None  # 盘中榜只有 top，不给"集中度"数值（不编）
-    else:
-        for kind in ("industry", "concept"):
-            rec = sector.get(kind) or {}
-            periods = [p for p in (rec.get("periods") or []) if isinstance(p, dict)]
-            pos = [p for p in periods if (_num(p.get("net_5d_yi")) or 0) > 0]
-            pos.sort(key=lambda p: -(_num(p.get("net_5d_yi")) or 0))
-            tot = sum((_num(p.get("net_5d_yi")) or 0) for p in pos)
-            top3 = sum((_num(p.get("net_5d_yi")) or 0) for p in pos[:3])
-            out[kind] = {
-                "available": bool(periods),
-                "top": [{"name": p.get("name"), "net_5d_yi": _num(p.get("net_5d_yi")),
-                         "net_20d_yi": _num(p.get("net_20d_yi")),
-                         "streak_days": p.get("streak_days"),
-                         "streak_dir": p.get("streak_dir")} for p in pos[:5]],
-                "outflow": [{"name": p.get("name"), "net_5d_yi": _num(p.get("net_5d_yi"))}
-                            for p in sorted(periods,
-                                            key=lambda p: (_num(p.get("net_5d_yi")) or 0)
-                                            )[:3]
-                            if (_num(p.get("net_5d_yi")) or 0) < 0],
-                "inflow_boards": len(pos),
-                "as_of": rec.get("as_of"),
-            }
-            out["concentration"] = (round(top3 / tot, 2) if tot else None)
-    # 板块信号（疑似权重护盘/资金集中度解读）归 SKILL.md 判断；这里只留原始事实：
-    # breadth_in_pct / concentration / market.intraday_direction 等。
-    return out
-
-
-def _offhours_regime(market: Dict[str, Any], focus: Dict[str, Any]) -> Dict[str, Any]:
-    """非盘中（盘后口径）两层事实：大盘 → 板块资金榜强度；范围调节规则在 SKILL.md。
-
-    【为什么非盘中也要给】只有「盘中 / 非盘中」两段，**盘前 = 上一交易日盘后**
-    （用户口径 2026-12-23）。非实时没有宽度/成员涨跌，故只给**数据日收盘可复核的
-    事实**：涨跌停/炸板率/5 日资金方向 + 板块资金榜名次/净额；`up_ratio`/`vs_index_pp`
-    缺数据即 null（不猜、不造）。只作参考，不改档、不删候选。
-    """
-    brate = _num(market.get("broken_rate"))
-    seq = [str(x) for x in (market.get("direction_seq_5d") or []) if x]
-    mkt = {
-        "zt": market.get("zt"), "dt": market.get("dt"),
-        "broken": market.get("broken"), "broken_rate": brate,
-        "cautious": market.get("cautious"),
-        "direction_seq_5d": seq, "net5_sum_yi": market.get("net5_sum_yi"),
-        "caliber": "盘后口径（数据日收盘）：无实时宽度/成员涨跌，强弱看涨跌停+炸板率+资金方向",
-    }
-    strength: List[dict] = []
-    for kind in ("industry", "concept"):
-        for i, t in enumerate(((focus.get(kind) or {}).get("top") or []), 1):
-            nm = str(t.get("name") or "")
-            if nm:
-                strength.append({"kind": kind, "name": nm, "rank": i,
-                                 "net_yi": _num(t.get("net_yi")),
-                                 "net_5d_yi": _num(t.get("net_5d_yi")),
-                                 "up_ratio": None, "vs_index_pp": None})
-    return {"market": mkt, "board_strength": strength,
-            "caliber": "盘后口径两层事实：大盘(涨跌停/炸板率/资金方向) + 板块资金榜；"
-                       "无实时宽度，缺项为 null；只作参考，不改档、不删候选"}
-
-
-def _intraday_regime(snap: dict, focus: Dict[str, Any]) -> Dict[str, Any]:
-    """盘中两层事实：大盘（market_breadth）→ 板块强度；范围调节规则在 SKILL.md。
-
-    【为什么不硬砍候选】2026-12-21 用户口径：强弱是**参考**不是闸 ——
-    "大盘强放开范围和板块，大盘弱缩小范围只选强板块对应个股；大盘撕裂就按撕裂选
-    （大小盘对应龙头流通值、创业板涨对应创业板个股）…以上不是强制要求，给 AI 参考"。
-    所以这里只产出事实与建议文字，**不改 verdict、不删候选**；封板/大小盘匹配由
-    AI 结合 `states` 判断。
-
-    【板块强度三张证据】① 资金榜名次与净额（`focus`，盘中=当日板块资金榜）
-    ② 板块内涨跌家数（同一份全市场快照 + 本地板块标签，避免再取一次数）
-    ③ 成员等权涨幅 vs 上证涨幅（正=板块强于大盘）。
-    """
-    from ....data_sources.screen_query import board_members
-    from .market_breadth import market_breadth
-
-    mb = market_breadth(snapshot=snap)
-    pct: Dict[str, float] = {}
-    for code, row in (snap.get("rows") or {}).items():
-        p = _num(row.get("change_pct"))
-        if p is not None:
-            pct[str(code)[:6]] = p
-
-    # 只算资金榜上出现的板块（行业+概念各 ≤5），成员来自本地标签，零额外取数
-    want: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for kind in ("industry", "concept"):
-        for i, t in enumerate(((focus.get(kind) or {}).get("top") or []), 1):
-            nm = str(t.get("name") or "")
-            if nm:
-                want[(kind, nm)] = {"rank": i, "net_yi": _num(t.get("net_yi"))}
-    strength: Dict[str, Dict[str, Any]] = {}
-    if want:
-        try:
-            tags = board_members(kind="both")
-            inv: Dict[Tuple[str, str], List[str]] = {}
-            for kind in ("industry", "concept"):
-                for code, boards in (tags.get(kind) or {}).items():
-                    for b in boards or []:
-                        if (kind, b) in want:
-                            inv.setdefault((kind, b), []).append(str(code))
-            sh = _num((mb.get("index") or {}).get("sh"))
-            for key, meta in want.items():
-                codes = [c for c in inv.get(key) or [] if c in pct]
-                if not codes:
-                    continue
-                vals = [pct[c] for c in codes]
-                up = sum(1 for v in vals if v > 0)
-                dn = sum(1 for v in vals if v < 0)
-                avg = round(sum(vals) / len(vals), 2)
-                rec = {"rank": meta["rank"], "net_yi": meta["net_yi"],
-                       "members": len(codes), "up": up, "down": dn,
-                       "up_ratio": round(up / float(len(codes)), 3),
-                       "avg_change_pct": avg,
-                       "vs_index_pp": (round(avg - sh, 2) if sh is not None else None)}
-                strength[f"{key[0]}|{key[1]}"] = rec
-        except Exception as e:
-            strength = {"error": f"板块强度计算失败: {type(e).__name__}: {e}"}
-
-    # 范围提示/强弱判读规则全部在 SKILL.md §3.6；这里只出原始事实（市场广度+板块强度）。
-    return {"market": mb, "board_strength": strength,
-            "caliber": "盘中两层事实：大盘(market_breadth) + 板块(资金榜名次/成员涨跌/"
-                       "涨幅vs上证)；只作参考，不改 verdict、不删候选"}
-
 
 def _flow_pattern(fd: dict) -> Tuple[Optional[str], Optional[int]]:
     """资金**形态**（逐日序列派生，纯标注：不进闸门、不进定档、不进排序键）。
@@ -2833,14 +2320,14 @@ def _live_state(c: Dict[str, Any], vw: Dict[str, Any]) -> Dict[str, Any]:
       · 跌破止损   → 今天这单作废（形态没坏、价位已废）。
     只做**相对买点**的判定（买不买得到，不是好不好），定档归 SKILL.md 的日线判据。
     """
-    st = c.get("states") or {}
     zone = c.get("buy_zone") or []
     px = _num(vw.get("last"))
     out: Dict[str, Any] = {
         "last": px,
         "change_pct": c.get("live_change_pct"),
         "fund_ratio": c.get("live_fund_ratio"),
-        "vwap": st.get("vwap"), "px_vs_vwap": st.get("px_vs_vwap"),
+        "vwap": vw.get("vwap"), "dist_vwap_pct": vw.get("dist_vwap_pct"),
+        "px_vs_vwap": vw.get("px_vs_vwap"),
         "zone": zone, "stop": c.get("stop"),
         "zone_state": None, "in_zone": None, "above_zone_pct": None,
         "below_stop": None,
@@ -2866,20 +2353,7 @@ def _live_state(c: Dict[str, Any], vw: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-# 池模式数组化表格的列顺序（SKILL.md 同步列出）。**默认不截断行**（全部候选），
-# 只砍非定档必需的列（buy_zone/stop/lead_role/tradable 在 detail 里拿），
-# 用数组化去掉「每行重复字段名」这个体积大头。
-_POOL_COLUMNS = [
-    "code", "name", "t3_win_rate", "t3_risk", "prev_zt_grade", "theme", "theme_kind",
-    "lead_type", "lead_kind",
-    "zt_streak", "wave_days", "wave_zt", "seal_yi", "open_count", "hot_rank",
-    "pos20", "dist_ma20_pct", "structure",
-    "r1", "r5", "r20", "heavy", "high_position", "flow_double_negative",
-    "flow_still_out", "limit_up",
-]
-_LEAD_TIER = {"龙头": 0, "跟风": 1, "孤票": 2}
-
-# 排序降/加权规则（2026-12-23 用户给定；2026-12-24 按日线回测重新定标）
+# universe 排序加权规则
 #
 # 【回测口径】tmp/bt_limitup_groups_20261224.py —— 40 个决策日、2907 个涨停样本：
 #   买入 = T+1 开盘（**不剔除一字板**，日线口径不谈能不能买到）；
@@ -2912,35 +2386,6 @@ _RANK_W = {
 }
 
 
-def _rank_score(r: Dict[str, Any]) -> float:
-    """候选行排序分（确定性加权；降/加权只影响展示顺序）。"""
-    w = 0.0
-    lead = r.get("lead_type")
-    if lead == "龙头":
-        w += _RANK_W["leader"]
-    elif lead == "跟风":
-        w += _RANK_W["follow"]
-    is_limit = bool(r.get("limit_up"))
-    if is_limit:
-        w += _RANK_W["limit_up"]
-        seal = _num(r.get("seal_yi"))
-        if seal is None or seal < 0.5:
-            w += _RANK_W["seal_small"]
-    if int(_num(r.get("open_count")) or 0) > 2:
-        w += _RANK_W["open_gt2"]
-    turn = _num(r.get("turnover"))
-    if turn is not None and (turn < 5 or turn > 20):
-        w += _RANK_W["turn_bad"]
-    if "lhb" in (r.get("pools") or []):
-        w += _RANK_W["lhb"]
-    hr = _num(r.get("hot_rank"))
-    if hr is not None and 40 <= hr <= 100:
-        w += _RANK_W["hot_mid"]
-    if int(_num(r.get("zt_streak")) or 0) == 2:
-        w += _RANK_W["two_board"]
-    return w
-
-
 def _universe_rank_score(rec: Dict[str, Any]) -> float:
     """universe 原始记录的排序分（无 lead_type 时只算可得的 7 项）。"""
     w = 0.0
@@ -2966,35 +2411,13 @@ def _universe_rank_score(rec: Dict[str, Any]) -> float:
     return w
 
 
-def _pool_order(r: Dict[str, Any]) -> tuple:
-    """候选行排序（加权分降序；同分涨停优先；再走稳定复现序；定档仍按 SKILL.md）。"""
-    return (-_rank_score(r),
-            0 if r.get("limit_up") else 1,
-            _LEAD_TIER.get(r.get("lead_type"), 2),
-            abs(2 - int(r.get("zt_streak") or 0)),
-            -(r.get("seal_yi") or 0.0),
-            r["code"])
-
-
 def _run_candidates(day: str = "", max_candidates: int = 10,
         codes: Optional[List[str]] = None) -> Dict[str, Any]:
-    """六池 → 候选全集 → 每票事实与形态（取数 + 算术；定档/排序/否决在 SKILL.md）。
+    """盘中数据入口（screen_candidates 的实现）：只出盘中——live_watch / 点名票的分段+实时位置。
 
-    两段式（2026-12-23 用户裁定「全池紧凑行 + 按需明细」）：
-      · 不传 `codes`（默认）：返回**全池紧凑事实行**（每只一行：池归属/龙头时间序/
-        连板封单开板/收盘/均线结构/位置/乖离/资金 r1r5r20/买点区间+止损），
-        由模型自行挑选与排序；
-      · 传 `codes=[...]`：只对这些代码补**明细**（states 形态、筹码、
-        盘中分钟分段与 VWAP/实时位置），供出报告的「为什么」与「现在能不能买」。
-
-    ⚠ 本函数**不定档、不排序、不否决、不落判定库**：verdict / horizons / expect /
-    summary / 资金闸 pass 全部回 `skills/market-screener/SKILL.md` 由模型判断；
-    盘后回评走 `chain/judgment.extract_pending` 从**最终回答**里抽 code/verdict/expect。
-
-    Args:
-        day: 目标交易日 YYYY-MM-DD；空 = 当前数据日（盘前/盘中锚上一交易日）
-        max_candidates: 明细模式可点名的代码上限（默认 10），也是「买几只」的提示
-        codes: 需要明细的股票代码（6 位裸码）；空 = 只返回全池紧凑事实
+    数据本体（universe/daily/counts/session/valid_to…）由 `screen_pool(day)` 出；
+    市场语境三块在 `market_breadth()`；日线细节（buy_zone/stop/states/chip）在
+    screen_pool 的 `daily` 里（2026-12-28）。
     """
     day = _resolve_day(day)
     session = _session(day)
@@ -3007,227 +2430,48 @@ def _run_candidates(day: str = "", max_candidates: int = 10,
     cache_hits: List[str] = []
     today = datetime.now().strftime("%Y-%m-%d")
 
-    # ── 1. 市场源（串行：并发会互抢连接池，把单段耗时搅成不可复现的噪声）
     lhb_ready = _lhb_ready(day, session["hhmm"], today)
     if not lhb_ready:
-        unknowns.append(f"龙虎榜未发布（{day} 17:00 后才出）：lhb 池本轮不纳入")
+        unknowns.append("龙虎榜未发布（%s 17:00 后才出）：lhb 池本轮不纳入" % day)
     screen, e_sp, hit = _fetch_screen(day, lhb_ready)
     if hit:
         cache_hits.append("screen_pool")
-    limit_res, e_lim, hit = _fetch_limit(day)
-    if hit:
-        cache_hits.append("stock_rank")
-    flow_rt, e_rt, hit = _fetch_flow_rt(intraday, day, intraday)
-    if hit:
-        cache_hits.append("market_flow_realtime")
-    flow_daily, e_dl, hit = _fetch_flow_daily(_envi("QD_SCR_FLOW_DAYS", 5), day)
-    if hit:
-        cache_hits.append("market_flow_daily")
-    sector: Dict[str, dict] = {}
-    if not intraday:
-        sector, e_sec = _fetch_sector_daily(day, _envi("QD_SCR_SECTOR_DAYS", 20))
-        for k, v in (e_sec or {}).items():
-            source_errors[f"sector_flow_daily[{k}]"] = v
-    for key, err in (("screen_pool", e_sp), ("stock_rank", e_lim),
-                     ("market_flow_realtime", e_rt), ("market_flow_daily", e_dl)):
-        if err:
-            source_errors[key] = err
     if e_sp:
+        source_errors["screen_pool"] = e_sp
         unknowns.append("候选宇宙未获取（screen_pool 失败）")
-    if e_lim:
-        unknowns.append("涨停/炸板计数未获取")
-    if e_rt or e_dl:
-        unknowns.append("大盘资金方向未获取")
-
-    market = _market_view(limit_res, flow_rt, flow_daily)
-    focus = _sector_focus(flow_rt, sector, intraday)
-
-    # 两层事实（大盘→板块）：盘中用实时快照；非盘中（盘前=上一交易日盘后）用
-    # 数据日收盘可复核事实。**非盘中不再留空**——留空会让模型去调 market_breadth/
-    # sector_board 补，而那些工具盘前取当天池必超时（2026-12-23 实测）。
-    regime: Dict[str, Any] = {}
-    if intraday:
-        from ....data_sources.screen_query import snapshot_latest
-        _snap, e_snap = _safe("snapshot_latest", snapshot_latest)
-        if e_snap:
-            unknowns.append(f"盘中大盘/板块强度未获取：{e_snap}")
-        elif _snap:
-            regime = _intraday_regime(_snap, focus)
-    else:
-        regime = _offhours_regime(market, focus)
+    for _miss in ((screen or {}).get("missing") or []):
+        if _miss:
+            unknowns.append(str(_miss))
 
     pools = (screen or {}).get("pools") or {}
-    kept = (screen or {}).get("kept") or {}
+    universe = (screen or {}).get("universe") or {}
     daily_map = (screen or {}).get("daily") or {}
-    zt_map = pools.get("zt") or {}
-    broken_map = pools.get("broken") or {}
+    kept = {c: universe[c] for c in universe if c in daily_map}
 
-    # 盘中"资金为王"观察面：在六池全量大池（已随 screen_pool 落盘缓存）上按实时资金
-    # 排序。仅池模式返回；明细模式不需要，跳过 cross_section（省一次全市场聚合）。
+    # 盘中"资金为王"观察面：六池全量大池按实时资金排序（仅池模式）
     live_watch: List[dict] = []
     watch_scored = watch_ranked = 0
     if intraday and not detail_mode:
         ranked, e_watch = _live_watch(pools, kept)
         if e_watch:
-            unknowns.append(f"盘中资金前列未获取：{e_watch}")
+            unknowns.append("盘中资金前列未获取：%s" % e_watch)
         live_watch = ranked[:_envi("QD_SCR_LIVE_TOPN", 30)]
         watch_scored = len(ranked)
         watch_ranked = len(live_watch)
 
-    # ── 2. 候选池（非封板 + 封板，盘中标 tradable）+ 龙头档
-    # 龙头输入 = 当日「触及涨停」全表（封板 ∪ 炸板，时间取分时首次涨停）。
-    touch = _touch_map(zt_map, broken_map)
-    live: Dict[str, Dict[str, float]] = {}
-    if intraday and touch:
-        live, e_live = _live_quotes(list(touch))
-        if e_live:
-            source_errors["cross_section"] = e_live
-            unknowns.append("盘中实时量价未获取：龙头退回按分时涨停时间认定")
-        elif not live:
-            unknowns.append("盘中实时量价为空（快照断档）：龙头退回按分时涨停时间认定")
-    rows = _kept_rows(kept, zt_map, broken_map, include_zt=True)
-    if intraday:
-        for _r in rows:
-            _r["tradable"] = not bool(_r.get("limit_up"))
-    themes = _theme_map([r["code"] for r in rows] + list(touch), touch,
-                        live=live, intraday=intraday)
-    for r in rows:
-        r.update(themes.get(r["code"]) or {})
-    if not rows:
-        unknowns.append("候选为空：六池未产出或过滤后无票（空也是结论）")
-
-    # ── 3. 个股日线资金**事实**（r1/r5/r20）：池模式查全池，明细模式只查点名的
-    flow_codes = want if detail_mode else [r["code"] for r in rows]
-    flow1, e_f1, hit1 = _fetch_stock_flow_daily(flow_codes, day)
-    if hit1:
-        cache_hits.append(f"stock_flow_daily({hit1})")
-    if e_f1:
-        source_errors["stock_flow_daily"] = e_f1
-    flow_of = {c: _flow_facts(flow1.get(c)) for c in flow_codes}
-
-    valid_to = _valid_to_map(day)
-
-    def _compact(r: dict, f: dict, full: bool = False) -> dict:
-        """事实行。`full=False`（池模式）：**只留定档必需字段**——全池 100+ 行、
-        观测层 8KB 一窗，字段越少 read_artifact 次数越少（2026-12-23 实测全字段
-        80KB→12 次窗读）；`full=True`（明细模式）：补 ma/ret5/vol/池归属等。
-
-        另带三个**由事实派生的布尔标记**（不是定档，把「硬否决」判据前移成一眼可查
-        的位，防模型漏判——实测模型曾把 pos20=100/乖离>15% 判成可买）：
-          · `high_position`：pos20>85 或 dist_ma20_pct>15
-          · `flow_double_negative`：r5<0 且 r20<0
-          · `flow_still_out`：r1<0
-        三者任一数据缺失即 null（未获取，不猜）。
-        """
-        bz = _buy_zone(f)
-        fl = flow_of.get(r["code"]) or _flow_facts(None)
-        high = _is_high_position(f.get("pos20"), f.get("dist_ma20_pct"))
-        r5, r20, r1 = fl.get("r5"), fl.get("r20"), fl.get("r1")
-        dn = (None if r5 is None or r20 is None else bool(r5 < 0 and r20 < 0))
-        still = (None if r1 is None else bool(r1 < 0))
-        out = {
-            "code": r["code"], "name": r.get("name"),
-            "t3_win_rate": r.get("t3_win_rate"),
-            "t3_risk": r.get("t3_risk"),
-            "prev_zt_grade": r.get("prev_zt_grade"),
-            "theme": r.get("theme"), "theme_kind": r.get("theme_kind"),
-            "lead_type": r.get("lead_type"), "lead_role": r.get("lead_role"),
-            "lead_kind": r.get("lead_kind"),
-            "zt_streak": r.get("zt_streak"),
-            "wave_days": r.get("wave_days"), "wave_zt": r.get("wave_zt"),
-            "seal_yi": r.get("seal_yi"),
-            "open_count": r.get("open_count"),
-            # 热榜名次：回测显示榜两端（<40 或 >100）T+3 42.5% 是次差一档，
-            # 池模式必须带上才能让 SKILL.md 的剔除规则落地（2026-12-24）。
-            "hot_rank": r.get("hot_rank"),
-            "pos20": f.get("pos20"), "dist_ma20_pct": f.get("dist_ma20_pct"),
-            "structure": f.get("structure"),
-            "flow": fl,
-            "high_position": high,
-            "flow_double_negative": dn,
-            "flow_still_out": still,
-            "buy_zone": bz["zone"], "stop": bz["stop"],
-            "limit_up": bool(r.get("limit_up")), "tradable": r.get("tradable"),
-        }
-        if full:
-            out.update({
-                "pools": r.get("pools") or [],
-                "leader_basis": r.get("leader_basis"),
-                "theme_zt_count": r.get("theme_zt_count"),
-                "lead_rank": r.get("lead_rank"), "turnover": r.get("turnover"),
-                "close": f.get("close"), "ma5": f.get("ma5"), "ma10": f.get("ma10"),
-                "ma20": f.get("ma20"), "ret5_pct": f.get("ret5_pct"),
-                "vol_ratio": f.get("vol_ratio"),
-                "live_change_pct": r.get("live_change_pct"),
-                "live_fund_ratio": r.get("live_fund_ratio"),
-            })
-        return out
-
-    # ── 4a. 池模式：数组化表格（列名一次 + 每行数组），按复现序截断前 N
-    # 体积主因是 JSON 每行重复字段名；「数组化 + 前 QD_SCR_POOL_MAX(40) 行」把
-    # 126 行 ~82KB 压到几 KB（一次观测读完，不再 read_artifact 风暴）。
-    # 顺序=龙头档→|2−连板|→封单↓→代码，仅为**截断用的稳定复现序，不是买卖结论**。
     if not detail_mode:
-        cap = _envi("QD_SCR_POOL_MAX", 0)   # 0 = 不截断（默认全量候选）
-        ordered = sorted(rows, key=_pool_order)
-        sel = ordered if cap <= 0 else ordered[:cap]
-        arr: List[list] = []
-        for r in sel:
-            d_info = daily_map.get(r["code"])
-            f = {k: v for k, v in d_info.items() if k != "ta"} \
-                if isinstance(d_info, dict) else {}
-            d = _compact(r, f)
-            fl = d["flow"]
-            arr.append([
-                d["code"], d["name"], d["t3_win_rate"], d["t3_risk"], d["prev_zt_grade"],
-                d["theme"], d["theme_kind"],
-                d["lead_type"],
-                d["lead_kind"], d["zt_streak"], d["wave_days"], d["wave_zt"],
-                d["seal_yi"], d["open_count"], d["hot_rank"],
-                d["pos20"], d["dist_ma20_pct"], d["structure"],
-                fl.get("r1"), fl.get("r5"), fl.get("r20"), fl.get("heavy"),
-                d["high_position"], d["flow_double_negative"], d["flow_still_out"],
-                d["limit_up"],
-            ])
-        if not intraday and not sector:
-            unknowns.append("板块日线资金未获取（板块资金聚焦为空）")
-        return {
-            "ok": True, "mode": "pool", "day": day, "next_trade_day": _next_day(day),
-            "session": session, "valid_to": valid_to,
-            "market": market, "sector_focus": focus, "regime": regime,
-            "candidates": {"columns": list(_POOL_COLUMNS), "rows": arr},
-            "live_watch": live_watch,
-            "counts": {
-                "universe": ((screen or {}).get("counts") or {}).get("universe"),
-                "kept": ((screen or {}).get("counts") or {}).get("kept"),
-                "pools": ((screen or {}).get("counts") or {}).get("pools") or {},
-                "pool_rows": len(rows),
-                "pool_returned": len(arr),
-                "watch_scored": watch_scored,
-                "watch_ranked": watch_ranked,
-            },
-            "unknowns": unknowns, "source_errors": source_errors,
-            "cache_hits": cache_hits,
-        }
+        # 2026-12-28 起 screen_candidates 只出盘中数据：pool 模式只回 live_watch
+        # （universe/daily/counts/session/valid_to 等在 screen_pool；市场语境在 market_breadth）
+        return {"live_watch": live_watch}
 
-    # ── 4b. 明细模式：只对点名的代码补形态/筹码/分段/实时位置
-    by_code = {r["code"]: r for r in rows}
-    miss = [c for c in want if c not in by_code]
+    # ── 明细模式：只对点名的代码补形态/筹码/分段/实时位置（数据本体取 screen_pool）──
+    # 日线指标以 screen_pool 的 daily 表为唯一口径：不在 daily_map 的票不是候选，进 miss
+    miss = [c for c in want if c not in kept]
     if miss:
-        unknowns.append(f"以下代码不在候选池（未纳入明细）：{','.join(miss)}")
-    picked = [by_code[c] for c in want if c in by_code]
+        unknowns.append("以下代码不在候选池（日线事实缺失或不在六池）：%s" % ",".join(miss))
+    # universe 记录本身不带 code 字段（dict 的 key 即代码）→ 浅拷贝补回 code 供明细块用
+    picked = [{**kept[c], "code": c} for c in want if c in kept]
     codes_p = [r["code"] for r in picked]
-    # K 线：daily 缺失才回退 get_kline≤20
-    missing_daily = [c for c in codes_p if c not in daily_map]
-    kline = None
-    if missing_daily:
-        kline, e_kl, hit = _fetch_kline(missing_daily, day)
-        if hit:
-            cache_hits.append("get_kline")
-        if e_kl:
-            source_errors["get_kline"] = e_kl
-            unknowns.append("候选 K 线未获取（结构/位置/买点不可算）")
-    # 盘中分钟分段（段1/段2）
     seg_map: Dict[str, dict] = {}
     if intraday and codes_p:
         rt_map, e_rt2, hit = _fetch_stock_flow_rt(codes_p, day, intraday)
@@ -3239,13 +2483,6 @@ def _run_candidates(day: str = "", max_candidates: int = 10,
             seg_map[c] = _segments(rt_map.get(c), _envi("QD_SCR_SEG_MIN", 5))
         if not any(v.get("available") for v in seg_map.values()):
             unknowns.append("分钟级资金序列未获取（段1/段2 缺失）")
-    # 筹码（分布代理）：只对点名代码算
-    chip_map, e_chip, _ch = _fetch_chip(codes_p, day)
-    if e_chip:
-        source_errors["chip_distribution"] = e_chip
-    if not chip_map:
-        unknowns.append("筹码分布未获取（成本/集中度缺失）")
-    # 盘中 VWAP（现价与均价关系）
     vwap_map: Dict[str, dict] = {}
     if intraday and codes_p:
         vwap_map, e_vw = _vwap_intraday(codes_p, str(session.get("hhmm") or ""))
@@ -3255,38 +2492,17 @@ def _run_candidates(day: str = "", max_candidates: int = 10,
             unknowns.append("盘中 VWAP 未获取（快照断档）：现价与均价关系缺失")
     details: Dict[str, dict] = {}
     for r in picked:
-        d_info = daily_map.get(r["code"])
-        if isinstance(d_info, dict):
-            f = {k: v for k, v in d_info.items() if k != "ta"}
-            ta_forms = d_info.get("ta") if isinstance(d_info.get("ta"), dict) else None
-        else:
-            f = _facts(r["code"], kline)
-            ta_forms = None
-        flowd = flow1.get(r["code"]) or {}
-        rec_c = chip_map.get(r["code"])
-        st = _states(f, flowd, rec_c, f.get("close"), ta=ta_forms)
-        if r.get("lead_rank"):
-            st["theme_rank"] = f"{r['lead_rank']}/{r.get('theme_zt_count') or 0}"
+        d_info = daily_map.get(r["code"]) or {}
         vw = vwap_map.get(r["code"])
-        if vw:
-            st["vwap"] = vw["vwap"]
-            st["dist_vwap_pct"] = vw["dist_vwap_pct"]
-            st["px_vs_vwap"] = vw["px_vs_vwap"]
         seg = seg_map.get(r["code"]) or {}
-        item = _compact(r, f, full=True)
-        item.update({
-            "states": st,
-            "chip": _chip_block(rec_c, f.get("close")),
-            "seg1_yi": seg.get("seg1_yi"), "seg2_yi": seg.get("seg2_yi"),
-            "rt_as_of": seg.get("as_of"),
-        })
+        # 明细只补「盘中专属」（2026-12-28）：分钟分段 seg1/seg2 + rt_as_of + 实时位置 live。
+        # 日线口径的细节（chip / buy_zone / stop / states）已并入 pool 模式的 daily 表。
+        det = {"seg1_yi": seg.get("seg1_yi"), "seg2_yi": seg.get("seg2_yi"),
+               "rt_as_of": seg.get("as_of")}
         if intraday:
-            item["live"] = _live_state(item, vw or {})
-        details[r["code"]] = item
-    return {
-        "ok": True, "mode": "detail", "day": day, "next_trade_day": _next_day(day),
-        "session": session, "valid_to": valid_to,
-        "details": details, "missing": miss,
-        "counts": {"requested": len(want), "returned": len(details)},
-        "unknowns": unknowns, "source_errors": source_errors, "cache_hits": cache_hits,
-    }
+            det["live"] = _live_state({**d_info, "seg1_yi": det["seg1_yi"],
+                                       "seg2_yi": det["seg2_yi"]}, vw or {})
+        details[r["code"]] = det
+    # 只出盘中明细（seg1_yi/seg2_yi/rt_as_of + 盘中 live）；日线数据在 screen_pool
+    return {"details": details, "missing": miss}
+
