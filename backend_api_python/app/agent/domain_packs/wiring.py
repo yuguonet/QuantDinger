@@ -63,7 +63,7 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         # T+N 验证链取数适配器（存在即"该域有内建 adapter"）
         "adapter": "finance.adapter:FinanceAdapter",
         # 大结果结论摘要投影（工具名 → 投影器；缺 = 观测层只给结构摘要）
-        "summary_projectors": "finance.observe_projection:PROJECTORS",
+        "summary_projectors": "^tools.finance.projections:PROJECTORS",
         # 工具契约提示（工具名 → 一句契约；真实调用后由框架注入一次，见 tool_hint）
         "tool_hints": "finance.tool_hints:TOOL_HINTS",
         # 问句 → 期望交付物抽取器（qd_agent delivery_check 输入源；按域门控）
@@ -82,10 +82,27 @@ def _base_package() -> str:
     return str(__package__ or "")
 
 
+def _root_package() -> str:
+    """`domain_packs` 的父包（`app.agent`）——供 `^` 前缀引用兄弟包（如 `tools/`）。"""
+    return ".".join(_base_package().split(".")[:-1])
+
+
 def _load_ref(ref: str) -> Any:
-    """按绑定引用延迟装载（`pkg.module[:attr]`；冒号后为空取模块本身）。"""
-    mod_path, _, attr = str(ref).partition(":")
-    mod = importlib.import_module(f"{_base_package()}.{mod_path}")
+    """按绑定引用延迟装载（`[ ^ ]pkg.module[:attr]`；冒号后为空取模块本身）。
+
+    引用形态：
+      · `finance.observe_projection:PROJECTORS` —— **本包内**相对引用（拼 `domain_packs.`）；
+      · `^tools.finance.projections:PROJECTORS` —— `^` 前缀 = **本包之外**的兄弟包，
+        按 `_root_package()` 拼（2026-12-29 新增：投影器迁到 `tools/` 后需要）。
+    两者都**延迟装载**，启动期不引入静态 import 环。
+    """
+    ref = str(ref)
+    sibling = ref.startswith("^")
+    if sibling:
+        ref = ref[1:]
+    mod_path, _, attr = ref.partition(":")
+    base = _root_package() if sibling else _base_package()
+    mod = importlib.import_module(f"{base}.{mod_path}")
     return getattr(mod, attr) if attr else mod
 
 

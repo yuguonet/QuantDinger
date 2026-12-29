@@ -80,7 +80,10 @@ class CodeCallToolConfig(ToolConfig):
     # 回显窗口。512 字节装不下"15 只票 × 三视界"这类多字段结果，模型看不到
     # 就会重写 snippet 再试一次（实测 2026-12-21 一轮 4 次 code_call，第 3 次
     # 只换回 31 字符）；提到 2KB 与"一次写完"配合，仍只回尾部以免灌爆上下文。
-    preview_bytes: int = int(os.getenv("QD_CODE_CALL_PREVIEW_BYTES", "2048"))
+    # 2026-12-28 再调：2KB 仍装不下常见 3~4KB 的逐票清单（实测一轮 5 次 code_call
+    # 反复改格式缩输出），提到 8KB 覆盖绝大多数结构化打印；仍只回尾部，更大输出
+    # 走 stdout 落盘 + read_artifact。
+    preview_bytes: int = int(os.getenv("QD_CODE_CALL_PREVIEW_BYTES", "8192"))
     max_code_bytes: int = int(os.getenv("QD_CODE_CALL_MAX_CODE_BYTES", "131072"))
 
     def __post_init__(self) -> None:
@@ -245,9 +248,10 @@ class CodeCallTool(BaseTool):
             output.extend(["output_tail_preview:", preview])
             if preview_capped:
                 output.append(
-                    "(Only the tail preview is inline. Continue with "
-                    "read_artifact(path=%s, offset=...) for exact output windows; "
-                    "do NOT re-run this snippet to re-read the same output.)"
+                    "(Only the tail preview is inline. Read exact output with "
+                    "read_artifact(path=%s, offset=...) — do NOT re-run this snippet to "
+                    "re-read or re-format the same output; if you must print again, "
+                    "print a compact one-line-per-item summary within the preview budget.)"
                     % (stdout_meta["path"],))
         elif preview_source:
             output.append("(Preview empty at the configured UTF-8 byte budget; use read_artifact.)")

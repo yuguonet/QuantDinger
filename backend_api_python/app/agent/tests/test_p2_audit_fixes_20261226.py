@@ -36,7 +36,9 @@ def test_m6_m9_dead_code_removed_and_docs_corrected():
 
 def test_m7_m19_docs_drift_fixed():
     agents = (AGENT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "仍保留 7 条" in agents
+    # 2026-12-28：finance 观察投影现为 6 条（移除 screen_candidates 后；与
+    # observe_projection.PROJECTORS 一致）。
+    assert "仍保留 6 条" in agents
     assert "17 条" not in agents
     spec = (AGENT / "agent约束规范.md").read_text(encoding="utf-8")
     assert "已移除悬挂引用" in spec

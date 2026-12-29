@@ -62,6 +62,14 @@ def _on_pre_action(ctx: dict) -> List[Effect]:
     tool = str(action.get("tool") or ctx.get("tool") or "")
     params = action.get("params") if isinstance(action.get("params"), dict) else {}
     sha = json.dumps(params, sort_keys=True, default=str)
+    # 熔断台账单一 owner = 生产断路器（breakers/tool_fail.py：可修正参数错误首败
+    # 豁免、拦截首败豁免）。卡片自记账「任意失败即永久 ban」更严，active 时会在
+    # execute_action 前置短路并架空生产断路器——2026-12-29 实测：read_artifact
+    # 传 24 段 json_paths 首败后卡片永久 ban，改正为 16 段仍被拒，同参循环 14 步。
+    # 有宿主台账时以台账为准；无宿主（单测）才用卡片自己的 store。
+    _banned = getattr(ctx.get("agent"), "_qd_banned_tools", None)
+    if isinstance(_banned, dict):
+        store.tool_fail = dict(_banned)
     # 影子状态更新（与现役 guard 同口径；不改宿主属性）
     store.bash_streak = (store.bash_streak + 1) if tool == "bash" else 0
     store.last_tool_streak = (store.last_tool_streak + 1) if tool == store.last_tool else 1
@@ -104,7 +112,10 @@ def _on_post_action(ctx: dict) -> List[Effect]:
     else:
         ok = getattr(result, "success", True) is not False
         err = str(getattr(result, "output", result) or "")
-    if not ok and tool:
+    if not ok and tool and not isinstance(
+            getattr(ctx.get("agent"), "_qd_banned_tools", None), dict):
+        # 有宿主熔断台账时由生产断路器维护 tool_fail（见 _on_pre_action）；
+        # 卡片不再自记，避免两套口径漂移。
         store.tool_fail[tool] = err[:200]
     pending = st.get("pending") or []
     diffs = []

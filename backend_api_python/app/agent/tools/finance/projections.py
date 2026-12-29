@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
-"""finance 域「大结果结论摘要投影器」（方案 A，2026-12-20）。
+"""finance 工具「大结果结论摘要投影器」（方案 A，2026-12-20；**2026-12-29 迁入工具侧**）。
+
+【为什么住在 tools/finance/ 而不是 domain_packs/finance/（2026-12-29 迁移理由）】
+  投影是「某工具输出的摘要方式」——**那是工具的属性**，不是域的属性。
+  原先放域包里，域包就必须硬编码 51 个工具返回字段名（`rsi6`/`score_model`/
+  `recent_5d_main_net`/`t_plus_win_rates`/…），而域包**不该依赖 tools 目录内的工具**。
+  后果是**静默退化**：工具改字段名 → 投影取不到 → fail-open 返回 None → 观测层退回
+  结构摘要 → 模型开始翻 read_artifact → 步数爆炸，**全程零报错**。
+  现在与产生这些返回结构的工具**同包**，字段改名在同目录内可见（项目约束：
+  「关键设计点/容易出错点放在当前代码旁」）。
+  接线：`domain_packs/wiring.py` 的 `summary_projectors` 绑定点指向本表（绝对引用）。
 
 【它是什么】观测层把全量结果落盘后只给「结构摘要 + 512B 预览」，模型看不到结论级
 数值，只能逐片回读 artifact —— 实测单轮 16 次 `code_call` 全在读文件（daily_analysis
@@ -15,7 +25,7 @@
 
 【易错点】
   · 统一形态是 `{count, data:{code:{...}}}`；`data[code]` 为 list 时（get_kline）按根数投影；
-    单标的部分工具会额外把字段扁平到顶层（search_intel），本模块只读 `data[code]`；
+    单标的部分工具会额外把字段扁平到顶层，本模块只读 `data[code]`；
   · 字段名以 `tools/finance` 的真实返回为准（本文件与返回结构同源），改名必须同步；
   · `score_model` 身份随分数一起出现：tech6_weighted 与 bb5_weighted 是两套模型，不可混比；
   · 单位只搬运不换算（`recent_5d_main_net` 本身是万元，标签写清「万」）。
@@ -212,38 +222,16 @@ def _project_lockup_expiry(payload: Any) -> Optional[str]:
     return "\n".join(r for r in rows if r) or None
 
 
-def _project_search_intel(payload: Any) -> Optional[str]:
-    """情报：综合分/方向/否决 + 前 3 条标题（原文 300+ 字，只留可辨识前缀）。"""
-    blocks = []
-    for code, b in _bodies(payload):
-        if not isinstance(b, dict):
-            continue
-        news = b.get("news") if isinstance(b.get("news"), list) else []
-        lines = [_join(
-            code or str(b.get("label") or ""),
-            _kv("综合分", b.get("composite_score")),
-            _kv("方向", b.get("direction")),
-            _kv("否决", b.get("veto")),
-            _kv("条数", b.get("count") if b.get("count") is not None else len(news)),
-            _kv("时效", b.get("as_of")),
-        )]
-        for it in news[:3]:
-            if isinstance(it, dict):
-                lines.append("  · " + _join(_short(it.get("title")),
-                                            str(it.get("source") or ""),
-                                            str(it.get("published") or "")))
-        blocks.append("\n".join(lines))
-    return "\n".join(x for x in blocks if x) or None
-
-
 def _project_stock_daily_analysis(payload: Any) -> Optional[str]:
-    """六份分析各取 1 行结论：technical/bull_bear/chart/pattern/stats/chip。"""
+    """五份分析各取 1 行结论：technical/pattern/chart/stats/chip。
+
+    （bull_bear 于 2026-12-29 随 `tools/finance/bull_bear_research.py` 一并退役。）
+    """
     blocks = []
     for code, b in _bodies(payload):
         if not isinstance(b, dict):
             continue
         t = b.get("technical") if isinstance(b.get("technical"), dict) else {}
-        bb = b.get("bull_bear") if isinstance(b.get("bull_bear"), dict) else {}
         pt = b.get("pattern") if isinstance(b.get("pattern"), dict) else {}
         ch = b.get("chart") if isinstance(b.get("chart"), dict) else {}
         st = b.get("stats") if isinstance(b.get("stats"), dict) else {}
@@ -264,13 +252,6 @@ def _project_stock_daily_analysis(payload: Any) -> Optional[str]:
                 _kv("RSI12", rsi.get("rsi12")),
                 _kv("布林位置%", boll.get("position_pct")),
                 _kv("乖离MA20%", t.get("bias_ma20")),
-            ))
-        if bb:
-            lines.append("  bull_bear: " + _join(
-                _kv("score", bb.get("score")),
-                _kv("向", bb.get("direction")),
-                _kv("置信", bb.get("confidence")),
-                _kv("状态", bb.get("status")),
             ))
         if ch:
             pats = ch.get("patterns")
@@ -319,7 +300,8 @@ PROJECTORS: Dict[str, Any] = {
     "stock_flow_daily": _project_stock_flow_daily,
     "get_kline": _project_get_kline,
     "get_lockup_expiry": _project_lockup_expiry,
-    "search_intel": _project_search_intel,
+    # （2026-12-29 新闻工具退役）原 `search_intel` 投影器随 `news_search_tools.py`
+    # 一并删除；要新闻情报请直接调 `web_search`（其返回结构不同，不再需要投影器）。
     "stock_daily_analysis": _project_stock_daily_analysis,
 }
 

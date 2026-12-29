@@ -69,6 +69,26 @@ _STATUS = ("draft", "shadow", "active", "disabled")
 _FAIL_MODES = ("fail-open", "fail-closed")
 
 
+def _status_and_default(data: dict, cdir: Path):
+    """返回 (resolved_status, switch_default)，裁判覆盖必须压过 manifest 默认。
+
+    `CardSpec.effective_status()` 的取值顺序是「env > switch_default > status」。
+    裁判覆盖（`judge.override.json`，只降不升）改写的是 resolved status；若
+    switch_default 仍取 manifest 的 `switch.default`，降级就被架空——实测
+    2026-12-29 anti_pattern：裁判 12-28 已判 shadow（gap=-0.06），运行时
+    effective 却仍为 active，pre_action 用 tool_fail_ban 永久拦截可修正参数错误
+    （json_paths 最多 16 段），read_artifact 同参循环 14 步。
+    无覆盖时保持原优先级不变（web_ref manifest active + switch off 仍需关停）。
+    """
+    resolved = _resolve_status(data, cdir)
+    raw = str(data.get("status") or "")
+    sw = data.get("switch") or {}
+    sw_def = _switch_default(sw.get("default"))
+    if resolved != raw:
+        sw_def = resolved
+    return resolved, sw_def
+
+
 def _validate(data: Dict[str, Any], path: Path) -> List[str]:
     errs = []
     for k in _REQUIRED:
@@ -122,8 +142,9 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             logger.warning("[card] %s id=%s 与目录名不一致，拒绝加载", card_yaml, card_id)
             continue
         sw = data.get("switch") or {}
+        _resolved_status, _default_status = _status_and_default(data, card_yaml.parent)
         # K4（2026-12-19）：域标注进 CardSpec，供 CardRuntime 按 run 域装配；
-        # 空列表 = 全域通用。字符串写法（`domains: finance`）同样接受。
+        # 空列表 = 全域通用；字符串写法（`domains: finance`）同样接受。
         _doms = data.get("domains") or []
         if isinstance(_doms, str):
             _doms = [_doms]
@@ -135,12 +156,12 @@ def load_registry(rt: CardRuntime, force: bool = False) -> List[CardSpec]:
             version=int(data.get("version") or 1),
             kind=str(data.get("kind")),
             fail_mode=str(data.get("fail_mode")),
-            status=_resolve_status(data, card_yaml.parent),
+            status=_resolved_status,
             impl=str(data.get("impl") or ""),
             hooks=list(data.get("hooks") or []),
             metrics=list(data.get("metrics") or []),
             switch_env=str(sw.get("env") or ""),
-            switch_default=_switch_default(sw.get("default")),
+            switch_default=_default_status,
             path=str(card_yaml.parent),
             domains=[str(d).strip() for d in _doms if str(d).strip()],
         )

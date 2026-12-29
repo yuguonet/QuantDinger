@@ -57,11 +57,19 @@ def on_failure(action: dict, result: Any, ctx: RunContext,
         ctx.correctable_streak[name] = _n
         if _n < 2:
             return (False, None)
-    # 可修正参数错误（未知参数 / 未放 kwargs / 非法 JSON / fn 不在白名单 / kwargs 非对象）：
-    # 属"机械可修"，**首败不熔断整轮**——给一次按 hint 改正后重试的机会（二败才 ban，防原样空转）。
+    # 可修正参数错误（未知参数 / 未放 kwargs / 非法 JSON / fn 不在白名单 / kwargs 非对象；
+    # 以及 artifact 读取的参数/路径类错误）：属"机械可修"，**首败不熔断整轮**——
+    # 给一次按 hint 改正后重试的机会（二败才 ban，防原样空转）。
     # 否则一次参数笔误（如把 day 写成 date）就把整轮 run_skill 封死（实测 2026-12-17 01:00）。
-    _CORRECTABLE = ("未知参数", "参数必须放在 kwargs", "arguments 不是合法 JSON",
-                    "fn 不在白名单", "kwargs 必须是对象")
+    # 2026-12-28 实测补：read_artifact 传 23 段 json_paths（上限 16）返回 success=False
+    # 被按"工具失败"整轮 ban ⇒ 模型后续 3 次 read_artifact 全被熔断短路，转去 code_call
+    # 连跑 5 次把同一份结果重排瘦身（步数超长）。这类"调用方式可修正"不算工具故障。
+    _CORRECTABLE = (
+        "未知参数", "参数必须放在 kwargs", "arguments 不是合法 JSON",
+        "fn 不在白名单", "kwargs 必须是对象",
+        "json_paths 最多", "json_path 读取失败", "artifact 读取失败",
+        "artifact 路径越出", "max_bytes 不足以",
+    )
     if any(mk in _err for mk in _CORRECTABLE):
         _n = int(ctx.correctable_streak.get(name, 0)) + 1
         ctx.correctable_streak[name] = _n

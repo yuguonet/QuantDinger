@@ -345,13 +345,9 @@ _VPR_LABELS_BRIEF = {     # 简版（批量快诊，无后缀）
     "down_weak": "缩量下跌",
     "flat": "量价一般",
 }
-_VPR_LABELS_ALERT = {     # 警惕口径（bull_bear：缩量上涨带「需警惕」）
-    "up_strong": "量价齐升（健康上涨）",
-    "up_weak": "缩量上涨（上涨乏力，需警惕）",
-    "down_strong": "放量下跌（恐慌抛售）",
-    "down_weak": "缩量下跌（下跌动能减弱）",
-    "flat": "量价配合一般",
-}
+# （2026-12-29 清理）原 `_VPR_LABELS_ALERT`（「警惕口径」，缩量上涨带需警惕）已随
+# `bull_bear_research.py` 退役一并删除：它是该文件的专属标签集，仓内已无调用方。
+# 需要自定义标签时直接传 `classify_vol_price(labels={...})`。
 
 
 def classify_vol_price(price_change: float, volume_ratio: float,

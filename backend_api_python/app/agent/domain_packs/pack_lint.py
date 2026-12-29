@@ -204,15 +204,27 @@ def lint_bindings() -> Dict[str, List[str]]:
                 continue
             ref = spec[key]
             if isinstance(ref, str):
-                mod_path = ref.partition(":")[0].split(".")
-                if len(mod_path) < 2 or mod_path[0] != domain:
+                # 2026-12-29：`^` 前缀 = 本包之外的兄弟包（与 wiring._load_ref 同一
+                # 契约；投影器迁到 tools/finance/projections.py 后需要）。文件落位
+                # 按 agent 根解析，其余引用仍要求在本 pack 目录内。
+                sibling = ref.startswith("^")
+                raw_ref = ref[1:] if sibling else ref
+                mod_path = raw_ref.partition(":")[0].split(".")
+                if sibling:
+                    f = _AGENT_ROOT / ("/".join(mod_path) + ".py")
+                    if not f.is_file():
+                        out["bindings"].append(
+                            f"{domain}.{key}={ref} 目标文件不存在 {f}")
+                        continue
+                elif len(mod_path) < 2 or mod_path[0] != domain:
                     out["bindings"].append(
                         f"{domain}.{key}={ref} 引用不在本 pack 内（组合根只绑本域）")
                     continue
-                f = pd / ("/".join(mod_path[1:]) + ".py")
-                if not f.is_file():
-                    out["bindings"].append(f"{domain}.{key}={ref} 目标文件不存在 {f}")
-                    continue
+                else:
+                    f = pd / ("/".join(mod_path[1:]) + ".py")
+                    if not f.is_file():
+                        out["bindings"].append(f"{domain}.{key}={ref} 目标文件不存在 {f}")
+                        continue
             try:
                 wiring.require(domain, key)
             except Exception as e:  # noqa: BLE001 —— 收集全部问题，不首错即停

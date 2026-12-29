@@ -57,7 +57,6 @@ def stock_daily_analysis(codes: str, days: int = 120) -> Union[dict, ToolResult]
 
     # 延迟导入：避免扫描期触发 analysis_tools ↔ data_tools 的链式导入（会丢工具注册）
     from .analysis_tools import _analyze_chart_patterns, _analyze_pattern, _get_price_stats
-    from .bull_bear_research import _bull_bear_research
     from .chip_distribution import _get_chip_distribution
     from .technical_analysis import _technical_analysis
 
@@ -73,7 +72,6 @@ def stock_daily_analysis(codes: str, days: int = 120) -> Union[dict, ToolResult]
         with kline_scope():
             data[code] = {
                 "technical": _one(_technical_analysis, code),
-                "bull_bear": _one(_bull_bear_research, code),
                 "pattern": _one(_analyze_pattern, code),
                 "chart": _one(_analyze_chart_patterns, code),
                 "stats": _one(_get_price_stats, code, days),
