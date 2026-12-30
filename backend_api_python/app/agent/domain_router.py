@@ -59,14 +59,16 @@ def enabled() -> bool:
     return RouteConfig.from_env().domain_route
 
 
-def _routes() -> Dict[str, dict]:
-    """路由声明（卡片 = 拔插事实源）：examples 语义样例 + patterns 强信号正则。"""
+def _routes_status() -> Tuple[Dict[str, dict], List[str]]:
+    """路由声明 + 装载失败的域列表（卡片 = 拔插事实源）。"""
     from .domain_profiles import load_profile, registered_domains
     out: Dict[str, dict] = {}
+    failed: List[str] = []
     for dom in registered_domains():
         try:
             pol = load_profile(dom).policy
-        except Exception:  # noqa: BLE001 —— 卡片异常跳过（fail-open）
+        except Exception:  # noqa: BLE001 —— 卡片异常跳过（fail-open），但登记 degraded
+            failed.append(dom)
             continue
         ex = tuple(str(x).strip() for x in (pol.get("routing_examples") or ())
                    if str(x).strip())
@@ -74,7 +76,12 @@ def _routes() -> Dict[str, dict]:
                      if str(x).strip())
         if ex or pats:
             out[dom] = {"examples": ex, "patterns": pats}
-    return out
+    return out, failed
+
+
+def _routes() -> Dict[str, dict]:
+    """路由声明（兼容旧调用）。"""
+    return _routes_status()[0]
 
 
 def _pattern_hits(text: str, routes: Dict[str, dict]) -> List[str]:
@@ -216,12 +223,17 @@ def route_domains(query: str, hint: str = "",
     empty = {"domains": [], "primary": "", "source": "off", "degraded": False}
     if not enabled():
         return empty
-    routes = _routes()
+    routes, _failed = _routes_status()
+    if _failed:
+        logger.warning("[domain_router] 路由 profile 装载失败（已跳过，degraded=True）: %s",
+                       ",".join(_failed))
     if not routes:
-        return empty
+        # 全部 profile 装载失败或无路由项：必须标 degraded，域策略可能静默缺席。
+        return {"domains": [], "primary": "", "source": "off",
+                "degraded": bool(_failed)}
     text = f"{query or ''} {hint or ''}".strip()
     if not text:
-        return empty
+        return {**empty, "degraded": bool(_failed)}
 
     hits = _pattern_hits(text, routes)
     # 确定性优先（2026-12-20）：正则**单域**命中即定域，省掉一次路由 LLM。
@@ -231,14 +243,14 @@ def route_domains(query: str, hint: str = "",
     _rc = RouteConfig.from_env()
     if len(hits) == 1 and _rc.domain_route_pattern_first:
         return {"domains": hits, "primary": hits[0], "source": "pattern",
-                "degraded": False}
+                "degraded": bool(_failed)}
 
     degraded = False
     if _rc.domain_route_llm:
         try:
             doms, prim, _raw = _llm_route(text, routes, history=history)
             return {"domains": doms, "primary": prim, "source": "llm",
-                    "degraded": False}
+                    "degraded": bool(_failed)}
         except _RouteParseError as e:
             # 坏输出 ≠ 空域：必须继续往下走正则/词面兜底。
             logger.warning("[domain_router] LLM 输出不可用，回落正则/词面: %s", e)
@@ -250,13 +262,14 @@ def route_domains(query: str, hint: str = "",
 
     if hits:
         return {"domains": hits, "primary": hits[0], "source": "pattern",
-                "degraded": degraded}
+                "degraded": bool(degraded or _failed)}
     try:
         from .routing import hit_domains
         kw = [d for d in hit_domains(text) if d in routes]
         if kw:
             return {"domains": kw, "primary": kw[0], "source": "keyword",
-                    "degraded": degraded}
+                    "degraded": bool(degraded or _failed)}
     except Exception as e:  # noqa: BLE001
         logger.debug("[domain_router] 词面兜底失败: %s", e)
-    return {"domains": [], "primary": "", "source": "keyword", "degraded": degraded}
+    return {"domains": [], "primary": "", "source": "keyword",
+            "degraded": bool(degraded or _failed)}

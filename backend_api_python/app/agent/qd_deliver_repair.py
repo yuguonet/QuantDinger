@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """交付前校验命中的「定向修复」回合（validate → repair → revalidate，2026-12-26）。
 
 【为什么要有】

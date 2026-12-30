@@ -105,8 +105,11 @@ class BudgetService:
             logger.warning("[turn_compact] 主动压缩失败(fail-open): %s", e)
             return 0
 
-    def _account_budget(self) -> None:
-        """累计本请求成本，超预算即抛 LimitsExceeded（软收尾）。"""
+    def _account_budget(self, *, enforce: bool = True) -> None:
+        """累计本请求成本；enforce=True 时超预算抛 LimitsExceeded（软收尾）。
+
+        最终无工具回答也计入（QDAgent.step 在 result is None 时以 enforce=False 调）。
+        """
         # 记账源 = 框架原生 `_last_request_tokens`（base.query 每次请求后写入
         # input+output 增量），因此覆盖主轮 + 空回复轻推轮 + 溯源重写轮。
         # P1-3（2026-12-28）：三个计数器/闸判读收进运行态锁（并行工具 worker 场景）。
@@ -128,6 +131,8 @@ class BudgetService:
                 and _run_steps >= self._host.config.run_step_cap:
             reason = "run_steps:%d/%d" % (_run_steps, self._host.config.run_step_cap)
         if reason is None:
+            return
+        if not enforce:
             return
         if self._host.trace is not None:
             try:

@@ -29,7 +29,7 @@ cli.py 单消息模式结尾 `os._exit(0)` 会跳过 atexit/finally ⇒ 必须�
 flush + fsync，进程被强杀也不丢已捕获数据。
 
 【开关（全部默认关闭，零开销）】
-  QD_LLM_CAPTURE=<路径>        开启录制；未设 ⇒ 本模块完全 no-op
+  QD_LLM_CAPTURE=<路径>        自定义落盘路径；默认自动写入 tmp/llm_capture/；0 关闭
   QD_LLM_CAPTURE_LEVEL=12      1=仅逻辑级 / 2=仅 HTTP 级 / 12=两者（默认）
   QD_LLM_CAPTURE_MAXCHARS=8000 单条输出内容截断长度（防 JSONL 爆炸）
 
@@ -53,6 +53,7 @@ import os
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -232,6 +233,18 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
                         else getattr(getattr(tc, "function", None), "name", None)
                         for tc in p["tool_calls"]
                     ]
+                    # 完整 tool_calls（id/name/arguments，arguments 截断保护）：
+                    # 分析「一次只调一个工具」「多 tool_calls 顺序」必须有入参。
+                    _tcd = []
+                    for tc in p["tool_calls"]:
+                        if isinstance(tc, dict):
+                            fn = tc.get("function") or {}
+                            _tcd.append({
+                                "id": tc.get("id"),
+                                "name": fn.get("name"),
+                                "arguments": str(fn.get("arguments") or "")[:_MAX_CHARS],
+                            })
+                    rec["resp_tool_call_details"] = _tcd
                 return payload
             except BaseException as e:
                 rec["elapsed_s"] = round(time.perf_counter() - t0, 3)
@@ -305,15 +318,26 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
 
 
 def maybe_install(environ=None) -> str:
-    """按 env 决定是否装探针；返回 out_path（未开启返回空串）。
+    """安装 LLM 输入/输出落盘探针；默认开启，返回 out_path。
 
-    cli.py / flask_app 入口调用；未设 QD_LLM_CAPTURE 时完全 no-op（零开销）。
+    默认路径：app/agent/tmp/llm_capture/llm_<时间>_<pid>.jsonl
+    关闭：QD_LLM_CAPTURE=0 / off
+    自定义：QD_LLM_CAPTURE=<path>
+    进程级幂等：已安装则直接返回既有路径。
     装失败只告警不阻断——观测不是主链路，不能因为探针问题让任务跑不了。
     """
+    global _INSTALLED_PATH
+    if _INSTALLED_PATH:
+        return _INSTALLED_PATH
     env = environ if environ is not None else os.environ
     out_path = (env.get("QD_LLM_CAPTURE") or "").strip()
-    if not out_path:
+    if out_path.lower() in ("0", "off", "false", "no"):
         return ""
+    if not out_path:
+        # 默认落盘：每一步 LLM 输入（messages/tools）+ 输出（正文/tool_calls）+ usage
+        base = Path(__file__).resolve().parent / "tmp" / "llm_capture"
+        out_path = str(base / ("llm_%s_%s.jsonl" % (
+            time.strftime("%Y%m%d-%H%M%S"), os.getpid())))
     level = (env.get("QD_LLM_CAPTURE_LEVEL") or "12").strip() or "12"
     try:
         install_hooks(out_path, level)

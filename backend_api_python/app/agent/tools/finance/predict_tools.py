@@ -39,10 +39,20 @@ def _rows(df, limit: int = 0) -> List[Dict[str, Any]]:
     out = []
     for i in range(n):
         r = df.iloc[i]
+        _p = round(float(r["prob"]), 6)
         out.append({"code": str(r["instrument"]),
-                    "prob": round(float(r["prob"]), 6),
+                    "prob": _p,
+                    "prob_pct": round(_p * 100.0, 1),
                     "close": round(float(r["close"]), 3)})
     return out
+
+
+def _tail_format_example(items: List[Dict[str, Any]]) -> str:
+    """给模型一个可直接照抄的契约格式示例（含 0.647 → 64.7% 转换）。"""
+    if items:
+        p = float(items[0].get("prob") or 0.0)
+        return "P(次日涨幅>7%%或涨停)=%.3f（=%.1f%%）" % (p, p * 100.0)
+    return "P(次日涨幅>7%或涨停)=0.647（=64.7%）"
 
 
 def predict_tail_prob(codes: str = "", as_of: str = "",
@@ -76,6 +86,10 @@ def predict_tail_prob(codes: str = "", as_of: str = "",
         "as_of_requested": meta.get("as_of_requested"),
         "degraded": meta.get("degraded"),
         "probability_meaning": ProbabilityNote,
+        "probability_kind": "tail_event",
+        "probability_format_example": _tail_format_example(_rows(df, top_n)),
+        "probability_format_rule": (
+            "引用时按 probability_format_example 写（prob=0.647 即 64.7%）；"),
         "items": _rows(df, top_n),
         "universe": meta.get("universe"),
         "scored": meta.get("scored"),
@@ -119,6 +133,10 @@ def select_tail_topk(as_of: str = "", top_k: int = 200) -> Dict[str, Any]:
         "as_of_requested": meta.get("as_of_requested"),
         "degraded": meta.get("degraded"),
         "probability_meaning": ProbabilityNote,
+        "probability_kind": "tail_event",
+        "probability_format_example": _tail_format_example(items),
+        "probability_format_rule": (
+            "引用时按 probability_format_example 写（prob=0.647 即 64.7%）；"),
         "top_k": meta.get("top_k"),
         "returned": meta.get("returned"),
         "items": items,

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Prompt 回归任务集跑批（2026-10-01 立）—— 改 prompt 后必须跑一遍对 diff。
 
 【为什么不是 smoke】qd_smoke.py 用**脚本化假模型**验证机制（工具挂载/拦截/溯源），

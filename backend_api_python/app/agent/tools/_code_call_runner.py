@@ -257,6 +257,14 @@ def main(argv=None) -> int:
     helper_module.tools = tools
     sys.modules["call_tool"] = helper_module
 
+    # 让 `import tools` / `from tools import <name>` 也成立（Codex 风格下模型常写 import）。
+    # 只是把同一 _ToolsProxy 暴露成模块；不引入第二套实现。
+    tools_module = types.ModuleType("tools")
+    tools_module.__doc__ = "code_call 子进程内预注入的只读工具命名空间（等同全局 tools）。"
+    tools_module.__getattr__ = lambda name: getattr(tools, name)
+    tools_module.__dir__ = lambda: dir(tools)
+    sys.modules["tools"] = tools_module
+
     namespace = {
         "__name__": "__main__", "__file__": str(snippet),
         "call_tool": call_tool,

@@ -110,7 +110,10 @@ def code_only_tool_domains() -> set[str]:
             if bool(getattr(pkg, "TOOLS_VIA_CODE", False)):
                 out.add(sub.name)
         except Exception as exc:  # noqa: BLE001 —— 单个域包失败不影响其他域
-            logger.warning("[tools.discovery] 读取 %s 的 TOOLS_VIA_CODE 失败: %s",
+            # fail-closed：读不到标记时按 code-only 处理（宁可隐藏直调 schema，
+            # 也不能因域包异常让该域函数工具回落到直调面）。
+            out.add(sub.name)
+            logger.warning("[tools.discovery] 读取 %s 的 TOOLS_VIA_CODE 失败（按 code-only 闭锁）: %s",
                            sub.name, exc)
     return out
 

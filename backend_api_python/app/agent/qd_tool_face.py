@@ -139,23 +139,22 @@ class ToolFaceService:
           之后     = resident 走既有规则（extra_core→core / BaseTool 按 domain
                      （""/common→core，业务域→on_demand）/
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
-          code_only = QD_CODE_ONLY_TOOLS 开启时，`tools/<域>/__init__.py` 声明
-                     `TOOLS_VIA_CODE=True` 的域函数工具（requires_confirm 例外）：
-                     不进 core/on_demand、不可 activate_tools；只经 code_call 调。
+          code_only = `tools/<域>/__init__.py` 声明 `TOOLS_VIA_CODE=True` 的域
+                     函数工具（requires_confirm 例外）：不进 core/on_demand、
+                     不可 activate_tools；只经 code_call 调。
         ★ 默认 env 下与改造前逐位一致——v6 分层测试 + p9 基线是判据。
         """
         forced_on_demand = set(self._host.config.on_demand_tools or ())
         overrides = expand_overrides(tool_connect_overrides(),
                                      group_members(self._host.tool_registry))
-        # code-only 域由插件自声明（框架不写域名）；开关关闭时为空集=旧行为。
-        code_only_domains: set = set()
+        # code-only 域由插件自声明（框架不写域名）；无开关可关。
+        # 读取失败 fail-closed：None 表示未知，后续把非 common 的 FnToolAdapter 一律
+        # 视作 code-only（宁可隐藏 schema，也不让 code-only 工具直调面泄漏）。
         try:
-            from .agent_config import ObserveConfig
-            if ObserveConfig.from_env().code_only_tools:
-                from .tools._discovery import code_only_tool_domains
-                code_only_domains = code_only_tool_domains()
-        except Exception:              # noqa: BLE001 —— 读取失败按旧分层（fail-open）
-            code_only_domains = set()
+            from .tools._discovery import code_only_tool_domains
+            code_only_domains = code_only_tool_domains()
+        except Exception:              # noqa: BLE001 —— 失败闭锁，不回退旧分层
+            code_only_domains = None
         core: List[str] = []
         on_demand: List[str] = []
         disabled: List[str] = []
@@ -192,9 +191,15 @@ class ToolFaceService:
             # 2026-12-29：code-only 域的函数工具（requires_confirm 例外，交易确认闸
             # 仍需直调 schema 走人工确认）。不进 core/on_demand、不可激活；调用
             # 只经 code_call 的 tools.<name>(**params)，直调由 execute_action 改道。
-            if (code_only_domains and isinstance(tool, FnToolAdapter)
-                    and domain in code_only_domains
-                    and not getattr(tool, "requires_confirm", False)):
+            _is_code_only = (
+                isinstance(tool, FnToolAdapter)
+                and not getattr(tool, "requires_confirm", False)
+                and (
+                    (code_only_domains is None and bool(domain) and domain != "common")
+                    or (code_only_domains is not None and domain in code_only_domains)
+                )
+            )
+            if _is_code_only:
                 code_only.append(name)
                 states[name] = "code_only"
                 continue
@@ -440,7 +445,11 @@ class ToolFaceService:
 
     def _active_tool_definitions(self) -> list:
         if self._host.config.tool_tier_mode != "tiered":
-            return self._host._all_defs
+            # 非 tiered 模式也必须排除 code-only：它们只能经 code_call 调用，
+            # 不能因为模式切换进入模型直调 schema。
+            only_code = set(getattr(self._host, "_code_only_names", None) or [])
+            return [d for d in self._host._all_defs
+                    if ((d.get("function") or {}).get("name")) not in only_code]
         names = list(self._host._core_names)
         names += [n for n in (getattr(self._host, "_activated", None) or [])
                   if n not in self._host._core_names]
@@ -597,7 +606,7 @@ class ToolFaceService:
         """仅代码调用工具目录：名称 + 参数签名 + 一句话（**无直调 schema**）。
 
         2026-12-29 code-only 边界：这些工具（`tools/<域>/__init__.py` 声明
-        `TOOLS_VIA_CODE=True`，QD_CODE_ONLY_TOOLS on 时）不进 core/on_demand，
+        `TOOLS_VIA_CODE=True`）不进 core/on_demand，
         但模型必须**看得见名字与参数形状**才写得出 `tools.<name>(**params)`。
         """
         try:

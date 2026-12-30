@@ -849,7 +849,18 @@ def _observe_impl(tool_name: str, args: dict, payload: Any, run_id: Optional[str
     name = _build_name(tool_name, args or {}, ext, ts)
     # 目录名遵规格 §4.3 E「run_<id>」，且 run_id 先收敛为合法路径段
     # （会话 id cli:<pid> 含冒号，裸做 Windows 路径 → [WinError 267]。P0）
-    out_file = artifact_run_dir(run_id, out_root) / name
+    _ws = None
+    try:
+        from ..runtime.workspace import current_workspace
+        _ws = current_workspace(create=True)
+    except Exception:
+        _ws = None
+    if _ws is not None:
+        # Codex 风格工作区：code_call 子进程内的工具结果落到 workspace/data/，
+        # 模型用 open("data/…") 直接读，不再依赖 read_artifact 逐块翻页。
+        out_file = _ws / "data" / name
+    else:
+        out_file = artifact_run_dir(run_id, out_root) / name
 
     full = _dump_text(payload, form)
     total_bytes = len(full.encode("utf-8"))

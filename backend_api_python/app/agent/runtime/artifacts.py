@@ -260,7 +260,7 @@ def read_json_subtree(path: str, json_path: str, *, max_bytes: Optional[int] = N
     if b"\x00" in raw:
         raise ValueError("artifact 含 NUL，按二进制拒绝文本读取")
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        payload = json.loads(raw.decode("utf-8"), strict=False)
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError("artifact 不是合法 JSON：%s" % exc) from exc
     node = _select_json(payload, _json_path_tokens(json_path), json_path)

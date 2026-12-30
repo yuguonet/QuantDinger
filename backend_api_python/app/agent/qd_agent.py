@@ -82,8 +82,6 @@ from .breakers.format_error import build_correction as _fe_build_correction
 from .breakers.format_error import should_ban as _fe_should_ban
 from .breakers.methodology_gate import check as _mg_check
 from .breakers.skill_deviation import check as _sd_check
-from .breakers.snippet_batch import check as _snippet_batch_check
-from .breakers.helper_guard import check as _helper_guard_check
 from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, bind_run_id, register_run_hooks, unregister_run_hooks
 from .chain.run_status import RunStatus as _RunStatus  # P1-2 状态字面量单源
 from .qd_tool_face import warmup_tool_face, ToolFaceService
@@ -142,38 +140,6 @@ _DELIVERY_CHECK_PROMPT = (
     "（交付核对）你的上一轮回答未覆盖技能中的以下交付要求：{items}。"
     "请补交付后收尾；环境描述只是铺垫，不构成任务完成。"
 )
-
-# 日期编造检测（2026-12-11 事故）：弱模型在「资金流曲线」类交付里拼出含未来
-# 日期的表格（今天 12-11 却出现 12-12~12-16，工具不可能给出未来数据）。只查
-# **MM-DD 短日期**（编造的日线序列表用此格式；解禁日历等合法未来信息一律用
-# YYYY-MM-DD 全日期，不受影响）。月份/日期超范围的（版本号/区间）不算日期。
-_FUTURE_MMDD_RE = re.compile(r"(?<![\d\-+/.])(\d{1,2})-(\d{1,2})(?![\d])")
-
-
-def _future_mmdd_in(text: str, today) -> list:
-    """最终文本里晚于今天的 **MM-DD 短日期**（编造检测，fail-open 空表）。
-
-    Args:
-        text: 最终交付文本
-        today: datetime.date（或 None → 不判，返回空）
-
-    Returns:
-        晚于今天的 MM-DD 单元格列表（去重，保持出现顺序）
-    """
-    if not text or today is None:
-        return []
-    out: list = []
-    for m in _FUTURE_MMDD_RE.finditer(str(text)):
-        try:
-            mo, d = int(m.group(1)), int(m.group(2))
-        except ValueError:
-            continue
-        if 1 <= mo <= 12 and 1 <= d <= 31 and (mo, d) > (today.month, today.day):
-            cell = m.group(0)
-            if cell not in out:
-                out.append(cell)
-    return out
-
 
 def _last_assistant_text(messages: list) -> str:
     """最后一条 assistant 消息的纯文本（content 兼容 str / list-of-parts）。"""
@@ -716,10 +682,12 @@ class QDAgent(MimocodeAgent):
             # §16 A（2026-12-17 复核）：按 run **累计**（并集），不是每次 hook 覆盖——
             # 一轮有 7 处 dispatch，覆盖式写入只剩最后一个 hook 的集合，落库不可信。
             # 生命周期：run() 循环前重置（本 run 生效/注入全集）。
-            self._qd_cards_active = sorted(
-                set(getattr(self, "_qd_cards_active", None) or []) | _active)
-            self._qd_cards_injected = sorted(
-                set(getattr(self, "_qd_cards_injected", None) or []) | _injected)
+            # 并行工具 worker 会并发进 _card_apply ⇒ 读改写收进运行态锁。
+            with self._qd_lock():
+                self._qd_cards_active = sorted(
+                    set(getattr(self, "_qd_cards_active", None) or []) | _active)
+                self._qd_cards_injected = sorted(
+                    set(getattr(self, "_qd_cards_injected", None) or []) | _injected)
         except Exception:
             pass
         if _block_msgs:
@@ -1137,7 +1105,10 @@ class QDAgent(MimocodeAgent):
                 hint = _wiring.tool_hint(name)
                 if hint:
                     seen.add(name)
-                    self.add_message("user", hint)
+                    _pending = getattr(self, "_qd_pending_tool_hints", None)
+                    if _pending is None:
+                        _pending = self._qd_pending_tool_hints = []
+                    _pending.append(hint)
             except Exception:  # noqa: BLE001 —— 提示面 fail-open，不影响主链
                 pass
             # B'（2026-12-26）：工具真实成功调用后，以工具所属域兜底并入**本轮**域集合。
@@ -1180,12 +1151,15 @@ class QDAgent(MimocodeAgent):
                 hint = _wiring.tool_hint(nm)
                 if hint:
                     seen.add(nm)
-                    self.add_message("user", hint)
+                    _pending = getattr(self, "_qd_pending_tool_hints", None)
+                    if _pending is None:
+                        _pending = self._qd_pending_tool_hints = []
+                    _pending.append(hint)
         except Exception:  # noqa: BLE001 —— 观测/提示面 fail-open
             pass
 
     def _code_channel_block(self, action: dict, name: str):
-        """code-only 工具直调改道 code_call（2026-12-29，QD_CODE_ONLY_TOOLS 开启）。
+        """code-only 工具直调改道 code_call（2026-12-29 常开，无开关）。
 
         域插件工具（`tools/<域>/__init__.py` 声明 `TOOLS_VIA_CODE=True`）不再下发
         直调 schema；模型偶发直呼时**不执行、不记失败熔断**，返回改写指引：
@@ -1194,9 +1168,6 @@ class QDAgent(MimocodeAgent):
         放在所有断路器之前：避免把「直呼禁忌工具」当工具故障 ban 掉。
         """
         try:
-            from .agent_config import ObserveConfig
-            if not ObserveConfig.from_env().code_only_tools:
-                return None
             if name not in (getattr(self, "_code_only_names", None) or ()):
                 return None
             params = action.get("params") if isinstance(action.get("params"), dict) else {}
@@ -1210,7 +1181,7 @@ class QDAgent(MimocodeAgent):
                 f"[仅代码调用] 工具 `{name}` 不在本轮直调工具面（取数一律写成代码）。\n"
                 f"请改用 code_call 写 Python 调用：\n"
                 f"    r = tools.{name}(**{_pl})   # 失败抛异常，可 try/except\n"
-                f"    print(r)  # 只打印要引用的字段；完整结果自动落盘，read_artifact 按需取块\n"
+                f"    print(r)  # 只打印要引用的字段；完整结果自动落盘到工作区 data/\n"
                 f"也可用 call_tool(\"{name}\", **{_pl})，它不抛异常、返回 "
                 f"{{ok, payload, observation, out_file, error}}。"
             )
@@ -1221,8 +1192,13 @@ class QDAgent(MimocodeAgent):
             return {"output": msg, "success": False,
                     "metadata": {"tool": name, "code_only": True,
                                  "redirected_to": "code_call"}}
-        except Exception:              # noqa: BLE001 —— 改道失败按旧路径放行
-            return None
+        except Exception:              # noqa: BLE001 —— 改道失败 fail-closed（不放行直调）
+            return {"output": (
+                f"[仅代码调用] 工具 `{name}` 只能经 code_call 调用（边界校验异常，已闭锁）。"
+                "请改用 code_call 写 Python：r = tools." + str(name) + "(**params)。"),
+                "success": False,
+                "metadata": {"tool": name, "code_only": True,
+                             "redirected_to": "code_call", "fail_closed": True}}
 
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
@@ -1270,14 +1246,8 @@ class QDAgent(MimocodeAgent):
                 return _sd["block"]
             if _sd["advise"]:
                 self.add_message("user", _sd["advise"])
-            # 片段式 code_call 批处理护栏（2026-12-29「代码即结果」落地）
-            _sb = _snippet_batch_check(action, self._qd_run_ctx)
-            if _sb is not None:
-                return _sb
-            # helper 调用方式护栏（tools.call_tool 误用，2026-12-29 收紧·第二轮）
-            _hg = _helper_guard_check(action, self._qd_run_ctx)
-            if _hg is not None:
-                return _hg
+            # Codex 风格工作流（2026-12-30）：不再用 read_artifact 预算/片段护栏/
+            # helper 护栏这些自创断路——工作区文件持久，code_call 多步是正常代码执行。
             # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
             _np = _no_progress_check(action, self._qd_run_ctx, getattr(self, "_disabled_names", None))
             if _np is not None:
@@ -1327,6 +1297,14 @@ class QDAgent(MimocodeAgent):
             # 被当作连续失败而失去修代码重跑机会。
             if name == "code_call" and isinstance(result, dict) and result.get("success", True):
                 self._qd_run_ctx.code_call_retry_streak.pop(name, None)
+            # code_call 失败（如参数/日期错误）后，片段计数与已记工具键清零：
+            # 修正参数重跑是合法重试，不能被上一条失败片段的计数误拦。
+            if name == "code_call" and isinstance(result, dict) and result.get("success", True) is False:
+                try:
+                    self._qd_run_ctx.snippet_frag_streak = 0
+                    self._qd_run_ctx.snippet_tool_keys.clear()
+                except Exception:
+                    pass
             # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
             _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
                                                 self._qd_banned_tools,
@@ -1563,20 +1541,61 @@ class QDAgent(MimocodeAgent):
         return self._no_tool_summary_turn(
             hint, _WRAPUP_STEP_SUMMARY_PROMPT, "step_wrapped", "step-wrapup")
 
+    def add_message(self, role: str, content: str, **kwargs) -> None:
+        """Step 执行期间产生的 user 消息先排队，等 tool 消息全部追加后再落盘。
+
+        严格网关（deepseek 等）要求 assistant(tool_calls) 后必须紧跟对应 tool 消息；
+        breaker 的 advise / 工具提示 / FormatError 纠正若在 execute_action 内直接
+        add_message("user", ...) 会插在中间导致 400。
+        """
+        if role == "user" and getattr(self, "_qd_defer_user", False):
+            q = getattr(self, "_qd_deferred_user_msgs", None)
+            if q is None:
+                q = self._qd_deferred_user_msgs = []
+            q.append((content, kwargs))
+            return
+        return super().add_message(role, content, **kwargs)
+
+    def _flush_deferred_user_msgs(self) -> None:
+        q = getattr(self, "_qd_deferred_user_msgs", None)
+        if not q:
+            return
+        self._qd_deferred_user_msgs = []
+        for content, kwargs in q:
+            try:
+                super().add_message("user", content, **kwargs)
+            except Exception:
+                pass
+
     def step(self) -> dict | None:
         # 协作取消检查（旧 _cancel_check 语义）：每步开头跑 step_checks，
         # 命中即抛错中止——P4-3 改 isinstance(e, _UserInterruptError)（qd_hooks 模块级）。
         for check in _hooks_now().get("step_checks") or ():
             check(None)
+        self._qd_defer_user = True
         try:
             result = super().step()
         except Exception as e:
+            self._qd_defer_user = False
+            self._qd_deferred_user_msgs = []
             if self.trace is not None:
                 try:
                     self.trace.on_error(self._steps_taken, e)
                 except Exception:
                     pass
             raise
+        self._qd_defer_user = False
+        # 所有 step 内产生的 user 提示必须在 tool 消息之后追加：assistant(tool_calls)
+        # 与对应 tool 消息必须相邻，否则严格网关（如 deepseek）报 400。
+        self._flush_deferred_user_msgs()
+        try:
+            _pending = getattr(self, "_qd_pending_tool_hints", None)
+            if _pending:
+                self._qd_pending_tool_hints = []
+                for _h in _pending:
+                    super().add_message("user", _h)
+        except Exception:
+            pass
         # 结构化闭合核对：模型输出无工具调用（即将 Idle 收工）前，
         # 把最终文本与**本轮技能**（plan 层产出的 deliverables）做覆盖对账——
         # 框架此前缺的就是这次对账。参照物是结构化的（不是事后撞正则），
@@ -1585,6 +1604,12 @@ class QDAgent(MimocodeAgent):
         # `delivery_check` trace——续跑前后各落一次（第二次 = 续跑后的最终状态），
         # 覆盖率可按 run 聚合进 evaluator。
         if result is None:
+            # 最终无工具回答也计入步数/成本（BaseAgent.run 在 step 返回 None 时
+            # 直接返回，不走 after_step；不补记会漏掉每轮最后一步）。
+            try:
+                self._qd_budget._account_budget(enforce=False)
+            except Exception:
+                pass
             # v2 单源（2026-12-24 提智；E 2026-12-28 收口）：期望交付物一律由
             # 问句确定性抽取——「Idle 但交付未覆盖 ⇒ 回炉」质量护栏以零 LLM 成本
             # 恢复（AGENT_FLOW_v2 §2.4 自陈下线代价）。域词在 finance 拔插点；
@@ -1638,44 +1663,6 @@ class QDAgent(MimocodeAgent):
                     self.add_message("user", _DELIVERY_CHECK_PROMPT.format(
                         items="；".join(uncovered)))
                     return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上续跑指令）
-        # 日期编造检测（2026-12-11 事故，只在 Idle 收工判）：最终文本里出现
-        # 晚于今天的 MM-DD 单元格（工具不可能给出未来数据）⇒ 纠偏注入一次，
-        # 逼模型如实标注「该序列未获取」或用工具实际返回的日期重述。每 run 至多
-        # 一次，不阻断收尾。
-        if result is None:
-            try:
-                import datetime as _dt
-                _fd = _future_mmdd_in(
-                    _last_assistant_text(self.messages), _dt.date.today())
-                if _fd:
-                    # 证据豁免（2026-12-25）：本轮工具语料里出现过的日期不算编造。
-                    # 门本意是"工具不可能给出未来**数据**"，不看出处会把合法的日历
-                    # 标签当编造：`screen_candidates` 的 `valid_to`（持有截止日）
-                    # 恒晚于数据日，实测每轮 12-25/12-29/12-31 必中 ⇒ 白烧一轮、
-                    # 并把最终交付改写成防御性文案。取不到语料则不豁免（保守）。
-                    try:
-                        _corpus = self._grounding._observation_corpus()
-                    except Exception:      # noqa: BLE001 —— 语料不可用：维持原判
-                        _corpus = ""
-                    if _corpus:
-                        _fd = [d for d in _fd if d not in _corpus]
-                if _fd and not getattr(self, "_qd_future_date_notified", False):
-                    self._qd_future_date_notified = True
-                    if self.trace is not None:
-                        try:
-                            self.trace.emit("future_dates_fabricated",
-                                        dates=_fd[:10], step=self._steps_taken)
-                        except Exception:
-                            pass
-                    self.add_message("user",
-                        "（日期溯源核对）上一轮回答里出现了晚于今天的日期："
-                        + "、".join(_fd[:6]) + "。工具不可能给出未来日期的数据——"
-                        "这些序列是凭印象拼出的。请如实重写：该序列未获取就标注"
-                        "「该序列未获取」；确需曲线请改用工具实际返回的日期重述，"
-                        "不要再列未来日期。")
-                    return {"outcomes": []}   # 非 None ⇒ 基类继续循环（带上纠偏指令）
-            except Exception:
-                pass
         return result
 
     def observation_corpus(self) -> str:
@@ -1783,10 +1770,11 @@ class QDAgent(MimocodeAgent):
                 # 方法论轮（2026-12-10）：未覆盖交付项不回炉——方法论答案是合成散文，
                 # 词面核对脆弱，补交付已覆盖仍被外层回炉（1.log seq21 六维漂五维）。
                 # P1-2（2026-12-14）：状态字面量收敛 RunStatus 单源
+                # Codex 风格（2026-12-30）：Idle 即成功，不在“交付核对未覆盖”时整轮重跑。
+                # 实测同一条用户消息在 Idle+uncovered 下被回炉成 4 轮（0432 次 code_call
+                # 叠加 >360s）；纠偏应在循环内做，而不是整轮重新取数。只有非 Idle 失败
+                # 或显式 force_replan（换参回炉）才进入下一轮。
                 _failed = (status not in (_RunStatus.IDLE.value,)
-                          or (bool(_uncovered)
-                              and getattr(self, "_qd_task_mode", "数据") != "方法论"
-                              and self._delivery_check_enabled())
                           or bool(getattr(self, "_qd_force_replan", "")))
                 if not _failed:
                     break

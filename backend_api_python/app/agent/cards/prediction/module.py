@@ -189,7 +189,7 @@ def _untraced_calibrated_probs(text: str, corpus: str) -> List[Dict[str, Any]]:
     except Exception:
         return []
     mentions = [m for m in probability_mentions(str(text or ""))
-                if str(m.get("kind") or "") == "calibrated"]
+                if str(m.get("kind") or "") in ("calibrated", "tail_event")]
     if not mentions:
         return []
     out: List[Dict[str, Any]] = []
@@ -222,7 +222,9 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     _untraced = _untraced_calibrated_probs(text, corpus)
     if _untraced:
         _vals = "、".join(
-            "P(T+%s涨)=%s" % (m.get("horizon") or "?", m.get("value"))
+            ("P(T+%s涨)=%s" % (m.get("horizon") or "?", m.get("value"))
+             if str(m.get("kind") or "") == "calibrated"
+             else "P(次日涨幅>7%或涨停)=%s" % m.get("value"))
             for m in _untraced[:3])
         missing.append(
             "概率数字可溯源（%s 未在本轮工具输出中出现——禁止自拟标定概率；"

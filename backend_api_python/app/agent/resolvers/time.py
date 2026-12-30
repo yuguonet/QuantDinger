@@ -139,9 +139,9 @@ class TimeResolver(EntityResolver):
     def resolve(self, user_input: str) -> Optional[ResolveResult]:
         # 领域先倒推，再查登记表判定是否走交易日口径（两者均可扩展）
         domain = self._infer_domain(user_input)
-        finance = domain in _trading_calendar_domains()
+        calendar_aware = domain in _trading_calendar_domains()
         today = self._today()
-        finish = self._finish(today) if finance else today
+        finish = self._finish(today) if calendar_aware else today
 
         # 2026-12-29 用户裁定：只做补充、不做拦截——原「语义异常澄清」（非交易日反问）
         # 已移除；非交易日信息改由下方时间词内联标注承载（_resolve_one 的 today 分支）。
@@ -155,7 +155,7 @@ class TimeResolver(EntityResolver):
                 continue
             seen.add(kind)
             try:
-                out = self._resolve_one(kind, m, today, finish, finance, user_input)
+                out = self._resolve_one(kind, m, today, finish, calendar_aware, user_input)
             except Exception as e:
                 logger.debug("[TimeResolver] %s 解析失败: %s", kind, e)
                 continue
@@ -195,7 +195,7 @@ class TimeResolver(EntityResolver):
             if 0 <= start < end <= len(annotated):
                 annotated = f"{annotated[:end]}({inline}){annotated[end:]}"
 
-        if finance and "today" not in seen and "now" not in seen:
+        if calendar_aware and "today" not in seen and "now" not in seen:
             # 金融域常驻锚点（用户定格式）：原文无任何时间词时补一个
             # `今天(日期)`，简洁不喧宾夺主。仅非交易日时附注最近已收盘交易日——
             # 盘中注入"最近已收盘=昨天"会误导 agent 弃实时取昨日（用户实测"无所适从"）。
@@ -216,7 +216,7 @@ class TimeResolver(EntityResolver):
                              entity_type="time", effective_input=expanded)
 
     def _resolve_one(self, kind: str, m: re.Match, today: str, finish: str,
-                     finance: bool, user_input: str = "") -> Optional[str]:
+                     calendar_aware: bool, user_input: str = "") -> Optional[str]:
         """返回**内联标注文本**（2026-09-15 用户定格式）。
 
         格式契约：内联文本拼在原文时间词后面，形如——
@@ -236,28 +236,28 @@ class TimeResolver(EntityResolver):
             return ts
 
         if kind == "yesterday" or kind == "prev_day":
-            if finance:
+            if calendar_aware:
                 d = _shift_trade(today, 1)
                 return d
             return (dt_today - timedelta(days=1)).strftime("%Y-%m-%d")
 
         if kind == "dbd2":
-            if finance:
+            if calendar_aware:
                 return _shift_trade(today, 2)
             return (dt_today - timedelta(days=2)).strftime("%Y-%m-%d")
 
         if kind == "tomorrow":
-            if finance:
+            if calendar_aware:
                 return _shift_trade(today, 1, future=True)
             return (dt_today + timedelta(days=1)).strftime("%Y-%m-%d")
 
         if kind == "after_tomorrow":
-            if finance:
+            if calendar_aware:
                 return _shift_trade(today, 2, future=True)
             return (dt_today + timedelta(days=2)).strftime("%Y-%m-%d")
 
         if kind == "today":
-            if finance and not cal.is_trading_day(today):
+            if calendar_aware and not cal.is_trading_day(today):
                 return f"{today}，非交易日；最近已收盘交易日={finish}"
             return today
 
@@ -266,7 +266,7 @@ class TimeResolver(EntityResolver):
 
         # 区间型：内联为 起~止（起同样内联）
         if kind == "recent":
-            if finance:
+            if calendar_aware:
                 d5 = _shift_trade(finish, 4)
                 return f"{d5}~{finish}，近5个交易日"
             d7 = (dt_today - timedelta(days=7)).strftime("%Y-%m-%d")
@@ -274,7 +274,7 @@ class TimeResolver(EntityResolver):
 
         if kind == "recent_trade_days":
             n = max(1, min(60, int(g)))
-            if finance:
+            if calendar_aware:
                 d_start = _shift_trade(finish, n - 1)
                 return f"{d_start}~{finish}"
             d_start = (dt_today - timedelta(days=max(1, round(n * 7 / 5)) - 1)).strftime("%Y-%m-%d")
@@ -288,13 +288,13 @@ class TimeResolver(EntityResolver):
         # 单一日期型
         if kind == "days_ago":
             n = max(1, int(g))
-            if finance:
+            if calendar_aware:
                 return _shift_trade(today, n)
             return (dt_today - timedelta(days=n)).strftime("%Y-%m-%d")
 
         if kind == "days_after":
             n = max(1, int(g))
-            if finance:
+            if calendar_aware:
                 return _shift_trade(today, n, future=True)
             return (dt_today + timedelta(days=n)).strftime("%Y-%m-%d")
 
@@ -329,7 +329,7 @@ class TimeResolver(EntityResolver):
             else:
                 ws = monday.strftime("%Y-%m-%d")
                 we = (monday + timedelta(days=6)).strftime("%Y-%m-%d")
-            if finance:
+            if calendar_aware:
                 return f"{ws}~{we}（交易日 {cal.trade_date_range(ws, we)}）"
             return f"{ws}~{we}"
 

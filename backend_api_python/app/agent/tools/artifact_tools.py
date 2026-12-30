@@ -6,10 +6,14 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from ._base import ToolResult
+from ._observe import _resolve_run_id
 from ..runtime.artifact_view import ArtifactViewError, read_artifact_window
+from ..runtime.artifacts import artifact_run_dir
+from ..runtime.workspace import workspace_root
 
 
 def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
@@ -43,6 +47,19 @@ def read_artifact(path: str, offset: int = 1, byte_offset: int = -1,
     Returns:
         带 path/类型/真实 footer 的有界文本窗口；失败时返回 ToolResult(success=False)。
     """
+    # Codex 风格工作区：允许模型传相对工作区的 data/x.json（等价于先 cd workspace）。
+    try:
+        _p = Path(str(path or "").strip())
+        if not _p.is_absolute():
+            _rid = _resolve_run_id(None)
+            _cands = [workspace_root(_rid, create=False) / _p,
+                      artifact_run_dir(_rid, create=False) / _p]
+            for _c in _cands:
+                if _c.is_file():
+                    path = str(_c)
+                    break
+    except Exception:
+        pass
     try:
         return read_artifact_window(
             path, offset=offset, byte_offset=byte_offset, max_bytes=max_bytes,

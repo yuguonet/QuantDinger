@@ -4,11 +4,10 @@
 覆盖：
   1. 域插件在 `tools/<域>/__init__.py` 用 `TOOLS_VIA_CODE=True` 自声明，
      框架不写任何域名；
-  2. `QD_CODE_ONLY_TOOLS=1` 时该域函数工具进 `code_only` 层：不进 core/on_demand、
-     不可 activate_tools（单列 code_only 桶）、目录保留名字+签名（仅代码调用）；
-     `requires_confirm` 交易工具例外（保持直调）；
-  3. 默认 off 时行为与旧分层逐位一致（灰度回退）；
-  4. 直调 code-only 工具被 `QDAgent._code_channel_block` 改道 code_call（不执行、
+  2. 该域函数工具进 `code_only` 层：不进 core/on_demand、不可 activate_tools
+     （单列 code_only 桶）、目录保留名字+签名（仅代码调用）；`requires_confirm`
+     交易工具例外（保持直调）；
+  3. 直调 code-only 工具被 `QDAgent._code_channel_block` 改道 code_call（不执行、
      不触发失败熔断）。
 """
 from __future__ import annotations
@@ -74,17 +73,7 @@ def _host_with_tools():
     return host
 
 
-def test_code_only_partition_off_is_legacy_layering(monkeypatch):
-    monkeypatch.setenv("QD_CODE_ONLY_TOOLS", "0")
-    host = _host_with_tools()
-    host._tool_face._sync_tool_tiers()
-    assert host._code_only_names == []
-    assert "dummy_finance" in host._on_demand_names
-    assert "code_call" in host._core_names
-
-
-def test_code_only_partition_on_hides_domain_tools_but_keeps_confirm(monkeypatch):
-    monkeypatch.setenv("QD_CODE_ONLY_TOOLS", "1")
+def test_code_only_partition_on_hides_domain_tools_but_keeps_confirm():
     host = _host_with_tools()
     host._tool_face._sync_tool_tiers()
     assert "dummy_finance" in host._code_only_names
@@ -104,13 +93,23 @@ def test_code_only_partition_on_hides_domain_tools_but_keeps_confirm(monkeypatch
     assert "tools.<name>(**params)" in tmap
 
 
-def test_code_channel_block_redirects_only_when_enabled(monkeypatch):
+def test_code_only_partition_non_tiered_excludes_code_only():
+    """非 tiered 模式也不能把 code-only 工具 schema 放进模型直调面。"""
+    host = _host_with_tools()
+    host.config.tool_tier_mode = "all"
+    host._tool_face._sync_tool_tiers()
+    defs = host._tool_face._active_tool_definitions()
+    names = {(d.get("function") or {}).get("name") for d in defs}
+    assert "dummy_finance" not in names
+    assert "code_call" in names
+
+
+def test_code_channel_block_redirects_code_only_tool():
     from app.agent.qd_agent import QDAgent
 
     stub = types.SimpleNamespace(_emit=lambda *a, **k: None, _steps_taken=3,
                                  _code_only_names=["dummy_finance"])
     action = {"tool": "dummy_finance", "params": {"day": "2026-12-28"}}
-    monkeypatch.setenv("QD_CODE_ONLY_TOOLS", "1")
     blocked = QDAgent._code_channel_block(stub, action, "dummy_finance")
     assert blocked is not None and blocked["success"] is False
     assert "tools.dummy_finance" in blocked["output"]
@@ -120,9 +119,6 @@ def test_code_channel_block_redirects_only_when_enabled(monkeypatch):
     # 非 code-only（如 code_call 自身）不改道
     assert QDAgent._code_channel_block(stub, {"tool": "code_call", "params": {}},
                                        "code_call") is None
-    # 开关关闭 = 旧行为
-    monkeypatch.setenv("QD_CODE_ONLY_TOOLS", "0")
-    assert QDAgent._code_channel_block(stub, action, "dummy_finance") is None
 
 
 def test_nested_code_call_events_feed_domain_observation(tmp_path):

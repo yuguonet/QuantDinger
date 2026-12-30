@@ -175,10 +175,11 @@ class CardRuntime:
             return
         try:
             key = f"{hook}|{getattr(card, 'id', '')}|{event}"
-            seen = self._seen.setdefault(run_id or "", set())
-            if key in seen:
-                return
-            seen.add(key)
+            with self._lock:
+                seen = self._seen.setdefault(run_id or "", set())
+                if key in seen:
+                    return
+                seen.add(key)
             payload = {"card_id": getattr(card, "id", ""),
                        "card_version": getattr(card, "version", 1),
                        "hook": hook,
@@ -241,15 +242,16 @@ class CardRuntime:
             # 1 token/字符、其余 4 字符/token，与上下文压缩同源）；**不因超阈值丢弃注入**
             # （2026-12-20 用户裁定：估算不精确，不得因 token 大小导致功能缺失）。
             if status == "active" and run_id:
-                usage = self._turn_usage.setdefault(
-                    run_id, {"tokens": 0.0, "over": 0.0})
-                for e in effects:
-                    if e.kind != "inject_context":
-                        continue
-                    usage["tokens"] += max(
-                        1.0, float(rough_token_count_estimation(str(e.payload or ""))))
-                if usage["tokens"] > budget:
-                    usage["over"] += 1
+                with self._lock:
+                    usage = self._turn_usage.setdefault(
+                        run_id, {"tokens": 0.0, "over": 0.0})
+                    for e in effects:
+                        if e.kind != "inject_context":
+                            continue
+                        usage["tokens"] += max(
+                            1.0, float(rough_token_count_estimation(str(e.payload or ""))))
+                    if usage["tokens"] > budget:
+                        usage["over"] += 1
             out.append(Emission(card=card, status=status, effects=effects))
             self._note(run_id, trace, "card_hit", card, hook,
                        effective=status, effects=len(effects))

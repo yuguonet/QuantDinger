@@ -97,17 +97,17 @@ _EXTRACTORS = None          # 延迟解析缓存：None=未解析，False=缺席
 
 
 def _extractors():
-    """finance 抽取器（组合根绑定；缺席降级为空词表 + 一条 warn）。"""
+    """域抽取器（组合根按 key 解析；缺席降级为空词表 + 一条 warn）。"""
     global _EXTRACTORS
     if _EXTRACTORS is None:
         try:
             from .domain_packs import wiring
-            _EXTRACTORS = wiring.resolve("finance", "extractors") or False
+            _EXTRACTORS = wiring.resolve_first("extractors") or False
         except Exception:
             _EXTRACTORS = False
         if not _EXTRACTORS:
             _warn_once("trace_collector.extractors.missing",
-                       "[trace] finance 抽取器缺席（PACK_BINDINGS 未绑定或解析失败），"
+                       "[trace] 域抽取器缺席（PACK_BINDINGS 未绑定或解析失败），"
                        "stock_code/direction 抽取降级为空")
     return _EXTRACTORS or _EMPTY_EXTRACTORS
 

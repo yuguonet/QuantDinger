@@ -115,6 +115,12 @@ _PNOTE_RE = re.compile(
 _PUP_RE = re.compile(
     r"P\s*[（(]\s*T\s*\+\s*(\d{1,2})\s*涨\s*[）)]\s*[=:：]\s*"
     r"(0?\.\d{1,3}|\d{1,3}\s*%)", re.I)
+# 尾部事件概率契约（predict_tail_prob / select_tail_topk）：
+# P(次日涨幅>7%或涨停)=0.647（=64.7%）——不是上涨概率，不得写成 P(T+1涨)=。
+_PTAIL_RE = re.compile(
+    r"P\s*[（(]\s*次日(?:涨幅)?\s*>\s*7\s*%\s*或(?:达)?涨停(?:板)?\s*[）)]\s*[=:：]\s*"
+    r"(0?\.\d{1,3}|\d{1,3}\s*%)"
+    r"(?:\s*[（(]\s*=\s*\d{1,3}(?:\.\d+)?\s*%\s*[）)])?", re.I)
 
 
 def _split_cell(cell: str) -> Tuple[str, Optional[float]]:
@@ -167,6 +173,14 @@ def probability_mentions(text: str) -> List[Dict[str, Any]]:
             out.append({"kind": "heuristic_confidence", "value": v})
     for lab, v in _pup_values(t):
         out.append({"kind": "calibrated", "horizon": lab, "value": v})
+    for m in _PTAIL_RE.finditer(t):
+        raw = (m.group(1) or "").strip()
+        try:
+            v = (float(raw[:-1]) / 100.0) if raw.endswith("%") else float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= v <= 1.0:
+            out.append({"kind": "tail_event", "horizon": "T+1", "value": v})
     return out
 
 
@@ -177,6 +191,7 @@ def strip_prob_annotations(text: str) -> str:
     `guess_confidence` 把概率当置信度、让概率数字混进方向判断的依据文本。
     """
     t = _PUP_RE.sub(" ", text or "")
+    t = _PTAIL_RE.sub(" ", t)
     return _PNOTE_RE.sub(" ", t)
 
 # 多周期方向

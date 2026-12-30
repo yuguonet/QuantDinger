@@ -1004,7 +1004,7 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
         if not isinstance(predicted, dict):
             predicted = {}
         fw = dict(actual or {}) if isinstance(actual, dict) else {}
-        finance = {k: fw[k] for k in _outcome_extra_keys() if k in fw}
+        outcome_extra = {k: fw[k] for k in _outcome_extra_keys() if k in fw}
         coverage = []
         if str(verdict or "") in ("undecidable", "data_missing"):
             coverage.append(str(verdict))
@@ -1118,7 +1118,7 @@ def sync_outcome_from_resolution(*, claim_id: int, resolution_id: int,
             brier_score=brier,
             execution_status="evaluated" if data_ok else "excluded",
             data_quality=str(data_source or ""),
-            actual_windows={"values": fw}, adapter_data=finance, canonical=True,
+            actual_windows={"values": fw}, adapter_data=outcome_extra, canonical=True,
             outcome_policy_version=outcome_policy_version_of(resolver_ver),
             label_rule_version=OUTCOME_POLICY_VERSION)
         if oid:

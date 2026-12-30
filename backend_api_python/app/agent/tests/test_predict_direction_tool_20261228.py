@@ -10,7 +10,12 @@ from __future__ import annotations
 import pytest
 
 from app.agent.chain import c3p as C3P
-from app.agent.tools.finance import predict_tools as PT
+from app.agent.tools._provider import ToolProvider
+
+_PREDICT = ToolProvider.get_or_build().get("predict_direction_prob")
+class _PT:
+    predict_direction_prob = staticmethod(_PREDICT)
+PT = _PT
 
 
 def test_direction_prob_returns_p_up_and_null_on_missing(monkeypatch):

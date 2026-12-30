@@ -21,6 +21,7 @@ from ..exec.job_runner import JobStalled, run_job
 from ..kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
 from ..paths import backend_root
 from ..runtime.artifacts import create_artifact_dir, write_artifact_text
+from ..runtime.workspace import workspace_root
 from ._observe import _resolve_run_id
 
 logger = logging.getLogger(__name__)
@@ -201,11 +202,11 @@ class CodeCallTool(BaseTool):
             "them one by one. Only call sequentially when a later call depends on a previous "
             "result. "
             "Print ONLY the final compact result you will cite (one line per item, only the "
-            "fields you will reference). NEVER truncate a long result with `[:N]` and print it: "
-            "the truncated fields will force you to hand-parse the on-disk artifacts. Keep full "
-            "data on disk and read exact windows with `read_artifact(path=..., offset=...)`. "
-            "If you already fetched a result this run, read it back from its artifact — do NOT "
-            "re-run the same tool. "
+            "fields you will reference). NEVER truncate a long result with `[:N]` and print it. "
+            "The current cwd is the run workspace; nested tool outputs are saved under "
+            "`data/<tool>_<hash>.json` and persisted across calls. Read them directly in Python "
+            "(`json.load(open('data/...'))`, pandas, etc.) or list them with `os.listdir('data')`; "
+            "do NOT re-run the same tool. Use `read_artifact` only for legacy/outside artifacts. "
             "Do NOT send a chain of small snippets that each search or print one path/field — "
             "that burns the step budget and typically ends in truncation; if you need to know "
             "the structure, inspect it inside that same snippet (load once, then print keys "
@@ -213,17 +214,18 @@ class CodeCallTool(BaseTool):
             "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
             "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names; "
             "`parallel_call(specs, max_workers=None)` runs multiple `(name, params)` calls "
-            "concurrently and returns a list of `call_tool`-style result dicts in input order. "
+            "concurrently and returns a list of `call_tool`-style result dicts in input order; "
+            "e.g. `rs = parallel_call([('tool_a', {'x': 1}), ('tool_b', {'y': 2})])`. "
             "The `parallel_call` / `call_tool` helpers are accessible as bare globals AND as "
             "`tools.parallel_call` / `tools.call_tool` (both spellings work). "
             "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
             "returns {ok, payload, observation, out_file, error}; payload is a convenience view, "
             "the full original stays in out_file. "
-            "snippet/stdout/stderr/calls manifest are saved as artifacts; only a bounded "
-            "head+tail preview of output is returned (middle omitted with an explicit marker; "
-            "full text is in the artifacts), so print only the fields you will cite. "
+            "snippet/stdout/stderr/calls manifest are saved in the job dir; only a bounded "
+            "head+tail preview of output is returned (middle omitted with an explicit marker), "
+            "so print only the fields you will cite. "
             "Do NOT hand-write JSON/regex parsing of `stdout.txt`/`result.json`; if the "
-            "preview is not enough, read the artifact with `read_artifact` instead of "
+            "preview is not enough, read the workspace file directly in Python instead of "
             "re-running or re-formatting the snippet. "
             "write/edit/bash and confirmation-gated business writes are not available through "
             "call_tool. On syntax/execution failure, fix the whole snippet and rerun once."
@@ -259,6 +261,7 @@ class CodeCallTool(BaseTool):
             requested_timeout, self.config.max_timeout)
         run_id = _resolve_run_id(None)
         job_dir = create_artifact_dir(run_id, prefix="code_call")
+        workspace = workspace_root(run_id, create=True)
         snippet_meta = write_artifact_text(job_dir / "snippet.py.txt", code)
         # 2026-12-29：生成的代码在执行前先落盘并打一行日志，便于 CLI 调试时
         # 直接定位到 tmp 里的 job 目录（snippet.py.txt 即生成代码）。
@@ -275,6 +278,7 @@ class CodeCallTool(BaseTool):
         result_path = job_dir / "result.json"
         env = os.environ.copy()
         env["QD_RUN_ID"] = run_id
+        env["QD_WORKSPACE"] = str(workspace)
         env["QD_CODE_CALL_JOB_DIR"] = str(job_dir)
         env["PYTHONPATH"] = str(backend_root()) + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -288,7 +292,7 @@ class CodeCallTool(BaseTool):
                     [sys.executable, "-m", "app.agent.tools._code_call_runner",
                      str(job_dir / "snippet.executed.py.txt")],
                     job_dir=job_dir, timeout_s=timeout_s, env=env,
-                    cwd=backend_root(), check_rc=False)
+                    cwd=workspace, check_rc=False)
                 if rc != 0:
                     error = "子进程退出码 %s" % rc
             except subprocess.TimeoutExpired as exc:
@@ -321,6 +325,7 @@ class CodeCallTool(BaseTool):
             "nested_calls": len(call_rows), "failed_nested_calls": failed_calls,
             "snippet_sha256": snippet_meta["sha256"],
             "executed_snippet_sha256": executed_meta["sha256"],
+            "workspace": str(workspace),
             "artifacts": {
                 "snippet": snippet_meta["path"], "executed_snippet": executed_meta["path"],
                 "stdout": stdout_meta["path"], "stderr": stderr_meta["path"],
@@ -343,6 +348,7 @@ class CodeCallTool(BaseTool):
         output = [
             "[code_call success=%s returncode=%s elapsed_ms=%d nested_calls=%d failed_nested=%d]"
             % (success, rc, elapsed_ms, len(call_rows), failed_calls),
+            "workspace_path: " + str(workspace) + " (cwd; nested tool data under workspace/data/)",
             "result_path: " + result_meta["path"],
             "snippet_path: " + snippet_meta["path"],
             "stdout_path: " + stdout_meta["path"],
@@ -351,21 +357,24 @@ class CodeCallTool(BaseTool):
         ]
         if error:
             output.append("error: " + error)
+        if success and len(call_rows) == 1 and "parallel_call" not in code:
+            output.append(
+                "提示：本次 snippet 只调用了 1 个工具。若还有互不依赖的取数，下一次请把多个 "
+                "(工具, 参数) 放进同一个 snippet 的 parallel_call([...]) 批量执行，不要逐个工具分开调。")
         if preview:
             output.extend(["output_preview (head+tail):", preview])
             if preview_capped:
                 output.append(
-                    "(Only the head+tail preview is inline (middle omitted with marker); the "
-                    "full text stays in stdout_path=%s — read exact windows with "
-                    "read_artifact(path=%s, offset=... or byte_offset=...). Do NOT re-run this "
-                    "snippet to re-read or re-format the same output; if you must print again, "
-                    "print a compact one-line-per-item summary within the preview budget.)"
-                    % (stdout_meta["path"], stdout_meta["path"]))
+                    "(Only the head+tail preview is inline (middle omitted with marker); full text "
+                    "stays in stdout_path=%s — read the workspace files directly in a new "
+                    "code_call (cwd is workspace) instead of re-running the data fetch; if you "
+                    "must print again, print a compact one-line-per-item summary.)"
+                    % stdout_meta["path"])
         elif preview_source:
             output.append("(Preview empty at the configured UTF-8 byte budget; use read_artifact.)")
         elif not error:
             output.append("(No stdout. Inspect result/calls artifacts or print a compact final result.)")
-        output.append("Use read_artifact for exact windows; do not paste large intermediate data into the answer.")
+        output.append("cwd is the run workspace; nested tool data is under data/ — read it in code, do not paste large intermediate data into the answer.")
         return ToolOutput(
             output="\n".join(output), success=success,
             metadata={

@@ -37,7 +37,7 @@ from ..utils.env_helpers import _warn_once
 
 __all__ = [
     "PACK_BINDINGS", "PackBindingError",
-    "blocks", "resolve", "require", "scan_targets", "summary_projector",
+    "blocks", "resolve", "resolve_first", "require", "scan_targets", "summary_projector",
     "deliverables", "soft_notes", "outcome_extra_keys",
 ]
 
@@ -150,6 +150,15 @@ def resolve(domain: Any, key: Any) -> Any:
                    "[wiring] 绑定点解析失败（按缺席处理）%s.%s=%s: %s: %s",
                    domain, key, ref, type(e).__name__, e)
         return None
+
+
+def resolve_first(key: Any) -> Any:
+    """按绑定 key 取第一个可用值（不写域名；框架通用消费方用）。"""
+    for domain in PACK_BINDINGS:
+        val = resolve(domain, key)
+        if val is not None:
+            return val
+    return None
 
 
 def require(domain: Any, key: Any) -> Any:

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """list_resources / search_resources —— 统一发现层（v52，2026-10-22 方案 §1-§8 + §12 v2）。
 
 【定位】把 list_tools/search_tools/list_skills 等旧发现动词收敛为 2 个统一口：

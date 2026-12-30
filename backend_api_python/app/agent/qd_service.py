@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """QDAgentService —— 对外服务门面（一步到位对接层）。
 
 职责：
@@ -931,6 +931,12 @@ class QDAgentService:
         skills: Any = None,
         agent_config: Optional[dict] = None,
     ):
+        # 每步 LLM 输入/输出默认落盘（tmp/llm_capture/；QD_LLM_CAPTURE=0 关闭）
+        try:
+            from .llm_capture import maybe_install as _llm_cap_install
+            _llm_cap_install()
+        except Exception:
+            pass
         self._model = model            # None → 首次 chat 时按 .env 构建
         self.memory = memory
         self.retriever = retriever

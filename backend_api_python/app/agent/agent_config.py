@@ -245,9 +245,6 @@ class ObserveConfig:
     tool_directory: bool = True
     tool_directory_max: int = 80
     tool_directory_desc: int = 200
-    # 2026-12-29：域插件工具只走代码通道（不下发直调 schema）。默认 on；
-    # 0 = 回退旧分层（灰度回滚用）。标记源是 tools/<域>/__init__.py 的 TOOLS_VIA_CODE。
-    code_only_tools: bool = True
     step_debug: bool = False
     ground_timing: bool = False
     health_flush_sec: float = 5.0
@@ -282,7 +279,6 @@ class ObserveConfig:
             tool_directory=env_bool("QD_TOOL_DIRECTORY", True),
             tool_directory_max=env_int("QD_TOOL_DIRECTORY_MAX", 80, min_value=0),
             tool_directory_desc=env_int("QD_TOOL_DIRECTORY_DESC", 200, min_value=1),
-            code_only_tools=env_bool("QD_CODE_ONLY_TOOLS", True),
             step_debug=env_bool("QD_STEP_DEBUG", False),
             ground_timing=env_bool("QD_GROUND_TIMING", False),
             health_flush_sec=env_float("QD_HEALTH_FLUSH_SEC", 5.0, min_value=0.0),
@@ -503,10 +499,6 @@ CONTRACT: Tuple[Dict[str, str], ...] = (
     {"group": "observe", "field": "tool_directory_desc",
      "env": "QD_TOOL_DIRECTORY_DESC", "default": "200",
      "behavior": "默认：目录描述 200 字", "diff": "改值：描述字数上限"},
-    {"group": "observe", "field": "code_only_tools",
-     "env": "QD_CODE_ONLY_TOOLS", "default": "on",
-     "behavior": "默认：TOOLS_VIA_CODE 域工具不进直调面，只走 code_call",
-     "diff": "0：回退旧分层（域工具照旧按需直调）"},
     {"group": "observe", "field": "step_debug", "env": "QD_STEP_DEBUG",
      "default": "off", "behavior": "默认：不打印每步调试",
      "diff": "on：stderr 打每步工具/观测摘要"},
