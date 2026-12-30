@@ -198,7 +198,8 @@ def info():
 
 @agent_v2_bp.route("/tools", methods=["GET"])
 def list_tools():
-    return jsonify({"total": 0, "tools": [], "note": "工具通过 search_resources 动态发现"})
+    return jsonify({"total": 0, "tools": [],
+                    "note": "工具见 [工具地图]/[工具目录]（域工具用 code_call 的 tools.<name>）"})
 
 
 @agent_v2_bp.route("/skills", methods=["GET"])

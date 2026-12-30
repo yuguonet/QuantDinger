@@ -50,7 +50,7 @@ def resolve_adapter(name: str, provider=None) -> Tuple[Optional[Any], Optional[s
         funcs = provider.get_functions()
         if name not in funcs:
             return None, (f"未知工具 {name}（注册表共 {len(funcs)} 个）。"
-                          "用 search_resources 查名，或 --list 直接列。")
+                          "按 [工具目录]/工具地图查名，或 --list 直接列。")
         adapter = FnToolAdapterLazy(funcs[name], domain=provider.get_domain(name))
         return adapter, None
     except Exception as e:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -22,8 +23,10 @@ from ..paths import backend_root
 from ..runtime.artifacts import create_artifact_dir, write_artifact_text
 from ._observe import _resolve_run_id
 
+logger = logging.getLogger(__name__)
 
-_RESERVED_HELPERS = ("call_tool", "tools")
+
+_RESERVED_HELPERS = ("call_tool", "tools", "parallel_call")
 
 
 def _preclean_reserved_assignment(code: str,
@@ -63,6 +66,38 @@ def _preclean_reserved_assignment(code: str,
     return ast.unparse(ast.fix_missing_locations(RenameReserved().visit(tree))) + "\n"
 
 
+def _utf8_prefix_within(text: str, max_bytes: int) -> str:
+    """Prefix of ``text`` whose UTF-8 encoding is <= ``max_bytes`` (no split chars)."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def _utf8_suffix_within(text: str, max_bytes: int) -> str:
+    """Suffix of ``text`` whose UTF-8 encoding is <= ``max_bytes`` (no split chars)."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    start = len(raw) - max_bytes
+    while start < len(raw):
+        try:
+            return raw[start:].decode("utf-8")
+        except UnicodeDecodeError:
+            start += 1
+    return ""
+
+
 def _tail_preview(text: str, max_bytes: int) -> tuple[str, bool]:
     raw = str(text or "").encode("utf-8")
     if len(raw) <= max_bytes:
@@ -73,16 +108,62 @@ def _tail_preview(text: str, max_bytes: int) -> tuple[str, bool]:
     return raw[start:].decode("utf-8"), True
 
 
+def _head_tail_preview(text: str, max_bytes: int) -> tuple[str, bool]:
+    """L2 窗口渲染：UTF-8 安全的 head+tail + 明确省略标记（<= max_bytes）。
+
+    【三层边界（2026-12-29 用户裁定）】
+      · L1 落盘全量不动：stdout/stderr 原文已由 write_artifact_text 落盘，供
+        read_artifact 按 json_path/byte_offset 精确取块；本函数**不碰**落盘内容；
+      · L2 只决定进上下文的窗口：只回尾部会丢掉 traceback/首行错误，故保留
+        头尾，中间用 `[... N bytes omitted ...]` 标出真实缺口；
+      · L3 索引（result/stdout 路径行）由 execute() 在窗口外另行输出，不从本窗口
+        反推。预算必须来自 config.preview_bytes（再由窗口预算派生），不按输出大小放大。
+    极小预算（<32B）退化为尾窗，避免单个多字节字符被拆成空窗口。
+    """
+    text = str(text or "")
+    raw = text.encode("utf-8")
+    if max_bytes <= 0:
+        return "", bool(raw)
+    if len(raw) <= max_bytes:
+        return text, False
+    if max_bytes < 32:
+        return _tail_preview(text, max_bytes)
+    marker = ""
+    head = tail = ""
+    for _ in range(4):
+        content_budget = max_bytes - len(marker.encode("utf-8"))
+        if content_budget < 2:
+            return _tail_preview(text, max_bytes)
+        head_budget = content_budget // 2
+        tail_budget = content_budget - head_budget
+        head = _utf8_prefix_within(text, head_budget)
+        tail = _utf8_suffix_within(text, tail_budget)
+        omitted = len(raw) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+        new_marker = f"\n[... {omitted} bytes omitted ...]\n"
+        if new_marker == marker:
+            break
+        marker = new_marker
+    preview = head + marker + tail
+    if len(preview.encode("utf-8")) > max_bytes:
+        # 数字位数变化导致 marker 多占 1-2 字节时，从尾部回退保证硬上限。
+        while tail and len(preview.encode("utf-8")) > max_bytes:
+            tail = tail[1:]
+            omitted = len(raw) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+            marker = f"\n[... {omitted} bytes omitted ...]\n"
+            preview = head + marker + tail
+    return preview, True
+
+
 @dataclass
 class CodeCallToolConfig(ToolConfig):
     timeout: int = int(os.getenv("QD_CODE_CALL_TIMEOUT_SECONDS", "120"))
     max_timeout: int = int(os.getenv("QD_CODE_CALL_MAX_TIMEOUT_SECONDS", "900"))
-    # 回显窗口。512 字节装不下"15 只票 × 三视界"这类多字段结果，模型看不到
-    # 就会重写 snippet 再试一次（实测 2026-12-21 一轮 4 次 code_call，第 3 次
-    # 只换回 31 字符）；提到 2KB 与"一次写完"配合，仍只回尾部以免灌爆上下文。
-    # 2026-12-28 再调：2KB 仍装不下常见 3~4KB 的逐票清单（实测一轮 5 次 code_call
-    # 反复改格式缩输出），提到 8KB 覆盖绝大多数结构化打印；仍只回尾部，更大输出
-    # 走 stdout 落盘 + read_artifact。
+    # 回显窗口（L2 上下文窗口，不是 L1 落盘/索引）。512 字节装不下"15 只票 × 三视界"
+    # 这类多字段结果，模型看不到就会重写 snippet 再试一次（实测 2026-12-21 一轮 4 次
+    # code_call，第 3 次只换回 31 字符）；提到 2KB 与"一次写完"配合；2026-12-28 再调
+    # 到 8KB 覆盖常见 3~4KB 逐票清单。2026-12-29：由纯尾窗改为 UTF-8 安全 head+tail
+    # + 省略标记（只回尾部会丢 traceback/首行错误）；更大输出走 stdout 落盘 +
+    # read_artifact 精确取块。
     preview_bytes: int = int(os.getenv("QD_CODE_CALL_PREVIEW_BYTES", "8192"))
     max_code_bytes: int = int(os.getenv("QD_CODE_CALL_MAX_CODE_BYTES", "131072"))
 
@@ -112,23 +193,38 @@ class CodeCallTool(BaseTool):
     @property
     def description(self) -> str:
         return (
-            "Execute Python for composition, exact calculation and batch reads. "
-            "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
-            "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names. "
-            "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
-            "returns {ok, payload, observation, out_file, error}. payload is a convenience view; "
-            "the full original stays in out_file. "
-            "★ Write the COMPLETE logic in ONE snippet: load the artifacts, transform, "
-            "compute and print the final compact result in a single call. Do NOT send a "
-            "chain of small snippets that each print one field to explore — that burns "
-            "the step budget and typically ends in truncation. If you need to know the "
-            "structure, inspect it inside that same snippet (load once, then print keys "
+            "Execute Python for composition, exact calculation, batch reads and codebase inspection. "
+            "★ Plan the full retrieval list first (all codes/fields/periods/conditions), then write "
+            "the COMPLETE logic in ONE snippet: fire ALL independent reads/searches/tool calls "
+            "**concurrently** with `parallel_call([(name, params), ...])` (runs in parallel, "
+            "returns results in input order) — do NOT wrap independent calls in try/except and run "
+            "them one by one. Only call sequentially when a later call depends on a previous "
+            "result. "
+            "Print ONLY the final compact result you will cite (one line per item, only the "
+            "fields you will reference). NEVER truncate a long result with `[:N]` and print it: "
+            "the truncated fields will force you to hand-parse the on-disk artifacts. Keep full "
+            "data on disk and read exact windows with `read_artifact(path=..., offset=...)`. "
+            "If you already fetched a result this run, read it back from its artifact — do NOT "
+            "re-run the same tool. "
+            "Do NOT send a chain of small snippets that each search or print one path/field — "
+            "that burns the step budget and typically ends in truncation; if you need to know "
+            "the structure, inspect it inside that same snippet (load once, then print keys "
             "and the processed result together). "
-            "snippet/stdout/stderr/calls manifest are saved as artifacts; only a small "
-            "output tail is returned, so print only the fields you will cite. "
-            "If the output you need is already an artifact, continue reading it with "
-            "read_artifact(offset=...) — do NOT re-run the snippet to re-read the same "
-            "content; cite line numbers only from on-disk reads (read/grep/read_artifact). "
+            "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
+            "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names; "
+            "`parallel_call(specs, max_workers=None)` runs multiple `(name, params)` calls "
+            "concurrently and returns a list of `call_tool`-style result dicts in input order. "
+            "The `parallel_call` / `call_tool` helpers are accessible as bare globals AND as "
+            "`tools.parallel_call` / `tools.call_tool` (both spellings work). "
+            "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
+            "returns {ok, payload, observation, out_file, error}; payload is a convenience view, "
+            "the full original stays in out_file. "
+            "snippet/stdout/stderr/calls manifest are saved as artifacts; only a bounded "
+            "head+tail preview of output is returned (middle omitted with an explicit marker; "
+            "full text is in the artifacts), so print only the fields you will cite. "
+            "Do NOT hand-write JSON/regex parsing of `stdout.txt`/`result.json`; if the "
+            "preview is not enough, read the artifact with `read_artifact` instead of "
+            "re-running or re-formatting the snippet. "
             "write/edit/bash and confirmation-gated business writes are not available through "
             "call_tool. On syntax/execution failure, fix the whole snippet and rerun once."
         )
@@ -164,6 +260,9 @@ class CodeCallTool(BaseTool):
         run_id = _resolve_run_id(None)
         job_dir = create_artifact_dir(run_id, prefix="code_call")
         snippet_meta = write_artifact_text(job_dir / "snippet.py.txt", code)
+        # 2026-12-29：生成的代码在执行前先落盘并打一行日志，便于 CLI 调试时
+        # 直接定位到 tmp 里的 job 目录（snippet.py.txt 即生成代码）。
+        logger.info("[code_call] 生成代码落盘 job=%s（snippet.py.txt）", job_dir)
         error = ""
         try:
             executed = _preclean_reserved_assignment(code)
@@ -231,8 +330,16 @@ class CodeCallTool(BaseTool):
         }
         result_meta = write_artifact_text(
             result_path, json.dumps(result, ensure_ascii=False, indent=2))
+        # 2026-12-29：结果与 stdout/stderr/calls 全部落盘后打一行汇总；文件都在
+        # job 目录内，路径不再逐条重复。error 字段直接区分「代码错误/超时/异常」
+        # 与「结果质量问题」，不用每次去翻 stderr。
+        err_part = (" error=" + str(error)) if error else ""
+        logger.info(
+            "[code_call] 完成 job=%s rc=%s elapsed=%dms nested=%d failed=%d%s"
+            " （stdout/stderr/calls/result 同目录）",
+            job_dir, rc, elapsed_ms, len(call_rows), failed_calls, err_part)
         preview_source = err if error and err else out
-        preview, preview_capped = _tail_preview(preview_source, self.config.preview_bytes)
+        preview, preview_capped = _head_tail_preview(preview_source, self.config.preview_bytes)
         output = [
             "[code_call success=%s returncode=%s elapsed_ms=%d nested_calls=%d failed_nested=%d]"
             % (success, rc, elapsed_ms, len(call_rows), failed_calls),
@@ -245,14 +352,15 @@ class CodeCallTool(BaseTool):
         if error:
             output.append("error: " + error)
         if preview:
-            output.extend(["output_tail_preview:", preview])
+            output.extend(["output_preview (head+tail):", preview])
             if preview_capped:
                 output.append(
-                    "(Only the tail preview is inline. Read exact output with "
-                    "read_artifact(path=%s, offset=...) — do NOT re-run this snippet to "
-                    "re-read or re-format the same output; if you must print again, "
+                    "(Only the head+tail preview is inline (middle omitted with marker); the "
+                    "full text stays in stdout_path=%s — read exact windows with "
+                    "read_artifact(path=%s, offset=... or byte_offset=...). Do NOT re-run this "
+                    "snippet to re-read or re-format the same output; if you must print again, "
                     "print a compact one-line-per-item summary within the preview budget.)"
-                    % (stdout_meta["path"],))
+                    % (stdout_meta["path"], stdout_meta["path"]))
         elif preview_source:
             output.append("(Preview empty at the configured UTF-8 byte budget; use read_artifact.)")
         elif not error:

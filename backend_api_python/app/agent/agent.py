@@ -352,8 +352,6 @@ agent = QDAgentService(
     skills=skills,
     agent_config={
         "step_limit": MAX_TOOL_ROUNDS,
-        # 服务级可用性事实（工具地图会照此标注，避免模型调用必失败的服务）
-        "service_availability": {"search_knowledge": retriever is not None},
     },
 )
 

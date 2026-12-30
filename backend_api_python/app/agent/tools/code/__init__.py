@@ -25,3 +25,5 @@ python_calc / regex_test 这类纯函数工具走这里。
 `kernel/tools/`；`_ripgrep.py`（rg 定位）/ `_edit_cc_impl.py`（edit 的 CC 实现，
 类名 EditTool 会与小写 `edit` 撞名）以 `_` 前缀放在本目录，两条扫描通道都会跳过。
 """
+TOOLS_VIA_CODE = True  # 2026-12-29：本域函数工具（python_calc/regex_test/apply_patch 等）只走 code_call；BaseTool 编码工具不受影响
+

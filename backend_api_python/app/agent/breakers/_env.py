@@ -16,3 +16,13 @@ def breaker_env(key: str, default: int) -> int:
         return v if v > 0 else default
     except ValueError:
         return default
+
+
+def breaker_flag(key: str, default: bool = True) -> bool:
+    """断路器布尔开关（env 参数化）：空/非法 ⇒ 默认；'0'/'false'/'off'/'no' ⇒ False。"""
+    raw = str(os.getenv(key, "")).strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return default

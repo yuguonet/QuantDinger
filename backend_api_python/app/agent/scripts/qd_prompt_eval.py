@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Prompt 回归任务集跑批（2026-10-01 立）—— 改 prompt 后必须跑一遍对 diff。
 
 【为什么不是 smoke】qd_smoke.py 用**脚本化假模型**验证机制（工具挂载/拦截/溯源），
@@ -126,7 +126,7 @@ def build_service(profile: str) -> Tuple[QDAgentService, str]:
     from app.agent.skills_adapter import QDSkillAdapter
     svc = QDAgentService(memory=LocalMemory(max_messages=200),
                          retriever=None, skills=QDSkillAdapter(),
-                         agent_config={"service_availability": {"search_knowledge": False}})
+                         agent_config={})
     return svc, "minimal"
 
 
@@ -466,3 +466,4 @@ def _finish(code: int) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

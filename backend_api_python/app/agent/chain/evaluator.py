@@ -1050,7 +1050,7 @@ def get_worker_health() -> Dict[str, Any]:
     h = dict(_worker_health)
     h["is_alive"] = _eval_thread is not None and _eval_thread.is_alive()
     h["next_run_in_seconds"] = _seconds_until_post_market() if h["is_alive"] else None
-    h["schedule"] = "每天 15:30（盘后）"
+    h["schedule"] = "每天 17:10（盘后）"
     # C：合并只读探针
     # in-process 字段在"宿主根本没起"时全是 None/假象（没有进程就没有内存状态）
     # ⇒ 探针读**落盘**真相补进来：stalled/health_status/health_detail。
@@ -1064,27 +1064,27 @@ def get_worker_health() -> Dict[str, Any]:
 
 
 #  停摆自愈（B）+ 健康探针（C）——  用户裁定 B+C
-#  背景：盘后闭环 = scheduler._post_market_batch（15:30，backfill 1m/1d
+#  背景：盘后闭环 = scheduler._post_market_batch（17:10，backfill 1m/1d
 #  → post_market_done.set()）→ EvalWorker（auto_evaluate +  采集 + 酿造）。
-#  B) 停摆不自健：flask 在 15:30 之后才起（宿主机几天没开 / 重启）时，
+#  B) 停摆不自健：flask 在 17:10 之后才起（宿主机几天没开 / 重启）时，
 #     scheduler 主循环会在 ~10s 内补跑当日 post_market_batch（**启动补跑
 #     路径刻意跳过它、主循环不跳过**，scheduler.py:833-881），但本线程
-#     按 _seconds_until_post_market() 睡到次日 15:30 ⇒ 错过事件、当日
+#     按 _seconds_until_post_market() 睡到次日 17:10 ⇒ 错过事件、当日
 #     闭环静默顺延， 情境帧（C 类不可重建）永久丢失。
 #     ⇒ 线程启动时判定：已过盘后时刻 + 批次今日未完成 ⇒ 等事件而非睡到
 #        明日；批次已完成而评估今日未成功（进程在两者之间死过）⇒ 立即补评。
 #  B') 消费即清：post_market_done 历史上从不 clear ⇒ 长跑进程从第 2 天起
-#     "等待盘后数据同步"恒跳过，15:30 评估与 backfill 赛跑（靠 resolver
+#     "等待盘后数据同步"恒跳过，17:10 评估与 backfill 赛跑（靠 resolver
 #       视界门② + 重试治理兜底，但违背设计意图）。清在**消费侧**
-#       （_wait_post_market_done）而非 batch 起始侧——后者与 15:30 准点
+#       （_wait_post_market_done）而非 batch 起始侧——后者与 17:10 准点
 #       wake 存在竞态（wake 可能先于 clear 读到昨日的置位）。
 #  C) 停摆不可见：_worker_health 只在进程内 ⇒ 宿主不起时外部无从得知。
 #     ⇒ 健康快照落盘 JSONL（对齐 trace 机制：AGENT_*_FILE 相对路径锚定
 #       app/agent/）+ 只读探针 + CLI --health（stalled ⇒ exit 1）。
 
-# 盘后批次触发时刻 —— 与 scheduler.TASKS 的 post_market_batch(15:30) **同口径**；
+# 盘后批次触发时刻 —— 与 scheduler.TASKS 的 post_market_batch(17:10) **同口径**；
 # 改时刻必须两处同改（本常量是 EvalWorker 侧的自愈判据，不是新事实源）。
-_POST_MARKET_TRIGGER = (15, 30)
+_POST_MARKET_TRIGGER = (17, 10)
 # 2026-12-17：盘后"批次完成事件 / 数据就绪 / 等待"整条**退役**——正确性靠
 # truncated/not_mature + 视界门 + 重试自愈兜住"数据没齐"；停摆自愈只用 health 的
 # 完成标识 `last_success_at`（见 _post_market_catchup_plan）。chain 不再 import
@@ -1173,7 +1173,7 @@ def _post_market_catchup_plan(now: Optional[datetime] = None) -> Dict[str, Any]:
     today = now.strftime("%Y-%m-%d")
     if (now.hour, now.minute) < _POST_MARKET_TRIGGER:
         return {"mode": "none",
-                "reason": f"未到盘后时刻({now.strftime('%H:%M')} < 15:30)"}
+                "reason": f"未到盘后时刻({now.strftime('%H:%M')} < 17:10)"}
     from app.utils.trading_calendar import is_trading_day
     if not is_trading_day(today):
         return {"mode": "none", "reason": "非交易日"}
@@ -1193,9 +1193,9 @@ def probe_worker_health(now: Optional[datetime] = None) -> Dict[str, Any]:
     """只读健康探针（C）：不依赖进程内状态/DB，宿主down了也能从外部调。
 
     staleness 判据：
-      · 有成功记录 ⇒ 预期下一完成时刻 = 下一交易日 15:30 + 宽限
+      · 有成功记录 ⇒ 预期下一完成时刻 = 下一交易日 17:10 + 宽限
         （QD_EVAL_STALL_GRACE_HOURS，默认 2h）；now 超过它仍无新成功 ⇒ stalled。
-      · 从未成功 ⇒ 以最后一条线的日期为参照：当天 15:30+宽限前算 pending
+      · 从未成功 ⇒ 以最后一条线的日期为参照：当天 17:10+宽限前算 pending
         （首跑还没到/当天还会重试），之后 stalled（闭环从未完成）。
       · 文件缺失/空 ⇒ no_data（无证据 ≠ 健康，只是判不了）；无可解析行 ⇒ unreadable。
 
@@ -1245,7 +1245,7 @@ def probe_worker_health(now: Optional[datetime] = None) -> Dict[str, Any]:
                 out["status"] = "unreadable"
                 out["detail"] = "最后一行无 ts（无法定位时间参照）"
                 return out
-        expected = datetime.strptime(ref, "%Y-%m-%d").replace(hour=15, minute=30) \
+        expected = datetime.strptime(ref, "%Y-%m-%d").replace(hour=17, minute=10) \
             + timedelta(hours=_stall_grace_hours())
         if now > expected:
             out["stalled"] = True
@@ -1256,7 +1256,7 @@ def probe_worker_health(now: Optional[datetime] = None) -> Dict[str, Any]:
         else:
             out["status"] = "ok" if succ else "pending"
             out["detail"] = ("正常" if succ else
-                             f"今日尚未首跑（等待 15:30 节拍；连续失败 {out['consecutive_failures']} 次）")
+                             f"今日尚未首跑（等待 17:10 节拍；连续失败 {out['consecutive_failures']} 次）")
         return out
     except Exception as e:
         out["status"] = "unreadable"
@@ -1287,12 +1287,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 def _seconds_until_post_market() -> float:
-    """计算距离下一个盘后 15:30 的秒数。"""
+    """计算距离下一个盘后 17:10 的秒数。"""
     from datetime import datetime
     now = datetime.now()
-    target = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    target = now.replace(hour=17, minute=10, second=0, microsecond=0)
     if now >= target:
-        # 已过今天 15:30，算明天
+        # 已过今天 17:10，算明天
         from datetime import timedelta
         target += timedelta(days=1)
     # 跳过周末
@@ -1481,7 +1481,7 @@ def catchup_if_needed():
 
 
 def start_eval_worker():
-    """启动后台评估 worker（盘后 15:30 每天运行一次，T+N 验证）。
+    """启动后台评估 worker（盘后 17:10 每天运行一次，T+N 验证）。
 
     总开关 QD_POST_PIPELINE=1 时常驻 worker 退役：评估改由盘后流水线⑥派发一次性 worker，
     此处只做启动补跑（catchup_if_needed，agent 自有落盘、零 market_cn 依赖）。
@@ -1512,7 +1512,7 @@ def start_eval_worker():
         while not _eval_stop.is_set():
             mode = plan["mode"]
             if mode != "run_now":
-                # 正常节拍：睡到下一个盘后 15:30 再评（run_now 则立即补评，不等）
+                # 正常节拍：睡到下一个盘后 17:10 再评（run_now 则立即补评，不等）
                 wait_secs = _seconds_until_post_market()
                 logger.info("[EvalWorker] 下次盘后验证: %.0f 秒后 (%.1f 小时)",
                             wait_secs, wait_secs / 3600)

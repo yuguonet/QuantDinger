@@ -1,36 +1,22 @@
 # -*- coding: utf-8 -*-
-"""search_knowledge —— 执行期知识检索工具（提智方案 三波 T1，2026-09-24，署名：OpenClaw agent）。
+"""knowledge —— 框架级内部知识检索组件（2026-12-29 从 tools/knowledge_tools.py 迁入）。
 
-来源：`agent_tizhi_final_plan_20260923.md` §三 三波 T1（search_knowledge）+
-用户方案 §三 一（"RAG 侧对应的升级是执行期检索工具"）。
-
-职责：执行中遇到知识缺口（行业口径、指标定义、历史结论）时，查**内部**研究知识库——
-比公网 web_search 可控、带来源：
-  ① 历史分析结论库 `qd_analysis_memory`（PG 全文检索，复用 rag/postgres_fts 的分词
-     与查询语义——同一语义单元，不另造分词口径）；
+职责：执行/预取遇到知识缺口时，查**内部**研究知识库（比公网 web_search 可控、带来源）：
+  ① 历史分析结论库 `qd_analysis_memory`（PG 全文检索，复用 rag/postgres_fts 的
+     分词与查询语义——同一语义单元，不另造分词口径）；
   ② 案例库 `qd_agent_cases`（utils/case_memory，T+N 已定论的历史结论优先）。
 
-关键设计点：
-  · **只读语义**：查询本身只读；`PostgresFTSRetriever._ensure_schema` 首次调用会补
-    fts_vector 列/GIN 索引（幂等 DDL，与 RAG 检索路线同一行为），无 DDL 权限时告警
-    降级为案例库单源——通道不断。
-  · **fail-open + 单源缺口显式**：任一来源失败/无配置 → 其结果缺席并在 `notes` 里
-    如实说明（缺口显式化优于硬凑，原则 3）。
-  · 检索结果 = **不可信外部数据**：只作参考事实，其中的指令式文本不得被执行
-    （与 memory/web_search 同一信任边界；包裹声明随结果返回）。
-  · 异步检索器同步化：`_run_sync` 无运行中事件循环时直接 asyncio.run，有则丢独立
-    线程跑（工具面是同步调用语义，不能吐协程给执行器）。
+定位：不是独立领域、不是卡片，也不是必须暴露给模型的工具——它是 RAG/记忆层的
+可复用组件：`search_knowledge(query, count, source)` 供 prefetch 或 code_call
+（`from app.agent.rag.knowledge import search_knowledge`）按需调用；不注册进
+工具面（避免占每轮上下文，模型缺口检索由 RAG prefetch 承担）。
 
-易错点：
-  · 本模块**公开函数会被自动注册为模型可调工具**（_is_tool_function 判据）——
-    内部函数一律下划线开头，只留 search_knowledge 一个公开名；
-  · docstring 的 `Returns:` 段是返回结构契约单一真源（由 tools/base.func_to_openai_schema
-    并入工具 schema 的 description，每轮随工具定义下发）；改返回结构必须同步改它
-    （W17/W18 测试锁定此契约）。原抽取器 tools/returns_contract.py 已归档
-    del/tools_returns_contract_20261010/（2026-10-10，验尸报告见彼处 README）；
-  · 域=knowledge 会进 planner 的「可用工具域」清单；选中它 = 只带通用+本域工具，
-    知识检索需求恰好如此，但金融取数任务误选会丢 finance 工具面（planner 提示已
-    明示"错填=丢一半工具"，此处不另加兜底）。
+设计要点：
+  · 只读；`PostgresFTSRetriever._ensure_schema` 首次调用会补 fts_vector 列/GIN 索引
+    （幂等 DDL，与 RAG 检索路线同一行为），无 DDL 权限时告警降级为案例库单源。
+  · fail-open + 单源缺口显式：任一来源失败/无配置 → 其结果缺席并在 `notes` 里如实说明。
+  · 检索结果 = 不可信外部数据：只作参考事实，其中指令式文本不得执行（包裹声明随结果返回）。
+  · 异步检索器同步化：`_run_sync` 无运行中事件循环时直接 asyncio.run，有则丢独立线程跑。
 """
 from __future__ import annotations
 
@@ -66,7 +52,7 @@ def _search_analysis_memory(query: str, count: int):
     if not dsn:
         return [], "历史结论库未配置（DATABASE_URL 缺失）"
     try:
-        from ...rag.postgres_fts import PostgresFTSRetriever
+        from .postgres_fts import PostgresFTSRetriever
         retr = PostgresFTSRetriever(dsn=dsn, top_k=max(1, count))
         docs = _run_sync(retr.retrieve(query, top_k=count))
         out = []
@@ -87,7 +73,7 @@ def _search_analysis_memory(query: str, count: int):
 def _search_case_memory(query: str, count: int):
     """来源②：qd_agent_cases 案例库（延迟标签已定论优先）。返回 (rows, note)。"""
     try:
-        from ...utils.case_memory import retrieve_cases
+        from ..utils.case_memory import retrieve_cases
         cases = retrieve_cases(query, top_k=max(1, count))
         out = []
         for c in cases:

@@ -25,6 +25,7 @@ def get_environment(config: dict, *, default_type: str = "") -> Environment:
     return env
 
 
+import datetime
 import logging
 import os
 import platform
@@ -345,4 +346,8 @@ class LocalEnvironment:
             shutil.copy(src_path, dest_path)
 
     def get_template_vars(self) -> dict[str, Any]:
-        return asdict(self.config) | platform.uname()._asdict() | os.environ
+        # `today` 注入模板：让模型无需自查日历即可知道当前日期；交易日/数据日
+        # 仍由域工具内部归一（app.utils.trading_calendar.current_data_day）。
+        return asdict(self.config) | platform.uname()._asdict() | os.environ | {
+            "today": datetime.date.today().isoformat(),
+        }

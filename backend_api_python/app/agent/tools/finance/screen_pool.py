@@ -1191,11 +1191,9 @@ def _derive_universe_marks(universe: Dict[str, Dict[str, Any]],
 
 
 def screen_pool(day: str = "") -> Dict[str, Any]:
-    """全市场选股管道 — 数据层（universe + daily + pools + counts + 时段/日历），不下结论。
+    """**盘后全市场选股入口（数据层）**：universe+daily+pools+counts+时段/日历，只出数据不下结论。
 
-    **选股数据入口**：universe/daily 从这取。市场语境三块（market / sector_focus / regime）
-    在 `market_breadth()`（2026-12-27 迁）；**盘中数据**（live_watch、分钟分段/实时位置）
-    在 `screen_candidates()`（2026-12-28 起它只出盘中）。
+    市场语境在 `market_breadth()`，盘中入口在 `screen_candidates()`，条件筛选入口在 `search_stocks()`。
 
     各段相对独立、各有参考面：
       · day / next_trade_day / session / valid_to：数据日 / 下一交易日 / 时段 / 持有截止日
@@ -1332,7 +1330,7 @@ def screen_pool(day: str = "") -> Dict[str, Any]:
 
 def screen_candidates(day: str = "", max_candidates: int = 10,
                       codes: Optional[List[str]] = None) -> Dict[str, Any]:
-    """盘中数据入口（`screen_candidates`，2026-12-28 起只出盘中数据）。
+    """**盘中实时选股入口**：仅盘中可用，输出 live_watch / 分钟分段 / 实时位置；盘后全市场数据在 `screen_pool`。
 
     · `codes` 为空 → `{"live_watch": [...]}`：盘中资金为王前列（六池全量按实时资金
       流通比降序；非盘中为 `[]`）。

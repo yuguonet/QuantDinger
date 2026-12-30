@@ -1,11 +1,12 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """QDAgentService —— 对外服务门面（一步到位对接层）。
 
 职责：
   1. 会话管理：session_id → QDAgent（多轮上下文天然延续 mimoagent messages）
   2. 模型构建：mimoagent models 三协议原生（OpenAI 兼容端点走 chat 协议）
   3. 自动预取（v2 功能对账承诺）：run 前把记忆近史 + RAG 命中拼进任务上下文，
-     与旧注入管线体验等价；模型还可经 search_knowledge 工具主动再检索
+     与旧注入管线体验等价；知识检索组件 `rag.knowledge.search_knowledge` 可按需
+     在 `code_call` 中调用（不注册为直调工具）
   4. 兼容收口：chat() 返回带 .content 的对象（message_queue/cli 的既有契约）
 
 对外入口契约不变：flask_app（Web 路由/SSE）、cli、message_queue、cron
@@ -1379,7 +1380,7 @@ class QDAgentService:
                                      if _exec_spec is not None else "")
                         _route = ("" if _exec_spec is not None else
                                   "（按序执行：技能已给出⇒**先走技能流程**；"
-                                  "取数工具已在工具面可**直调**，无需 search_resources）")
+                                  "取数工具见 [工具目录]（域工具用 code_call 的 tools.<name>），无需再检索工具名）")
                         _ptr = (
                             f"[技能指针：{_skill_name}] 正文本会话已注入过；"
                             f"要完整正文用 read_skill(name=\"{_skill_name}\"),"
@@ -1425,7 +1426,7 @@ class QDAgentService:
                     parts.append(
                         f"[相关技能：{_skill_name}]\n{blk}\n"
                         f"（按序执行：技能已给出⇒**先走技能流程**；"
-                        f"取数工具已在工具面可**直调**，无需 search_resources）")
+                        f"取数工具见 [工具目录]（域工具用 code_call 的 tools.<name>），无需再检索工具名）")
                     _skill_chars += len(blk) + len(_skill_name) + 30
                     _skill_probe = _skill_probe or f"[相关技能：{_skill_name}]\n{blk}"
                     capture_items.append({"kind": "skill", "text": blk,
@@ -1490,7 +1491,11 @@ class QDAgentService:
                         + "\n判定本题**正是**某技能声明的适用场景时，应先 read_skill 取正文"
                           "再作答，并按其规定的口径与输出结构交付，不要用其它工具自行"
                           "拼装替代（那会绕过技能内规定的判断与准入规则）；"
-                          "不适用则忽略本目录，不要为了用技能而改题。")
+                          "不适用则忽略本目录，不要为了用技能而改题。"
+                          "本目录未列出的技能名一律不存在——不要凭记忆调用 "
+                          "read_skill/run_skill；报「技能不存在/未知技能」后立即改用 "
+                          "[工具目录] 的工具（域工具用 code_call 的 tools.<name>）完成任务，"
+                          "不要转去翻源码查原因。")
                     parts.append(_rank_hint)
                     capture_items.append({"kind": "skill_directory", "text": _rank_hint,
                                           "chars": len(_rank_hint),
@@ -2003,3 +2008,4 @@ class _AgentResponse:
 
     def to_dict(self) -> dict:
         return {"content": self.content}
+

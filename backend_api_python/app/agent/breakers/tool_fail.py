@@ -31,7 +31,8 @@ def precheck(action: dict, banned_tools: Dict[str, str]) -> Optional[dict]:
 
 
 def on_failure(action: dict, result: Any, ctx: RunContext,
-               banned_tools: Dict[str, str], ban_enabled: bool) -> Tuple[bool, Optional[str]]:
+               banned_tools: Dict[str, str], ban_enabled: bool,
+               code_call_retry_max: int = 1) -> Tuple[bool, Optional[str]]:
     """⑥ 失败登记（super 之后调用）：success is False ⇒
     ban 路径登记台账（返回 True，调用方 emit trace rehit=False）；
     env 回退路径同工具连败 ≥3 ⇒ 返回一次性提示文案（调用方 add_message）。
@@ -40,6 +41,11 @@ def on_failure(action: dict, result: Any, ctx: RunContext,
     output/success/metadata/media —— **没有 "error" 键**（旧实现判
     result.get("error") 实际永不命中，连败提示从未触发过）。
     现判 success is False；成功调用不进球（也不再清 streak，熔断态不可解除）。
+
+    **code_call 修代码重跑**（2026-12-29「代码即结果」落地）：code_call 失败
+    （语法/执行/超时/嵌套工具抛错）时，代码本身是可修正的产物——首败不应直接
+    封死元工具，否则模型只能丢下量化路径转 web_search。给 `code_call` 保留
+    `code_call_retry_max` 次「按报错修代码后重跑」的机会，超过次数再走原熔断。
     """
     name = str(action.get("tool") or "")
     if not (isinstance(result, dict) and result.get("success", True) is False):
@@ -57,20 +63,23 @@ def on_failure(action: dict, result: Any, ctx: RunContext,
         ctx.correctable_streak[name] = _n
         if _n < 2:
             return (False, None)
-    # 可修正参数错误（未知参数 / 未放 kwargs / 非法 JSON / fn 不在白名单 / kwargs 非对象；
-    # 以及 artifact 读取的参数/路径类错误）：属"机械可修"，**首败不熔断整轮**——
-    # 给一次按 hint 改正后重试的机会（二败才 ban，防原样空转）。
-    # 否则一次参数笔误（如把 day 写成 date）就把整轮 run_skill 封死（实测 2026-12-17 01:00）。
-    # 2026-12-28 实测补：read_artifact 传 23 段 json_paths（上限 16）返回 success=False
-    # 被按"工具失败"整轮 ban ⇒ 模型后续 3 次 read_artifact 全被熔断短路，转去 code_call
-    # 连跑 5 次把同一份结果重排瘦身（步数超长）。这类"调用方式可修正"不算工具故障。
-    _CORRECTABLE = (
-        "未知参数", "参数必须放在 kwargs", "arguments 不是合法 JSON",
-        "fn 不在白名单", "kwargs 必须是对象",
-        "json_paths 最多", "json_path 读取失败", "artifact 读取失败",
-        "artifact 路径越出", "max_bytes 不足以",
-    )
-    if any(mk in _err for mk in _CORRECTABLE):
+    # code_call 修代码重跑（2026-12-29）：失败元工具本身是可修正产物，首败不熔断，
+    # 只注入「按报错修代码后重跑一次」的引导；二败再走原熔断（封死 code_call）。
+    if name == "code_call":
+        _max = max(0, int(code_call_retry_max))
+        _n = int(ctx.code_call_retry_streak.get(name, 0)) + 1
+        ctx.code_call_retry_streak[name] = _n
+        if _max > 0 and _n <= _max:
+            return (False, f"（code_call 可修复重试）code_call 执行失败：{_err[:160]}。"
+                           "请先读取该次 stderr_path / calls_path 落盘内容定位原因（语法、"
+                           "参数、超时或嵌套工具失败），修正代码（需要并发时用 parallel_call）"
+                           "或改用 call_tool 处理嵌套工具异常后**重跑一次**；不要原样重试同一段"
+                           "代码，也不要放弃量化路径转其他工具。")
+    # 可修正参数错误（2026-12-29 结构化，替代原错误文案字符串白名单）：
+    # 工具失败时由工具/适配器显式标 `metadata.correctable=True`（read_artifact 的
+    # 路径/批量上限错误；skill_run 的参数/档位/overrides 错误；mcp arguments 非法）。
+    # 属"机械可修"：**首败不熔断整轮**——给一次按 hint 改正后重试的机会（二败才 ban）。
+    if (result.get("metadata") or {}).get("correctable"):
         _n = int(ctx.correctable_streak.get(name, 0)) + 1
         ctx.correctable_streak[name] = _n
         if _n < 2:

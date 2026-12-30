@@ -101,7 +101,6 @@ class RouteConfig:
     domain_route_chat: bool = True
     resolver: bool = True
     resolver_clarify: bool = True
-    resolver_clarify_miss: bool = True
     web_ref: str = "off"
     web_ref_ttl: float = 600.0
     web_ref_count: int = 3
@@ -116,7 +115,6 @@ class RouteConfig:
             domain_route_chat=env_bool("QD_DOMAIN_ROUTE_CHAT", True),
             resolver=env_bool("QD_RESOLVER", True),
             resolver_clarify=env_bool("QD_RESOLVER_CLARIFY", True),
-            resolver_clarify_miss=env_bool("QD_RESOLVER_CLARIFY_MISS", True),
             web_ref=env_enum("QD_WEB_REF", ("off", "shadow", "active"), "off"),
             web_ref_ttl=env_float("QD_WEB_REF_TTL", 600.0),
             web_ref_count=env_int("QD_WEBREF_COUNT", 3, min_value=1),
@@ -133,6 +131,7 @@ class DeliveryConfig:
     accountability: bool = True
     c3p_enabled: bool = True
     tool_fail_ban: bool = True
+    code_call_retry_max: int = 1
     output_length_max_retries: int = 2
     tail_async: bool = True
     tail_wait_s: float = 300.0
@@ -147,6 +146,8 @@ class DeliveryConfig:
             accountability=env_bool("QD_ACCOUNTABILITY", True),
             c3p_enabled=env_bool("QD_C3P_ENABLED", True),
             tool_fail_ban=env_bool("QD_TOOL_FAIL_BAN", True),
+            code_call_retry_max=env_int(
+                "QD_CODE_CALL_RETRY_MAX", 1, min_value=0),
             output_length_max_retries=env_int(
                 "QD_OUTPUT_LENGTH_MAX_RETRIES", 2, min_value=1),
             tail_async=env_bool("QD_TAIL_ASYNC", True),
@@ -243,7 +244,10 @@ class ObserveConfig:
     trace_max_bytes: int = 20000000
     tool_directory: bool = True
     tool_directory_max: int = 80
-    tool_directory_desc: int = 60
+    tool_directory_desc: int = 200
+    # 2026-12-29：域插件工具只走代码通道（不下发直调 schema）。默认 on；
+    # 0 = 回退旧分层（灰度回滚用）。标记源是 tools/<域>/__init__.py 的 TOOLS_VIA_CODE。
+    code_only_tools: bool = True
     step_debug: bool = False
     ground_timing: bool = False
     health_flush_sec: float = 5.0
@@ -277,7 +281,8 @@ class ObserveConfig:
             trace_max_bytes=env_int("QD_TRACE_MAX_BYTES", 20000000),
             tool_directory=env_bool("QD_TOOL_DIRECTORY", True),
             tool_directory_max=env_int("QD_TOOL_DIRECTORY_MAX", 80, min_value=0),
-            tool_directory_desc=env_int("QD_TOOL_DIRECTORY_DESC", 60, min_value=1),
+            tool_directory_desc=env_int("QD_TOOL_DIRECTORY_DESC", 200, min_value=1),
+            code_only_tools=env_bool("QD_CODE_ONLY_TOOLS", True),
             step_debug=env_bool("QD_STEP_DEBUG", False),
             ground_timing=env_bool("QD_GROUND_TIMING", False),
             health_flush_sec=env_float("QD_HEALTH_FLUSH_SEC", 5.0, min_value=0.0),
@@ -307,10 +312,6 @@ CONTRACT: Tuple[Dict[str, str], ...] = (
     {"group": "route", "field": "resolver_clarify", "env": "QD_RESOLVER_CLARIFY",
      "default": "on", "behavior": "默认：歧义时反问澄清",
      "diff": "关：取首候选不反问"},
-    {"group": "route", "field": "resolver_clarify_miss",
-     "env": "QD_RESOLVER_CLARIFY_MISS", "default": "on",
-     "behavior": "默认：零命中且像问股时反问澄清",
-     "diff": "关：旧 fail-open 放行"},
     {"group": "route", "field": "web_ref", "env": "QD_WEB_REF",
      "default": "off", "behavior": "默认 off（2026-12-24 用户裁定）",
      "diff": "shadow=只检索不注入；active=检索并注入"},
@@ -343,6 +344,10 @@ CONTRACT: Tuple[Dict[str, str], ...] = (
     {"group": "delivery", "field": "tool_fail_ban", "env": "QD_TOOL_FAIL_BAN",
      "default": "on", "behavior": "默认：工具失败 1 次即本轮禁用",
      "diff": "关：回退连败≥3 提示一次"},
+     {"group": "delivery", "field": "code_call_retry_max",
+      "env": "QD_CODE_CALL_RETRY_MAX", "default": "1",
+      "behavior": "默认：code_call 失败后给 1 次修代码重跑机会，二败才熔断",
+      "diff": "改值：可修复重试次数（>=0）；0 表示首次失败即熔断"},
     {"group": "delivery", "field": "output_length_max_retries",
      "env": "QD_OUTPUT_LENGTH_MAX_RETRIES", "default": "2",
      "behavior": "默认：超字数重写最多 2 次尝试",
@@ -496,8 +501,12 @@ CONTRACT: Tuple[Dict[str, str], ...] = (
      "env": "QD_TOOL_DIRECTORY_MAX", "default": "80",
      "behavior": "默认：目录最多 80 条", "diff": "0：不限条数"},
     {"group": "observe", "field": "tool_directory_desc",
-     "env": "QD_TOOL_DIRECTORY_DESC", "default": "60",
-     "behavior": "默认：目录描述 60 字", "diff": "改值：描述字数上限"},
+     "env": "QD_TOOL_DIRECTORY_DESC", "default": "200",
+     "behavior": "默认：目录描述 200 字", "diff": "改值：描述字数上限"},
+    {"group": "observe", "field": "code_only_tools",
+     "env": "QD_CODE_ONLY_TOOLS", "default": "on",
+     "behavior": "默认：TOOLS_VIA_CODE 域工具不进直调面，只走 code_call",
+     "diff": "0：回退旧分层（域工具照旧按需直调）"},
     {"group": "observe", "field": "step_debug", "env": "QD_STEP_DEBUG",
      "default": "off", "behavior": "默认：不打印每步调试",
      "diff": "on：stderr 打每步工具/观测摘要"},

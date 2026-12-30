@@ -286,9 +286,8 @@ class PlanService:
                     self._plan_prerun = True
                     logger.info("[route] 空域通用任务（core 工具链）: %s", _q[:40])
                     return report
-                # 非空域的短追问（继续/接着…）：把上一轮用户目标内联进本轮任务，
-                # 并禁用 recall——否则模型会去翻长期记忆旧案例（实测「继续」答成
-                # 几天前的选股池，而不是承接上一轮读文件任务）。
+                # 非空域的短追问（继续/接着…）：把上一轮用户目标内联进本轮任务
+                # （2026-12-29：recall 工具已退役，不再需要禁 recall 的兜底）。
                 if _route.get("domains") and self._is_continuation(_q):
                     # P1（2026-12-20）：续问继承上一轮证据语料（只此一处允许继承）。
                     self._host._qd_inherit_evidence_pending = True
@@ -302,14 +301,7 @@ class PlanService:
                             self._host._qd_pending_last_query = _run_message
                         except Exception:  # noqa: BLE001
                             pass
-                        try:
-                            _dis = list(getattr(self._host, "_disabled_names", None) or [])
-                            if "recall" not in _dis:
-                                self._host._disabled_names = _dis + ["recall"]
-                        except Exception:  # noqa: BLE001
-                            pass
-                        logger.info("[route] 续写内联上一轮目标 + 禁 recall: %s",
-                                    _prev[:40])
+                        logger.info("[route] 续写内联上一轮目标: %s", _prev[:40])
         except Exception as e:  # noqa: BLE001 —— fail-open：不阻断本轮
             logger.debug("[route] 路由判断跳过: %s", e)
         _route_ms = round((time.perf_counter() - _t_route0) * 1000, 1)

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """qd_bench — 能力级评测（改进路线 C，2026-10-10 立）。
 
 【它是什么】质量标尺：跑固定任务集 → 输出**总分 + 分项**，落 JSONL 可历史对比。
@@ -671,7 +671,7 @@ def cmd_run(args) -> int:
         tasks = [t for t in tasks if t.get("id") in keep]
     try:
         svc = QDAgentService(memory=LocalMemory(max_messages=200),
-                             agent_config={"service_availability": {"search_knowledge": False}})
+                             agent_config={})
         if args.step_limit:
             svc.agent_config["step_limit"] = int(args.step_limit)
     except Exception as e:
@@ -889,3 +889,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

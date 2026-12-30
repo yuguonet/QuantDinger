@@ -4,8 +4,7 @@
 覆盖：
   · H1  路由域 pending 转移（plan_prerun 写 pending；run() 不再清空刚路由的域）
   · H2  `_run_external_plan` 空桩删除 + delivery_check 改读 `_run_domains()`
-  · H3  verify 的 `ok:False` 校验结论不被 `_is_error_payload` 当工具报错吞掉
-  · H4  `verify(kind="draft")` 的数字溯源真正执行（tuple 解包）
+  · H3  校验结论型 `ok:False` payload 不被 `_is_error_payload` 当工具报错吞掉
   · H9  `check_grounding` 比例门按归一值（亿/万/千）比对
   · H10 `_recent_tool_tail` 跳过尾部 user 注入、遇压缩边界停止
   · H11 轮界压缩在 pre_plan 派发之前调用
@@ -19,8 +18,7 @@ import pytest
 
 from app.agent.kernel.agent import _recent_tool_tail
 from app.agent.kernel.context import RETAINED_TOOL_PREFIX
-from app.agent.tools._fn_adapter import FnToolAdapter, _is_error_payload
-from app.agent.tools.verify_tools import _verify_draft, verify
+from app.agent.tools._fn_adapter import _is_error_payload
 from app.agent.utils.grounding import check_grounding, _grounded_count
 
 AGENT = Path(__file__).resolve().parents[1]
@@ -89,37 +87,13 @@ def test_h2_no_external_plan_stub_and_delivery_check_uses_run_domains():
 
 # ── H3 ────────────────────────────────────────────────────────────────────────
 
-def test_h3_error_payload_does_not_swallow_verify_verdict(isolated_obs):
+def test_h3_error_payload_does_not_swallow_verify_verdict():
+    # 校验结论型 payload（ok=False + kind/target/reason 结果键）不是工具报错
     assert _is_error_payload({"ok": False, "kind": "json", "target": "{bad",
                               "reason": "JSON 非法"}) is False
     assert _is_error_payload({"ok": False}) is True
     assert _is_error_payload({"ok": False, "error": "boom"}) is True
     assert _is_error_payload({"success": False}) is True
-
-    res = verify(kind="json", target="{bad")
-    assert res["ok"] is False and "JSON 非法" in res["reason"]
-
-    out = FnToolAdapter(verify, domain="common").execute(
-        {"kind": "json", "target": "{bad"})
-    assert out.success is True, "校验结论应作为正常结果透传，不是工具报错"
-    assert "JSON 非法" in out.output
-    assert "unknown error" not in out.output
-
-
-# ── H4 ────────────────────────────────────────────────────────────────────────
-
-def test_h4_verify_draft_grounding_runs():
-    class _Grounding:
-        def _observation_corpus(self):
-            return ""
-
-    class _Agent:
-        _grounding = _Grounding()
-
-    r = _verify_draft("数值 12345.67 23456.78 34567.89 45678.90", "grounding",
-                      {"agent": _Agent()})
-    assert r["ok"] is False
-    assert any(d.get("code") == "GROUNDING" for d in r["diagnostics"])
 
 
 # ── H9 ────────────────────────────────────────────────────────────────────────

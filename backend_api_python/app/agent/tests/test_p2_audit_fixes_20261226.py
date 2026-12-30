@@ -40,8 +40,12 @@ def test_m7_m19_docs_drift_fixed():
     # observe_projection.PROJECTORS 一致）。
     assert "仍保留 6 条" in agents
     assert "17 条" not in agents
-    spec = (AGENT / "agent约束规范.md").read_text(encoding="utf-8")
-    assert "已移除悬挂引用" in spec
+    # 2026-12-29：三份约束文档收口为 app/agent/约束.md 唯一来源；
+    # 原 docs/约束.md 与 agent约束规范.md 已移入 del/ 归档。
+    assert (AGENT / "约束.md").is_file()
+    assert not (AGENT / "agent约束规范.md").exists()
+    spec = (AGENT / "约束.md").read_text(encoding="utf-8")
+    assert "只增不改" in spec
     assert "CONSTRAINT-EXCEPTION" in (AGENT / "routing.py").read_text(encoding="utf-8")
 
 
@@ -151,13 +155,14 @@ def test_m12_ledger_append_goes_through_locked_jsonl(monkeypatch, tmp_path):
 def test_m13_artifact_repeat_only_records_success(monkeypatch, tmp_path):
     import app.agent.tools._observe as OBS
     import app.agent.tools.artifact_tools as AT
+    import app.agent.runtime.artifact_view as AV
 
     root = tmp_path / "tool_output"
     root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("QD_OBS_DIR", str(root))
     monkeypatch.setattr(OBS, "OBS_DIR", str(root))
     monkeypatch.setattr(OBS, "LEDGER_DIR", str(tmp_path / "tool_io"))
-    AT._RECENT_READS.clear()
+    AV._RECENT_READS.clear()
 
     missing = str(root / "missing.json")
     r1 = AT.read_artifact(missing)
@@ -171,7 +176,7 @@ def test_m13_artifact_repeat_only_records_success(monkeypatch, tmp_path):
     assert not isinstance(ok1, AT.ToolResult) and "content" in ok1
     ok2 = AT.read_artifact(str(f))
     assert "<type>repeat</type>" in ok2
-    AT._RECENT_READS.clear()
+    AV._RECENT_READS.clear()
 
 
 # ── M14 ───────────────────────────────────────────────────────────────────────

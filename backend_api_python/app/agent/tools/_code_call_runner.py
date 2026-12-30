@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """code_call 子进程 bootstrap；以脚本运行，全部项目导入使用 app.agent 绝对路径。
 
-模型代码获得两个项目 helper（同一实现，两种用法）：
+模型代码获得三个项目 helper（同一实现，多种用法）：
   - `tools.<工具名>(**params)`：按工具名取到**解析后的数据**（dict/list/str），
     `dir(tools)` 可发现本轮注册表里的全部工具名；失败 **抛异常**（可 try/except）。
   - `call_tool(name, **params)`：显式派发，返回结果字典
     `{ok, tool, out_file, error, observation, payload}`（兼容旧写法）。
+  - `parallel_call(specs, max_workers=None)`：并发派发多个
+    `(name, params)` / `{"name":..., "params":...}`，返回同序的 call_tool 结果列表，
+    用于把互不依赖的取数合并进一个 code_call 并发执行。
 
 【为什么不再只回句柄·2026-12-19 提智 P0】
   旧实现只回 `{ok, out_file, error}`：代码里拿到的是文件路径，每个嵌套调用都要
@@ -29,18 +32,24 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.agent.exec.job_runner import touch_progress
+from app.agent.runtime.artifacts import artifact_run_dir, atomic_write_text
 from app.agent.tools._runner import run_tool
 
 _MANIFEST_LOCK = threading.Lock()
+# 代码内并发工具调用默认并发度（对齐框架层 tool_parallel_workers 口径：重工具
+# 并发过高会打爆数据源限流；0/1 走串行，QD_CODE_CALL_PARALLEL_WORKERS 可调）。
+_PARALLEL_WORKERS = max(1, int(os.getenv("QD_CODE_CALL_PARALLEL_WORKERS", "4")))
 
 # payload 内联上限：超过则只回 out_file（防把百 MB 原件读进内存）。
 _PAYLOAD_MAX_BYTES = int(os.getenv("QD_CODE_CALL_PAYLOAD_MAX_BYTES", str(8 * 1024 * 1024)))
@@ -74,9 +83,55 @@ def main(argv=None) -> int:
     snippet = Path(args[0]).resolve()
     job_dir = Path(os.environ["QD_CODE_CALL_JOB_DIR"]).resolve()
     manifest = job_dir / "calls.jsonl"
+    _run_id = (os.getenv("QD_RUN_ID") or "").strip()
+    _cache_dir = (artifact_run_dir(_run_id, create=True) / "_code_call_cache"
+                  if _run_id else None)
+
+    def _cache_path(name: str, params: dict):
+        if _cache_dir is None:
+            return None
+        raw = json.dumps({"tool": str(name), "params": dict(params)},
+                         ensure_ascii=False, sort_keys=True, default=str)
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return _cache_dir / (key + ".json")
+
+    def _cache_load(name: str, params: dict):
+        p = _cache_path(name, params)
+        if p is None or not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        out_file = data.get("out_file")
+        if out_file and not Path(str(out_file)).is_file():
+            return None
+        return data
+
+    def _cache_store(name: str, params: dict, row: dict):
+        p = _cache_path(name, params)
+        if p is None or not row.get("ok"):
+            return
+        try:
+            atomic_write_text(p, json.dumps({
+                "tool": str(name), "ok": True, "out_file": row.get("out_file"),
+                "error": row.get("error"), "observation": row.get("observation") or "",
+            }, ensure_ascii=False, default=str))
+        except Exception:
+            pass
 
     def call_tool(name: str, **params):
         """按名执行只读工具；返回 payload/observation（完整原件在 out_file）。"""
+        cached = _cache_load(name, params)
+        if cached is not None:
+            row = {"tool": str(name), "ok": True, "elapsed_ms": 0,
+                   "out_file": cached.get("out_file"), "error": None,
+                   "cached": True}
+            touch_progress(job_dir)
+            rich = dict(row)
+            rich["observation"] = str(cached.get("observation") or "")
+            rich["payload"] = _load_payload(row.get("out_file"))
+            return rich
         started = time.perf_counter()
         result = run_tool(str(name), dict(params))
         row = {
@@ -94,14 +149,53 @@ def main(argv=None) -> int:
         rich = dict(row)
         rich["observation"] = str(result.get("observation") or "")
         rich["payload"] = _load_payload(result.get("out_file"))
+        _cache_store(name, params, rich)
         return rich
 
-    class _ToolsProxy:
-        """代码面工具命名空间：tools.<name>(**params) → 解析后的数据。"""
+    def parallel_call(specs, max_workers=None):
+        """并发执行多个只读工具调用，返回与 specs 同序的 call_tool 结果列表。
 
-        def __init__(self):
+        specs 形态宽容：[(name, params), ...] 或 [{"name":..., "params":...}, ...]，
+        元素可省略 params（默认 {}）。用于把互不依赖的取数/搜索合并到一个 code_call
+        里并发执行，缩短墙钟时间；失败不中断其余调用（逐项独立记录到 calls 台账）。
+        """
+        items = list(specs or [])
+        if not items:
+            return []
+        normalized = []
+        for spec in items:
+            if isinstance(spec, dict):
+                name = spec.get("name") or spec.get("tool")
+                params = spec.get("params") or spec.get("args") or {}
+            elif isinstance(spec, (list, tuple)) and len(spec) >= 1:
+                name = spec[0]
+                params = spec[1] if len(spec) > 1 else {}
+            else:
+                continue
+            normalized.append((str(name or "").strip(),
+                               dict(params or {})))
+        normalized = [(n, p) for n, p in normalized if n]
+        if not normalized:
+            return []
+        workers = int(max_workers or _PARALLEL_WORKERS)
+        workers = max(1, min(workers, len(normalized)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            return list(executor.map(lambda item: call_tool(item[0], **item[1]),
+                                     normalized))
+
+    class _ToolsProxy:
+        """代码面工具命名空间：tools.<name>(**params) → 解析后的数据。
+
+        同时把 code_call 注入的 helper（`call_tool` / `parallel_call`）挂在
+        `tools` 上：模型习惯以 `tools.<name>` 方式访问一切入口，此前只提供
+        裸全局名，模型写 `tools.parallel_call(...)` 会报「无此工具」。两种写法
+        等价，保留裸名兼容旧代码。
+        """
+
+        def __init__(self, helpers=None):
             self._names_cache = None
             self._provider = None
+            self._helpers = dict(helpers or {})
 
         def _provider_obj(self):
             if self._provider is None:
@@ -120,6 +214,9 @@ def main(argv=None) -> int:
         def __getattr__(self, name: str):
             if name.startswith("_"):
                 raise AttributeError(name)
+            helper = self._helpers.get(name)
+            if helper is not None:
+                return helper
             names = self._names()
             if name not in names:
                 raise AttributeError(
@@ -150,22 +247,25 @@ def main(argv=None) -> int:
         def __repr__(self) -> str:
             return "<tools: 按需加载>"
 
-    tools = _ToolsProxy()
+    tools = _ToolsProxy(helpers={"call_tool": call_tool, "parallel_call": parallel_call})
 
     # 自然导入与直接注入共享同一实现，不增加第二套执行器或 manifest。
     helper_module = types.ModuleType("call_tool")
     helper_module.__doc__ = "code_call 子进程内预注入的只读工具入口。"
     helper_module.call_tool = call_tool
+    helper_module.parallel_call = parallel_call
     helper_module.tools = tools
     sys.modules["call_tool"] = helper_module
 
     namespace = {
         "__name__": "__main__", "__file__": str(snippet),
         "call_tool": call_tool,
+        "parallel_call": parallel_call,
         "tools": tools,
         # 保留名预清洗后的用户变量初始别名；赋值只覆盖别名，不覆盖真正 helper。
         "_qd_call_tool_value": call_tool,
         "_qd_tools_value": tools,
+        "_qd_parallel_call_value": parallel_call,
     }
     source = snippet.read_text(encoding="utf-8")
     # 冷导入完成后、用户片段开始前记真实活性，避免看门狗误用父级建文件时间。

@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
-"""mcp_client —— 通用 MCP 客户端工具（把外部 MCP 服务器的能力接进 agent 工具面）。
+"""mcp_client —— 通用 MCP 客户端组件（框架级协议桥接能力，不注册模型直调工具）。
 
-★ 为什么只需要「一个文件 + .env」
-  工具面是零配置自发现的：`tools/*.py` 里的**公开函数**会被 ToolProvider 自动注册
-  （`_` 开头的函数天然退出扫描）。所以接一个 MCP 服务器不需要改注册表、不需要新建
-  域目录、不需要动 requirements，只要两步：
-    1) 本文件放进 `tools/`（顶层目录 ⇒ domain=common，每个阶段都在场）；
-    2) `.env` 里写 `QD_MCP_SERVERS`（服务器命令/参数）与 `QD_MCP_DEFAULT_SERVER`。
-  MCP 服务器本身是**外部进程**（如 `uvx --from mcp-server-time mcp-server-time`），
-  由本工具按需拉起，不常驻。
+2026-12-29：按四层职责归位——协议/会话/配置能力在组件层（本文件）；模型需要时
+在 `code_call` 中直接导入使用（`from app.agent.runtime.mcp_client import
+list_servers, list_tools, call_tool`），不再占每轮工具 schema。
+
+配置只需 `.env` 写 `QD_MCP_SERVERS`（服务器命令/参数）与 `QD_MCP_DEFAULT_SERVER`；
+MCP 服务器本身是外部进程（如 `uvx --from mcp-server-time mcp-server-time`），
+由本组件按需拉起、按服务器名复用会话。
 
 ★ 传输：stdio + 换行分隔 JSON-RPC 2.0（只用标准库，零新增依赖）
   项目 requirements 并没有声明 `mcp` SDK；如果为了"加一个工具"去加一条硬依赖，
@@ -53,8 +52,6 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from ._base import ToolResult
-
 logger = logging.getLogger(__name__)
 
 # ── 配置键（全部来自 .env，运行期实时读取）──────────────────────────────────
@@ -70,11 +67,11 @@ _PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
 _MAX_LIST_PAGES = 20                       # tools/list 分页上限（防服务器游标死循环）
 
 
-class _McpConfigError(RuntimeError):
+class McpConfigError(RuntimeError):
     """配置错误（.env 未配置 / JSON 非法 / 缺 command）——直接回给模型看。"""
 
 
-class _McpError(RuntimeError):
+class McpError(RuntimeError):
     """协议层错误（服务器返回 error、超时、进程退出）。"""
 
     def __init__(self, code: int, message: str, data: Any = None,
@@ -95,11 +92,11 @@ class _McpError(RuntimeError):
 def _load_registry() -> Dict[str, dict]:
     """读 `QD_MCP_SERVERS` 并做形状校验，返回 {name: 规范化 cfg}。
 
-    抛出 _McpConfigError（配置类错误要能直接告诉用户怎么改 .env）。
+    抛出 McpConfigError（配置类错误要能直接告诉用户怎么改 .env）。
     """
     raw = (os.getenv(_ENV_SERVERS) or "").strip()
     if not raw:
-        raise _McpConfigError(
+        raise McpConfigError(
             "未配置 %s。请在 .env 里写一个 JSON，例如：\n"
             '  %s={"time": {"command": "uvx", "args": ["--from", "mcp-server-time", "mcp-server-time"]}}'
             % (_ENV_SERVERS, _ENV_SERVERS)
@@ -107,26 +104,26 @@ def _load_registry() -> Dict[str, dict]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as e:
-        raise _McpConfigError("%s 不是合法 JSON：%s" % (_ENV_SERVERS, e))
+        raise McpConfigError("%s 不是合法 JSON：%s" % (_ENV_SERVERS, e))
     if not isinstance(data, dict) or not data:
-        raise _McpConfigError("%s 必须是非空 JSON 对象（name → 配置）" % _ENV_SERVERS)
+        raise McpConfigError("%s 必须是非空 JSON 对象（name → 配置）" % _ENV_SERVERS)
 
     out: Dict[str, dict] = {}
     for name, cfg in data.items():
         if not isinstance(cfg, dict):
-            raise _McpConfigError("服务器 %r 的配置必须是 JSON 对象" % name)
+            raise McpConfigError("服务器 %r 的配置必须是 JSON 对象" % name)
         command = str(cfg.get("command") or "").strip()
         if not command:
-            raise _McpConfigError("服务器 %r 缺少 command（可执行命令）" % name)
+            raise McpConfigError("服务器 %r 缺少 command（可执行命令）" % name)
         args = cfg.get("args") or []
         if isinstance(args, str):        # 允许 "a b c" 简写
             args = args.split()
         if not isinstance(args, list):
-            raise _McpConfigError("服务器 %r 的 args 必须是数组或字符串" % name)
+            raise McpConfigError("服务器 %r 的 args 必须是数组或字符串" % name)
         try:
             timeout = float(cfg.get("timeout") or os.getenv(_ENV_TIMEOUT) or _DEFAULT_TIMEOUT)
         except (TypeError, ValueError):
-            raise _McpConfigError("服务器 %r 的 timeout 不是数字" % name)
+            raise McpConfigError("服务器 %r 的 timeout 不是数字" % name)
         out[str(name)] = {
             "command": command,
             "args": [str(a) for a in args],
@@ -138,13 +135,13 @@ def _load_registry() -> Dict[str, dict]:
 
 
 def _resolve_cfg(server: str = "") -> tuple:
-    """定位目标服务器配置。返回 (name, cfg)；名字不存在时抛 _McpConfigError。"""
+    """定位目标服务器配置。返回 (name, cfg)；名字不存在时抛 McpConfigError。"""
     registry = _load_registry()
     name = (server or os.getenv(_ENV_DEFAULT) or "").strip()
     if not name:
         name = next(iter(registry))
     if name not in registry:
-        raise _McpConfigError(
+        raise McpConfigError(
             "未知服务器 %r；已配置：%s" % (name, ", ".join(sorted(registry)))
         )
     return name, registry[name]
@@ -185,7 +182,7 @@ class _StdioSession:
     def open(self) -> "_StdioSession":
         exe = _command_path(self._cfg)
         if exe is None:
-            raise _McpConfigError(
+            raise McpConfigError(
                 "找不到命令 %r（请先安装并在 PATH 中可用，或在 .env 的 %s 里改 command）"
                 % (self._cfg["command"], _ENV_SERVERS)
             )
@@ -202,12 +199,12 @@ class _StdioSession:
                 bufsize=0, close_fds=True, **kwargs,
             )
         except OSError as e:
-            raise _McpError(-32000, "启动 MCP 服务器失败：%s" % e)
+            raise McpError(-32000, "启动 MCP 服务器失败：%s" % e)
         threading.Thread(target=self._read_stdout, name="mcp-stdout", daemon=True).start()
         threading.Thread(target=self._read_stderr, name="mcp-stderr", daemon=True).start()
 
         # initialize + protocolVersion 协商（被拒则降级重试一次）
-        last_err: Optional[_McpError] = None
+        last_err: Optional[McpError] = None
         for ver in _PROTOCOL_VERSIONS:
             try:
                 res = self.request("initialize", {
@@ -219,11 +216,11 @@ class _StdioSession:
                 self.server_info = res.get("serverInfo") or {}
                 self.notify("notifications/initialized")
                 return self
-            except _McpError as e:
+            except McpError as e:
                 last_err = e
                 if e.code not in (-32602, -32600) and "protocol" not in str(e.message).lower():
                     raise
-        raise last_err or _McpError(-32603, "initialize 失败")
+        raise last_err or McpError(-32603, "initialize 失败")
 
     def close(self) -> None:
         proc = self._proc
@@ -327,21 +324,21 @@ class _StdioSession:
                      "error": {"code": -32601, "message": "客户端不支持 %s" % method}}
         try:
             self._send(reply)
-        except _McpError:
+        except McpError:
             pass
 
     # 协议请求 -------------------------------------------------------------
     def _send(self, payload: dict) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None:
-            raise _McpError(-32000, "MCP 会话已关闭")
+            raise McpError(-32000, "MCP 会话已关闭")
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         with self._write_lock:
             try:
                 proc.stdin.write(data)
                 proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as e:
-                raise _McpError(-32000, "写入 MCP 服务器失败（进程可能已退出）：%s" % e,
+                raise McpError(-32000, "写入 MCP 服务器失败（进程可能已退出）：%s" % e,
                                 stderr_tail=self._stderr_tail())
 
     def _stderr_tail(self) -> str:
@@ -362,7 +359,7 @@ class _StdioSession:
         while True:
             remain = deadline - time.monotonic()
             if remain <= 0:
-                raise _McpError(-32001, "等待 %s 响应超时（%ss）" % (method, limit),
+                raise McpError(-32001, "等待 %s 响应超时（%ss）" % (method, limit),
                                 stderr_tail=self._stderr_tail())
             try:
                 reply = self._queue.get(timeout=remain)
@@ -370,12 +367,12 @@ class _StdioSession:
                 continue
             if reply.get("_eof"):
                 self._queue.put(reply)      # 让后续等待也立即感知到 EOF
-                raise _McpError(-32000, "MCP 服务器已退出", stderr_tail=self._stderr_tail())
+                raise McpError(-32000, "MCP 服务器已退出", stderr_tail=self._stderr_tail())
             if reply.get("id") != rid:
                 continue                    # 旧响应/异步响应，丢弃
             if "error" in reply:
                 err = reply.get("error") or {}
-                raise _McpError(int(err.get("code", -32603)), str(err.get("message", "")),
+                raise McpError(int(err.get("code", -32603)), str(err.get("message", "")),
                                 err.get("data"), stderr_tail=self._stderr_tail())
             return reply.get("result") if "result" in reply else {}
 
@@ -530,7 +527,7 @@ def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     sess, pooled = _acquire(name, cfg)
     try:
         return _rpc_once(name, sess, pooled, fn)
-    except _McpError as e:
+    except McpError as e:
         _evict(name, sess)
         if e.code != -32000:
             raise
@@ -538,7 +535,7 @@ def _rpc(name: str, cfg: dict, fn: Callable[[_StdioSession], Any]) -> Any:
     sess2, pooled2 = _acquire(name, cfg)
     try:
         return _rpc_once(name, sess2, pooled2, fn)
-    except _McpError:
+    except McpError:
         _evict(name, sess2)
         raise
 
@@ -570,30 +567,10 @@ def _render_content(result: dict) -> str:
     return "\n".join(p for p in parts if p != "")
 
 
-def _client_error(exc: Exception, action: str) -> ToolResult:
-    """统一失败出口：配置错/协议错/其他异常都收敛成 ToolResult。"""
-    if isinstance(exc, _McpConfigError):
-        return ToolResult(success=False, error="MCP 配置错误：%s" % exc)
-    if isinstance(exc, _McpError):
-        logger.warning("[mcp] %s 失败：%s", action, exc.message)
-        return ToolResult(success=False, error=exc.detail(),
-                          metadata={"code": exc.code, "retriable": exc.code == -32001})
-    logger.warning("[mcp] %s 异常：%s: %s", action, type(exc).__name__, exc)
-    return ToolResult(success=False, error="MCP 调用失败：%s: %s" % (type(exc).__name__, exc))
-
-
-# ── 对外工具（公开函数 = 注册到工具面）────────────────────────────────────
-def mcp_list_servers() -> Union[Dict[str, Any], ToolResult]:
-    """列出 .env 中配置的 MCP 服务器（不拉起进程），并标注命令是否在 PATH 中可用。
-
-    Returns:
-        服务器清单：default（默认服务器名）、count、servers（每项含 name、command、
-        args、timeout、command_found）；配置缺失或非法时返回 ToolResult(success=False)。
-    """
-    try:
-        registry = _load_registry()
-    except Exception as e:
-        return _client_error(e, "mcp_list_servers")
+# ── 组件 API（供 tools/mcp_client.py 薄包装与 code_call 复用）──────────────
+def list_servers() -> Dict[str, Any]:
+    """列出 .env 中配置的 MCP 服务器（不拉起进程）。"""
+    registry = _load_registry()
     servers = []
     for name, cfg in registry.items():
         servers.append({
@@ -607,108 +584,48 @@ def mcp_list_servers() -> Union[Dict[str, Any], ToolResult]:
     return {"default": default, "count": len(servers), "servers": servers}
 
 
-def mcp_list_tools(server: str = "") -> Union[Dict[str, Any], ToolResult]:
-    """列出一个 MCP 服务器提供的工具（tools/list），含每个工具的入参 JSON Schema。
+def list_tools(server: str = "") -> Dict[str, Any]:
+    """列出一个 MCP 服务器提供的工具（tools/list）与 inputSchema。"""
+    name, cfg = _resolve_cfg(server)
 
-    调用服务器前先用它看有哪些工具、参数怎么传；入参形状来自服务器的
-    inputSchema（JSON Schema 对象）。
+    def _do(sess: _StdioSession):
+        return sess.list_tools(), dict(sess.server_info), sess.protocol_version
 
-    Args:
-        server: 服务器名（.env 中 QD_MCP_SERVERS 的键）；留空用默认服务器。
+    tools, info, proto = _rpc(name, cfg, _do)
+    return {
+        "server": name,
+        "server_info": info,
+        "protocol_version": proto,
+        "count": len(tools),
+        "tools": [{
+            "name": t.get("name"),
+            "description": (t.get("description") or "")[:800],
+            "input_schema": t.get("inputSchema") or {},
+        } for t in tools],
+    }
 
-    Returns:
-        工具清单：server、server_info、protocol_version、count、tools（每项含 name、
-        description、input_schema）；失败返回 ToolResult(success=False)。
+
+def call_tool(tool_name: str, args: Dict[str, Any], server: str = "") -> Dict[str, Any]:
+    """调用 MCP 服务器上的一个工具（tools/call）；协议错误以异常上抛。
+
+    返回 {server, server_info, tool, is_error, content[, structured]}；调用方按
+    ToolResult 约定把 is_error 映射为失败。
     """
-    try:
-        name, cfg = _resolve_cfg(server)
-
-        def _do(sess: _StdioSession):
-            return sess.list_tools(), dict(sess.server_info), sess.protocol_version
-
-        tools, info, proto = _rpc(name, cfg, _do)   # 会话复用：第二次起不再付启动开销
-        return {
-            "server": name,
-            "server_info": info,
-            "protocol_version": proto,
-            "count": len(tools),
-            "tools": [{
-                "name": t.get("name"),
-                "description": (t.get("description") or "")[:800],
-                "input_schema": t.get("inputSchema") or {},
-            } for t in tools],
-        }
-    except Exception as e:
-        return _client_error(e, "mcp_list_tools(%s)" % (server or "default"))
+    name, cfg = _resolve_cfg(server)
+    result, server_info = _rpc(
+        name, cfg,
+        lambda s: (s.call_tool(str(tool_name).strip(), args), dict(s.server_info)))
+    text = _render_content(result)
+    out: Dict[str, Any] = {
+        "server": name,
+        "server_info": server_info,
+        "tool": tool_name,
+        "is_error": bool(result.get("isError")),
+        "content": text,
+    }
+    if result.get("structuredContent") is not None:
+        out["structured"] = result.get("structuredContent")
+    return out
 
 
-def mcp_call_tool(tool_name: str, arguments: str = "",
-                  server: str = "") -> Union[Dict[str, Any], ToolResult]:
-    """调用 MCP 服务器上的一个工具（tools/call），返回它的文本结果。
-
-    先用 mcp_list_tools 查工具名与入参 Schema；arguments 传**JSON 对象字符串**，
-    键名与 Schema 一致（如 '{"timezone": "Asia/Shanghai"}'）。服务器返回 isError=true
-    时本工具判失败。
-
-    Args:
-        tool_name: 服务器上的工具名（见 mcp_list_tools）。
-        arguments: 入参 JSON 对象字符串，留空表示无参数。
-        server: 服务器名；留空用默认服务器。
-
-    Returns:
-        调用结果：server、server_info、tool、is_error、content（文本正文）、structured
-        （服务器结构化结果，若有）；失败返回 ToolResult(success=False)。
-    """
-    name_for_log = "%s@%s" % (tool_name, server or "default")
-    try:
-        if not str(tool_name or "").strip():
-            return ToolResult(success=False, error="tool_name 不能为空（先用 mcp_list_tools 查询）")
-        args: dict = {}
-        if isinstance(arguments, dict):          # 模型偶尔直接给对象
-            args = arguments
-        elif isinstance(arguments, str) and arguments.strip():
-            try:
-                parsed = json.loads(arguments)
-            except json.JSONDecodeError as e:
-                return ToolResult(success=False, error="arguments 不是合法 JSON：%s" % e)
-            if not isinstance(parsed, dict):
-                return ToolResult(success=False, error="arguments 必须是 JSON 对象（键值对）")
-            args = parsed
-        elif arguments not in (None, ""):
-            return ToolResult(success=False, error="arguments 只接受 JSON 对象字符串")
-
-        name, cfg = _resolve_cfg(server)
-        result, server_info = _rpc(
-            name, cfg,
-            lambda s: (s.call_tool(str(tool_name).strip(), args), dict(s.server_info)))
-        text = _render_content(result)
-        out: Dict[str, Any] = {
-            "server": name,
-            "server_info": server_info,
-            "tool": tool_name,
-            "is_error": bool(result.get("isError")),
-            "content": text,
-        }
-        if result.get("structuredContent") is not None:
-            out["structured"] = result.get("structuredContent")
-        if out["is_error"]:
-            logger.warning("[mcp] 工具 %s 返回 isError", name_for_log)
-            return ToolResult(success=False, error=text or "MCP 工具返回 isError",
-                              metadata={"server": name, "tool": tool_name})
-        return out
-    except Exception as e:
-        _r = _client_error(e, "mcp_call_tool(%s)" % name_for_log)
-        # 指路（2026-12-12 实测）：模型常把**本地工具面已有**的工具（sector_members/
-        # get_fund_flow 等金融数据工具）当 MCP 工具调 @default 服务器——配置里只有
-        # time/fetch 服务器，根本没有金融工具，白跑 uvx 还撞依赖安装锁。指路纠错。
-        if isinstance(_r, ToolResult) and not _r.success:
-            try:
-                from ._base import ToolProvider
-                _names = ToolProvider.get_or_build().get_functions() or {}
-                if str(tool_name).strip() in _names:
-                    _r.error = ("%s\n【指路】%s 是**本地工具面已有**的工具——"
-                              "直接调用它（不在 MCP 服务器上），不要用 mcp_call_tool。"
-                              % (_r.error, tool_name))
-            except Exception:
-                pass
-        return _r
+__all__ = ["McpConfigError", "McpError", "list_servers", "list_tools", "call_tool"]

@@ -96,8 +96,9 @@ def search_stocks(
     top_n: int = 0,
     presets: bool = False,
 ) -> Union[dict, ToolResult]:
-    """选股：根据自然语言条件（如"PE<20 半导体"）或结构化 filters 从全市场筛选股票，
-    返回代码/名称/行业/价格/PE/PB等；presets=True 时改为返回可用筛选条件清单（字段名/示例）。
+    """**自然语言/条件选股入口**：按 query 或 filters 从全市场筛选，返回代码/名称/行业/价格/PE/PB 等。
+
+    （盘后全市场管道用 `screen_pool`，盘中实时入口用 `screen_candidates`）
 
     Args:
         query: 自然语言选股条件（如 "半导体 净利增长>15%"、"PE在5到20之间"）

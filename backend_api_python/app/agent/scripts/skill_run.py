@@ -300,18 +300,20 @@ def main() -> int:
         try:
             spec = json.loads(sys.argv[2])
         except Exception as e:
-            print(json.dumps({"ok": False, "error": f"arguments 不是合法 JSON: {e}"}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "correctable": True,
+                              "error": f"arguments 不是合法 JSON: {e}"}, ensure_ascii=False))
             return 2
 
     mod_path, allowed, default_fn = registry[name]
     fn_name = str(spec.get("fn") or default_fn)
     if fn_name not in allowed:
-        print(json.dumps({"ok": False, "error":
+        print(json.dumps({"ok": False, "correctable": True, "error":
                           f"fn 不在白名单: {fn_name}（允许: {list(allowed)}）"}, ensure_ascii=False))
         return 2
     kwargs = spec.get("kwargs") or {}
     if not isinstance(kwargs, dict):
-        print(json.dumps({"ok": False, "error": "kwargs 必须是对象"}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "correctable": True,
+                          "error": "kwargs 必须是对象"}, ensure_ascii=False))
         return 2
 
     t0 = time.time()
@@ -349,7 +351,7 @@ def main() -> int:
             try:
                 _overrides = json.loads(_overrides) if _overrides.strip() else None
             except Exception:
-                print(json.dumps({"ok": False, "error":
+                print(json.dumps({"ok": False, "correctable": True, "error":
                                   f"overrides 不是合法 JSON: {_overrides[:80]}"},
                                  ensure_ascii=False))
                 return 2
@@ -357,7 +359,8 @@ def main() -> int:
             _prep = _sp.prepare(_AGENT_ROOT / "skills" / name, name,
                                 _profile, _overrides)
         except ValueError as e:
-            print(json.dumps({"ok": False, "error": f"参数档位错误: {e}"},
+            print(json.dumps({"ok": False, "correctable": True,
+                              "error": f"参数档位错误: {e}"},
                              ensure_ascii=False))
             return 2
         unknown = set(kwargs) - set(sig.parameters)
@@ -367,10 +370,11 @@ def main() -> int:
             allowed = sorted(sig.parameters)
             print(json.dumps({
                 "ok": False,
+                "correctable": True,
                 "error": f"未知参数: {sorted(unknown)}",
                 "hint": f"请只用: {allowed}；一键入口 arguments='{{\"fn\":\"{fn_name}\"}}' 或 arguments=''（全默认）",
                 "report_guide": {
-                    "STEPS": "按 hint 重试 run_skill 一次即可；禁止 read_skill / search_resources / market_flow",
+                    "STEPS": "按 hint 重试 run_skill 一次即可；禁止 read_skill / 重新检索工具 / market_flow",
                     "priority": "支撑与弱转强/强转弱 ≫ 涨跌幅",
                 },
             }, ensure_ascii=False))

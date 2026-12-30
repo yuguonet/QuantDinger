@@ -1,21 +1,19 @@
 # -*- coding: utf-8 -*-
-"""时间实体解析器 v3（2026-09-12）：域特化 + 语义异常澄清。
+"""时间实体解析器 v3（2026-09-12）：域特化 + 只做补充（不做拦截）。
 
 域契约（用户裁定）：
   - domain="finance"：昨天/前天/前一天/明天/后天等相对日词一律按【交易日】口径。
   - domain="general"：自然日口径，不引入任何交易日语义。
 
-澄清契约（2026-09-12 起；2026-09-13 上升为通用设计）：
-  **无法准确判断就应该反问，拿到准确信息才执行**。本解析器不猜——命中歧义时返回
-  clarify_question（见 base.ResolveResult），chat_node 见非空即直接反问用户并
-  **不进入执行**；用户答复作为新消息重新解析，那时歧义已消除，自然走常规流程。
-
-  两类歧义：
-  (a) 语义异常（仅 finance 域，且消息含行情/交易语境词）：相对日词落在非交易日。
-      "今天/当日" + 今天非交易日；"明天/后天/下周X" + 所指日期非交易日。
-      （"昨天/前天"在非交易日说，上一交易日口径无歧义，不问）
-  (b) 时间窗不明（域无关）：**已于 2026-12-09 取消反问（用户拍板）**——整个窗口周期不做校验，
-      只说"最近/近期"也默认窗口 + 标注"可按需调整"，不再打断追问。
+【定位（2026-12-29 用户裁定）：与 stock.py 一样，只做补充，不做拦截】
+  - 解析器只把相对日词**就地标注**进 effective_input（如「昨天(2026-12-14)」、
+    非交易日的「今天(日期，非交易日；最近已收盘交易日=…)」），供模型直接使用；
+  - **不产生 `clarify_question`、不短路整轮执行**：
+      原先的「语义异常澄清」（finance 域行情语境下今天/明天/后天落在非交易日
+      ⇒ 反问"查最近收盘日还是做开盘规划"，chat 阶段直接不进执行）已整体移除——
+      非交易日信息改为**在时间词旁标注**（`_resolve_one` 的 today 分支），是否追问
+      用户由模型在对话里决定。
+  - 2026-12-09 用户拍板取消的「时间窗不明反问」维持取消（默认窗口 + 标注"可按需调整"）。
 """
 from __future__ import annotations
 
@@ -42,15 +40,6 @@ logger = logging.getLogger(__name__)
 from ..domain_registry import entity_to_domain as _entity_to_domain, trading_calendar_domains as _trading_calendar_domains, word_domain_hints as _word_domain_hints
 
 _WEEKDAY_CN = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
-
-
-def _has_trading_context(user_input: str) -> bool:
-    """消息是否含交易日口径领域的语境词（语义异常检测门闩）。"""
-    cal_doms = _trading_calendar_domains()
-    for _rx, _dom in _word_domain_hints():
-        if _dom in cal_doms and _rx.search(user_input):
-            return True
-    return False
 
 _PATTERNS = [
     (re.compile(r"[近这](\d+)\s*个?交易日内?(?:的)?(?:行情|走势|数据|资金|表现)?"), "recent_trade_days"),
@@ -127,58 +116,9 @@ class TimeResolver(EntityResolver):
         except Exception:
             return today
 
-    # 语义异常检测（仅 finance 域）
-    def _detect_anomaly(self, user_input: str, today: str, finish: str):
-        """返回澄清问题字符串；无异常返回 None。
-
-        判定（需消息含行情/交易语境词）：
-          - "今天/当日" + 今天非交易日 → 打回（用户可能是想问最近收盘日，或想在
-            非交易日做盘后规划——两种意图都成立，必须问）
-        """
-        if not _has_trading_context(user_input):
-            return None
-        if re.search(r"(今天|今日|当天)", user_input):
-            try:
-                if not _cal().is_trading_day(today):
-                    prev1 = _shift_trade(today, 1)
-                    next1 = _shift_trade(today, 1, future=True)
-                    return (f"今天（{today}）不是交易日。您是想查询最近已收盘交易日（{prev1}）的行情，"
-                            f"还是做面向下一交易日（{next1}）的开盘规划？")
-            except Exception:
-                return None
-        # 明天/后天/下周X 指向非交易日 → 打回
-        m = re.search(r"(明天|明日|后天|下周)([一二三四五六日天])?", user_input)
-        if m:
-            try:
-                if m.group(1) in ("明天", "明日"):
-                    d = _shift_trade(today, 1, future=True)
-                elif m.group(1) == "后天":
-                    d = _shift_trade(today, 2, future=True)
-                else:
-                    wd_char = m.group(2) or "一"
-                    wd = _WEEKDAY_CN.get(wd_char, 0)
-                    next_mon = datetime.strptime(today, "%Y-%m-%d") - timedelta(
-                        days=datetime.strptime(today, "%Y-%m-%d").weekday()) + timedelta(days=7)
-                    d = _next_weekday_after((next_mon - timedelta(days=1)).strftime("%Y-%m-%d"), wd)
-                if not _cal().is_trading_day(d):
-                    prev1 = _shift_trade(today, 1)
-                    next1 = _shift_trade(today, 1, future=True)
-                    return (f"您提到的「{m.group(0)}」对应 {d}，不是交易日。请确认：是查询最近已收盘"
-                            f"交易日（{prev1}）的数据，还是面向下一交易日（{next1}）做规划？")
-            except Exception:
-                return None
-        return None
-
-    def _clarify(self, user_input: str, question: str,
-                 kind: str = "time_clarify") -> ResolveResult:
-        """构造澄清结果（统一入口；entity_type 一律以 _clarify 结尾）。"""
-        return ResolveResult(
-            entities=[{"type": kind, "question": question}],
-            entity_code="", entity_name="",
-            entity_type=kind,
-            effective_input=f"{user_input} 【时间待澄清】{question}",
-            clarify_question=question,
-        )
+    # _detect_anomaly / _clarify 已于 2026-12-29 按用户裁定移除（time.py 只做补充、
+    # 不做拦截）：非交易日不再反问，改为在时间词旁标注（见 _resolve_one 的 today 分支
+    # 与下方"无时间词"锚点）。
 
     # _vague_window_question 已于 2026-12-09 取消（用户拍板：整个窗口周期不做校验，
     # 默认窗口 + 标注"可按需调整"，不再反问）。原实现（含放行正则/5-10-20-60 反问）一并移除。
@@ -203,14 +143,9 @@ class TimeResolver(EntityResolver):
         today = self._today()
         finish = self._finish(today) if finance else today
 
-        # 澄清优先于常规标注（通用契约：无法准确判断就反问，不猜）
-        if finance:
-            # (a) 语义异常：相对日词落在非交易日（如周六问“今天行情”）
-            _q = self._detect_anomaly(user_input, today, finish)
-            if _q:
-                logger.info("[TimeResolver] 语义异常反问: %s", _q[:80])
-                return self._clarify(user_input, _q)
-        # (b) 时间窗不明：已于 2026-12-09 取消反问——窗口周期不做校验，默认窗口 + 标注，不再问。
+        # 2026-12-29 用户裁定：只做补充、不做拦截——原「语义异常澄清」（非交易日反问）
+        # 已移除；非交易日信息改由下方时间词内联标注承载（_resolve_one 的 today 分支）。
+        # （时间窗不明反问已于 2026-12-09 取消：窗口周期不做校验，默认窗口 + 标注。）
 
         edits: list = []      # (start, end, inline_text) —— 就地内联标注
         seen = set()

@@ -742,6 +742,21 @@ qd_agent 两处主判定点（回炉 `_failed`、收尾过滤）与 `qd_aftercar
 
 ⚠️ 副作用需接受：非交易日问「今天买什么股票好」会被反问。
 
+> **（2026-12-29 用户裁定）`StockResolver` 只做补充、不做闸门**：不再产生任何
+> `clarify_question`——零命中（「分析兴齐眼要」）与多候选歧义（「分析平安」）一律
+> 不反问、不猜首个，只跳过该片段，能确定的实体照常补充进 `effective_input`；
+> 原零命中澄清词表（`clarify_intent`/`clarify_exclude`）与 `QD_RESOLVER_CLARIFY_MISS`
+> 开关一并移除。`tests/test_resolver_clarify_miss_20261228.py`（app/agent 外，禁改边界）
+> 的零命中澄清断言与此裁定冲突，待在用户授权后清理。
+
+> **（2026-12-29 用户裁定）`TimeResolver` 同样只做补充、不做拦截**：删除「语义异常
+> 澄清」（finance 域行情语境下「今天/明天/后天/下周X」落在非交易日 ⇒ 反问
+> "查最近收盘日还是做开盘规划"），非交易日信息改为时间词旁内联标注
+> （「今天(日期，非交易日；最近已收盘交易日=…)」）；时间窗不明反问早已取消
+> （2026-12-09）。至此 stock.py / time.py 均不再产生 `clarify_question`；
+> 唯一残留的 clarify 来源是 `bridge._degraded_clarify`（解析异常 + strict 域 + 标代码形态）。
+> 上一条 ⚠️「非交易日问『今天买什么股票好』会被反问」随之失效。
+
 ### 3.7 grounding gate
 
 结论中的数字必须能在本轮工具输出（`_observation_corpus()`）里溯源；无法溯源的数字改写为"未获取"并说明缺失口径。

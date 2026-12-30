@@ -11,3 +11,6 @@
 命中才注入。代价：问法太偏时预选可能选不中 ⇒ 靠域词典关键词覆盖 + 两层兜底
 （planner 原文回收 → 域兜底 fallback_domain_tools）。
 """
+
+TOOLS_VIA_CODE = True  # 2026-12-29：本域工具只走 code_call（不下发直调 schema）
+

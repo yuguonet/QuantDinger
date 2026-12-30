@@ -668,6 +668,16 @@ def test_14_demo_task_discipline():
     # 历史数字矛盾条款已合并(单一口径:锚点本轮复核/非锚点带轮次标注续用)
     check("历史引用格式统一(P1-A2 合并矛盾条款)",
           "来源轮次+数据时点" in txt and "必须本轮复核" in txt)
+    # 2026-12-29 回归：并行取数 + 不截断手写解析 + 日期不自查
+    check("代码通道要求并发",
+          "互不依赖的取数必须并发" in txt and "parallel_call" in txt)
+    check("禁止截断后手写解析",
+          "禁止手写 JSON" in txt and "read_artifact" in txt)
+    check("日期/交易日不自查",
+          "日期/交易日**不自查**" in txt)
+    core_txt = (_P(__file__).resolve().parent.parent / "prompts" / "qd_core_base.txt").read_text(encoding="utf-8")
+    check("系统环境注入当前日期",
+          "当前日期" in core_txt and "{{today}}" in core_txt)
 
 
 def test_16_web_search_registered_as_common():
@@ -691,7 +701,9 @@ def test_16_web_search_registered_as_common():
     # 防止有人把已删工具悄悄加回工具面。
     check("format_result 已移出工具面（mimo 原生接管）", "format_result" not in names,
           str(names))
-    check("发现工具已挂", {"list_resources", "search_resources", "activate_tools"} <= set(names),
+    check("发现工具已收敛（仅 activate_tools 保留直调）",
+          "activate_tools" in set(names)
+          and not ({"list_resources", "search_resources"} & set(names)),
           str(names))
     check("旧发现动词已从工具面摘除（v52 统一口接管）",
           not ({"list_tools", "search_tools", "list_skills",
@@ -769,7 +781,7 @@ def test_18_activate_and_auto_activate():
     import asyncio
     from app.agent.qd_service import QDAgentService
     from app.agent.tools.exec_tools import activate_tools
-    from app.agent.tools.resource_catalog import _search_tools as search_tools
+    from app.agent.runtime.discovery import search_resources
 
     svc = QDAgentService(model=ScriptedModel([{"content": "ok"}]),
                          agent_config={"tools": []})
@@ -813,7 +825,7 @@ def test_18_activate_and_auto_activate():
         print("  [SKIP] 无未激活的注册表工具可测（名单漂移由 test_23 词典自检覆盖）")
         PASS.append("SKIP")
     # search_tools 能检索（无 agent 上下文时退化不激活）
-    out = search_tools("资金流", count=3, _context=ctx)
+    out = search_resources("资金流", count=3, _context=ctx)
     check("search_tools 有输出", isinstance(out, str) and len(out) > 10, str(out)[:120])
 
 
@@ -830,11 +842,11 @@ def test_19_availability_probe():
           isinstance(ws.get("available"), bool) and bool(ws.get("reason")), str(ws)[:200])
 
     svc = QDAgentService(model=ScriptedModel([{"content": "ok"}]),
-                         agent_config={"tools": [], "service_availability": {"search_knowledge": False}})
+                         agent_config={"tools": [], "service_availability": {"demo_service": False}})
     asyncio.run(svc.chat("hi", session_id="s19"))
     agent = svc._get_agent("s19")
     text = agent._tool_face._tool_availability_text()
-    check("可用性写进系统提示变量", "web_search" in text and "search_knowledge" in text, text[:200])
+    check("可用性写进系统提示变量", "web_search" in text and "demo_service" in text, text[:200])
     sys_msg = next(m["content"] for m in agent.messages if m.get("role") == "system")
     check("系统提示含可用性小节", "工具可用性" in sys_msg and "不可用" in sys_msg)
 
@@ -1005,8 +1017,9 @@ def test_24_tool_grading():
                and not n.startswith("_")}
         leaked = sorted(registered & pub)
         check(f"{_label}的公开函数一律不是工具", not leaked, f"leaked={leaked}")
-    check("必选层仍保留真工具（统一发现口 + 记忆）",
-          {"list_resources", "search_resources", "activate_tools", "recall"} <= common,
+    check("必选层仍保留真工具（按需激活口）",
+          {"activate_tools"} <= common
+          and not ({"list_resources", "search_resources"} & common),
           str(sorted(common)))
     check("旧发现动词已从必选层摘除（v52 统一口接管）",
           not ({"list_tools", "search_tools", "list_skills",

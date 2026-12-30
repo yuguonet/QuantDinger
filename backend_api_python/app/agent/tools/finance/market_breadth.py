@@ -750,7 +750,7 @@ def market_breadth(index_codes: str = "000001.SH,399001.SZ,399006.SZ,000688.SH",
                    with_context: bool = True,
                    with_news: bool = True
                    ) -> Dict[str, Any]:
-    """市场实时事实：全市场涨跌家数 + 涨停/跌停家数 + 主要指数涨幅 + 分维度强弱档。
+    """**市场语境入口**：全市场涨跌家数+涨停/跌停家数+主要指数涨幅+分维度强弱档，只给事实不下结论。
 
     另附**市场语境**（with_context=True 默认）：`market` = 涨停/跌停/炸板/炸板率/
     主力净额/资金方向/5 日序列(方向+累计)/cautious（数据日口径）；`sector_focus` =

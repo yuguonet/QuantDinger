@@ -92,4 +92,28 @@ def discover_all_tool_classes() -> dict[str, type[BaseTool]]:
     return out
 
 
-__all__ = ["discover_common_tool_classes", "discover_all_tool_classes"]
+def code_only_tool_domains() -> set[str]:
+    """扫描 `tools/<domain>/__init__.py` 的 `TOOLS_VIA_CODE=True` 标记。
+
+    2026-12-29 用户裁定「内核外部全部不直调」：域插件在自己的包 `__init__`
+    声明只走代码通道（`code_call` 的 `tools.<name>(**params)`），框架只读标记、
+    不写任何域名（约束 #2）。声明即契约：新增 code-only 域只改该域 `__init__.py`。
+    """
+    out: set[str] = set()
+    for sub in sorted(_TOOLS_DIR.iterdir()):
+        if not sub.is_dir() or sub.name.startswith(("_", ".")):
+            continue
+        if not (sub / "__init__.py").is_file():
+            continue
+        try:
+            pkg = importlib.import_module(f"{_TOOLS_PKG}.{sub.name}")
+            if bool(getattr(pkg, "TOOLS_VIA_CODE", False)):
+                out.add(sub.name)
+        except Exception as exc:  # noqa: BLE001 —— 单个域包失败不影响其他域
+            logger.warning("[tools.discovery] 读取 %s 的 TOOLS_VIA_CODE 失败: %s",
+                           sub.name, exc)
+    return out
+
+
+__all__ = ["discover_common_tool_classes", "discover_all_tool_classes",
+           "code_only_tool_domains"]

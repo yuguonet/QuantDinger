@@ -32,7 +32,7 @@ def check(action: dict, task_mode: str,
                       f"（任务类型=方法论），工具 {name}（域 {dom}）"
                       "属数据取证——本轮不执行。请基于已注入的技能框架与"
                       "检索结果直接合成方法论交付；确需示例数据演示时，"
-                      "用 search_resources 检索知识库，或如实标注"
+                      "用 [工具目录] 或 code_call 调内部检索组件，或如实标注"
                       "「该维度以示例数据演示」并说明数据缺口。"),
             "success": False,
             "metadata": {"tool": name, "methodology_gate": True,

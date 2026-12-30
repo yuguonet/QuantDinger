@@ -33,29 +33,24 @@ _CACHE_TTL = float(os.getenv("QD_TOOL_PROBE_TTL", "600"))  # 秒
 
 
 def _load_web_search_module():
-    """取同包的 web_search_tools 模块。
-
-    【2026-10-13·P5】原本是「裸名 + app.agent 全名」双名兜底，改造后两种都不成立
-    （本目录不再进 sys.path，且 `app.agent` 已改名指向新版骨架）。包内相对导入
-    是唯一正解，不需要兜底：取不到就是模块真的缺失。
-    """
+    """取 web_search 能力组件（retrieve.web_search）。"""
     try:
-        from . import web_search_tools as m  # type: ignore
+        from ..retrieve import web_search as m  # type: ignore
         return m
     except Exception:
         return None
 
 
 def _probe_web_search() -> Dict[str, Any]:
-    """web_search 可用性：委托 web_search_tools._probe_self() 探测引擎配置。
+    """web_search 可用性：委托 retrieve.web_search.probe_self() 探测引擎配置。
 
-    引擎名只定义在 web_search_tools 内，此处不碰——改引擎只需改那边。
+    引擎名只定义在 retrieve/web_search.py 内，此处不碰——改引擎只需改那边。
     """
     m = _load_web_search_module()
     if m is None:
-        return {"available": False, "reason": "web_search_tools 模块不可用", "engines": {}}
+        return {"available": False, "reason": "web_search 组件不可用", "engines": {}}
 
-    info = m._probe_self()
+    info = m.probe_self()
 
     # 真实连通性探测（可选）：配置说可用 ≠ 打得通（KEY 失效/欠费/被墙都是常见态）
     if info["available"] and os.getenv("QD_TOOL_PROBE_LIVE", "").lower() in ("1", "true", "yes"):

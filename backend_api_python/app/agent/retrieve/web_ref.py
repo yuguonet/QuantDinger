@@ -190,7 +190,7 @@ def fetch_reference(query: str, *, n: Optional[int] = None,
     if cached is not None:
         return cached
     try:
-        from ..tools.web_search_tools import web_search
+        from .web_search import web_search
         res = web_search(q, count=nn, freshness="")
         text = format_text(res, limit=limit, n=nn)
         out = {

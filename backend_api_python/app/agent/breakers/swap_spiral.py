@@ -28,8 +28,11 @@ def check(action: dict, ctx: RunContext) -> Optional[str]:
     ctx.last_tool_streak = ls
     if name != "bash" and ls >= 5 and name not in ctx.spiral_notified:
         ctx.spiral_notified.add(name)
+        _extra = ("若是代码/文件探查：把剩余独立读取/搜索/打印合并进一个 snippet 一次跑完，"
+                  "不要一次只查一个路径/字段；若是取数：多标的/多条件一次传完。"
+                  if name == "code_call" else "改用一次批量（runner/多 codes 一次传完）、")
         return (f"（换参螺旋断路）你已连续 {ls} 次调用 {name}（换着参数反复试）却未见收敛——"
-                "停止换关键词/换条件穷举。改用一次批量（runner/多 codes 一次传完）、"
+                "停止换关键词/换条件穷举。" + _extra +
                 "或从已有结果直接交付；缺的维度在结论里如实标注「该维度未获取」，"
                 "不要再开新一轮相同工具的换参试探。")
     return None

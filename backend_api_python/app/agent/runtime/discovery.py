@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """list_resources / search_resources —— 统一发现层（v52，2026-10-22 方案 §1-§8 + §12 v2）。
 
 【定位】把 list_tools/search_tools/list_skills 等旧发现动词收敛为 2 个统一口：
@@ -43,8 +43,9 @@ tools/skill_tools.py 两个文件已删除（备份见 del/tools_merge_20261022/
     read/write/edit/... 不在 provider.search 检索范围，漏补检 = 移出必注入层后
     "搜也搜不到"。
   - kind 非法值 fail-fast 返回合法值列表（P1-4，报错风格对齐 skill_run 的白名单）。
-  - 本文件被 tools/scan_directory 自动注册为普通工具：公开函数只有
-    list_resources/search_resources 两个，其余一律 _ 前缀。
+  - 2026-12-29 起本模块是 runtime 组件（不在 tools/ 扫描面）：公开函数
+    list_resources/search_resources 供 code_call / 内部复用，不再注册为模型直调工具
+    （模型工具发现由 [工具地图]/[工具目录]/[技能目录] 承担）。
   - `_context` 由 FnToolAdapter 注入（下划线前缀不进 schema，模型看不到），用于
     拿 agent（激活登记 / tool 条目 state 判定 / 注册表补检）；直接脚本调用时可省略。
 """
@@ -59,7 +60,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 def _provider():
     """取全局 provider（与 QDAgent 扫描同源同口径 —— 否则根目录/子域工具会对不上）。"""
-    from ._base import ToolProvider
+    from ..tools._base import ToolProvider
     return ToolProvider.get_or_build()
 
 
@@ -148,6 +149,7 @@ def _list_tools(domain: str = "", query: str = "", limit: int = 40, _context: An
         names = names[: max(1, limit)]
     import inspect
     core_names = set(getattr(agent, "_core_names", None) or ()) if agent else set()
+    code_only = set(getattr(agent, "_code_only_names", None) or ()) if agent else set()
     lines = [f"工具清单（{len(names)}/{total}，domain='{domain or 'common'}'）："]
     for n in names:
         fn = p.get(n)
@@ -164,7 +166,8 @@ def _list_tools(domain: str = "", query: str = "", limit: int = 40, _context: An
                 sig_str = ", ".join((params.get("properties") or {}).keys())
             except Exception:
                 sig_str = ""
-            mark = "" if n in core_names else "[未激活] "
+            mark = ("[仅代码] " if n in code_only
+                    else ("" if n in core_names else "[未激活] "))
             lines.append(f"  - {mark}{n}({sig_str}) — {desc}")
             continue
         desc = (inspect.getdoc(fn) or "").strip().split("\n")[0][:100]
@@ -175,11 +178,15 @@ def _list_tools(domain: str = "", query: str = "", limit: int = 40, _context: An
                 pname for pname in sig.parameters if not pname.startswith("_"))
         except Exception:
             sig_str = ""
-        lines.append(f"  - {n}({sig_str}) — {desc}")
+        mark = "[仅代码] " if n in code_only else ""
+        lines.append(f"  - {mark}{n}({sig_str}) — {desc}")
     lines.append("按需域（默认未激活，需 search_resources/activate_tools）：")
     lines.append(_domains_overview(p, agent))
     if domain != "all":
-        lines.append("提示：domain='all' 可看全部；按需层工具须 activate_tools 激活后才能调用。")
+        hint = "提示：domain='all' 可看全部；按需层工具须 activate_tools 激活后才能调用。"
+        if code_only:
+            hint += "标记 [仅代码] 的工具不直调（无 schema）：用 code_call 写 tools.<name>(**params)。"
+        lines.append(hint)
     return "\n".join(lines)
 
 
@@ -248,17 +255,22 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
                 f"或改用具体工具名（get_kline/get_realtime_quote 等）。")
 
     agent = agent0
+    code_only = set(getattr(agent, "_code_only_names", None) or ()) if agent is not None else set()
     activated: List[str] = []
     if agent is not None and hasattr(agent, "activate_tools"):
-        res = agent.activate_tools(names[:_AUTO_ACTIVATE_MAX], source="auto")
+        _to_activate = [n for n in names if n not in code_only][:_AUTO_ACTIVATE_MAX]
+        res = agent.activate_tools(_to_activate, source="auto")
         activated = list(res.get("activated", []))
 
     import inspect
     # P1-5①（2026-12-15 数据诚实性）：超容淘汰如实记——names 超出激活上限的名额
     # 被预算淘汰（展示但未激活），显式告知（模型据此不再重试调用已淘汰工具）。
-    _evicted = names[_AUTO_ACTIVATE_MAX:] if len(names) > _AUTO_ACTIVATE_MAX else []
+    _normal_names = [n for n in names if n not in code_only]
+    _evicted = _normal_names[_AUTO_ACTIVATE_MAX:] if len(_normal_names) > _AUTO_ACTIVATE_MAX else []
+    _n_code = sum(1 for n in names if n in code_only)
     lines = [f"命中 {len(names)} 个"
              + (f"（超容淘汰 {len(_evicted)} 个：{'、'.join(_evicted[:5])}——预算只激活前 {_AUTO_ACTIVATE_MAX} 个）" if _evicted else "")
+             + (f"（其中仅代码调用 {_n_code} 个）" if _n_code else "")
              + f"，展示 {len(names)} 个，已激活 {len(activated)} 个："]
     for n in names:
         # （T1·）provider 没有的工具走注册表取描述（mimo 原生的
@@ -288,12 +300,18 @@ def _search_tools(query: str, domain: str = "", count: int = 8, _context: Any = 
                 sig_str = ", ".join((params.get("properties") or {}).keys())
             except Exception:
                 sig_str = ""
-        mark = "[已激活]" if n in activated else "[未激活]"
+        if n in code_only:
+            mark = "[仅代码]"
+        else:
+            mark = "[已激活]" if n in activated else "[未激活]"
         lines.append(f"  {mark} {n}({sig_str}) — {desc}")
     # 仅当本轮一个都没激活时才提示（原先误写成 for-else：循环内无 break ⇒ 恒执行，
     # 与上方 [已激活] 标记自相矛盾）。
-    if not activated:
+    if not activated and not _n_code:
         lines.append("未自动激活：请用 activate_tools 点名激活后再调用。")
+    elif _n_code:
+        lines.append("标记 [仅代码] 的工具不直调（无 schema）：用 code_call 写 "
+                     "tools.<name>(**params)；其余按需工具用 activate_tools 激活。")
     return "\n".join(lines)
 
 

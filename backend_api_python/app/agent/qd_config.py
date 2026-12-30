@@ -231,7 +231,7 @@ def _default_tool_specs() -> List[dict]:
     【为什么不再点名具体工具/领域（2026-12-22）】旧版由本文件持有
     `QD_CODE_TOOL_NAMES` / `QD_COMMON_TOOL_NAMES` 两个名单，等于在主框架里写死
     "编码域有哪些工具、公共域有哪些工具"：新增一个领域目录就得回来改这里，与
-    该域自己的 `tools/<域>/` 拔插点脱钩（违反 docs/约束.md 第 2 条）。现改为
+    该域自己的 `tools/<域>/` 拔插点脱钩（违反 app/agent/约束.md 反领域耦合条）。现改为
     **扫描即注册**：名字来自 `discover_all_tool_classes()`（目录即域，域由类的
     `.domain` 携带）⇒ 本函数零工具名、零域名，新增/删除工具文件即时生效。
 
@@ -596,7 +596,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     # 压缩后保留最近工具原文的总字节/字符预算（由工作窗口派生；legacy 8000）。
     compaction_tail_max_chars: int = field(
         default_factory=lambda: _AgentBudgetConfig.from_env().compact_tail_chars)
-    # 服务级可用性事实（由启动装配层注入，如 {"search_knowledge": retriever is not None}）
+    # 服务级可用性事实（由启动装配层注入，如 {"web_search": False}）
     service_availability: dict = field(default_factory=dict)
     # 上下文感知：MimocodeAgent 原生 <context_usage> + Compact 已覆盖；
     # wrap_up 提示保留但默认关（避免双重催收）。

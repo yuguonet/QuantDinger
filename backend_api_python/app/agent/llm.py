@@ -366,7 +366,8 @@ def clear_model_cache() -> None:
 
 
 # [LLM #N] 调用画像（重做：只包 query 公共入口）
-# 用户要求：每次 LLM 调用显示输入/输出长度、tokens、耗时，用 ===== 分隔。
+# 用户要求：每次 LLM 调用显示模型/流式/耗时/消息数/工具名/tokens，用 ===== 分隔；
+# 输入输出字符数对排障无信息量，不显示。
 # 【为什么不碰 _query】用户裁定「不拦截 mimoagent、走生产 SDK」——禁止覆盖
 # `OpenAIChatModel._query` / 替换模型类。这里只 **decorate 公共 `query`**：
 # 原方法原样委托（tenacity/流式/token 记账全在 mimo 内部不动），外层做观测。
@@ -387,7 +388,7 @@ def _snap_tokens(model: Any) -> tuple[int, int, Optional[int]]:
 
 
 def _log_llm_call(model: Any, seq: int, messages: Sequence[dict],
-                  in_chars: int, out_chars: int, before: tuple,
+                  before: tuple,
                   elapsed_s: float, err: str,
                   attempts: int = 0, tool_names: str = "") -> None:
     """打一次 ===== 分隔的调用画像。失败也打（err 非空）。
@@ -419,16 +420,18 @@ def _log_llm_call(model: Any, seq: int, messages: Sequence[dict],
                 att_part += " [!]重试"
         lines = [
             bar,
-            "[LLM #%d] %s stream=%s elapsed=%.2fs msgs=%d%s%s" % (
+            "[LLM #%d] %s stream=%s elapsed=%.2fs msgs=%d%s%s%s" % (
                 seq, name, stream_on, elapsed_s, len(list(messages or [])),
-                att_part, ("  ERR=" + err) if err else ""),
-            "  输入: chars=%s   输出: chars=%s%s" % (
-                f"{in_chars:,}", f"{out_chars:,}" if out_chars else "—",
-                ("  tools=[" + tool_names + "]") if tool_names else ""),
-            "  tokens: prompt=%s completion=%s total=%s cache_read=%s  (%.1f tok/s out)" % (
-                f"{d_in:,}", f"{d_out:,}", f"{total:,}", cache_part, rate),
-            bar,
+                att_part,
+                (" tools=[%s]" % tool_names) if tool_names else "",
+                ("  ERR=" + err) if err else ""),
         ]
+        # 2026-12-29 收紧：输入/输出字符数对排障无信息量，去掉；工具名并入首行，
+        # 一眼看清本轮 LLM 调了什么（尤其 code_call/read_artifact 的步数膨胀）。
+        lines.append(
+            "  tokens: prompt=%s  completion=%s  total=%s  cache_read=%s  (%.1f tok/s out)" % (
+                f"{d_in:,}", f"{d_out:,}", f"{total:,}", cache_part, rate))
+        lines.append(bar)
         logger.info("\n".join(lines))
     except Exception:
         pass
@@ -485,18 +488,11 @@ def _wrap_query_logging(model: Any) -> Any:
         before = _snap_tokens(model)
         attempt_state.n = 0
         attempt_state.errors = 0
-        try:
-            in_chars = sum(len(str(m.get("content") or ""))
-                           for m in (messages or []) if isinstance(m, dict))
-        except Exception:
-            in_chars = 0
         err = ""
-        out_chars = 0
         tool_names = ""
         try:
             payload = original(messages, **kwargs)
             try:
-                out_chars = len(str((payload or {}).get("content") or ""))
                 tcs = (payload or {}).get("tool_calls") or []
                 names = []
                 for tc in tcs:
@@ -532,7 +528,7 @@ def _wrap_query_logging(model: Any) -> Any:
             raise
         finally:
             try:
-                _log_llm_call(model, seq, messages, in_chars, out_chars,
+                _log_llm_call(model, seq, messages,
                               before, _perf_counter() - t0, err,
                               attempts=attempt_state.n,
                               tool_names=tool_names)

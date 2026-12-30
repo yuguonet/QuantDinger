@@ -6,7 +6,7 @@
 链路里「市况 → 命中率」的原料全部存在，但从来没汇合到决策口：
 
     regime/vol_bucket   chain/context_frame（每日盘后落帧）
-    逐票 T+N 判定       qd_agent_traces（data_source='market-screener'）
+    逐票 T+N 判定       qd_agent_traces（data_source=<来源名>）
     条件分格             chain/evidence.condition_key（regime|vol_bucket）
     ↑ 以上都在跑
     ✗ 但没有一处把「当前这一格的胜率」在 pre_plan 时刻告诉模型
@@ -19,7 +19,7 @@
 
 · 分格键 = (regime, vol_bucket)，与 `chain/evidence` 同源；
 · 对错 = `qd_agent_traces.correct`（由 evaluator 按 `factors.expect` 判定，
-  见 `market-screener/scripts/run.py::_EXPECT_BY_VERDICT`）；
+  见对应技能脚本的档位→expect 映射）；
 · 样本量按**独立天数**计（同一天几十只票不是一个独立样本，此口径与
   `chain/calib_feed` 的「折算簇数」同哲学：同批次票只算一天）。
 · 低于 `QD_CARD_RWR_MIN_DAYS` 天 ⇒ **不注入**（只记 metric）。

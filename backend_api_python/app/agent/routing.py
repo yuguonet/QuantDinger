@@ -30,7 +30,7 @@ from .domain_profiles import load_profile, registered_domains
 # 域判定路由词（设计坑 2：跨域路由词留框架作路由基础设施，不进单卡）。
 # 本表只留无卡片域的路由行（code/data 以 enabled=False 预留，翻开关时补卡片即可）。
 # CONSTRAINT-EXCEPTION: C2 —— 词面路由基础设施；code/data 暂无卡片以 enabled=False
-# 预留，待补 data 卡片后迁 domain_keywords（已登记 agent约束规范.md 附录 B）。
+# 预留，待补 data 卡片后迁 domain_keywords（原登记附录已归档，待迁入 app/agent/约束.md）。
 _ROUTING_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "code": ("写代码", "写个", "函数", "脚本", "跑马灯", "报错", "bug", "实现一下",
              "python", "javascript", "vue", "组件", "接口", "重构"),

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """finance 域 Alpha158 因子计算核（2026-12-28 从仓库根 `p0a_gbdt/alpha158_db.py` 迁入）。
 
-【为什么搬进来】`docs/约束.md` 第 18 条：运行时可读路径只允许 agent 子树。
+【为什么搬进来】`app/agent/约束.md` 运行时路径条：运行时可读路径只允许 agent 子树。
 p0a_gbdt 原在仓库根，属离线实验目录（Docker build context = backend_api_python），
 生产 agent 读不到 ⇒ 预测能力只能留在离线。项目使命是「历史分析 + 未来预测」，
 尾部分类模型的推理必须常驻生产，故计算核 + 模型资产迁入本子树；

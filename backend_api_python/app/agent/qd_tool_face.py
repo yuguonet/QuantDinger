@@ -125,12 +125,12 @@ class ToolFaceService:
 
     # 工具分层
     def _partition_tools(self) -> tuple:
-        """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states)。
+        """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states, code_only)。
 
         ★ T7 接线（2026-10-17，审计 G1）：分层不再裸读 config.on_demand_tools，
-        而是经 `tool_connect_overrides()` 叠加 `QD_TOOL_CONNECT` 覆盖——
-        此前读口零消费方，改 env 对工具面零效果（哑炮，`tmp/t7_improvement_gaps_
-        20261017.md` G1）。推导链（单一推导；states 供 tool_face 快照复用）：
+          而是经 `tool_connect_overrides()` 叠加 `QD_TOOL_CONNECT` 覆盖——
+          此前读口零消费方，改 env 对工具面零效果（哑炮，`tmp/t7_improvement_gaps_
+          20261017.md` G1）。推导链（单一推导；states 供 tool_face 快照复用）：
           base     = name ∈ config.on_demand_tools ? deferred : resident
                      （显式 config 口径优先于 env 默认——刻意优先级）
           override = QD_TOOL_CONNECT 覆盖（**组级条目先经 tool_groups
@@ -139,14 +139,27 @@ class ToolFaceService:
           之后     = resident 走既有规则（extra_core→core / BaseTool 按 domain
                      （""/common→core，业务域→on_demand）/
                      domain∈CORE_TOOL_DOMAINS→core / 其余 on_demand）
+          code_only = QD_CODE_ONLY_TOOLS 开启时，`tools/<域>/__init__.py` 声明
+                     `TOOLS_VIA_CODE=True` 的域函数工具（requires_confirm 例外）：
+                     不进 core/on_demand、不可 activate_tools；只经 code_call 调。
         ★ 默认 env 下与改造前逐位一致——v6 分层测试 + p9 基线是判据。
         """
         forced_on_demand = set(self._host.config.on_demand_tools or ())
         overrides = expand_overrides(tool_connect_overrides(),
                                      group_members(self._host.tool_registry))
+        # code-only 域由插件自声明（框架不写域名）；开关关闭时为空集=旧行为。
+        code_only_domains: set = set()
+        try:
+            from .agent_config import ObserveConfig
+            if ObserveConfig.from_env().code_only_tools:
+                from .tools._discovery import code_only_tool_domains
+                code_only_domains = code_only_tool_domains()
+        except Exception:              # noqa: BLE001 —— 读取失败按旧分层（fail-open）
+            code_only_domains = set()
         core: List[str] = []
         on_demand: List[str] = []
         disabled: List[str] = []
+        code_only: List[str] = []
         states: dict = {}
         for name in self._host.tool_registry.list_tools():
             try:
@@ -176,6 +189,15 @@ class ToolFaceService:
             if state == "disabled":
                 disabled.append(name)   # 注册表与 defs 仍在 ⇒ 回退可救（§8.3）
                 continue
+            # 2026-12-29：code-only 域的函数工具（requires_confirm 例外，交易确认闸
+            # 仍需直调 schema 走人工确认）。不进 core/on_demand、不可激活；调用
+            # 只经 code_call 的 tools.<name>(**params)，直调由 execute_action 改道。
+            if (code_only_domains and isinstance(tool, FnToolAdapter)
+                    and domain in code_only_domains
+                    and not getattr(tool, "requires_confirm", False)):
+                code_only.append(name)
+                states[name] = "code_only"
+                continue
             if state == "deferred":
                 on_demand.append(name)
                 continue
@@ -199,7 +221,7 @@ class ToolFaceService:
                 core.append(name)
             else:
                 on_demand.append(name)
-        return core, on_demand, disabled, states
+        return core, on_demand, disabled, states, code_only
 
     def _sync_tool_tiers(self) -> None:
         """快照工具定义并按域切分必注入层 / 按需层 / 禁用层。
@@ -226,10 +248,11 @@ class ToolFaceService:
         【为什么不重建 defs】`_defs_by_name` 是全量 schema 快照，与 T7 状态
         无关；本方法只做 O(工具数) 的字符串/集合比较，零网络零 schema 序列化。
         """
-        core, on_demand, disabled, states = self._partition_tools()
+        core, on_demand, disabled, states, code_only = self._partition_tools()
         self._host._core_names = core
         self._host._on_demand_names = on_demand
         self._host._disabled_names = disabled
+        self._host._code_only_names = code_only
         self._host._connect_states = states
 
     def reset_run_activation(self) -> None:
@@ -282,15 +305,20 @@ class ToolFaceService:
                 f"expect one of {sorted(_ACTIVATION_SOURCE_RANK)}")
         rank = _ACTIVATION_SOURCE_RANK[source]
         cap = max(1, int(self._host.config.max_active_domain_tools))
-        activated, already, unknown, disabled = [], [], [], []
+        activated, already, unknown, disabled, code_only = [], [], [], [], []
         src = self._src_map()
         off = set(getattr(self._host, "_disabled_names", None) or [])
+        only_code = set(getattr(self._host, "_code_only_names", None) or [])
         for n in (names or []):
             n = str(n).strip()
             if not n:
                 continue
             if n in off:
                 disabled.append(n)
+            elif n in only_code:
+                # 2026-12-29：code-only 工具不进 schema，不可激活；模型应用 code_call
+                # 写 tools.<name>(**params)（直调会被改道）。
+                code_only.append(n)
             elif n not in self._host._defs_by_name:
                 unknown.append(n)
             elif n in self._host._core_names or n in self._host._activated:
@@ -312,7 +340,7 @@ class ToolFaceService:
             self._host._activated.pop(idx)
         # W-03（2026-12-26）：点名激活未命中（unknown=注册表无此工具 / disabled=被
         # QD_TOOL_CONNECT 禁用）时留文本归因——否则 trace 只见"激活 0 个"看不出原因。
-        if unknown or disabled:
+        if unknown or disabled or code_only:
             try:
                 from .utils.miss_attrib import record_miss
                 _why = []
@@ -320,6 +348,9 @@ class ToolFaceService:
                     _why.append("注册表无此工具: " + ",".join(unknown))
                 if disabled:
                     _why.append("已禁用(QD_TOOL_CONNECT): " + ",".join(disabled))
+                if code_only:
+                    _why.append("仅代码调用(用 code_call 的 tools.<name>): "
+                                + ",".join(code_only))
                 record_miss(self._host, "activate_tools",
                             ",".join(str(n) for n in (names or [])),
                             "；".join(_why), source=source,
@@ -328,7 +359,7 @@ class ToolFaceService:
                 pass
         return {
             "activated": activated, "already": already, "unknown": unknown,
-            "disabled": disabled,
+            "disabled": disabled, "code_only": code_only,
             "active_total": len(self._host._activated), "cap": cap,
         }
 
@@ -366,8 +397,9 @@ class ToolFaceService:
         try:
             core = set(self._host._core_names or [])
             disabled = set(getattr(self._host, "_disabled_names", None) or [])
+            code_only = set(getattr(self._host, "_code_only_names", None) or [])
             return [n for n in self._host.tool_registry.list_tools()
-                    if n not in core and n not in disabled]
+                    if n not in core and n not in disabled and n not in code_only]
         except Exception:
             return []
 
@@ -530,7 +562,7 @@ class ToolFaceService:
         精确检索交给 `search_resources`。env：
           - `QD_TOOL_DIRECTORY=0`    整段关闭（回退到只有分组名单的旧地图）
           - `QD_TOOL_DIRECTORY_MAX`  条数上限（默认 80；0 = 不限）
-          - `QD_TOOL_DIRECTORY_DESC` 描述字数上限（默认 60）
+          - `QD_TOOL_DIRECTORY_DESC` 描述字数上限（默认 200）
 
         【不做什么】不拼参数 schema（那是 Layer 2，激活时由 `_defs_by_name` 取），
         否则等于把全量定义又塞回上下文。
@@ -553,11 +585,48 @@ class ToolFaceService:
                 lines.append(f"- {name}（{desc[:max_desc]}）" if desc else f"- {name}")
             if not lines:
                 return ""
-            tail = (f"\n（另有 {len(source) - len(shown)} 个工具未列出，"
-                    f"用 search_resources 检索）" if len(source) > len(shown) else "")
+            tail = (f"\n（另有 {len(source) - len(shown)} 个工具未列出；"
+                    f"可调整 QD_TOOL_DIRECTORY_MAX 或按名 activate_tools 激活）"
+                    if len(source) > len(shown) else "")
             return ("[工具目录·按需层：名称+一句话描述；schema 未激活前不下发]\n"
                     + "\n".join(lines) + tail)
         except Exception:   # noqa: BLE001 —— 目录是提示面，失败即不出现（fail-open）
+            return ""
+
+    def _code_only_directory_summary(self, *, max_desc: int = 60, max_tools: int = 80) -> str:
+        """仅代码调用工具目录：名称 + 参数签名 + 一句话（**无直调 schema**）。
+
+        2026-12-29 code-only 边界：这些工具（`tools/<域>/__init__.py` 声明
+        `TOOLS_VIA_CODE=True`，QD_CODE_ONLY_TOOLS on 时）不进 core/on_demand，
+        但模型必须**看得见名字与参数形状**才写得出 `tools.<name>(**params)`。
+        """
+        try:
+            from .agent_config import ObserveConfig
+            oc = ObserveConfig.from_env()
+            if not oc.tool_directory:
+                return ""
+            max_tools = oc.tool_directory_max
+            max_desc = oc.tool_directory_desc
+            source = list(getattr(self._host, "_code_only_names", None) or [])
+            if not source:
+                return ""
+            shown = source[:max_tools] if max_tools > 0 else source
+            defs = getattr(self._host, "_defs_by_name", {}) or {}
+            lines: List[str] = []
+            for name in shown:
+                fn = (defs.get(name) or {}).get("function") or {}
+                desc = str(fn.get("description") or "").strip().replace("\n", " ")
+                sig = self._param_sig(name)
+                if desc:
+                    lines.append(f"- {name}({sig})（{desc[:max_desc]}）")
+                else:
+                    lines.append(f"- {name}({sig})")
+            tail = (f"\n（另有 {len(source) - len(shown)} 个仅代码工具未列出）"
+                    if len(source) > len(shown) else "")
+            return ("[工具目录·仅代码调用（不直调，无 schema）：用 code_call 写 "
+                    "tools.<name>(**params) 或 call_tool(name, **params)]\n"
+                    + "\n".join(lines) + tail)
+        except Exception:   # noqa: BLE001 —— 目录是提示面，fail-open
             return ""
 
     # 工具地图（作 [工具地图] 块注入本轮 task，省发现轮）
@@ -586,9 +655,8 @@ class ToolFaceService:
                 #   上轮激活过、本轮又被点名的工具由 execute_action 的
                 #   fail-open 就地再激活。
                 lines += ["[已激活·本轮可直接调用，**不要再** "
-                          "search_resources/activate_tools]",
-                          "  " + ", ".join(activated)]
-            lines.append("[延迟·需先 activate_tools 点名激活；不确定名字用 search_resources 检索]")
+                          "activate_tools]", "  " + ", ".join(activated)]
+            lines.append("[延迟·需先 activate_tools 点名激活；名字见下方 [工具目录]]")
             if groups:
                 for dom, names in sorted(groups.items()):
                     names = sorted(names)
@@ -614,6 +682,9 @@ class ToolFaceService:
             _dir = self.tool_directory_summary()
             if _dir:
                 lines.append(_dir)
+            _cod = self._code_only_directory_summary()
+            if _cod:
+                lines.append(_cod)
             return "\n".join(lines)
         except Exception as e:  # noqa: BLE001 —— 地图是提示面，失败即整段不出现
             # 留 debug 痕：裸 `return ""` 会让"地图静默变空"这种事故完全不可见

@@ -34,6 +34,7 @@ OVERRIDES = {
     "web_ref_max_chars": ("800", 800),
     # delivery
     "evidence_corpus_chars": ("7000", 7000),
+    "code_call_retry_max": ("3", 3),
     "output_length_max_retries": ("3", 3),
     "tail_wait_s": ("12.5", 12.5),
     "tail_exit_grace_s": ("7.5", 7.5),
@@ -157,7 +158,6 @@ def test_representative_call_sites_follow_config(monkeypatch):
     _clear_envs(monkeypatch)
     from app.agent import domain_router
     from app.agent.resolvers import bridge
-    from app.agent.resolvers.domain_resolvers import stock
     from app.agent.retrieve import web_ref
     from app.agent import qd_grounding, qd_deliver_repair
     from app.agent.chain import c3p
@@ -173,9 +173,6 @@ def test_representative_call_sites_follow_config(monkeypatch):
     monkeypatch.setenv("QD_RESOLVER_CLARIFY", "0")
     assert bridge.clarify_enabled() is False
     monkeypatch.delenv("QD_RESOLVER_CLARIFY")
-    monkeypatch.setenv("QD_RESOLVER_CLARIFY_MISS", "0")
-    assert stock._clarify_miss_enabled() is False
-    monkeypatch.delenv("QD_RESOLVER_CLARIFY_MISS")
 
     assert web_ref.mode() == "off"
     monkeypatch.setenv("QD_WEB_REF", "active")

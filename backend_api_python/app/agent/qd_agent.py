@@ -82,6 +82,8 @@ from .breakers.format_error import build_correction as _fe_build_correction
 from .breakers.format_error import should_ban as _fe_should_ban
 from .breakers.methodology_gate import check as _mg_check
 from .breakers.skill_deviation import check as _sd_check
+from .breakers.snippet_batch import check as _snippet_batch_check
+from .breakers.helper_guard import check as _helper_guard_check
 from .qd_hooks import _ProbeInterrupt, _UserInterruptError, _hooks_now, bind_run_session, bind_run_id, register_run_hooks, unregister_run_hooks
 from .chain.run_status import RunStatus as _RunStatus  # P1-2 状态字面量单源
 from .qd_tool_face import warmup_tool_face, ToolFaceService
@@ -220,6 +222,12 @@ def _output_length_max_retries() -> int:
     return DeliveryConfig.from_env().output_length_max_retries
 
 
+def _code_call_retry_max() -> int:
+    """code_call 失败后允许的修代码重跑次数（QD_CODE_CALL_RETRY_MAX，默认 1）。"""
+    from .agent_config import DeliveryConfig
+    return DeliveryConfig.from_env().code_call_retry_max
+
+
 class QDAgent(MimocodeAgent):
     """QuantDinger 执行核：唯一继承 MimocodeAgent，六个能力由服务显式组合。
 
@@ -294,6 +302,7 @@ class QDAgent(MimocodeAgent):
         self._defs_by_name: dict = {}
         self._all_defs: list = []
         self._core_names: list = []
+        self._code_only_names: list = []
         self._activated: list = []
         self.last_plan_report: dict = {}
         # H1（2026-12-26 审计修复）：plan_prerun 写入的本轮路由域暂存（run() 入口一次性转移）。
@@ -1109,6 +1118,9 @@ class QDAgent(MimocodeAgent):
         # 运行态锁（锚点候选 / 工具提示集合 / 域观测集合）。
         with self._qd_lock():
             self._qd_note_anchor(action, result)
+            # 2026-12-29：code_call 内层工具调用回传（域观测 + 工具契约提示）——
+            # code-only 后域工具只在代码段里调，不补这一步它们会从卡片/域观测里失明。
+            self._qd_note_nested_tool_calls(action, result)
             # 域工具契约提示（2026-12-26）：某工具**真实成功调用一次**后，注入该域声明的
             # 一句话契约（每轮每工具至多一次）。原先这些口径常驻在域纪律散文里，只有真
             # 用到该工具时才有意义 ⇒ 改成按需。框架只经 wiring 查表，不认工具名/域名。
@@ -1136,6 +1148,82 @@ class QDAgent(MimocodeAgent):
             except Exception:  # noqa: BLE001 —— 观测面 fail-open
                 pass
 
+    def _qd_note_nested_tool_calls(self, action: dict, result) -> None:
+        """code_call 内层成功调用的域观测 + 工具契约提示（fail-open）。
+
+        code-only 后域工具只经代码段调用（`_code_call_runner` 的 tools.<name>），
+        不经过顶层 action 的工具名。这里读 result.metadata.call_manifest，把成功的
+        内层调用并入本轮域集合，并在首次见到时注入 wiring.tool_hint（与直调同口径）；
+        Aftercare 已从同一 manifest 把内层调用落 trace DB，此处只补域/提示面。
+        """
+        try:
+            if not isinstance(action, dict) or str(action.get("tool") or "") != "code_call":
+                return
+            meta = result.get("metadata") if isinstance(result, dict) else None
+            manifest = str((meta or {}).get("call_manifest") or "")
+            if not manifest:
+                return
+            from .utils.jsonl_io import read_jsonl
+            from .domain_packs import wiring as _wiring
+            seen = getattr(self, "_qd_tool_hints", None)
+            if seen is None:
+                seen = self._qd_tool_hints = set()
+            for row in read_jsonl(manifest):
+                if not isinstance(row, dict) or not row.get("ok"):
+                    continue
+                nm = str(row.get("tool") or "").strip()
+                if not nm:
+                    continue
+                self._observe_tool_domain(nm)
+                if nm in seen:
+                    continue
+                hint = _wiring.tool_hint(nm)
+                if hint:
+                    seen.add(nm)
+                    self.add_message("user", hint)
+        except Exception:  # noqa: BLE001 —— 观测/提示面 fail-open
+            pass
+
+    def _code_channel_block(self, action: dict, name: str):
+        """code-only 工具直调改道 code_call（2026-12-29，QD_CODE_ONLY_TOOLS 开启）。
+
+        域插件工具（`tools/<域>/__init__.py` 声明 `TOOLS_VIA_CODE=True`）不再下发
+        直调 schema；模型偶发直呼时**不执行、不记失败熔断**，返回改写指引：
+        `tools.<name>(**params)`（失败抛异常可在代码里 try/except）或
+        `call_tool(name, **params)`（不抛，回 {ok, payload, observation, out_file}）。
+        放在所有断路器之前：避免把「直呼禁忌工具」当工具故障 ban 掉。
+        """
+        try:
+            from .agent_config import ObserveConfig
+            if not ObserveConfig.from_env().code_only_tools:
+                return None
+            if name not in (getattr(self, "_code_only_names", None) or ()):
+                return None
+            params = action.get("params") if isinstance(action.get("params"), dict) else {}
+            try:
+                _pl = repr(params)
+            except Exception:
+                _pl = "{}"
+            if len(_pl) > 400:
+                _pl = _pl[:400] + "…"
+            msg = (
+                f"[仅代码调用] 工具 `{name}` 不在本轮直调工具面（取数一律写成代码）。\n"
+                f"请改用 code_call 写 Python 调用：\n"
+                f"    r = tools.{name}(**{_pl})   # 失败抛异常，可 try/except\n"
+                f"    print(r)  # 只打印要引用的字段；完整结果自动落盘，read_artifact 按需取块\n"
+                f"也可用 call_tool(\"{name}\", **{_pl})，它不抛异常、返回 "
+                f"{{ok, payload, observation, out_file, error}}。"
+            )
+            try:
+                self._emit("code_only_redirect", tool=name, step=self._steps_taken)
+            except Exception:
+                pass
+            return {"output": msg, "success": False,
+                    "metadata": {"tool": name, "code_only": True,
+                                 "redirected_to": "code_call"}}
+        except Exception:              # noqa: BLE001 —— 改道失败按旧路径放行
+            return None
+
     def _execute_action_impl(self, action: dict) -> dict:
         """拦截器之前先跑中断探针（旧 _interrupt_probe 语义）。"""
         for probe in _hooks_now().get("probes") or ():
@@ -1151,6 +1239,11 @@ class QDAgent(MimocodeAgent):
         # 工具（上一轮文档里见过名字/网关透传）。原版会抛 ToolException(Unknown tool)
         # 让它卡住重试；这里就地激活放行——多花一步 schema，好过整轮死胡同。
         name = action.get("tool", "")
+        # ② code-only 边界（2026-12-29 用户裁定「内核外部全部不直调」）：域插件工具
+        # 不提供直调 schema；模型若仍直呼其名，在任何断路器之前改道 code_call。
+        _co = self._code_channel_block(action, name)
+        if _co is not None:
+            return _co
         # ① 假造实体断路器——判据/文案已迁 breakers/fabricated_entity.py
         _fe = _fe_check(action, _fe_user_codes(getattr(self, "messages", None)))
         if _fe is not None:
@@ -1177,6 +1270,14 @@ class QDAgent(MimocodeAgent):
                 return _sd["block"]
             if _sd["advise"]:
                 self.add_message("user", _sd["advise"])
+            # 片段式 code_call 批处理护栏（2026-12-29「代码即结果」落地）
+            _sb = _snippet_batch_check(action, self._qd_run_ctx)
+            if _sb is not None:
+                return _sb
+            # helper 调用方式护栏（tools.call_tool 误用，2026-12-29 收紧·第二轮）
+            _hg = _helper_guard_check(action, self._qd_run_ctx)
+            if _hg is not None:
+                return _hg
             # 无进展断路器（67 步病灶）——判据/文案已迁 breakers/no_progress.py
             _np = _no_progress_check(action, self._qd_run_ctx, getattr(self, "_disabled_names", None))
             if _np is not None:
@@ -1222,10 +1323,15 @@ class QDAgent(MimocodeAgent):
         self._notify_tool_called(action, result, t0)
         with self._qd_lock():
             self._capture_skill_fp(name, result)   # 搬运锚点：记录 run_skill artifact_path 供回炉复用
+            # code_call 成功即清零重试计数：避免一次修复成功后，后续偶发失败
+            # 被当作连续失败而失去修代码重跑机会。
+            if name == "code_call" and isinstance(result, dict) and result.get("success", True):
+                self._qd_run_ctx.code_call_retry_streak.pop(name, None)
             # 工具失败判定（修正判据）——判据/文案已迁 breakers/tool_fail.py
             _tf_banned, _tf_msg = _tf_on_failure(action, result, self._qd_run_ctx,
                                                 self._qd_banned_tools,
-                                                _tool_fail_ban_enabled())
+                                                _tool_fail_ban_enabled(),
+                                                _code_call_retry_max())
             _ban_err = self._qd_banned_tools.get(name) or "执行失败"
         if _tf_banned:
             self._emit("tool_banned", tool=name, error=_ban_err,
@@ -1723,15 +1829,8 @@ class QDAgent(MimocodeAgent):
                             f"\n已有结果落盘(artifact_path)：{_fp}；"
                             "需要明细用 read_artifact(path=…)，勿整段重跑技能。")
                     self._qd_force_replan = ""   # 消费一次（禁用名单/锚点跨轮保留）
-                # 纠偏用计划（2026-12-26 用户裁定：update_plan 的主用途是纠偏，不做开局仪式）：
-                # 回炉 = 已确认跑偏（失败 / 交付未覆盖 / 换参回炉），此时才要求把清单重写为
-                # 「已完成 / 放弃及原因 / 剩余」——逼模型承认沉没成本并收口，而不是继续探索。
-                # 本轮已触达 update_plan 的不再要求重列（它已在轮内更新过，重复要求只是白花一步）。
-                if not getattr(self, "_qd_plan_touched", False):
-                    self._replan_hint = (self._replan_hint or "") + (
-                        "\n【重列计划·纠偏】先用 update_plan 重写清单：已完成（结论/数据落点）、"
-                        "放弃（原因）、剩余（1~2 步交付动作）；随后按剩余项收口交付，"
-                        "不要再开新的探索分支。")
+                # update_plan 只作进度展示（对齐 Codex 口径），不作为纠偏触发器；
+                # 纠偏回归循环内建的 observe→repair，发现偏差直接在循环内修正。
                 # on_replan 卡片注入（ledger 台账 / web_ref 外部参考）在 hint 组装完
                 # 之后拼接：此前先拼后赋值被覆盖，属哑炮（2026-12-22 修）。
                 if _rinj:

@@ -34,6 +34,9 @@ class RunContext:
         "spiral_replan_streak",   # int run_skill 同名(不分参)连续计数（换参→回炉断路器）
         "spiral_replan_last",     # str 上一次工具名（换参→回炉断路器独立追踪）
         "correctable_streak",     # {tool: n} 可修正参数错误连败计数（首败放行、二败才熔断）
+        "snippet_frag_streak",    # int code_call 片段式（单工具小片段）本轮计数（片段批处理护栏）
+        "snippet_tool_keys",      # set 本轮 code_call 已执行过的 (工具,字面参数) 键（防重复取数）
+        "code_call_retry_streak", # {tool: n} code_call 失败计数（修代码重跑：首败放行、二败才熔断）
     )
 
     def __init__(self) -> None:
@@ -48,3 +51,6 @@ class RunContext:
         self.spiral_replan_streak: int = 0
         self.spiral_replan_last: str = ""
         self.correctable_streak: Dict[str, int] = {}
+        self.snippet_frag_streak: int = 0
+        self.snippet_tool_keys: Set[str] = set()
+        self.code_call_retry_streak: Dict[str, int] = {}

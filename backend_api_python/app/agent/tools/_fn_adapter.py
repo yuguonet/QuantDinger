@@ -172,13 +172,20 @@ class FnToolAdapter(BaseTool):
         # ── 错误通道（不落盘、不计 records、不写 footer）───────────────────────
         if isinstance(result, ToolResult) and not result.success:
             text = f"[工具执行失败] {result.error}" if result.error else ""
-            return ToolOutput(output=text, success=False, metadata=metadata)
+            # 2026-12-29：失败结果的结构化 metadata 必须随 ToolOutput 透传——
+            # tool_fail 靠 `metadata.correctable` 分辨"参数可修正首败豁免"，
+            # 不再靠错误文案字符串白名单猜语义。
+            _meta = {**metadata, **(getattr(result, "metadata", None) or {})}
+            return ToolOutput(output=text, success=False, metadata=_meta)
         if _is_error_payload(result):
             # 根因修复（规格 §4.3 H/§7）：error/ok=False/status=error 且无数据键，统一转失败通道。
             _msg = (result.get("error") or result.get("message")
                     or result.get("msg") or result.get("reason") or "unknown error")
+            _meta = dict(metadata)
+            if isinstance(result, dict) and result.get("correctable") is True:
+                _meta["correctable"] = True
             return ToolOutput(output=f"Error: {_msg}",
-                              success=False, metadata=metadata)
+                              success=False, metadata=_meta)
 
         # ── 数据 / 引用通道 ────────────────────────────────────────────────────
         payload = result.output if isinstance(result, ToolResult) else result

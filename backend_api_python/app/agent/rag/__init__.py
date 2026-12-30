@@ -8,6 +8,7 @@ from .vector_store import QdrantVectorStore, VectorStoreBase
 from .pg_vector_store import PgVectorStore
 from .retriever import KeywordRetriever, MultiRouteRetriever, Retriever, RetrieverRoute, BGEReranker, ChatHistoryRetriever
 from .postgres_fts import PostgresFTSRetriever
+from .knowledge import search_knowledge
 
 __all__ = [
     "EmbeddingBase",
@@ -25,4 +26,5 @@ __all__ = [
     "BGEReranker",
     "PostgresFTSRetriever",
     "ChatHistoryRetriever",
+    "search_knowledge",
 ]

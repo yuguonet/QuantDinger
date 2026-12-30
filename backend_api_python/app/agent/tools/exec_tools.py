@@ -59,12 +59,17 @@ def activate_tools(names: str, _context: Any = None) -> str:
     already = res.get("already", [])
     unknown = res.get("unknown", [])
     off = res.get("disabled", [])
+    only_code = res.get("code_only", [])
     lines = [f"激活结果：新激活 {len(activated)}，已激活 {len(already)}，未找到 {len(unknown)}"
-             + (f"，已停用 {len(off)}" if off else "") + "。"]
+             + (f"，已停用 {len(off)}" if off else "")
+             + (f"，仅代码调用 {len(only_code)}" if only_code else "") + "。"]
     if activated:
         lines.append("新激活: " + ", ".join(activated))
+    if only_code:
+        lines.append("仅代码调用（不直调，无 schema）: " + ", ".join(only_code)
+                     + "（改用 code_call 写 tools.<name>(**params)）")
     if unknown:
-        lines.append("未找到: " + ", ".join(unknown) + "（用 search_resources 查准确名字）")
+        lines.append("未找到: " + ", ".join(unknown) + "（按 [工具目录]/工具地图查准确名字）")
     if off:
         # ★ T7：disabled 不是"未找到"——静默归零会让模型反复重试。
         #   明示停用状态；直调仍可回退执行（execute_action fail-open），但不会
@@ -82,6 +87,17 @@ def _get_skills():
     return _s
 
 
+def _available_skill_names(sk=None) -> list:
+    """当前技能目录里的名字（错误提示用；fail-open）。"""
+    try:
+        sk = sk or _get_skills()
+        return [str(x.get("name") or "").strip()
+                for x in (sk.list_skills() or [])
+                if str(x.get("name") or "").strip()]
+    except Exception:
+        return []
+
+
 def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, Any]:
     """读取技能内容。三选一：全文（都不传）/ 按小节标题关键词 / 按资源相对路径。
 
@@ -90,7 +106,7 @@ def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, An
     Output-Kind: reference
 
     Args:
-        name: 技能名（list_resources 返回的 name）
+        name: 技能名（[技能目录] 中的 name）
         heading: 小节标题关键词（如 "分析框架"），优先级高于 resource
         resource: 资源相对路径（如 "references/analysis-framework.md"）
 
@@ -112,7 +128,11 @@ def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, An
         else:
             text = sk.load_body(name)
         if text is None:
-            return {"error": f"技能不存在: {name}"}
+            _names = _available_skill_names(sk)
+            return {"error": (f"技能不存在: {name}。当前可用技能: {_names or '无'}。"
+                              "不要凭记忆猜技能名；若没有匹配技能，直接用 "
+                              "code_call 的 tools.<name> 完成，不要转去翻源码查原因。"),
+                    "available": _names}
         content = text[:20000]
         # A1：按需读正文时合并该片段的补丁块（仅 active 模式有内容）。
         try:
@@ -280,6 +300,24 @@ def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
         _info = _get_skills().get(name)
         if _info is not None and getattr(_info, "name", ""):
             name = _info.name
+    except Exception:
+        pass
+
+    # 未知/不可执行技能前置拦截（2026-12-29 实测：模型凭记忆调 market-screener，
+    # read_skill 报不存在后仍调 run_skill，子进程失败后转去翻源码烧穿步数）。
+    # 在起子进程前用同一 QDSkillAdapter 注册表判一次，错误里带可用名单与改道指引。
+    try:
+        _sk = _get_skills()
+        _info = _sk.get(name)
+        _exec = _sk._build_executable_skills_map() if _info is not None else {}
+        if _info is None or name not in (_exec or {}):
+            _names = _available_skill_names(_sk)
+            _exec_names = sorted((_exec or {}).keys())
+            return {"error": (f"技能不可执行: {name}。当前技能目录: {_names or '无'}；"
+                              f"可执行技能: {_exec_names or '无'}。不要凭记忆猜技能名；"
+                              "若没有可执行技能，直接用 code_call 的 tools.<name> 完成，"
+                              "不要转去翻源码查原因。"),
+                    "available": _names, "executable": _exec_names}
     except Exception:
         pass
 

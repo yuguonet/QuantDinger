@@ -44,10 +44,13 @@ class UpdatePlanTool(BaseTool):
     def description(self) -> str:
         return (
             "Replaces the current high-level plan with a complete, ordered checklist.\n"
-            "Each call replaces the whole plan; preserve completed steps when replanning.\n"
-            "Steps are milestones, not individual tool calls.\n"
-            "Provide a brief explanation of what changed and why, plus plan items with step and status.\n"
-            "At most one step can be in_progress at a time; submit an empty plan to clear it."
+            "Break the work into meaningful, logically ordered, verifiable milestones "
+            "(not individual tool calls); skip this tool for simple or single-step tasks.\n"
+            "When changing the plan mid-task, provide an explanation of what changed and why.\n"
+            "Mark each step pending / in_progress / completed; keep at most one step "
+            "in_progress and mark steps completed as soon as they are done.\n"
+            "Submit an empty plan to clear it; after updating, do not repeat the full "
+            "plan in your reply."
         )
 
     def get_function_parameters(self) -> dict[str, Any]:

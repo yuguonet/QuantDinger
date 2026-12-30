@@ -51,9 +51,9 @@ def test_update_plan_rejects_multiple_in_progress_without_overwriting():
 
 def test_update_plan_description_matches_execution_contract():
     description = UpdatePlanTool({}).description
-    assert "replaces the whole plan" in description
-    assert "milestones, not individual tool calls" in description
-    assert "At most one step can be in_progress" in description
+    assert "Replaces the current high-level plan" in description
+    assert "verifiable milestones" in description
+    assert "at most one step in_progress" in description
 
 
 def test_update_plan_appends_step_budget_hint_from_context():
