@@ -18,7 +18,7 @@ import time
 import pytest
 
 from app.agent.qd_service import QDAgentService
-from app.agent.message_queue import (clear_stop_run, is_stop_requested_run,
+from app.agent.qd_hooks import (clear_stop_run, is_stop_requested_run,
                                      request_stop_run)
 
 

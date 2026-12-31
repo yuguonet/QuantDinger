@@ -146,7 +146,7 @@ def test_registered_consumers_still_import_tasks():
 # ── ⑤ 契约必须写在代码里（D-2 的根因：以前没记录）────────────────
 def test_tasks_package_docstring_records_the_contract():
     init = _TASKS_DIR / "__init__.py"
-    doc = ast.get_docstring(ast.parse(init.read_text(encoding="utf-8").lstrip("\\ufeff"))) or ""   # K1：self_check/__init__.py 带 BOM，ast.parse 前剥
+    doc = ast.get_docstring(ast.parse(init.read_text(encoding="utf-8").lstrip("\\ufeff"))) or ""   # K1：卡片 __init__.py 带 BOM，ast.parse 前剥
     for marker in ("依赖方向", "app/__init__.py", "app/routes/cron.py",
                    "app/routes/health.py", "components"):
         assert marker in doc, (

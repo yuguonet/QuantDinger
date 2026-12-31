@@ -5,7 +5,7 @@
 该给的是「当时**凭什么**这么判」（可迁移的判别特征），而不是「当时判对了」。
 
 **★ 向后兼容（改本文件前必读）**：
-`tests/test_v5_compaction_guard.py` 断言注入块 **startswith(CASE_MARK)**，
+旧压缩守卫（已归档） 断言注入块 **startswith(CASE_MARK)**，
 且 C3 的 `_QD_COMPACT_NOTES` 第 6 条按该指纹点名保护。
 ⇒ 升级**只能往后加内容，不能动开头那行**，否则压缩守卫与摘要指令同时失效。
 

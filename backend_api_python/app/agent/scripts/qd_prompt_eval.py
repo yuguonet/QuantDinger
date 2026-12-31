@@ -46,7 +46,7 @@ for _p in (str(BACKEND_ROOT), str(AGENT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from app.agent import mimo_boot
+import app.agent  # noqa: F401  # 包初始化：日志收口
 
 from dotenv import load_dotenv  # noqa: E402
 load_dotenv(BACKEND_ROOT / ".env", override=False)

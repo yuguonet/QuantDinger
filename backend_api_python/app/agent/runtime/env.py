@@ -2,10 +2,10 @@
 
 import copy
 
-from ..kernel.protocols import Environment
+from ..protocols import Environment
 
 
-from ..kernel.env import TransportError  # 契约类型留在内核，此处仅导入
+from ..env_contract import TransportError  # 契约类型留在内核，此处仅导入
 
 
 def get_environment(config: dict, *, default_type: str = "") -> Environment:

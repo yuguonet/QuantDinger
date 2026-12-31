@@ -41,10 +41,6 @@ PyYAML>=6.0
 # lightgbm — finance 域尾部概率模型推理（app/agent/domain_packs/finance/tail_model.py）。
 # 模型 = 158 维 Alpha158 二分类，资产随 agent 子树发行；缺此依赖时预测工具不可用。
 lightgbm>=4.0.0
-# smolagents — ReAct agent framework (OpenAI-compatible)
-# 代码按 1.26 生命周期写并实测（max_steps 末步标记 AgentMaxStepsError，见 nodes._detect_max_steps）；
-# 曾声明 >=1.27 而实装 1.26.0（环境漂移）。升 1.27 前先复核该行为与 executor.state 生命周期。
-smolagents[openai]>=1.26.0
 # ── CN 行情数据源强依赖（缺失时对应 Provider 静默不注册）──
 # eastmoney: TLS 指纹绕过（push2 CDN 对 urllib/requests 封锁 JA3）
 curl_cffi>=0.7.0
@@ -54,11 +50,11 @@ eltdx>=3.3.7
 # 缺失时对应 Provider 静默不注册 / prepare() 返回 False 由调度层跳过）
 zzshare>=0.4.19
 
-# smolagents built-in tool dependencies
-ddgs>=7.0.0
-markdownify>=0.14.0
 # cron 重实现 (2026-10-19): APScheduler 调度核心 (4.x 为不兼容重写, 锁 <4)
 APScheduler>=3.10,<4
 # 多形态任务调度 (2026-11-28): 条件表达式三态求值 (simpleeval) + 技术指标 (ta)
 simpleeval>=1.0,<2
 ta>=0.11,<0.12
+# agent SDK 运行时 (2026-12-31): OpenAI Agents SDK (MIT, 纯 Python) — QD_AGENT_RUNTIME=sdk
+# 必须 pin：0.24→0.30 数月内 API 面变化大；本仓按 0.30.0 实测面接入（app/agent/qd_sdk/）
+openai-agents==0.30.0

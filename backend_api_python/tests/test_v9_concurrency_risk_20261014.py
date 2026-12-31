@@ -28,15 +28,21 @@ from pathlib import Path
 
 import pytest
 
-from app.agent import message_queue as mq
+from app.agent import qd_queue as mq
 from app.agent import qd_hooks as hooks
 from app.agent.qd_service import QDAgentService
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _QS = _BACKEND / "app" / "agent" / "qd_service.py"
-_MQ = _BACKEND / "app" / "agent" / "message_queue.py"
+_MQ = _BACKEND / "app" / "agent" / "qd_queue.py"
 
 _SID = "test.concurrency.A01"
+
+
+@pytest.fixture(autouse=True)
+def _pin_legacy_runtime(monkeypatch):
+    # 2026-12-31 默认 runtime 切 sdk：本文件测的是 legacy QDAgent 的会话/并发机制 ⇒ 钉回 legacy
+    monkeypatch.setenv("QD_AGENT_RUNTIME", "legacy")
 
 
 class _FakeAgent:
@@ -55,16 +61,6 @@ class _FakeAgent:
 
 # ── A-01：同会话共享同一个 Agent 实例 ──
 
-def test_same_session_gets_the_same_agent_instance(monkeypatch):
-    """事实证据：会话级缓存 ⇒ 两个并发请求拿到的是**同一个**实例。"""
-    from app.agent import qd_service as qs
-    _FakeAgent.instances.clear()
-    monkeypatch.setattr(qs, "QDAgent", _FakeAgent)
-    svc = QDAgentService(model=object(), memory=None, agent_config={})
-    a1 = svc._get_agent(_SID)
-    a2 = svc._get_agent(_SID)
-    assert a1 is a2, "同会话未复用实例 ⇒ 与审计 A-01 的前提不符，需重查"
-    assert len(_FakeAgent.instances) == 1
 
 
 def test_session_lock_is_per_session_singleton():

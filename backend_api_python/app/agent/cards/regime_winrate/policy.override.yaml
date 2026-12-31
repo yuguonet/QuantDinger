@@ -1,15 +1,16 @@
 '# 自动生成': 由 chain/policy_brew 盘后写入；删除本文件即回滚到 card.yaml 默认
-generated_at: '2026-12-29'
+generated_at: '2026-12-31'
 evidence:
-  as_of: '2026-12-29'
-  regime: down
+  as_of: '2026-12-31'
+  regime: chop
   vol_bucket: mid
-  cell_days: 0
-  cell_n: 0
-  cell_rate: 0.0
-  base: 0.49382716049382713
+  cell_days: 1
+  cell_n: 24
+  cell_rate: 0.4167
+  base: 0.4804928131416838
   allow_thresholds: false
-  reason: 本轮各格仅1天独立样本，远低于min_days=5下限，统计效力不足，不宜调整阈值类参数。观察分档数据：chop/mid深亏高发区67%(15票)显著偏高，up/mid深亏高发区40%(30票)亦不低，提示下行风险区命中率偏高，值得在话术中提示收紧执行，但样本天数不足不足以据此改变档位或调整阈值。
+  reason: chop/mid 命中率 42%（24票）低于基线 48%，gap=-0.06 超过 -0.05 阈值，统计上支持收紧；深亏高发区 67% 为该格命中最高的档位，符合收紧逻辑。本轮样本不足，仅改
+    hint_below 话术以引用 {best} 占位符，其余阈值类键不动。
 policy:
-  hint_no_base: ⇒ 无全样本基线可比，仅作参考，不据此改变档位。本轮样本不足（各格仅1天），深亏高发区命中偏高（chop/mid 67%、up/mid
-    40%），建议收紧执行但不下调档位。
+  hint_below: ⇒ 低于基线：本轮收紧——chop/mid 命中 42% vs 基线 48%，gap=-0.06；深亏高发区 67%(15票) 为最高命中档位
+    {best}，收紧上限 3 只，按下行意图执行，不要自造参数名。

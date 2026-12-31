@@ -334,7 +334,7 @@ def _startup_init() -> None:
         else:
             logger.warning("[启动自检] 工具不可用: %s —— %s（该能力本进程不可用，已写入工具地图）",
                            _name, _d.get("reason", ""))
-    from .qd_agent import warmup_tool_face
+    from .qd_tool_face import warmup_tool_face
     _WARMUP = warmup_tool_face()
     if not _WARMUP.get("done"):
         logging.getLogger(__name__).warning(
@@ -377,7 +377,7 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
     # 超时停止位此前按 session_id 翻译（_active 仅 worker 路径登记）⇒ 直调
     # 孤儿 run 翻不出目标、全程烧 token 不自停；且会话粒度会误杀同会话邻居 run。
     from app.agent.qd_hooks import ensure_run_id
-    from app.agent.message_queue import _register_active, _clear_active, clear_stop_run
+    from app.agent.qd_hooks import _register_active, _clear_active, clear_stop_run
     _run_id = ensure_run_id(session_id)
     _register_active(_run_id, session_id)
     # P0-1 残余（2026-12-28）：直调路径启动时必须清残留停止位（与 MQ worker 的
@@ -396,7 +396,7 @@ def run_agent(message: str, session_id: str = None, timeout: int = 300) -> str:
         if not _done:
             # P1-3 + CR-2：超时只置**本 run**停止位，让仍在跑的 run 在步边界协作自停；
             # 提前返回与旧版完全一致的文案（契约不变）。
-            from app.agent.message_queue import request_stop_run
+            from app.agent.qd_hooks import request_stop_run
             request_stop_run(_run_id)
             return "[run_error] 超过 %ss 未完成" % timeout
         if _err is not None:

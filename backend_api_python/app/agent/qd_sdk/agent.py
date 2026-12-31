@@ -1,0 +1,1034 @@
+# -*- coding: utf-8 -*-
+"""qd_sdk.agent —— SDK 版 agent 装配（阶段 2~5 桥接 + 宿主复用 + 收尾接线）。
+
+【定位】`qd_service._get_agent` 唯一构造路径（legacy 宿主已退役，2026-12-31）。
+【复用而非重写】
+  · 会话记忆：SDK `SQLiteSession`（`agents.memory.sqlite_session`）；同步入口用 SDK
+    `Runner.run_sync`（线程默认 loop 由 SDK 维护），模型客户端按线程各建一个（AsyncOpenAI
+    不能跨 loop 复用）；
+  · 工具分层/激活：复用 `ToolFaceService`（分层激活已作废：非 code-only 全量直调）；
+  · 域路由/续问内联/技能声明补位：已随 `qd_plan.py` 一并删除（方案 §6.2：LLM 域路由纯装饰）；
+    会话上下文由 SDK `SQLiteSession` 承载；
+  · 系统提示词：复用 `qd_config._load_system_template()` + 现有模板变量渲染；
+  · 工具地图：SDK 路径自渲染「本轮工具面·可直接调用 + code-only 目录」；
+  · 数字溯源门 / 证据审查：复用 `GroundingService`（tool 消息由工具桥接回写 messages）；
+  · 追责/案例收尾：复用 `AftercareService._spawn_tail`；
+  · 追踪：复用 `audit.trace_adapter.TraceAdapter`。
+【主链顺序】pre_plan 卡片 → 动态上下文 → 校准参考 → Runner.run_sync → 游离 <tool_call> 纠正
+→ delivery_check 覆盖度续跑 → 数字溯源门 → 证据审查 → 交付闸（apply_pre_deliver_gate，
+grounding/证据审查之后，含卡片回炉修复）→ claim 登记 → post_deliver/on_trace → aftercare 收尾。
+【易错点】status 用 RunStatus 口径（Idle / error），与 qd_service 的停止判定对齐。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time as _time
+
+from agents import Agent, RunConfig, Runner
+from agents.lifecycle import AgentHooksBase
+
+from ..chain.run_status import RunStatus
+from ..log import logger
+from .cards import make_pre_action_guardrail
+from .deliver_repair import apply_pre_deliver_gate
+from .model import build_sdk_model
+from .tool_bridge import build_tool_registry, to_function_tool, _make_stop_probe_guardrail
+
+
+class _SdkStopRequested(Exception):
+    """F1 修 D1：on_llm_start 探针命中停止位时抛，中断本轮 SDK run。"""
+
+
+class _SdkStopHooks(AgentHooksBase):
+    """F1 修 D1：SDK Runner 无 step 边界钩子，借 on_llm_start 在 LLM 轮
+    边界查停止位，命中即中断当前 run。"""
+
+    async def on_llm_start(self, context, agent, system_prompt, input_items):
+        try:
+            from ..qd_hooks import is_stop_requested_run, current_run_id
+            _rid = str(current_run_id() or "")
+            if _rid and is_stop_requested_run(_rid):
+                raise _SdkStopRequested("user interrupted")
+        except _SdkStopRequested:
+            raise
+        except Exception:  # noqa: BLE001 —— 探针不阻断 run（fail-open）
+            pass
+
+
+def _sha(obj) -> str:
+    return hashlib.sha256(
+        json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+
+
+# SDK 路径作废的工具：
+#   activate_tools —— 直调面已全量常驻，分层激活语义不再需要；
+#   actor —— legacy 会拉起 mimo 子代理，由 SDK Agent.as_tool 的 actor_explore/general 替代；
+#   compact —— 只置 mimo 宿主 _compact_requested，SDK 宿主不消费（空操作假话）；
+#              SDK 代理（Chat Completions）没有内置 compaction 会话，上下文治理留给后续
+#              SDK 能力（ToolOutputTrimmer / SessionSettings.limit）或自建，先把假工具摘掉。
+_SDK_HIDDEN_TOOLS = ("activate_tools", "actor", "compact")
+
+# 交付物闭合核对（自 legacy qd_agent._run_inner 迁入，2026-12-31）
+_DELIVERY_CHECK_PROMPT = (
+    "（交付核对）你的上一轮回答未覆盖技能中的以下交付要求：{items}。"
+    "请补交付后收尾；环境描述只是铺垫，不构成任务完成。"
+)
+
+
+class SDKBridgeAgent:
+    """适配层：把 SDK Runner 包成 QDAgent 的 run(task)->(status, message) 形状，并复用治理服务。"""
+
+    def __init__(self, model, env, **cfg):
+        from ..audit.trace_adapter import TraceAdapter
+        from ..qd_aftercare import AftercareService
+        from ..qd_config import QDAgentConfig
+        from ..qd_grounding import GroundingService
+        from ..qd_tool_face import ToolFaceService
+
+        self.config = cfg.get("config") or QDAgentConfig()
+        self.env = env
+        self.model = model
+        self.skills = None
+
+        # F2 修 D2：从传入 model 的 config 提取连接参数（不另写 provider 表）；
+        # 保留不传 model 时按 env 解析的兜底（model=None → _sdk_model_cfg={} → build_sdk_model 走 env 默认）。
+        self._sdk_model_cfg: dict = {}
+        if model is not None:
+            mcfg = getattr(model, "config", None)
+            if isinstance(mcfg, dict):
+                self._sdk_model_cfg = {
+                    "model": (mcfg.get("model_name") or "").strip() or None,
+                    "base_url": (mcfg.get("base_url") or "").strip() or None,
+                    "api_key": (mcfg.get("api_key") or "").strip() or None,
+                    "timeout": mcfg.get("timeout"),
+                }
+
+        # 运行态（与 QDAgent 同名的外露属性；PlanService / Grounding / Aftercare / service 共用）
+        self.messages: list = []
+        self.extra_template_vars: dict = {}
+        self.last_user_query = ""
+        self.last_resolve_info = {}
+        self.last_plan_report = {}
+        self.last_prefetch_report = {}
+        self._qd_declared_calls = {}
+        self._qd_run_domains: list = []
+        self._qd_pending_run_domains: list = []
+        self._qd_pending_last_query = ""
+        self._qd_run_phase_value = "idle"
+        self._skill_event_id = None
+        self._activated: list = []
+        self._activated_source: dict = {}
+        self._steps_taken = 0
+        self.tool_call_errors: list = []
+        self._qd_cards_active: list = []
+        self._qd_cards_injected: list = []
+        self._card_turn_started = ""
+        self._qd_delivery_acc = None
+        self._qd_domain_mismatches: list = []
+        self._qd_session_domains: list = []
+        self._collector = None
+        self._qd_run_msg_anchor_idx = 0
+        self._last_input_items = None
+        self._sdk_trace_ids: list = []
+
+        self.trace = (TraceAdapter(self.config.trace_dir or None)
+                      if getattr(self.config, "trace_enabled", True) else None)
+
+        self.tool_registry = build_tool_registry()
+        self._tool_face = ToolFaceService(self)
+        try:
+            self._tool_face._sync_tool_tiers()
+        except Exception as exc:  # noqa: BLE001 —— 分层失败不拖垮装配（fail-open 全暴露）
+            logger.warning("[qd_sdk] 工具分层失败（fail-open）: %s", exc)
+        self._grounding = GroundingService(self)
+        self._aftercare = AftercareService(self)
+
+        try:
+            self.extra_template_vars["tool_availability"] = (
+                self._tool_face._tool_availability_text())
+        except Exception:  # noqa: BLE001
+            self.extra_template_vars["tool_availability"] = "（未探测）"
+
+        self._sdk_session = None      # SDK SQLiteSession（会话历史由 SDK 管理）
+        self._model_tls = None        # 线程本地 model（每线程各自 loop → 各自 AsyncOpenAI）
+        self._sdk_usage = {"input": 0, "output": 0, "cached": 0}  # 本轮 SDK usage
+        self._usage_snapshot = None  # S-4：flush 时生成的 usage 快照（aftercare 读）
+        self._tool_state: dict = {}   # 跨轮工具状态（read_files / tasks，与 legacy tool_state 同口径）
+
+        pre_guard = make_pre_action_guardrail()
+        _stop_probe_guardrail = _make_stop_probe_guardrail()
+        tools = []
+        for name in self.tool_registry.list_tools():
+            try:
+                tools.append(to_function_tool(
+                    self.tool_registry.get(name),
+                    input_guardrails=[_stop_probe_guardrail, pre_guard]))
+            except Exception as exc:  # noqa: BLE001 —— 单工具失败不拖垮整层
+                logger.warning("[qd_sdk] 工具桥接跳过 %s: %s", name, exc)
+        # 子代理工具：SDK Agent.as_tool 生成 actor_explore / actor_general（替代 legacy actor）
+        self._subagents = {}
+        self._actor_tools = {}
+        try:
+            from .actors import build_actor_tools
+            tools.extend(build_actor_tools(self, tools))
+        except Exception as exc:  # noqa: BLE001 —— 子代理不可用不拖垮主工具面
+            logger.warning("[qd_sdk] actor tools 构建跳过: %s", exc)
+
+        # F1 修 D1：SDK Runner 无 step 边界钩子，借 on_llm_start 在 LLM 轮
+        # 边界查停止位命中即中断本轮 run（联动 qd_queue/qd_service 的停止位）。
+        self._stop_hooks = _SdkStopHooks()
+
+        self._agent = Agent(
+            name="qd",
+            instructions=self._render_instructions(),
+            tools=tools,
+            model=self._thread_model(),
+            hooks=self._stop_hooks,
+        )
+
+    # ---- 与 QDAgent 同形契约 ------------------------------------------------
+    @property
+    def _plan_prerun(self) -> bool:
+        return self._qd_run_phase_value == "primed"
+
+    @_plan_prerun.setter
+    def _plan_prerun(self, value: bool) -> None:
+        self._qd_run_phase_value = "primed" if value else "idle"
+
+    def plan_prerun(self, task):
+        """qd_service 预跑钩子（qd_plan.py 已删）：无路由/无续问内联，仅落空域事实。"""
+        self._qd_run_domains = []
+        self._qd_pending_run_domains = []
+        self.last_plan_report = {}
+        self._qd_run_phase_value = "primed"
+        return {"run_message": str(task)}
+
+    def is_tool_enabled(self, name: str) -> bool:
+        """SDK 路径工具面：非 code-only 工具**全量常驻**（不再分层/激活）。
+
+        · code-only 域（tools/<域>/__init__ 声明 TOOLS_VIA_CODE）不直调，走 code_call；
+        · `_SDK_HIDDEN_TOOLS` 里的元工具作废（activate_tools 的分层激活语义已取消）；
+        · `QD_TOOL_CONNECT` disabled 仍尊重。
+        理由：能在 256K 工作窗口下直调 18 个非 code-only 工具（+22.2k chars≈2%），
+        省掉一轮 activate_tools 往返（激活是自造机制，SDK 无原生等价物）。
+        """
+        try:
+            if name in _SDK_HIDDEN_TOOLS:
+                return False
+            if name in set(getattr(self, "_disabled_names", None) or []):
+                return False
+            if name in set(getattr(self, "_code_only_names", None) or []):
+                return bool(getattr(self.tool_registry.get(name),
+                                    "requires_confirm", False))
+            return True
+        except Exception:  # noqa: BLE001 —— 判定异常放行（fail-open）
+            return True
+
+    def trace_prefetch(self, report: dict) -> None:
+        self.last_prefetch_report = report or {}
+        self._emit("prefetch", **self.last_prefetch_report)
+
+    def _emit(self, event: str, **fields) -> None:
+        if self.trace is None:
+            return
+        try:
+            self.trace.emit(event, **fields)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_scoped_messages(self) -> list:
+        """本轮消息窗口（GroundingService 契约名：锚点之后的才属于本轮）。"""
+        try:
+            return list(self.messages[int(self._qd_run_msg_anchor_idx or 0):])
+        except Exception:  # noqa: BLE001
+            return list(self.messages)
+
+    _scoped_messages = _run_scoped_messages
+
+    def add_message(self, role: str, content: str, **kwargs) -> None:
+        self.messages.append({"role": role, "content": content, **kwargs})
+
+    # ---- 工具结果回写（grounding 语料 / trace / post_action 卡片）-----------
+    def _refresh_messages_projection(self, res) -> None:
+        """S-3 修（2026-12-31）：host.messages 降级为 session 的**投影**——
+        session 是唯一真源（SDK Runner 记录 user/assistant/tool），本方法把
+        本轮新增 item 追加到 host.messages（grounding 语料照旧读投影）。
+        差值 = to_input_list() − run 前快照（_pre_items）；只追加新增，避免双写。
+        幂等：tool 消息已由 _record_tool_result 写入 host（供卡片/trace 在
+        run 中途读），投影跳过已存在的同名同参条目。
+        """
+        try:
+            post = res.to_input_list()
+            pre = getattr(self, "_pre_items", None) or []
+            if not isinstance(post, list) or len(post) <= len(pre):
+                return
+            _tail = self.messages[-20:] if len(self.messages) > 20 else self.messages
+            _seen = {(m.get("role"), m.get("tool_call_id") or m.get("name"),
+                     str(m.get("content") or "")[:120]) for m in _tail}
+            for it in post[len(pre):]:
+                try:
+                    _key = (str(it.get("role") or ""),
+                            it.get("tool_call_id") or it.get("name"),
+                            str(it.get("content") or "")[:120])
+                    if _key in _seen:
+                        continue
+                    _seen.add(_key)
+                    self.messages.append({
+                        "role": str(it.get("role") or ""),
+                        "content": str(it.get("content") or ""),
+                        **({"tool_calls": it["tool_calls"]}
+                            if it.get("tool_calls") else {}),
+                        **({"tool_call_id": it["tool_call_id"], "name": it.get("name")}
+                            if it.get("tool_call_id") else {}),
+                    })
+                except Exception:  # noqa: BLE001 —— 单条投影失败不阻断
+                    pass
+        except Exception:  # noqa: BLE001 —— 投影失败不影响主链
+            pass
+
+    def _record_tool_result(self, name: str, text, *, ok: bool = True,
+                            args_json: str = "", tool_call_id: str = "",
+                            params: dict | None = None,
+                            metadata: dict | None = None) -> None:
+        out = str(text or "")
+        # 与 mimo messages 同形：assistant(tool_calls) + tool —— 证据门按此识别本轮工具域
+        # S-3 修：host 副本恒写（grounding/卡片/兜底路径都读它）；session 正常时
+        #   投影会按 (role, tool_call_id, content) 去重，避免与 SDK session 重复。
+        self.messages.append({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": tool_call_id, "type": "function",
+                            "function": {"name": name,
+                                         "arguments": args_json or "{}"}}]})
+        self.messages.append({"role": "tool", "name": name, "content": out,
+                              "tool_call_id": tool_call_id})
+        self._steps_taken = int(getattr(self, "_steps_taken", 0) or 0) + 1
+        if not ok:
+            try:
+                self.tool_call_errors.append(out[:200])
+            except Exception:  # noqa: BLE001
+                pass
+        self._emit("tool_call", step=self._steps_taken, tool=name,
+                   tool_call_id=tool_call_id, args_sha=_sha(args_json))
+        self._emit("tool_result", step=self._steps_taken, tool=name,
+                   tool_call_id=tool_call_id, ok=bool(ok), out_sha=_sha(out[:2000]))
+        try:
+            self._card_dispatch("post_action",
+                                action={"tool": name, "params": params or {}},
+                                result={"success": bool(ok), "output": out})
+        except Exception:  # noqa: BLE001 —— 卡片旁路 fail-open
+            pass
+        # 轨迹树：hook 路径记工具调用（含 code_call 嵌套 manifest；SDK span 并入时按同参去重）
+        try:
+            self._aftercare._trace_tool(
+                {"tool": name, "params": params or {}},
+                {"success": bool(ok), "output": out, "metadata": metadata}, 0.0)
+        except Exception:  # noqa: BLE001 —— 轨迹旁路 fail-open
+            pass
+
+    # ---- 卡片派发（复用 CardRuntime；薄应用层）-------------------------------
+    def _run_domains(self) -> list:
+        return list(getattr(self, "_qd_run_domains", None) or [])
+
+    def _dynamic_context_text(self, task):
+        """SDK 路径动态上下文：当前时间 + 全量直调工具名单 + code-only 目录。
+
+        不再出现 legacy 的「需先 activate_tools 点名激活」（分层激活已作废）。
+        """
+        if not isinstance(task, str):
+            return task
+        import os
+        try:
+            from datetime import datetime
+            head = "[当前时间] " + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            names = sorted(set(n for n in self.tool_registry.list_tools()
+                               if self.is_tool_enabled(n))
+                           | set((getattr(self, "_actor_tools", None) or {}).keys()))
+            lines = ["[本轮工具面·可直接调用]", "  " + ", ".join(names)]
+            defs = getattr(self, "_defs_by_name", {}) or {}
+            descs = []
+            for n in names:
+                fn = (defs.get(n) or {}).get("function") or {}
+                d = str(fn.get("description") or "").strip().replace("\n", " ")
+                if not d:
+                    _at = (getattr(self, "_actor_tools", None) or {}).get(n)
+                    if _at is not None:
+                        d = str(getattr(_at, "description", "") or "").strip().replace("\n", " ")
+                if d:
+                    descs.append("- %s（%s）" % (n, d[:60]))
+            if descs:
+                lines.append("[可直接调用·工具说明]")
+                lines.extend(descs)
+            _cod = self._tool_face._code_only_directory_summary()
+            if _cod:
+                lines.append(_cod)
+            head += "\n" + "\n".join(lines)
+            if (os.getenv("QD_DYNAMIC_CTX_TAIL") or "1").strip() not in ("0", "false", "False"):
+                return task + "\n\n" + head
+            return head + "\n\n" + task
+        except Exception:  # noqa: BLE001 —— 提示面失败不阻断
+            return task
+
+    def _card_metric(self, payload, card) -> None:
+        try:
+            data = dict(payload or {}) if isinstance(payload, dict) else {"value": payload}
+            data.setdefault("card_id", getattr(card, "id", ""))
+            data.setdefault("card_version", getattr(card, "version", 1))
+            data.setdefault("ts", _time.strftime("%Y-%m-%dT%H:%M:%S"))
+            self._emit("card_metric", **data)
+            try:
+                from ..paths import AGENT_ROOT
+                from ..utils.jsonl_io import append_jsonl
+                append_jsonl(AGENT_ROOT / "tmp" / "card_metrics.jsonl", [data])
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _card_dispatch(self, hook: str, **ctx):
+        """派发卡片并应用 active Effect（shadow 只记账不生效）。返回 (block, inject_text)。"""
+        try:
+            from ..cards.runtime import get_runtime
+            from ..qd_hooks import current_run_id
+            rt = get_runtime()
+            rid = str(ctx.get("run_id") or current_run_id() or "")
+            if rid and getattr(self, "_card_turn_started", "") != rid:
+                rt.begin_turn(rid)
+                self._card_turn_started = rid
+            ctx.setdefault("run_id", rid)
+            ctx.setdefault("agent", self)
+            ctx.setdefault("trace", self.trace)
+            ctx.setdefault("step", getattr(self, "_steps_taken", 0))
+            ctx.setdefault("step_limit", int(getattr(self.config, "step_limit", 0) or 0))
+            ctx.setdefault("domains", self._run_domains())
+            ems = rt.emit(hook, ctx)
+        except Exception as exc:  # noqa: BLE001 —— 卡片派发 fail-open
+            logger.debug("[qd_sdk] card emit %s 失败: %s", hook, exc)
+            return None, ""
+        block_msgs, injects = [], []
+        block_repair = False
+        for em in ems or []:
+            card = getattr(em, "card", None)
+            status = getattr(em, "status", "")
+            for e in getattr(em, "effects", []) or []:
+                if status != "active":
+                    if e.kind == "metric":
+                        self._card_metric(e.payload, card)
+                    continue
+                try:
+                    cid = getattr(card, "id", "") or ""
+                    if cid and cid not in self._qd_cards_active:
+                        self._qd_cards_active.append(cid)
+                except Exception:  # noqa: BLE001
+                    pass
+                if e.kind == "metric":
+                    self._card_metric(e.payload, card)
+                elif e.kind == "advise":
+                    injects.append(str(e.payload))
+                elif e.kind in ("inject_context", "rewrite"):
+                    injects.append(str(e.payload or ""))
+                elif e.kind == "block" and getattr(e, "terminal", False):
+                    p = e.payload
+                    msg = (p.get("message") if isinstance(p, dict) else str(p)) or ""
+                    block_msgs.append(str(msg))
+                    if isinstance(p, dict) and p.get("repair"):
+                        block_repair = True
+        if block_msgs:
+            meta = {"repair": True} if block_repair else {}
+            block = {"output": "\n\n".join(block_msgs), "success": False, "metadata": meta}
+        else:
+            block = None
+        return block, "\n\n".join(x for x in injects if x)
+
+    # ---- 交付时 claim 登记（复用 chain.intake；与 QDAgent 同口径）------------
+    def _register_delivery_claims(self, message: str) -> str:
+        try:
+            if not bool(getattr(self.config, "accountability", True)):
+                return ""
+            from ..chain.intake import record_delivery_claims
+            from ..qd_hooks import current_run_id, current_session_id
+            try:
+                from datetime import date as _d
+                from app.utils.trading_calendar import current_data_day as _cdd
+                _exec = _d.fromisoformat(_cdd())
+            except Exception:  # noqa: BLE001
+                _exec = None
+            _acc = record_delivery_claims(
+                user_query=str(getattr(self, "last_user_query", "") or ""),
+                answer=str(message or ""),
+                session_id=str(current_session_id() or ""),
+                run_id=str(current_run_id() or ""),
+                model=str(getattr(getattr(self.model, "config", None),
+                                  "model_name", "") or ""),
+                exec_date=_exec)
+            self._qd_delivery_acc = _acc if _acc.get("tracked") else None
+            if not self._qd_delivery_acc:
+                return ""
+            _ids = [i for i in (self._qd_delivery_acc.get("claim_ids") or []) if i]
+            if not _ids:
+                return ""
+            _note = ("【预测登记】本轮预测已入追责库（T+N 到期回评）："
+                     + " ".join(f"[claim#{i}]" for i in _ids))
+            _why = self._grounding.guard_deliver_segment(
+                _note, base_len=len(str(message or "")), max_total=0)
+            if _why:
+                self._emit("claim_note_rejected", reason=str(_why)[:60])
+                return ""
+            return _note
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[qd_sdk] claim 登记失败(fail-open): %s: %s",
+                         type(exc).__name__, exc)
+            return ""
+
+    # ---- 渲染 / 运行 --------------------------------------------------------
+    def _render_instructions(self) -> str:
+        from ..qd_config import _load_system_template
+        try:
+            tpl = _load_system_template()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[qd_sdk] 系统模板读取失败: %s", exc)
+            return ""
+        try:
+            from jinja2 import Template
+            tvars: dict = {}
+            if self.env is not None and hasattr(self.env, "get_template_vars"):
+                tvars.update(self.env.get_template_vars())
+            tvars.update(self.extra_template_vars)
+            return Template(tpl).render(**tvars)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[qd_sdk] 系统模板渲染失败，回落原文: %s", exc)
+            return tpl
+
+    def _capture_result(self, res) -> None:
+        try:
+            self._last_input_items = res.to_input_list()
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(self, "_sdk_session", None) is not None:
+            self._refresh_messages_projection(res)
+        self._note_usage(res)
+
+    def _note_usage(self, res) -> None:
+        """累计 SDK 原生 Usage（RunResult.context_wrapper.usage）：本轮 token 统计真源。"""
+        try:
+            u = getattr(getattr(res, "context_wrapper", None), "usage", None)
+            if u is None:
+                return
+            st = self._sdk_usage
+            st["input"] += int(getattr(u, "input_tokens", 0) or 0)
+            st["output"] += int(getattr(u, "output_tokens", 0) or 0)
+            det = getattr(u, "input_tokens_details", None)
+            if det is not None:
+                st["cached"] += int(getattr(det, "cached_tokens", 0) or 0)
+        except Exception as exc:  # noqa: BLE001 —— 计量旁路 fail-open
+            logger.debug("[qd_sdk] usage 解析失败: %s", exc)
+
+    def _flush_usage_to_model(self) -> None:
+        """S-4 修：SDK usage 快照直挂 host（aftercare 读的就是它）——不再手搓
+        假宿主类承载 legacy token_stats 契约。model 自带 token_stats 时照旧回填
+        （可能有其他消费端读它），但 model 为 None 不再新建宿主。
+        """
+        st = self._sdk_usage
+        if not any(int(v or 0) for v in st.values()):
+            self._usage_snapshot = None
+            return
+        try:
+            _inp = int(st["input"])
+            _out = int(st["output"])
+            _cached = int(st["cached"])
+            self._usage_snapshot = {"tokens": _inp + _out + _cached, "cached": _cached}
+            model = self.model
+            if model is not None and hasattr(model, "token_stats"):
+                ts = model.token_stats
+                try:
+                    ts.input_tokens = int(getattr(ts, "input_tokens", 0) or 0) + _inp
+                    ts.output_tokens = int(getattr(ts, "output_tokens", 0) or 0) + _out
+                    ts.cache_read_tokens = int(getattr(ts, "cache_read_tokens", 0) or 0) + _cached
+                except Exception:  # noqa: BLE001
+                    pass
+            st["input"] = st["output"] = st["cached"] = 0
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[qd_sdk] usage 快照失败: %s", exc)
+
+    def _thread_model(self):
+        """线程本地 SDK model：Runner.run_sync 用线程默认 loop，AsyncOpenAI 不能跨 loop 复用。
+
+        F2 修 D2：按 `_sdk_model_cfg` 提取 mimo model config 里的连接参数
+        （timeout/base_url/api_key/model_name）传给 build_sdk_model，确保
+        QD_LLM_TIMEOUT 等旋钮对 SDK 路径生效。
+        """
+        import threading
+        tl = getattr(self, "_model_tls", None)
+        if tl is None:
+            tl = threading.local()
+            self._model_tls = tl
+        m = getattr(tl, "model", None)
+        if m is None:
+            cfg = getattr(self, "_sdk_model_cfg", None) or {}
+            m = build_sdk_model(**{k: v for k, v in cfg.items() if v is not None})
+            tl.model = m
+        return m
+
+    def _get_session(self):
+        """SDK 原生会话记忆（SQLiteSession, :memory:）：跨轮上下文交给 SDK 管理。"""
+        s = getattr(self, "_sdk_session", None)
+        if s is None:
+            try:
+                from agents.memory.sqlite_session import SQLiteSession
+            except Exception as exc:  # noqa: BLE001 —— 不可用则退化为宿主 messages 兜底（见 _host_input_items）
+                logger.warning("[qd_sdk] SQLiteSession 不可用: %s", exc)
+                return None
+            import uuid
+            s = SQLiteSession(session_id="qd_sdk_" + uuid.uuid4().hex[:12])
+            self._sdk_session = s
+        return s
+
+    def _host_input_items(self):
+        """L1 修：SQLiteSession 不可用时，把宿主 messages 转成 SDK input items 兜底
+
+        legacy QDAgent 有 LocalMemory/PostgresMemory 跨轮记忆；SDK 路径若 SQLiteSession
+        不可用（import 失败），Runner.run_sync(text) 只看得到单条 user ⇒ 跨轮上下文
+        全丢（降智点）。这里把宿主 messages（grounding 语料 / trace / 卡片同源维护，
+        跨轮累积）转成 SDK OpenAI 兼容 input items，作为无 session 时的等价兜底。
+
+        system 消息跳过（SDK 由 agent.instructions 单独 seed，重复会冲突）；
+        assistant(含 tool_calls) / tool 按原顺序透传，OpenAI 格式 SDK 直接接受。
+        """
+        items = []
+        for m in (getattr(self, "messages", None) or []):
+            role = m.get("role")
+            if role == "system":
+                continue
+            if role == "assistant" and m.get("tool_calls"):
+                items.append({"role": "assistant",
+                              "content": m.get("content") or "",
+                              "tool_calls": m["tool_calls"]})
+            elif role == "tool":
+                items.append({"role": "tool", "name": m.get("name") or "",
+                              "content": m.get("content") or "",
+                              "tool_call_id": m.get("tool_call_id") or ""})
+            else:
+                items.append({"role": role, "content": m.get("content") or ""})
+        return items
+
+    def _max_turns(self) -> int:
+        """SDK 轮次上限：QD_SDK_MAX_TURNS > config.step_limit(>0) > 默认 60。
+
+        legacy run_step_cap/step_limit 默认都是 0（无上限）⇒ 上限别设太低：
+        实测 「半导体板块资金流入流出」走 bash 取数用了 30+ 轮，30 会误杀正常长任务。
+        """
+        import os
+        raw = (os.getenv("QD_SDK_MAX_TURNS") or "").strip()
+        if raw:
+            try:
+                return max(1, int(raw))
+            except ValueError:
+                pass
+        sl = int(getattr(self.config, "step_limit", 0) or 0)
+        return sl if sl > 0 else 60
+
+    def _trim_filter(self):
+        """SDK ToolOutputTrimmer：旧轮超大 tool 输出→预览（RunConfig.call_model_input_filter）。"""
+        import os
+        if (os.getenv("QD_SDK_TRIM_TOOL_OUTPUTS") or "1").strip().lower() in (
+                "0", "false", "no", "off"):
+            return None
+        try:
+            from agents.extensions import ToolOutputTrimmer
+            return ToolOutputTrimmer(
+                recent_turns=int(os.getenv("QD_SDK_TRIM_RECENT_TURNS", "2")),
+                max_output_chars=int(os.getenv("QD_SDK_TRIM_MAX_CHARS", "6000")),
+                preview_chars=int(os.getenv("QD_SDK_TRIM_PREVIEW_CHARS", "1000")),
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _session_settings(self):
+        """SDK SessionSettings(limit)：按条数限制会话历史取回（<=0 = 不限）。"""
+        import os
+        raw = (os.getenv("QD_SDK_SESSION_LIMIT") or "").strip()
+        try:
+            limit = int(raw) if raw else 400
+        except ValueError:
+            limit = 400
+        if limit <= 0:
+            return None
+        try:
+            from agents.memory import SessionSettings
+            return SessionSettings(limit=limit)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _error_handlers(self):
+        """SDK RunErrorHandlers：max_turns 触顶→保留最后答复并附收尾说明（不再抛异常）。"""
+        def _on_max_turns(inp):
+            from agents.run_error_handlers import RunErrorHandlerResult
+            from agents.items import ItemHelpers
+            try:
+                last = ItemHelpers.text_message_outputs(
+                    list(getattr(inp.run_data, "new_items", None) or []))
+            except Exception:  # noqa: BLE001
+                last = ""
+            note = ("（已达到本轮最大步数上限，自动收尾；可回复「继续」接着处理，"
+                    "或缩小问题范围后重试。）")
+            last = str(last or "").strip()
+            return RunErrorHandlerResult(
+                final_output=(last + "\n\n" + note) if last else note)
+        return {"max_turns": _on_max_turns}
+
+    def _run_config(self, *, model_settings=None, trim=True):
+        """统一 RunConfig：SDK tracing（自建 processor）+ SessionSettings(limit) + ToolOutputTrimmer。"""
+        kw = {"tracing_disabled": True}
+        try:
+            from agents.tracing import gen_trace_id
+            from .tracing import install_trace_processor
+            install_trace_processor()
+            tid = gen_trace_id()
+            self._sdk_trace_ids.append(tid)
+            kw["tracing_disabled"] = False
+            kw["trace_id"] = tid
+            kw["workflow_name"] = "qd_agent"
+        except Exception:  # noqa: BLE001 —— tracing 不可用退化为关闭
+            kw["tracing_disabled"] = True
+        if model_settings is not None:
+            kw["model_settings"] = model_settings
+        ss = self._session_settings()
+        if ss is not None:
+            kw["session_settings"] = ss
+        if trim:
+            tf = self._trim_filter()
+            if tf is not None:
+                kw["call_model_input_filter"] = tf
+        return RunConfig(**kw)
+
+    def _rewrite_round(self, prompt: str):
+        """grounding 重写轮：带历史（to_input_list）跑一次纯文字回合。
+
+        用同一 agent（工具仍在 schema 里，历史 tool_calls 才合法）+ SDK ModelSettings
+        tool_choice="none" 禁止再取数（此前用无工具 agent 会报 Tool xxx not found）。
+
+        L1+F3 修：SQLiteSession 不可用时，主 run 已用 `_host_input_items()` 兜底，
+        `_last_input_items` 含完整历史（含合法 tool_calls+tool 对）→ 安全重写。
+        首轮即失败（`_last_input_items` 为 None）时退化为单条 user。
+        """
+        items = getattr(self, "_last_input_items", None)
+        if items:
+            items = list(items) + [{"role": "user", "content": str(prompt)}]
+        else:
+            items = [{"role": "user", "content": str(prompt)}]
+        try:
+            from agents import ModelSettings
+            res = Runner.run_sync(
+                self._agent, input=items, context=self,
+                run_config=self._run_config(
+                    model_settings=ModelSettings(tool_choice="none"), trim=False),
+                max_turns=2)
+            self._note_usage(res)
+            # D-D 修（2026-12-31）：重写产出写回 host.messages——grounding 重取
+            #   语料读的是 host.messages，不回写则新数字仍判不可溯源。
+            _rw = str(res.final_output)
+            self.add_message("assistant", _rw)
+            return RunStatus.IDLE.value, _rw
+        except Exception as exc:  # noqa: BLE001
+            return RunStatus.ERROR.value, f"[rewrite_error] {type(exc).__name__}: {exc}"
+
+    def _delivery_check_enabled(self) -> bool:
+        """交付词面核对是否适用（域卡片 `policy.delivery_check`，默认适用）。"""
+        try:
+            doms = list(self._run_domains() or [])
+        except Exception:  # noqa: BLE001
+            doms = []
+        if not doms:
+            return True
+        try:
+            from ..domain_profiles import load_profile
+            return any(bool(load_profile(str(d)).policy.get("delivery_check", True))
+                       for d in doms if str(d).strip())
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _last_user_query_from_messages(self) -> str:
+        """从 messages 的 user 段提取 `[用户问题]` 标记后的问句（无标记返回空串）。"""
+        import re
+        for m in reversed(self.messages or []):
+            if m.get("role") != "user":
+                continue
+            c = str(m.get("content") or "")
+            mm = re.search(r"\[用户问题\]\s*\n(.+?)(?:\n\n|\Z)", c, re.S)
+            if mm:
+                return mm.group(1)
+        return ""
+
+    def _delivery_verdicts(self, text: str):
+        """返回 (verdicts, uncovered)；无交付物声明/异常返回 ([], [])。"""
+        try:
+            from ..domain_packs import wiring as _wiring
+            _q = self._last_user_query_from_messages()
+            _dels = _wiring.deliverables(self._run_domains(), _q or "")
+        except Exception:  # noqa: BLE001
+            return [], []
+        if not _dels:
+            return [], []
+        try:
+            from ..utils.delivery_coverage import delivery_verdicts
+            verdicts = delivery_verdicts(str(text or ""), _dels)
+        except Exception:  # noqa: BLE001
+            return [], []
+        uncovered = [v.get("deliverable") for v in verdicts
+                     if v.get("verdict") == "missing"]
+        return verdicts, uncovered
+
+    def _emit_delivery_check(self, verdicts, uncovered, continuation: bool) -> None:
+        if not verdicts or self.trace is None:
+            return
+        try:
+            self.trace.emit(
+                "delivery_check",
+                total=len(verdicts),
+                covered=sum(1 for v in verdicts if v.get("verdict") == "covered"),
+                uncovered=[str(u)[:60] for u in uncovered[:12]],
+                continuation=bool(continuation),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def run(self, task, **kw):
+        from ..qd_grounding import _label_hold
+
+        text = str(task)
+        self._steps_taken = 0
+        self.tool_call_errors = []
+        self._sdk_trace_ids = []
+        self._qd_run_msg_anchor_idx = len(self.messages)
+        self._last_input_items = None
+        self._qd_continuation_used = False
+        self._qd_uncovered = None
+        # D-E 修（2026-12-31）：跨 run 状态泄漏——上轮残留会污染本轮
+        self._qd_delivery_acc = None
+        self._sdk_usage = {"input": 0, "output": 0, "cached": 0}
+        self._usage_snapshot = None
+        self._qd_cards_active = []
+        # pre_plan 卡片（memory_loop / fewshot 注入；与 QDAgent._run_inner 同口径）
+        try:
+            self._pblock, pinj = self._card_dispatch("pre_plan", task=task, query=task)
+            if self._pblock:
+                self.add_message("user", str(self._pblock.get("output")
+                                            if isinstance(self._pblock, dict) else self._pblock))
+            if pinj:
+                self.add_message("user",
+                                 "【工作记忆注入】\n" + pinj + "\n"
+                                 "以上为外置工作记忆参考——据当前任务选取有用条目，"
+                                 "不重复上面已记录的探索；以本轮工具取数为准。")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            text = self._dynamic_context_text(text)
+        except Exception:  # noqa: BLE001 —— 动态上下文是提示面，失败不阻断
+            pass
+        # 校准参考（复用 weight_hints，与 legacy 同口径）
+        try:
+            from ..chain.weight_hints import snapshot as _ws
+            _dc = (_ws() or {}).get("domain_calib") or {}
+            _rds = self._run_domains()
+            _dom = str(_rds[0]) if _rds else ""
+            _dm = _dc.get(_dom) if _dom else None
+            _v = None
+            if _dm is not None:
+                try:
+                    _v = float(_dm)
+                except (TypeError, ValueError):
+                    _v = None
+            if _v is not None and 0 <= _v <= 1:
+                text = text + ("\n\n【校准参考】你对%s历史预测的概率校准可靠度约 %.0f/100"
+                               "——结论给置信度时按此校准（校准质量非胜率，历史统计窗口参考）。"
+                               % (_dom, _v * 100))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._collector = self._aftercare._make_collector(task)
+        except Exception:  # noqa: BLE001
+            self._collector = None
+        collector_ok = self._collector is not None
+        if self.trace is not None:
+            try:
+                self.trace.run_start(self, text)
+            except Exception:  # noqa: BLE001
+                pass
+        _session = self._get_session()
+        # S-3 修：session 正常时 user 文本由 SDK session 记录、投影接管——
+        #   跳过 host 双写；session 不可用（兜底路径）时仍需 host 副本。
+        if _session is None:
+            self.add_message("user", text)
+        self._agent.model = self._thread_model()
+        for _sub in (getattr(self, "_subagents", None) or {}).values():
+            try:
+                _sub.model = self._agent.model
+            except Exception:  # noqa: BLE001
+                pass
+        _input_items = None
+        if _session is None:
+            # L1 修：SQLiteSession 不可用时，用宿主 messages 兜底（等价 legacy LocalMemory）
+            _input_items = self._host_input_items() + [{"role": "user", "content": text}]
+        # S-3 修：投影差值基线（session 新增 item 的起点）
+        self._pre_items = list(getattr(self, "_last_input_items", None) or [])
+        try:
+            res = Runner.run_sync(self._agent,
+                                  text if _input_items is None else _input_items,
+                                  context=self,
+                                  run_config=self._run_config(),
+                                  max_turns=self._max_turns(),
+                                  error_handlers=self._error_handlers(),
+                                  session=_session)
+            self._capture_result(res)
+            status, message = RunStatus.IDLE.value, str(res.final_output)
+        except _SdkStopRequested:
+            # F1 修 D1：on_llm_start 探针命中停止位 → INTERRUPTED（qd_service 检查此分支）
+            status, message = RunStatus.INTERRUPTED.value, "[user_stopped]"
+        except Exception as exc:  # noqa: BLE001 —— 与 QDAgent.run 同款：异常转 status
+            status, message = RunStatus.ERROR.value, f"[run_error] {type(exc).__name__}: {exc}"
+        # 游离 <tool_call> 文本纠正（对齐 mimo step 的 stray 检测：改回正常工具调用重试）
+        # L1+F3 修：_session is None 时主 run 已用 `_host_input_items()` 兜底，
+        #   `_last_input_items` 含完整历史 → 可安全纠正（不再 fail-closed 跳过）。
+        _stray = 0
+        while (status == RunStatus.IDLE.value and "<tool_call>" in str(message or "")
+               and _stray < 2):
+            _stray += 1
+            try:
+                _corr = ("上一次回复把工具调用写成了 <tool_call> 文本，无法被解析执行。"
+                         "请改用标准工具调用（function call）；若无需再调用工具，"
+                         "请直接用自然语言给出最终结论。")
+                _input = (_corr if _session is not None
+                          else (list(getattr(self, "_last_input_items", None) or [])
+                                + [{"role": "user", "content": _corr}]))
+                res = Runner.run_sync(self._agent, _input, context=self,
+                                      run_config=self._run_config(),
+                                      max_turns=self._max_turns(),
+                                      error_handlers=self._error_handlers(),
+                                      session=_session)
+                self._capture_result(res)
+                status, message = RunStatus.IDLE.value, str(res.final_output)
+            except Exception as exc:  # noqa: BLE001
+                status = RunStatus.ERROR.value
+                message = f"[stray_retry_error] {type(exc).__name__}: {exc}"
+                break
+        if status == RunStatus.IDLE.value and "<tool_call>" in str(message or ""):
+            status = RunStatus.EMPTY.value
+            message = "（模型返回了无法解析的工具调用文本，未生成结论；请重试或换个问法）"
+        # S-3 修：session 正常时 final assistant 已由投影捕获（消除双写）；
+        #   session 不可用时仍需 host 副本（_host_input_items 兜底 + grounding 语料）。
+        if _session is None:
+            self.add_message("assistant", str(message))
+
+        # 交付物闭合核对（自 legacy qd_agent._run_inner step() 的 delivery_check 迁入）：
+        # Idle 时把最终文本与本轮技能/域声明的 deliverables 对账；未覆盖 ⇒ 注入续跑指令再走一轮
+        # （每轮至多一次）；每次 Idle 落 delivery_check trace（续跑前后各一次）。
+        try:
+            _v, _unc = self._delivery_verdicts(message)
+            _cont_used = bool(getattr(self, "_qd_continuation_used", False))
+            self._qd_uncovered = _unc or None
+            self._emit_delivery_check(_v, _unc, bool(_unc) and not _cont_used)
+            if (_unc and not _cont_used and status == RunStatus.IDLE.value
+                    and self._delivery_check_enabled()):
+                # L1+F3 修：_session is None 时主 run 已用 `_host_input_items()` 兜底，
+                #   `_last_input_items` 含完整历史 → 可安全续跑（不再 fail-closed 跳过）。
+                self._qd_continuation_used = True
+                _prompt = _DELIVERY_CHECK_PROMPT.format(items="；".join(_unc))
+                # S-3 修：session 正常时续跑 user 由 SDK 记录、投影接管
+                if _session is None:
+                    self.add_message("user", _prompt)
+                _input = (_prompt if _session is not None
+                          else (list(getattr(self, "_last_input_items", None) or [])
+                                + [{"role": "user", "content": _prompt}]))
+                res = Runner.run_sync(self._agent, _input, context=self,
+                                      run_config=self._run_config(),
+                                      max_turns=self._max_turns(),
+                                      error_handlers=self._error_handlers(),
+                                      session=_session)
+                self._capture_result(res)
+                status, message = RunStatus.IDLE.value, str(res.final_output)
+                if _session is None:
+                    self.add_message("assistant", str(message))
+                _v2, _unc2 = self._delivery_verdicts(message)
+                self._qd_uncovered = _unc2 or None
+                self._emit_delivery_check(_v2, _unc2, False)
+        except Exception as exc:  # noqa: BLE001 —— 交付核对旁路 fail-open
+            logger.debug("[qd_sdk] delivery_check 跳过(fail-open): %s", exc)
+
+        # 数字溯源门（复用 GroundingService；内部按 config.grounding_gate 开关）
+        try:
+            status, message = self._grounding._run_grounding_gate(
+                status, message, run_rewrite=self._rewrite_round)
+        except Exception as exc:  # noqa: BLE001 —— 守卫旁路 fail-open，不吞答复
+            logger.warning("[qd_sdk] grounding gate 异常(fail-open): %s: %s",
+                           type(exc).__name__, exc)
+
+        # 证据审查（hold 只加标注，不改写正文）
+        if status not in (RunStatus.TRUNCATED.value, RunStatus.EMPTY.value,
+                          RunStatus.BUDGET_WRAPPED.value, RunStatus.STEP_WRAPPED.value,
+                          RunStatus.GROUNDING_FAILED.value, RunStatus.INTERRUPTED.value,
+                          RunStatus.ERROR.value):
+            try:
+                _evidence = self._grounding._evidence_digest()
+                _review = self._grounding._run_evidence_review_call(message, _evidence)
+                _verdict = _review.get("verdict") if isinstance(_review, dict) else "unknown"
+                if _verdict == "hold":
+                    message = _label_hold(message, str(_review.get("reason") or ""), compact=False)
+                self._emit("evidence_review", **{
+                    "verdict": _verdict,
+                    "reason_head": str(_review.get("reason") or "")[:80],
+                    "delivered": "labeled" if _verdict == "hold" else "skipped",
+                    "digest_chars": len(_evidence)})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[qd_sdk] evidence review 跳过(fail-open): %s", exc)
+
+        # 交付闸（pre_deliver 卡片 + 定向修复→复验）—— 与 legacy 同序：grounding/证据审查之后
+        try:
+            message = apply_pre_deliver_gate(self, message, status)
+        except Exception as exc:  # noqa: BLE001 —— 卡片旁路 fail-open
+            logger.warning("[qd_sdk] pre_deliver gate 异常(fail-open): %s: %s",
+                           type(exc).__name__, exc)
+
+        # 交付时确定性 claim 登记（Idle 才登记）
+        if status == RunStatus.IDLE.value:
+            try:
+                _cnote = self._register_delivery_claims(message)
+                if _cnote:
+                    message = (message or "") + "\n\n" + _cnote
+            except Exception:  # noqa: BLE001
+                pass
+
+        # post_deliver / on_trace 卡片；随后收尾链（追责/C3P/案例/run_finish）
+        try:
+            self._card_dispatch("post_deliver", message=message, status=status)
+            self._card_dispatch("on_trace", message=message, status=status)
+        except Exception:  # noqa: BLE001
+            pass
+        self._flush_usage_to_model()
+        # SDK tracing → 轨迹树（2026-12-31 替换 trace_collector：span 并入 collector）
+        try:
+            if self._collector is not None and self._sdk_trace_ids:
+                self._collector.ingest_sdk_traces(self._sdk_trace_ids)
+        except Exception as exc:  # noqa: BLE001 —— 轨迹旁路 fail-open
+            logger.debug("[qd_sdk] ingest_sdk_traces 跳过(fail-open): %s", exc)
+        try:
+            self._aftercare._spawn_tail(message, status, self.trace)
+        except Exception as exc:  # noqa: BLE001 —— 收尾是旁路，失败不阻断答复
+            logger.warning("[qd_sdk] aftercare tail 异常(fail-open): %s: %s",
+                           type(exc).__name__, exc)
+            if self.trace is not None:
+                try:
+                    self.trace.run_finish(self, message, status)
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            if not collector_ok and self.trace is not None:
+                try:
+                    self.trace.run_finish(self, message, status)
+                except Exception:  # noqa: BLE001
+                    pass
+        return status, message
+
+
+def build_sdk_agent(model, env, **cfg):
+    return SDKBridgeAgent(model, env, **cfg)

@@ -57,6 +57,5 @@ def test_known_disconnection_items_are_really_removed():
     # events.py 已删除（不是"无生产者但模块还在"）
     assert not (AGENT_DIR / "events.py").exists()
     # plan 报告不再产出预选恒空字段（不是"恒空桩"）
-    src = (AGENT_DIR / "qd_plan.py").read_text(encoding="utf-8")
-    for key in ('"selected"', '"skill"', '"plan_text"', '"plan_mode"'):
-        assert key not in src, f"qd_plan.py 仍产出/引用预选字段 {key}"
+    # 2026-12-31：qd_plan.py 已随 legacy 清理归档（不再产出预选恒空字段）
+    assert not (AGENT_DIR / "qd_plan.py").exists()

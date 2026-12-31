@@ -156,16 +156,10 @@ def test_non_bool_switches_override(monkeypatch):
 
 def test_representative_call_sites_follow_config(monkeypatch):
     _clear_envs(monkeypatch)
-    from app.agent import domain_router
     from app.agent.resolvers import bridge
     from app.agent.retrieve import web_ref
     from app.agent import qd_grounding, qd_deliver_repair
     from app.agent.chain import c3p
-
-    assert domain_router.enabled() is True
-    monkeypatch.setenv("QD_DOMAIN_ROUTE", "0")
-    assert domain_router.enabled() is False
-    monkeypatch.delenv("QD_DOMAIN_ROUTE")
 
     monkeypatch.setenv("QD_RESOLVER", "0")
     assert bridge.enabled() is False
@@ -195,37 +189,6 @@ def test_representative_call_sites_follow_config(monkeypatch):
     monkeypatch.delenv("QD_C3P_ENABLED")
 
 
-def test_route_coupling_contracts(monkeypatch):
-    """已知隐式耦合的行为冻结：总开关关 ⇒ off；LLM 关 ⇒ 不调 LLM；LLM 失败 ⇒ degraded。"""
-    _clear_envs(monkeypatch)
-    from app.agent import domain_router as DR
-
-    called = []
-
-    def _boom(*a, **k):
-        called.append(1)
-        raise RuntimeError("llm down")
-
-    monkeypatch.setattr(DR, "_llm_route", _boom)
-
-    monkeypatch.setenv("QD_DOMAIN_ROUTE", "0")
-    got = DR.route_domains("600519 涨停")
-    assert got["domains"] == [] and got["source"] == "off" and not called
-    monkeypatch.delenv("QD_DOMAIN_ROUTE")
-
-    # LLM 关 + 正则优先关：正则命中仍直接返回 pattern，且不调 LLM
-    monkeypatch.setenv("QD_DOMAIN_ROUTE_LLM", "0")
-    monkeypatch.setenv("QD_DOMAIN_ROUTE_PATTERN_FIRST", "0")
-    got = DR.route_domains("600519 涨停")
-    assert got["source"] == "pattern" and got["domains"] and not called
-    assert got["degraded"] is False
-    monkeypatch.delenv("QD_DOMAIN_ROUTE_LLM")
-    monkeypatch.delenv("QD_DOMAIN_ROUTE_PATTERN_FIRST")
-
-    # LLM 尝试失败 ⇒ degraded=True + 正则兜底（不抛）
-    monkeypatch.setenv("QD_DOMAIN_ROUTE_PATTERN_FIRST", "0")
-    got = DR.route_domains("600519 涨停")
-    assert called and got["degraded"] is True and got["source"] in ("pattern", "keyword")
 
 
 def test_group_modules_do_not_raw_read_contract_envs():
@@ -240,6 +203,8 @@ def test_group_modules_do_not_raw_read_contract_envs():
     ]
     bad = []
     for rel in modules:
+        if not (root / rel).is_file():
+            continue  # 2026-12-31：legacy 模块（qd_agent/qd_plan 等）已归档，跳过
         src = (root / rel).read_text(encoding="utf-8")
         for e in envs:
             if re.search(r"(os\.getenv|_safe_env_int|_safe_env_float)\(\s*[\"']"

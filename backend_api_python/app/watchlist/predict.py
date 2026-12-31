@@ -24,9 +24,11 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.utils.logger import get_logger
@@ -445,6 +447,23 @@ def _restore_model_weights(snap: Dict[str, Any]) -> None:
         setattr(model, k, v)
 
 
+def _horizon_weights(horizon: int) -> Optional[Dict[str, Any]]:
+    """读同目录 pred_weights.json 的 horizon_N 子 dict（缺失/损坏/读盘失败 → None）。
+
+    系数唯一真源 = 本文件同目录的 `pred_weights.json`（calibrate 唯一写入口，
+    含 horizon_3/5 镜像规则）。本函数只做读取，不抛异常。
+    """
+    try:
+        _wpath = Path(__file__).resolve().with_name("pred_weights.json")
+        if not _wpath.is_file():
+            return None
+        _payload = json.loads(_wpath.read_text(encoding="utf-8"))
+        _hw = _payload.get("horizon_%d" % max(1, int(horizon)))
+        return _hw if isinstance(_hw, dict) and _hw else None
+    except Exception:
+        return None
+
+
 def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
                      market_klines: Sequence[Dict[str, Any]],
                      chip_core: Optional[Dict[str, Any]] = None,
@@ -492,15 +511,10 @@ def predict_next_day(stock_klines: Sequence[Dict[str, Any]],
             if hz != 1:
                 _loaded = False
                 try:
-                    import json as _json
-                    from pathlib import Path as _P
-                    _wpath = _P(__file__).resolve().with_name("pred_weights.json")
-                    if _wpath.is_file():
-                        _payload = _json.loads(_wpath.read_text(encoding="utf-8"))
-                        _hw = _payload.get("horizon_%d" % hz)
-                        if isinstance(_hw, dict) and _hw:
-                            model.load_pred_weights(_hw)
-                            _loaded = True
+                    _hw = _horizon_weights(hz)
+                    if _hw:
+                        model.load_pred_weights(_hw)
+                        _loaded = True
                 except Exception as e:
                     logger.warning("[label.predict] horizon_%d 系数装载失败，回退 T+1: %s",
                                    hz, e)

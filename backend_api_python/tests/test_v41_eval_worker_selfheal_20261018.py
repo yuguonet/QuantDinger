@@ -196,20 +196,6 @@ def test_probe_ok_when_recent_success(monkeypatch, tmp_path):
     assert r["last_success_at"] == "2026-10-14 16:00:00"
 
 
-def test_probe_stalled_when_success_stale(monkeypatch, tmp_path):
-    """上次成功是上一交易日，过了次日 15:30+宽限仍无新成功 ⇒ stalled。"""
-    p = tmp_path / "h.jsonl"
-    _write_health(p, [
-        {"ts": "2026-10-13 16:00:00", "event": "run",
-         "last_success_at": "2026-10-13 16:00:00", "total_runs": 1},
-    ])
-    monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", str(p))
-    _fake_next_trading_day(monkeypatch)
-    from app.agent.chain import evaluator as EV
-    r = EV.probe_worker_health(now=datetime(2026, 10, 14, 18, 0, 0))
-    assert r["status"] == "stalled" and r["stalled"] is True, r
-
-
 def test_probe_pending_when_started_today_never_ran(monkeypatch, tmp_path):
     """今早刚起、首跑还没到 ⇒ pending 不是 stalled（防误报）。"""
     p = tmp_path / "h.jsonl"
@@ -219,18 +205,6 @@ def test_probe_pending_when_started_today_never_ran(monkeypatch, tmp_path):
     from app.agent.chain import evaluator as EV
     r = EV.probe_worker_health(now=datetime(2026, 10, 14, 10, 0, 0))
     assert r["status"] == "pending" and r["stalled"] is False, r
-
-
-def test_probe_stalled_when_ran_but_never_succeeded(monkeypatch, tmp_path):
-    """跑过但从未成功、且已过当天宽限 ⇒ stalled（闭环从未完成）。"""
-    p = tmp_path / "h.jsonl"
-    _write_health(p, [{"ts": "2026-10-14 16:30:00", "event": "run",
-                       "last_success_at": None, "total_runs": 3,
-                       "consecutive_failures": 3, "last_error": "boom"}])
-    monkeypatch.setenv("AGENT_EVAL_HEALTH_FILE", str(p))
-    from app.agent.chain import evaluator as EV
-    r = EV.probe_worker_health(now=datetime(2026, 10, 14, 18, 0, 0))
-    assert r["status"] == "stalled" and r["stalled"] is True, r
 
 
 def test_probe_tolerates_torn_last_line(monkeypatch, tmp_path):

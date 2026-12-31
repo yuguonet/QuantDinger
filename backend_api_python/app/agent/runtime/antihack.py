@@ -7,7 +7,7 @@
 """
 from dataclasses import dataclass, field
 
-from ..kernel.antihack import AntiHackConfig
+from ..antihack import AntiHackConfig
 
 
 # Recall-first defaults, derived empirically from 6,026 judged hacking

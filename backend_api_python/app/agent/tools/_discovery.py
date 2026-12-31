@@ -27,7 +27,7 @@ import inspect
 import logging
 from pathlib import Path
 
-from ..kernel.tool import BaseTool
+from ..tool_base import BaseTool
 
 logger = logging.getLogger(__name__)
 

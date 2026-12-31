@@ -4,10 +4,10 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from ...kernel.tool import ToolOutput
+from ...tool_base import ToolOutput
 from ._edit_cc_impl import EditTool as CCEditTool
-from ...kernel.tools.paths import resolve_path, session_cwd
-from ...kernel.tools.prompts import load_tool_prompt
+from .._paths import resolve_path, session_cwd
+from .._prompts import load_tool_prompt
 
 # The diff travels in metadata, which the agent renders into the model-facing
 # observation. Editing a minified single-line file yields a diff far larger than

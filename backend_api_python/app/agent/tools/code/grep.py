@@ -13,9 +13,9 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from ...kernel.tool import BaseTool, ToolException, ToolOutput
-from ...kernel.tools.paths import resolve_path, session_cwd
-from ...kernel.tools.prompts import load_tool_prompt
+from ...tool_base import BaseTool, ToolException, ToolOutput
+from .._paths import resolve_path, session_cwd
+from .._prompts import load_tool_prompt
 from ._ripgrep import RipgrepUnavailable, resolve_host_rg
 
 _RG_DEST = "/usr/local/bin/rg"

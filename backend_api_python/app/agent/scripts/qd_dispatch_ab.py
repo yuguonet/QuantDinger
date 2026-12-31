@@ -53,7 +53,7 @@ for _p in (str(BACKEND_ROOT), str(AGENT_DIR)):
         sys.path.insert(0, _p)
 
 try:
-    from app.agent import mimo_boot
+    import app.agent  # noqa: F401  # 包初始化：日志收口
 except Exception:
     pass
 

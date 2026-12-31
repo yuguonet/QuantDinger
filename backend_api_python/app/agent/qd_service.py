@@ -23,11 +23,9 @@ import threading
 from collections import OrderedDict
 from typing import Any, Dict, Optional
 
-from . import mimo_boot
-
 from .runtime.env import get_environment
 
-from .qd_agent import QDAgent, QDAgentConfig
+from .qd_config import QDAgentConfig
 # 钩子符号的归属是 qd_hooks；此前经 qd_agent 转出，且 try/except 两侧是同一句
 # 相对导入（永不可达的兼容分支）—— 直连单一源。
 from .qd_hooks import (bind_run_session, register_run_hooks, unregister_run_hooks,
@@ -954,7 +952,7 @@ class QDAgentService:
         # 与 _skill_seen 同款设计（D-12 先例）：OrderedDict 键序即热度（尾=最近），
         # 唯一入口 _get_agent 里 move_to_end + 超容量淘汰；**活跃会话（锁被占用）不逐**。
         # env QD_SESSION_MAX（默认 256）；淘汰即清实例+锁+去重集合，下次同会话重建（正确性不变）。
-        self._sessions: "OrderedDict[str, QDAgent]" = OrderedDict()
+        self._sessions: "OrderedDict[str, Any]" = OrderedDict()
         # 会话级技能注入去重（降 token）：同会话已注入过的技能
         # 只发一行指针，不再每轮重复灌正文（5 轮 × 3000 字的重复实测存在）
         # D-12：改为**带容量上限的 LRU**。OrderedDict 的键顺序即热度
@@ -1048,7 +1046,7 @@ class QDAgentService:
             if not run_id:
                 return False
             try:
-                from .message_queue import is_stop_requested_run
+                from .qd_hooks import is_stop_requested_run
                 return is_stop_requested_run(str(run_id))
             except Exception:
                 return False            # 停止位通道不可用 ⇒ 退回纯超时语义（fail-open）
@@ -1084,14 +1082,15 @@ class QDAgentService:
             self._session_inflight_dec(str(session_id))
 
     # 会话
-    def _get_agent(self, session_id: str) -> QDAgent:
+    def _get_agent(self, session_id: str) -> Any:
         key = str(session_id)
         with self._lock:
             agent = self._sessions.get(key)
             if agent is None:
                 if self._model is None:
                     self._model = _build_default_model()
-                agent = QDAgent(self._model, self._env, **self.agent_config)
+                from .qd_sdk.agent import build_sdk_agent
+                agent = build_sdk_agent(self._model, self._env, **self.agent_config)
                 self._sessions[key] = agent
             # LRU：访问即刷新到队尾；超容量淘汰最久未访问的**非活跃**会话
             self._sessions.move_to_end(key)
@@ -1655,49 +1654,38 @@ class QDAgentService:
             except Exception:
                 pass
             try:
-                from .message_queue import clear_stop_run
+                from .qd_hooks import clear_stop_run
                 clear_stop_run(_run_id)
             except Exception as e:
                 logger.warning("[session] 清理停止标记失败: %s: %s",
                                type(e).__name__, e)
             return ("[会话繁忙] 该会话上一个任务仍在执行（可能已卡死）；本次未执行。"
                     "请稍后重试，或先发送停止指令。")
+        # D-A 修（2026-12-31）：等锁期间被停止 → 拿到锁后必须释放锁再返回，
+        #   否则锁泄漏（finally 在下方 try 块，本 return 在 try 之前）。
+        if _run_id:
+            try:
+                from .qd_hooks import is_stop_requested_run as _stop_req
+                if _stop_req(_run_id):
+                    logger.info("[session] 本 run 在等锁期间已被放弃，跳过执行: %s",
+                                _run_id)
+                    self._release_session_lock(session_id, lk)
+                    try:
+                        unregister_run_hooks(session_id)
+                    except Exception:
+                        pass
+                    try:
+                        from .qd_hooks import clear_stop_run
+                        clear_stop_run(_run_id)
+                    except Exception:
+                        pass
+                    return ""
+            except Exception:
+                pass
         agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
-        # P4-3b（2026-12-14）：service 路径（chat() 直调/测试/脚本）补中断探针——
-        # 原仅 message_queue worker 路径注册 step_checks，service 路径 request_stop_run
-        # 置位后无人查（实跑探针实测：chat() 跑完全程不停）。与 worker 路径同款注册，
-        # 两条入口中断机制对称。
+        # S-1 修（2026-12-31）：原 service 路径注册 step_checks 无人消费——
+        #   SDK 路径停止位已由 _SdkStopHooks.on_llm_start 接管（F1），死注册删除。
         try:
-            from .qd_hooks import _UserInterruptError
-            from .message_queue import is_stop_requested_run
-
-            def _service_cancel_check(_step_data=None):
-                from .qd_hooks import current_run_id
-                _rid = str(current_run_id() or "")
-                if _rid and is_stop_requested_run(_rid):
-                    raise _UserInterruptError("user interrupted")
-        except Exception:
-            _service_cancel_check = None
-        try:
-            if (_service_cancel_check is not None
-                    and not _hooks_now().get("step_checks")):
-                register_run_hooks(session_id, step_checks=[_service_cancel_check])
-        except Exception:
-            pass
-        try:
-            # P0-1 残余（2026-12-28）：等锁期间调用方可能已放弃（墙钟超时/用户停止）
-            # 并置了本 run 停止位。旧行为是"拿到锁就照跑整轮"——prefetch + 首个 LLM
-            # 全部白烧，返回值也没人接。这里先看一眼停止位，命中即安静收尾
-            # （锁仍由 finally 释放；返回空串与"用户停止"语义一致）。
-            if _run_id:
-                try:
-                    from .message_queue import is_stop_requested_run as _stop_req
-                    if _stop_req(_run_id):
-                        logger.info("[session] 本 run 在等锁期间已被放弃，跳过执行: %s",
-                                    _run_id)
-                        return ""
-                except Exception:
-                    pass
             # 实体解析（接线）：chat 阶段等价物，取数之前
             # 澄清优先（base.ResolveResult 契约）：拿不到准确信息就**反问**，绝不猜着执行。
             # 代价不对称——猜错标的/猜错时间窗 ⇒ 整份结论作废甚至据此下单；反问只花一轮。
@@ -1747,10 +1735,6 @@ class QDAgentService:
                 # 同 last_user_query 范式）：技能体系在服务侧，预选在 agent 侧。
             except Exception:
                 pass
-            try:
-                agent.skills = self.skills
-            except Exception:
-                pass
             # ★ 2026-12-26：原「[PLANNER_ONLY] 先于 run 前预跑 + 挂 _planner_context」
             #   随外部规划器退役整体删除——构造出的 5 类块会被下方剥离，任何 LLM 都
             #   读不到（纯检索浪费 + trace 谎报 injected）。现只有 RAG 在 _prefetch 内
@@ -1780,15 +1764,7 @@ class QDAgentService:
                 except Exception as _re:
                     logger.debug("[preselect] 降级 reset 失败: %s: %s",
                                  type(_re).__name__, _re)
-                _doms: list = []
-                try:
-                    from .domain_router import route_domains
-                    _route = route_domains(message) or {}
-                    _doms = [str(d).strip() for d in (_route.get("domains") or [])
-                             if str(d).strip()]
-                except Exception as _re:
-                    logger.debug("[preselect] 降级路由失败，按空域继续: %s: %s",
-                                 type(_re).__name__, _re)
+                _doms: list = []   # 2026-12-31：域路由已随 qd_plan 退役，降级按空域继续
                 try:
                     agent._qd_run_domains = list(_doms)
                     agent._qd_pending_run_domains = list(_doms)
@@ -1920,26 +1896,6 @@ class QDAgentService:
             except Exception as e:
                 logger.debug("[experience-capture] 前端经验登记跳过(fail-open): %s: %s",
                              type(e).__name__, e)
-            # ★ 技能卡片 ↔ 工具激活解耦：prefetch 注入执行型技能时卡片
-            #   点名 run_skill，它却是按需工具 ⇒ 交给 agent 在预选后激活（见 qd_agent._run_inner）。
-            #   挂在 agent 上（同 last_user_query 范式），run 后由 _run_inner 清空防跨轮残留。
-            try:
-                agent.prefetch_force_tools = list(
-                    prefetch_report.get("skill_force_tools") or [])
-                # ★ F1：按**实际注入的技能**补声明工具。
-                #   preselect 的技能补位只认 planner 点名的 skill 字段；而此处注入的
-                #   `skill_resolved` 可能是关键词回落 top-1（planner 未点名）⇒ 正文
-                #   引用的工具不在面里（run10 D1）。复用 agent.supplement_skill_declared
-                #   （同源 _merge_skill_declared + build_skill_catalog + 同一上限）。
-                _resolved = str(prefetch_report.get("skill_resolved") or "")
-                if _resolved:
-                    _add = agent.supplement_skill_declared(
-                        _resolved, extra_selected=agent.prefetch_force_tools)
-                    if _add:
-                        agent.prefetch_force_tools = list(
-                            agent.prefetch_force_tools) + list(_add)
-            except Exception as e:
-                logger.debug("[prefetch] 技能声明工具补位失败（fail-open）: %s", e)
             status, text = agent.run(task)
             # P1-1（2026-12-19）：按 RunStatus 判停止，不再拿内核类名当契约。
             # qd_agent._run_inner 已把 _ProbeInterrupt 归一为 interrupted。
@@ -1987,7 +1943,7 @@ class QDAgentService:
             except Exception:
                 pass
             try:
-                from .message_queue import clear_stop_run
+                from .qd_hooks import clear_stop_run
                 clear_stop_run(_run_id)
             except Exception as e:
                 logger.warning("[session] 清理停止标记失败: %s: %s",

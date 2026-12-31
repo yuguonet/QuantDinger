@@ -424,7 +424,7 @@ class GroundingService:
         就无法区分"哪条工具"了 —— 这正是旧实现只看得到第一条的原因。
         """
         parts = []
-        from .kernel.context import is_retained_tool_message
+        from .context_utils import is_retained_tool_message
         for msg in self._scoped_messages():
             # 2026-12-26：压缩后工具原文改存为单条 user 只读快照（RETAINED_TOOL_PREFIX），
             # 这里一并计入语料——否则压缩后语料为空 ⇒ W-05（grounding 防误拦）失效。
@@ -472,12 +472,6 @@ class GroundingService:
                     parts.append(_extra)
         except Exception:
             pass
-        # P1（2026-12-20）：显式续问（「继续/接着」）的证据继承——只继承**上一轮**
-        # run 的语料，不扫整个会话历史。非续问不继承（杜绝旧请求数字借道过门）。
-        if getattr(self._host, "_qd_inherit_evidence", False):
-            _prev = str(getattr(self._host, "_qd_prev_corpus", "") or "")
-            if _prev.strip():
-                parts.append(_prev)
         return parts
 
     def _observation_corpus(self) -> str:
@@ -496,7 +490,7 @@ class GroundingService:
         用，只能减少误杀，不会新增误杀。
         """
         out = []
-        from .kernel.context import is_retained_tool_message
+        from .context_utils import is_retained_tool_message
         for msg in self._scoped_messages():
             if msg.get("role") != "tool" and not is_retained_tool_message(msg):
                 continue
@@ -631,12 +625,6 @@ class GroundingService:
         """
         if review_applies(query):
             return True
-        # P1（2026-12-20）：显式续问继承上一轮的域信号——「继续」本身无域词，
-        # 本轮又可能零工具调用；不继承会让该审的金融交付被直接放行。
-        if getattr(self._host, "_qd_inherit_evidence", False):
-            _pq = str(getattr(self._host, "_qd_prev_user_query", "") or "")
-            if _pq and review_applies(_pq):
-                return True
         try:
             from .tools._base import ToolProvider
             p = ToolProvider.get_or_build()

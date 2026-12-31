@@ -30,6 +30,13 @@ def _close(a: float, b: float) -> bool:
     return abs(a - b) / base <= 0.005 or abs(a - b) <= 0.01
 
 
+# 名次列（rank=1/2/…/20）不是实体标签：把 "11"/"12" 当标签会让散文里的日期
+# （"2026-12-30" → 标签 "12" + 散文 "-30"）被误判成「散文≠表格」（2026-12-31 实测）。
+_RANK_LABEL_RE = re.compile(r"^\d{1,3}$")
+# 散文匹配前先剥掉日期 token（YYYY-MM-DD / MM-DD），防日期片段被当「标签+数值」
+_DATE_TOKEN_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}")
+
+
 def _table_labels(text: str) -> Dict[str, List[float]]:
     labels: Dict[str, List[float]] = {}
     for line in (text or "").splitlines():
@@ -39,7 +46,7 @@ def _table_labels(text: str) -> Dict[str, List[float]]:
         if len(cells) < 2:
             continue
         label = re.sub(r"[*_`]", "", cells[0]).strip()
-        if not label or len(label) < 2:
+        if not label or len(label) < 2 or _RANK_LABEL_RE.match(label):
             continue
         vals = []
         for c in cells[1:]:
@@ -173,10 +180,13 @@ def lint_consistency(text: str) -> List[Dict[str, Any]]:
             in_table = False
         if "|" in line or (in_table and _TABLE_SEP.search(line)):
             continue
+        probe = _DATE_TOKEN_RE.sub(" ", line)
         for label, vals in labels.items():
-            if label not in line:
+            if label not in probe:
                 continue
-            m = re.search(re.escape(label) + r"\s*(?:为|是|[:：=])?\s*([+-]?\d[\d,]*(?:\.\d+)?%?)", line)
+            m = re.search(r"(?<![\d.])" + re.escape(label)
+                          + r"(?![\d.])\s*(?:为|是|[:：=])?\s*([+-]?\d[\d,]*(?:\.\d+)?%?)",
+                          probe)
             if not m:
                 continue
             pf = _f(m.group(1))

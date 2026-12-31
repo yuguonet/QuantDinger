@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ...kernel.tool import BaseTool, ToolException, ToolOutput
+from ...tool_base import BaseTool, ToolException, ToolOutput
 
 # awk program: read old/new/target as whole records, then replace. The first
 # occurrence by default; every occurrence when REPLACE_ALL="1". Communicates

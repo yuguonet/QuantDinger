@@ -22,8 +22,8 @@ import os
 import threading
 import time
 
-from ..kernel.hook import HookExecutionError, HookRegistry
-from ..kernel.context import rough_token_count_estimation
+from ..hook_registry import HookExecutionError, HookRegistry
+from ..context_utils import rough_token_count_estimation
 from ..log import logger
 from .scope import card_applies
 

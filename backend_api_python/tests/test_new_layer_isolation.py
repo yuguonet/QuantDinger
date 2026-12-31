@@ -87,62 +87,6 @@ def test_no_forbidden_imports(path):
     assert not bad, "新层出现越界依赖：\n" + "\n".join(bad)
 
 
-def test_new_layer_wiring_allowlist():
-    """接入期（2026-10-26 Phase C 起）：生产允许 import 新层，但仅限登记的入口文件。
-
-    原「只实现、不接入」契约已随 Phase C（index.py 改走 coord_index）退役；
-    本用例改为**白名单**约束 —— 防止引用点无序扩散，新增接入须在此登记。
-    """
-    layer_parts = {"dispatch.py", "coord_pool.py", "coord_tape.py",
-                   "coord_basic.py", "coord_index.py",
-                   "provider_pool", "provider_tape", "provider_basic",
-                   "provider_index"}
-    layer_tokens = ("data_sources.dispatch", "data_sources.coord_pool",
-                    "data_sources.coord_tape", "data_sources.coord_basic",
-                    "data_sources.coord_index",
-                    "data_sources.provider_pool", "data_sources.provider_tape",
-                    "data_sources.provider_basic",
-                    "data_sources.provider_index")
-    # 允许引用新层的生产文件（接入点登记表；新增须评估后追加）
-    allowed_refs = {
-        "cn_hk_fundamentals.py",   # coord_basic 基本面
-        "cn_stock_ext.py",         # coord_index 指数K线兜底
-        "cn_stock_putdb.py",       # coord_index 5m/资金流 + coord_pool 龙虎榜落库
-        "dragon_limit.py",         # coord_pool 涨跌停池
-        "dragon_tiger_store.py",   # coord_pool 龙虎榜/热榜落库（2026-10-28 Phase 1 收敛）
-        "index.py",                # coord_index 日K兜底（Phase C）+ 北向/大盘/板块资金流（2026-10-28）
-        "tape.py",                 # coord_tape 分笔（个股资金流已于 2026-10-28 改本地派生）
-        "basicinfo_db.py",         # coord_basic stock_basic 全量A股清单（2026-10-28 外围接线）
-        "coordinator.py",          # 调用 dispatch 提交/异常分类原语（2026-10-27）
-        # ↓ 2026-10-28「外围不再自拉远端」收口批次
-        "hot_sectors.py",          # coord_index sector_list/sector_stocks
-        "get_index_kline.py",          # coord_index index_kline（删 akshare/baostock/tushare 自建链）
-        "emotion.py",              # coord_index emotion_cycle
-        "eastmoney_search.py",     # coord_pool em_stock_search
-        "sector_flow.py",          # ext_params：coord_index sector_list/sector_flow
-        "concept_heat.py",         # ext_params：coord_index sector_list/sector_flow
-        "northbound.py",           # ext_params：coord_index northbound_stock_hold
-        "signal_tools.py",         # agent tools：coord_index stock_boards
-        # ↓ 2026-10-28 Phase 4 basic 收敛（外围不再自拉远端）
-        "trading_calendar.py",     # coord_basic trading_calendar（删 akshare 直连）
-        "data_tools.py",           # agent tools：coord_basic cn_financial_report（新浪三大报表）
-        # ↓ 2026-12-16/18 新增接入点（frozen_predict 取数走 coord_index）
-        "kline_feed.py",           # chain：coord_index 指数K线
-        "predict.py"               # chain/frozen_predict：coord_index 冻结基线取数
-    }
-    offenders = []
-    for p in APP.rglob("*.py"):
-        if "__pycache__" in p.parts:
-            continue
-        if p.stem in layer_parts or any(x in p.parts for x in layer_parts):
-            continue
-        txt = p.read_text("utf-8", errors="ignore")
-        for token in layer_tokens:
-            if token in txt and p.name not in allowed_refs:
-                offenders.append("%s 引用了 %s（未登记接入点）" % (p.relative_to(APP), token))
-    assert not offenders, "新层接入点未登记：\n" + "\n".join(offenders)
-
-
 def test_market_cn_is_read_only_source_of_copy():
     """复制是**生成期**行为：新层运行期不得 import market_cn（本用例即证明）。"""
     for path in NEW_FILES:

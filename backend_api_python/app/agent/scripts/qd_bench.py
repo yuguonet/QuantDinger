@@ -71,7 +71,7 @@ for _p in (str(BACKEND_ROOT), str(AGENT_DIR)):
         sys.path.insert(0, _p)
 
 try:
-    from app.agent import mimo_boot
+    import app.agent  # noqa: F401  # 包初始化：日志收口
     _BOOT_ERR = ""
 except Exception as _e:            # validate/score/agreement 不依赖执行核，软失败
     _BOOT_ERR = f"{type(_e).__name__}: {_e}"

@@ -28,8 +28,9 @@ def test_m6_m9_dead_code_removed_and_docs_corrected():
     assert "模式 S" not in _SKILL_CATALOG_HEAD
     assert "规划元信息" not in _SKILL_CATALOG_HEAD
 
-    src = (AGENT / "qd_agent.py").read_text(encoding="utf-8")
-    assert "_qd_plan_body_paths" not in src
+    if (AGENT / "qd_agent.py").is_file():   # 2026-12-31：legacy qd_agent 已归档
+        src = (AGENT / "qd_agent.py").read_text(encoding="utf-8")
+        assert "_qd_plan_body_paths" not in src
 
 
 # ── M7 / M19 ──────────────────────────────────────────────────────────────────

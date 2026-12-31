@@ -248,7 +248,7 @@ def test_code_call_stall_preserves_full_dual_streams(artifact_env, monkeypatch):
 
 
 def test_code_call_is_common_core_while_bash_stays_on_demand():
-    from app.agent.kernel.tools.read import ReadTool
+    from app.agent.tools.read import ReadTool
     from app.agent.qd_tool_face import ToolFaceService
     from app.agent.tools.code.bash import BashTool
 

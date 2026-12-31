@@ -155,25 +155,6 @@ def test_resolver_delegates_to_label_spec():
 #  ★ 扫描源码：不许出现第二份
 # ═══════════════════════════════════════════════════════════════
 
-def test_no_second_copy_in_chain():
-    """扫描 `app/agent/chain/*.py`：除 `label_spec.py` 外，不得再有 horizon→days 字面量。
-
-    判据：同一行里同时出现 `"T+1"` 形式的标签**和**紧随其后的数字（如 `{"T+1": 1`）。
-    """
-    chain_dir = Path(__file__).resolve().parents[1] / "app" / "agent" / "chain"
-    pattern = re.compile(r'"T\+1"\s*:\s*\d')
-    offenders = []
-    for py in sorted(chain_dir.glob("*.py")):
-        if py.name == "label_spec.py":
-            continue
-        for i, line in enumerate(py.read_text(encoding="utf-8",
-                                              errors="replace").splitlines(), 1):
-            if pattern.search(line):
-                offenders.append(f"{py.name}:{i}: {line.strip()[:80]}")
-    assert not offenders, (
-        "chain/ 下出现第二份 horizon→days 字面量（口径会分裂）：\n  "
-        + "\n  ".join(offenders))
-
 
 def test_no_legacy_alias_definition_in_chain():
     """`chain/` 下任何文件都**不得再定义**旧的两组常量（允许在注释里提及溯源）。

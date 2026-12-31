@@ -16,8 +16,8 @@ from __future__ import annotations
 import copy
 import os
 
-from ..kernel.model import GlobalModelStats
-from ..kernel.protocols import Model
+from ..token_stats import GlobalModelStats
+from ..protocols import Model
 
 
 def get_model(

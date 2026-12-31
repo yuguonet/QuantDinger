@@ -461,7 +461,7 @@ def create_app(config_name='default'):
 
             # agent_prompt 动作处理器（把 prompt 交给 Agent 执行，同步返回摘要）。
             def _agent_prompt_run(prompt, session_id=None, timeout=300):
-                from app.agent.message_queue import submit
+                from app.agent.qd_queue import submit
                 future = submit(prompt, session_id=session_id, timeout=timeout)
                 return future.result(timeout=timeout)
 
@@ -491,7 +491,7 @@ def create_app(config_name='default'):
 
         # ── 统一消息队列 Worker 线程池 ─────────────────────
         try:
-            from app.agent.message_queue import init_workers
+            from app.agent.qd_queue import init_workers
             init_workers(4)
             logger.info("[MQ] 统一消息队列 worker 已启动")
         except Exception as e:

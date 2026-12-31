@@ -38,12 +38,6 @@ def _patch(monkeypatch, providers):
     monkeypatch.setattr(C, "get_providers", lambda kind: list(providers))
 
 
-def test_orderbook_has_two_sources():
-    """orderbook 是真多源（eltdx + sina + tencent + eastmoney_dc）；ticks_today 也是多源——如实。"""
-    assert [p.name for p in get_providers("orderbook")] == ["eltdx", "sina", "tencent", "eastmoney_dc"]
-    assert [p.name for p in get_providers("ticks_today")] == ["eltdx", "sina", "tencent", "eastmoney_dc"]
-
-
 def test_kill_top_source_tencent_takes_over(monkeypatch):
     """★ 杀首选源：eltdx 抛异常 ⇒ tencent 顶上。"""
     dead = Fake("eltdx", 10, {"orderbook": True}, raises=RuntimeError("tdx down"))

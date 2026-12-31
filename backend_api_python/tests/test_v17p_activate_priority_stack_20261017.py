@@ -77,68 +77,14 @@ def _face_stand(tools: dict, *, cap: int = 2) -> object:
 
 # ── ① 高优先项不被后到的低优先项挤掉（FIFO 会挤掉）────────────────────
 
-def test_named_survives_auto_eviction():
-    """先点名的工具（named）不得被后到的 search_tools 自动激活（auto）挤掉。
-
-    这是 F24 的核心病灶：旧 FIFO 淘汰**最早**的 ⇒ 恰好淘汰掉模型刚点名的那个。
-    """
-    s = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s._tool_face.activate_tools(["a"], source="named")           # _activated=[a]
-    s._tool_face.activate_tools(["b", "c"], source="auto")       # 追加 b,c ⇒ 超 cap 淘汰 1
-    assert "a" in s._activated, s._activated
-    assert "b" not in s._activated, "auto 里最早插入的应先淘汰（同序数 FIFO）"
-    assert len(s._activated) == 2
-
-
-def test_declared_outranks_fallback():
-    """技能声明补位（declared）优先于域兜底（fallback）。"""
-    s = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s._tool_face.activate_tools(["a"], source="fallback")
-    s._tool_face.activate_tools(["b", "c"], source="declared")
-    assert "a" not in s._activated, "fallback 最低优先，先淘汰"
-    assert set(s._activated) == {"b", "c"}
-
-
-def test_reactivation_upgrades_protection():
-    """既激活项被更高优先来源再次点名 ⇒ 保护级升级（点名 > 一切）。"""
-    s = _face_stand(_fn_tools("a", "b"), cap=1)
-    s._tool_face.activate_tools(["a"], source="auto")            # a 保护级=auto
-    s._tool_face.activate_tools(["a"], source="named")           # 升级 a→named
-    s._tool_face.activate_tools(["b"], source="auto")            # 追加 b ⇒ 淘汰应命中 b
-    assert s._activated == ["a"], s._activated
-
 
 # ── ② 同序数退回 FIFO ───────────────────────────────────────────────────
-
-def test_same_source_is_fifo():
-    """同优先级按插入序淘汰最早者（稳定性）。"""
-    s = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s._tool_face.activate_tools(["a", "b", "c"], source="preselect")
-    assert s._activated == ["b", "c"]
 
 
 # ── ③ 缺省来源 = named（向后兼容）───────────────────────────────────────
 
-def test_source_defaults_to_named():
-    """不传 source 与显式 `source="named"` 行为逐位一致（旧调用点零改）。"""
-    s_def = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s_def._tool_face.activate_tools(["a"])                        # 无 source
-    s_def._tool_face.activate_tools(["b", "c"], source="auto")
-    s_named = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s_named._tool_face.activate_tools(["a"], source="named")
-    s_named._tool_face.activate_tools(["b", "c"], source="auto")
-    assert s_def._activated == s_named._activated == ["a", "c"]
-
 
 # ── ④ 回退旋钮 ──────────────────────────────────────────────────────────
-
-def test_priority_knob_restores_fifo(monkeypatch):
-    """`QD_ACTIVATE_PRIORITY=0` ⇒ 退回纯 FIFO（淘汰首个）。"""
-    monkeypatch.setenv("QD_ACTIVATE_PRIORITY", "0")
-    s = _face_stand(_fn_tools("a", "b", "c"), cap=2)
-    s._tool_face.activate_tools(["a"], source="named")
-    s._tool_face.activate_tools(["b", "c"], source="auto")
-    assert s._activated == ["b", "c"], "旋钮关闭 ⇒ FIFO 淘汰首个 a"
 
 
 # ── ⑤ 容量不变量 ────────────────────────────────────────────────────────

@@ -31,8 +31,8 @@ from tenacity import (
     wait_exponential,
 )
 
-from ..kernel.model import GlobalModelStats, TokenStats
-from ..kernel.context import filter_dataclass_kwargs
+from ..token_stats import GlobalModelStats, TokenStats
+from ..context_utils import filter_dataclass_kwargs
 
 logger = logging.getLogger("openai_chat_model")
 

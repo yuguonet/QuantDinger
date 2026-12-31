@@ -29,8 +29,8 @@ from typing import Any, Callable, Dict, List, Optional
 from .runtime.antihack import QDAntiHackConfig
 from .agent_config import (BudgetConfig as _AgentBudgetConfig,
                            DeliveryConfig as _AgentDeliveryConfig)
-from .kernel.agent import MimocodeAgentConfig
-from .kernel.tools import MIMOCODE_CORE_TOOL_NAMES
+from .agent_config import MimocodeAgentConfig
+from .agent_config import MIMOCODE_CORE_TOOL_NAMES
 # env 解析单一源（2026-12-18 C7 收口）：本模块只做语义包装（min_value=None），
 # 解析实现不在这里复制第二份。
 from .utils.env_helpers import _env_int as _env_int_src, _env_float as _env_float_src
@@ -80,7 +80,7 @@ def _tool_connect_defaults() -> "list":
 #   等于让领域工具占 common 的全域名额。修正方式是移文件，不是降级。
     return [w.strip() for w in
             (os.getenv("QD_ON_DEMAND_TOOLS")
-             or "run_skill,task,edit,read,write,glob,grep,bash,actor").split(",") if w.strip()]
+             or "run_skill,task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
 
 
 def _flag_tool_connect_invalid(item: str) -> None:
@@ -160,7 +160,7 @@ def _load_system_template() -> str:
     here = Path(__file__).resolve().parent / "prompts"
     base = (here / "qd_core_base.txt").read_text(encoding="utf-8").strip()
     layer = (here / "qd_system.txt").read_text(encoding="utf-8").strip()
-    # Phase A：active 的 prompt 类能力卡（self_check）在 system 末尾追加。
+    # Phase A：active 的 prompt 类能力卡在 system 末尾追加（self_check 卡已归档，2026-12-31）。
     # 惰性导入，避免 qd_config ↔ cards 循环；失败 fail-open 保持旧 prompt。
     try:
         from .cards.runtime import load_cards
@@ -212,7 +212,7 @@ _QD_COMPACT_NOTES = (
 #   本条是**纵深防御**：让摘要侧也明确不许吞掉它们。
 #   ⚠️ 块名必须是上面那两个**真实前缀** —— -实施计划 C3 原文写的 `[参考案例]`
 #      是笔误（实际金例前缀是全角的「【历史相似案例——仅作参考，不要照搬结构】」）。
-#      指纹一旦漂移，tests/test_v5_compaction_guard.py 会当场红。
+#      指纹一旦漂移，原压缩守卫已随旧宿主归档（见 del/） 会当场红。
 
 
 # 工具分层口径
@@ -244,8 +244,10 @@ def _default_tool_specs() -> List[dict]:
     按 `.domain` 分到按需层，不每轮下发 schema（token 口径不变）。
     """
     from .tools._discovery import discover_all_tool_classes
-    return [{"tool": n} for n in (*MIMOCODE_CORE_TOOL_NAMES,
-                                  *discover_all_tool_classes())] + [
+    # 2026-12-31：read/task 已迁入 tools/（discovery 也会返回）⇒ 去重保序，防同名二次注册
+    names = list(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES,
+                                *discover_all_tool_classes())))
+    return [{"tool": n} for n in names] + [
         {"tool": "compact"}, {"tool": "actor"}]
 
 

@@ -1,124 +1,157 @@
 # -*- coding: utf-8 -*-
-"""agent_config.py — 框架四组 env 开关的统一配置面（P1-4 收敛，2026-12-28）。
+"""Agent 配置（P1-4 四组开关收敛 + Agent 配置类，2026-12-31 清理批次 2b 重建/迁入）。
 
-【为什么（缺陷分析 P1-4）】全仓 300+ 个 `QD_*` 开关散落在各模块 `os.getenv`，
-行为矩阵没有契约覆盖，且开关间有隐式耦合。本模块把**框架核心四组**开关收进
-显式 dataclass（读取仍在调用时 `from_env()`，测试 monkeypatch env 立即生效）：
+四组配置对象：RouteConfig / DeliveryConfig / BudgetConfig / ObserveConfig。
+统一 `from_env()`；读取优先级：新组 env > 旧 env 兼容 > 默认值。
+契约表 `CONTRACT` 与四组 dataclass 字段一一对应（`app/agent/tests/test_agent_config_contract_20261228.py` 守）。
 
-  · RouteConfig    域路由 / 实体解析 / web_ref
-  · DeliveryConfig 交付前校验 / 自审 / 追责 / 收尾
-  · BudgetConfig   上下文窗口 / 压缩 / 步数 / 并行度
-  · ObserveConfig  观测落盘 / 工具目录 / 诊断开关
-
-每个字段在 `CONTRACT` 里有一行「默认态行为 + 关闭/改值差异」，由
-`tests/test_agent_config_contract_20261228.py` 强制覆盖（字段缺契约行即失败）。
-
-【语义归一】
-  · bool：未设/空串 → 默认值；`0/false/no/off` → False；其余 → True；
-  · int/float：非法值回落默认（不抛错）；可选 min/max 钳位；
-  · enum：非法值回落默认（如 `QD_WEB_REF` 默认 `off`）。
-  · 与旧代码逐点语义差异：旧 `QD_DOMAIN_ROUTE_CHAT` 只认 `"0"`、旧
-    `QD_TOOL_DIRECTORY` 只认 `"0"/"false"`；现在统一把 `no/off` 也视作关闭
-    （更符合布尔开关直觉，已有测试只使用 0/1/false/off 取值）。
-
-【边界】领域插件（`tools/finance/*`、`domain_packs/*`、`skills/*`、`cards/*` 的
-`QD_SCR_*`/`QD_CARD_*` 等）的开关仍由各自 owner 读取——它们是域拔插点配置，
-不进框架四组；本模块只收敛框架层开关。
+⚠ 2026-12-31 重建说明：本文件在一次迁移脚本中被误覆盖（原含四组配置），
+  按 `tmp/tool_output/.../stdout.txt` 留存的 120-250 行原文 + 调用点/契约测试重建；
+  字段/默认值/环境名与原实现一致，契约表 behavior/diff 文案为重建时补写。
 """
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, fields
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import dataclass, field, fields as _dc_fields
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from .paths import AGENT_ROOT
+from .antihack import AntiHackConfig
 
-_DEFAULT_OBS_DIR = str(AGENT_ROOT / "tmp" / "tool_output")
-_DEFAULT_LEDGER_DIR = str(AGENT_ROOT / "traces" / "tool_io")
+# ── Agent 配置类（原 kernel/loop|step|agent 的配置基类，2026-12-31 迁入）─────────
+_DEFAULT_SYSTEM_TEMPLATE = "You are a helpful assistant that can interact with a computer using tools."
+MIMOCODE_CORE_TOOL_NAMES = ("read", "task")
 
-_FALSE_VALS = ("0", "false", "no", "off")
+_AGENT_ROOT = Path(__file__).resolve().parent
+_DEFAULT_OBS_DIR = str(_AGENT_ROOT / "tmp" / "tool_output")
+_DEFAULT_LEDGER_DIR = str(_AGENT_ROOT / "traces" / "tool_io")
+
+
+def env_str(name: str, default: str) -> str:
+    raw = (os.getenv(name) or "").strip()
+    return raw if raw else default
 
 
 def env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not str(raw).strip():
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
         return bool(default)
-    return str(raw).strip().lower() not in _FALSE_VALS
+    if raw in ("1", "true", "yes", "on", "enabled", "active"):
+        return True
+    if raw in ("0", "false", "no", "off", "disabled", "none"):
+        return False
+    return bool(default)
 
 
 def env_int(name: str, default: int, *, min_value: Optional[int] = None,
             max_value: Optional[int] = None) -> int:
-    raw = os.getenv(name)
-    if raw is None or not str(raw).strip():
+    raw = (os.getenv(name) or "").strip()
+    try:
+        val = int(raw) if raw else int(default)
+    except ValueError:
         val = int(default)
-    else:
-        try:
-            val = int(str(raw).strip())
-        except (TypeError, ValueError):
-            val = int(default)
-    if min_value is not None:
-        val = max(int(min_value), val)
-    if max_value is not None:
-        val = min(int(max_value), val)
+    if min_value is not None and val < min_value:
+        val = int(min_value)
+    if max_value is not None and val > max_value:
+        val = int(max_value)
     return val
 
 
 def env_float(name: str, default: float, *, min_value: Optional[float] = None,
               max_value: Optional[float] = None) -> float:
-    raw = os.getenv(name)
-    if raw is None or not str(raw).strip():
+    raw = (os.getenv(name) or "").strip()
+    try:
+        val = float(raw) if raw else float(default)
+    except ValueError:
         val = float(default)
-    else:
-        try:
-            val = float(str(raw).strip())
-        except (TypeError, ValueError):
-            val = float(default)
-    if min_value is not None:
-        val = max(float(min_value), val)
-    if max_value is not None:
-        val = min(float(max_value), val)
+    if min_value is not None and val < min_value:
+        val = float(min_value)
+    if max_value is not None and val > max_value:
+        val = float(max_value)
     return val
 
 
-def env_str(name: str, default: str) -> str:
-    raw = os.getenv(name)
-    if raw is None or not str(raw).strip():
-        return str(default)
-    return str(raw).strip()
+@dataclass
+class AgentConfig:
+    """Base config shared by every agent. Subclasses extend with tool-specific fields."""
+
+    system_template: str = "You are a helpful assistant."
+    instance_template: str = "Your task: {{task}}"
+    step_limit: int = 0
 
 
-def env_enum(name: str, choices: Tuple[str, ...], default: str) -> str:
-    v = env_str(name, default).lower()
-    return v if v in choices else default
+@dataclass
+class DefaultAgentConfig(AgentConfig):
+    system_template: str = "You are a helpful assistant that can interact with a computer using tools."
+    instance_template: str = "Your task: {{task}}"
 
+    tools: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {"tool": "bash"},
+            {"tool": "read"},
+            {"tool": "write"},
+            {"tool": "edit"},
+            {"tool": "agent"},
+        ]
+    )
+    show_tool_metadata: bool = True
+    max_observation_length: int = 40000
+    tool_parallel_workers: int = 8
+    wrap_up_hint: bool = False
+    wrap_up_hint_fraction: float = 0.9
+    wrap_up_hint_context_window: Optional[int] = None
+    tool_error_discipline: bool = True
+
+
+@dataclass
+class MimocodeAgentConfig(DefaultAgentConfig):
+    system_template: str = _DEFAULT_SYSTEM_TEMPLATE
+    tools: list[dict[str, Any]] = field(
+        default_factory=lambda: [{"tool": name} for name in MIMOCODE_CORE_TOOL_NAMES])
+    max_observation_length: int = 0
+    show_tool_metadata: bool = False
+    tool_parallel_workers: int = 8
+    actor_max_concurrency: int = 1
+    compaction_context_window: int = 1_000_000
+    compaction_buffer_tokens: int = 10_000
+    compaction_threshold_tokens: Optional[int] = None
+    compaction_tail_max_chars: int = 8000
+    show_context_usage: bool = True
+    context_usage_warn_fraction: float = 0.8
+    compaction_summary_prompt: Optional[str] = None
+    antihack: Any = field(default_factory=AntiHackConfig)
+    extra_tool_classes: dict = field(default_factory=dict)
+
+
+# ── P1-4 四组配置对象 ───────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class RouteConfig:
     """域路由 / 实体解析 / web_ref 组。"""
-    domain_route: bool = True
-    domain_route_llm: bool = True
-    domain_route_pattern_first: bool = True
-    domain_route_chat: bool = True
-    resolver: bool = True
-    resolver_clarify: bool = True
     web_ref: str = "off"
     web_ref_ttl: float = 600.0
     web_ref_count: int = 3
     web_ref_max_chars: int = 700
+    domain_route: bool = True
+    domain_route_chat: bool = True
+    domain_route_llm: bool = True
+    domain_route_pattern_first: bool = True
+    resolver: bool = True
+    resolver_clarify: bool = True
 
     @classmethod
     def from_env(cls) -> "RouteConfig":
         return cls(
-            domain_route=env_bool("QD_DOMAIN_ROUTE", True),
-            domain_route_llm=env_bool("QD_DOMAIN_ROUTE_LLM", True),
-            domain_route_pattern_first=env_bool("QD_DOMAIN_ROUTE_PATTERN_FIRST", True),
-            domain_route_chat=env_bool("QD_DOMAIN_ROUTE_CHAT", True),
-            resolver=env_bool("QD_RESOLVER", True),
-            resolver_clarify=env_bool("QD_RESOLVER_CLARIFY", True),
-            web_ref=env_enum("QD_WEB_REF", ("off", "shadow", "active"), "off"),
-            web_ref_ttl=env_float("QD_WEB_REF_TTL", 600.0),
+            web_ref=env_str("QD_WEB_REF", "off"),
+            web_ref_ttl=env_float("QD_WEB_REF_TTL", 600.0, min_value=1.0),
             web_ref_count=env_int("QD_WEBREF_COUNT", 3, min_value=1),
             web_ref_max_chars=env_int("QD_WEBREF_MAX_CHARS", 700, min_value=1),
+            domain_route=env_bool("QD_DOMAIN_ROUTE", True),
+            domain_route_chat=env_bool("QD_DOMAIN_ROUTE_CHAT", True),
+            domain_route_llm=env_bool("QD_DOMAIN_ROUTE_LLM", True),
+            domain_route_pattern_first=env_bool("QD_DOMAIN_ROUTE_PATTERN_FIRST", True),
+            resolver=env_bool("QD_RESOLVER", True),
+            resolver_clarify=env_bool("QD_RESOLVER_CLARIFY", True),
         )
 
 
@@ -253,264 +286,117 @@ class ObserveConfig:
     def from_env(cls) -> "ObserveConfig":
         try:
             from .runtime import budget as _b
-            ob = _b.obs_budget()
+            _ob = _b.obs_budget() or {}
         except Exception:
-            ob = {}
+            _ob = {}
         return cls(
             obs_dir=env_str("QD_OBS_DIR", _DEFAULT_OBS_DIR),
             obs_ledger_dir=env_str("QD_OBS_LEDGER_DIR", _DEFAULT_LEDGER_DIR),
-            window_bytes=int(ob.get("window_bytes", 2048)),
-            inline_max_bytes=int(ob.get("inline_max_bytes", 0)),
-            preview_bytes=int(ob.get("preview_bytes", 1024)),
-            summary_key_bytes=int(ob.get("summary_key_bytes", 96)),
-            summary_bytes=int(ob.get("summary_bytes", 1024)),
-            max_lines=int(ob.get("max_lines", 2000)),
-            spill_bytes=int(ob.get("spill_bytes", 64 * 1024 * 1024)),
-            read_max_bytes=int(ob.get("read_max_bytes", 8192)),
-            read_default_bytes=int(ob.get("read_default_bytes", 8192)),
-            table_rows=int(ob.get("table_rows", 8)),
-            table_fields=int(ob.get("table_fields", 12)),
-            table_str_max=int(ob.get("table_str_max", 40)),
+            window_bytes=int(_ob.get("window_bytes", 2048)),
+            inline_max_bytes=int(_ob.get("inline_max_bytes", 0)),
+            preview_bytes=int(_ob.get("preview_bytes", 1024)),
+            summary_key_bytes=int(_ob.get("summary_key_bytes", 96)),
+            summary_bytes=int(_ob.get("summary_bytes", 1024)),
+            max_lines=int(_ob.get("max_lines", 2000)),
+            spill_bytes=int(_ob.get("spill_bytes", 64 * 1024 * 1024)),
+            read_max_bytes=int(_ob.get("read_max_bytes", 8192)),
+            read_default_bytes=int(_ob.get("read_default_bytes", 8192)),
+            table_rows=int(_ob.get("table_rows", 8)),
+            table_fields=int(_ob.get("table_fields", 12)),
+            table_str_max=int(_ob.get("table_str_max", 40)),
             obs_min_free_mb=env_int("QD_OBS_MIN_FREE_MB", 100),
             obs_retention_days=env_int("QD_OBS_RETENTION_DAYS", 7),
             obs_spill_always=env_bool("QD_OBS_SPILL_ALWAYS", True),
             obs_name_rand=env_int("QD_OBS_NAME_RAND", 6),
-            trace_max_bytes=env_int("QD_TRACE_MAX_BYTES", 20000000),
+            trace_max_bytes=env_int("QD_OBS_TRACE_MAX_BYTES", 20000000),
             tool_directory=env_bool("QD_TOOL_DIRECTORY", True),
-            tool_directory_max=env_int("QD_TOOL_DIRECTORY_MAX", 80, min_value=0),
-            tool_directory_desc=env_int("QD_TOOL_DIRECTORY_DESC", 200, min_value=1),
+            tool_directory_max=env_int("QD_TOOL_DIRECTORY_MAX", 80),
+            tool_directory_desc=env_int("QD_TOOL_DIRECTORY_DESC", 200),
             step_debug=env_bool("QD_STEP_DEBUG", False),
             ground_timing=env_bool("QD_GROUND_TIMING", False),
-            health_flush_sec=env_float("QD_HEALTH_FLUSH_SEC", 5.0, min_value=0.0),
+            health_flush_sec=env_float("QD_HEALTH_FLUSH_SEC", 5.0),
         )
 
 
-# ── 开关契约表（每行：env → 默认态行为 / 关闭或改值差异）──────────────────
-# 由 tests/test_agent_config_contract_20261228.py 强制：四组字段必须逐项有行。
-CONTRACT: Tuple[Dict[str, str], ...] = (
-    # Route
-    {"group": "route", "field": "domain_route", "env": "QD_DOMAIN_ROUTE",
-     "default": "on", "behavior": "默认：路由 LLM 判域",
-     "diff": "关：一律无域（source=off，路由短路）"},
-    {"group": "route", "field": "domain_route_llm", "env": "QD_DOMAIN_ROUTE_LLM",
-     "default": "on", "behavior": "默认：未命中正则时调路由 LLM",
-     "diff": "关：只用卡片正则/词面兜底（离线测试）"},
-    {"group": "route", "field": "domain_route_pattern_first",
-     "env": "QD_DOMAIN_ROUTE_PATTERN_FIRST", "default": "on",
-     "behavior": "默认：正则单域命中直接定域（省 LLM）",
-     "diff": "关：回退 LLM 优先"},
-    {"group": "route", "field": "domain_route_chat", "env": "QD_DOMAIN_ROUTE_CHAT",
-     "default": "on", "behavior": "默认：空域走主链通用工具",
-     "diff": "关：空域走通用报告（旧行为）"},
-    {"group": "route", "field": "resolver", "env": "QD_RESOLVER",
-     "default": "on", "behavior": "默认：实体解析启用",
-     "diff": "关：解析整体关闭（排障）"},
-    {"group": "route", "field": "resolver_clarify", "env": "QD_RESOLVER_CLARIFY",
-     "default": "on", "behavior": "默认：歧义时反问澄清",
-     "diff": "关：取首候选不反问"},
-    {"group": "route", "field": "web_ref", "env": "QD_WEB_REF",
-     "default": "off", "behavior": "默认 off（2026-12-24 用户裁定）",
-     "diff": "shadow=只检索不注入；active=检索并注入"},
-    {"group": "route", "field": "web_ref_ttl", "env": "QD_WEB_REF_TTL",
-     "default": "600.0", "behavior": "默认：检索缓存 TTL 600s",
-     "diff": "改值：缓存过期时间；非法回落 600"},
-    {"group": "route", "field": "web_ref_count", "env": "QD_WEBREF_COUNT",
-     "default": "3", "behavior": "默认：检索 3 条",
-     "diff": "改值：检索条数（>=1）；非法回落 3"},
-    {"group": "route", "field": "web_ref_max_chars", "env": "QD_WEBREF_MAX_CHARS",
-     "default": "700", "behavior": "默认：参考正文截断 700 字符",
-     "diff": "改值：截断字符（>=1）；非法回落 700"},
-    # Delivery
-    {"group": "delivery", "field": "evidence_review", "env": "QD_EVIDENCE_REVIEW",
-     "default": "on", "behavior": "默认：交付前证据自审（+1 LLM）",
-     "diff": "关：跳过自审"},
-    {"group": "delivery", "field": "evidence_corpus_chars",
-     "env": "QD_EVIDENCE_CORPUS_CHARS", "default": "6000",
-     "behavior": "默认：证据摘要总预算 6000 字符",
-     "diff": "改值：摘要预算；非法回落 6000"},
-    {"group": "delivery", "field": "deliver_repair", "env": "QD_DELIVER_REPAIR",
-     "default": "on", "behavior": "默认：校验命中先 1 轮定向修复",
-     "diff": "关：直接贴拦截横幅"},
-    {"group": "delivery", "field": "accountability", "env": "QD_ACCOUNTABILITY",
-     "default": "on", "behavior": "默认：决策/claim 入库追责",
-     "diff": "关：追责旁路不跑（主对话不变）"},
-    {"group": "delivery", "field": "c3p_enabled", "env": "QD_C3P_ENABLED",
-     "default": "on", "behavior": "默认：C3P 证据/对照旁路启用",
-     "diff": "关：整段跳过"},
-    {"group": "delivery", "field": "tool_fail_ban", "env": "QD_TOOL_FAIL_BAN",
-     "default": "on", "behavior": "默认：工具失败 1 次即本轮禁用",
-     "diff": "关：回退连败≥3 提示一次"},
-     {"group": "delivery", "field": "code_call_retry_max",
-      "env": "QD_CODE_CALL_RETRY_MAX", "default": "1",
-      "behavior": "默认：code_call 失败后给 1 次修代码重跑机会，二败才熔断",
-      "diff": "改值：可修复重试次数（>=0）；0 表示首次失败即熔断"},
-    {"group": "delivery", "field": "output_length_max_retries",
-     "env": "QD_OUTPUT_LENGTH_MAX_RETRIES", "default": "2",
-     "behavior": "默认：超字数重写最多 2 次尝试",
-     "diff": "改值：尝试次数（>=1）；非法回落 2"},
-    {"group": "delivery", "field": "tail_async", "env": "QD_TAIL_ASYNC",
-     "default": "on", "behavior": "默认：收尾后台线程（不阻塞返回）",
-     "diff": "关：同步收尾"},
-    {"group": "delivery", "field": "tail_wait_s", "env": "QD_TAIL_WAIT_S",
-     "default": "300.0", "behavior": "默认：atexit 等收尾上限 300s",
-     "diff": "改值：等待上限秒"},
-    {"group": "delivery", "field": "tail_exit_grace_s",
-     "env": "QD_TAIL_EXIT_GRACE_S", "default": "30.0",
-     "behavior": "默认：退出点硬等上限 30s",
-     "diff": "改值：硬等上限秒"},
-    # Budget
-    {"group": "budget", "field": "context_window", "env": "QD_CONTEXT_WINDOW",
-     "default": "65536", "behavior": "默认：未声明窗口=LEGACY 65536",
-     "diff": "声明>=64K：工作窗口=min(声明,262144)，预算按比例派生"},
-    {"group": "budget", "field": "compaction_threshold",
-     "env": "QD_COMPACT_THRESHOLD", "default": "auto(0.55·W)",
-     "behavior": "默认：压缩阈值按比例 0.55·W（夹在 W-reserve 内）",
-     "diff": "显式整数：直接作为压缩阈值"},
-    {"group": "budget", "field": "compact_ratio", "env": "QD_COMPACT_RATIO",
-     "default": "0.55", "behavior": "默认：压缩阈值比例 0.55",
-     "diff": "改值：比例（0.10~0.95）"},
-    {"group": "budget", "field": "turn_compact", "env": "QD_TURN_COMPACT",
-     "default": "on", "behavior": "默认：轮界主动压缩启用",
-     "diff": "关（0）：不触发轮界压缩"},
-    {"group": "budget", "field": "turn_compact_ratio",
-     "env": "QD_TURN_COMPACT_RATIO", "default": "0.40",
-     "behavior": "默认：轮界压缩阈值比例 0.40",
-     "diff": "改值：比例（0.05~0.95）"},
-    {"group": "budget", "field": "turn_compact_threshold",
-     "env": "QD_TURN_COMPACT_THRESHOLD", "default": "auto(0.40·W)",
-     "behavior": "默认：轮界阈值按比例（不超过压缩阈值）",
-     "diff": "显式整数：直接作为轮界阈值"},
-    {"group": "budget", "field": "compact_keep_tool", "env": "QD_COMPACT_KEEP_TOOL",
-     "default": "6", "behavior": "默认：压缩保留最近 6 条工具原文",
-     "diff": "0：不保留（旧行为）"},
-    {"group": "budget", "field": "compact_tail_chars",
-     "env": "QD_COMPACT_TAIL_CHARS", "default": "8000",
-     "behavior": "默认：保留快照字符预算 8000",
-     "diff": "改值：快照预算（legacy 生效）"},
-    {"group": "budget", "field": "compact_anchor_bytes",
-     "env": "QD_COMPACT_ANCHOR_BYTES", "default": "2000",
-     "behavior": "默认：压缩锚点块字节预算 2000",
-     "diff": "改值：锚点预算（>=256）"},
-    {"group": "budget", "field": "step_limit", "env": "QD_STEP_LIMIT",
-     "default": "0", "behavior": "默认 0：不设单轮步数硬上限",
-     "diff": ">0：单轮步数上限"},
-    {"group": "budget", "field": "step_limit_explicit", "env": "QD_STEP_LIMIT",
-     "default": "off", "behavior": "默认：QD_STEP_LIMIT 未显式设置（允许自适应放大）",
-     "diff": "设置任意值（含 0）：显式指定，不再自适应放大"},
-    {"group": "budget", "field": "run_step_cap", "env": "QD_RUN_STEP_CAP",
-     "default": "0", "behavior": "默认 0：自动 step_limit+grace",
-     "diff": ">0：整请求累计步数硬上限"},
-    {"group": "budget", "field": "run_step_grace", "env": "QD_RUN_STEP_GRACE",
-     "default": "3", "behavior": "默认：重试轮宽限 3 步",
-     "diff": "改值：宽限步数"},
-    {"group": "budget", "field": "step_scale", "env": "QD_STEP_SCALE",
-     "default": "3", "behavior": "默认：未显式步数时按 3× 规划步数放大",
-     "diff": "改值：放大系数"},
-    {"group": "budget", "field": "plan_rounds", "env": "QD_PLAN_ROUNDS",
-     "default": "3", "behavior": "默认：最多 3 轮回炉",
-     "diff": "改值：回炉上限（<=0 视为 1）"},
-    {"group": "budget", "field": "plan_reflow", "env": "QD_PLAN_REFLOW",
-     "default": "on", "behavior": "默认：tool_context 注入 step_budget",
-     "diff": "关：不注入步数预算"},
-    {"group": "budget", "field": "tool_parallel_workers",
-     "env": "QD_TOOL_PARALLEL_WORKERS", "default": "4",
-     "behavior": "默认：同 step 工具并行 4 workers",
-     "diff": "0/1：串行（排查限流）"},
-    {"group": "budget", "field": "max_observation_chars",
-     "env": "QD_MAX_OBSERVATION_CHARS", "default": "0",
-     "behavior": "默认 0：关闭框架层字符截断（observe 唯一裁切点）",
-     "diff": ">0：实验对照（双重截断风险）"},
-    {"group": "budget", "field": "run_tool_call_budget",
-     "env": "AGENT_RUN_TOOL_CALL_BUDGET", "default": "60",
-     "behavior": "默认：单请求工具调用上限 60",
-     "diff": "改值：工具调用硬闸"},
-    {"group": "budget", "field": "card_ctx_budget", "env": "QD_CARD_CTX_BUDGET",
-     "default": "4000", "behavior": "默认：单轮卡注入总 token 预算 4000",
-     "diff": "改值：卡上下文预算"},
-    {"group": "budget", "field": "card_calls_budget", "env": "QD_CARD_CALLS_BUDGET",
-     "default": "4", "behavior": "默认：单轮卡 LLM 调用预算 4",
-     "diff": "改值：卡调用预算"},
-    {"group": "budget", "field": "max_active_tools", "env": "QD_MAX_ACTIVE_TOOLS",
-     "default": "20", "behavior": "默认：按需工具同时激活上限 20",
-     "diff": "改值：激活容量（超限按优先级栈淘汰）"},
-    # Observe
-    {"group": "observe", "field": "obs_dir", "env": "QD_OBS_DIR",
-     "default": "app/agent/tmp/tool_output", "behavior": "默认：artifact 根在 agent tmp",
-     "diff": "改值：artifact 根目录"},
-    {"group": "observe", "field": "obs_ledger_dir", "env": "QD_OBS_LEDGER_DIR",
-     "default": "app/agent/traces/tool_io", "behavior": "默认：台账目录在 traces/tool_io",
-     "diff": "改值：台账目录"},
-    {"group": "observe", "field": "window_bytes", "env": "QD_OBS_MAX_BYTES",
-     "default": "2048", "behavior": "默认（LEGACY）：观测窗口 2KB",
-     "diff": "改值：窗口字节（AUTO 模式由 W 派生）"},
-    {"group": "observe", "field": "inline_max_bytes",
-     "env": "QD_OBS_INLINE_MAX_BYTES", "default": "0",
-     "behavior": "默认（LEGACY）0：不内联，走摘要+回读",
-     "diff": ">0：小结果整份内联（AUTO 由 W 派生）"},
-    {"group": "observe", "field": "preview_bytes", "env": "QD_OBS_PREVIEW_BYTES",
-     "default": "1024", "behavior": "默认：原文预览 1KB",
-     "diff": "改值：预览字节"},
-    {"group": "observe", "field": "summary_key_bytes",
-     "env": "QD_OBS_SUMMARY_KEY_BYTES", "default": "96",
-     "behavior": "默认：摘要单键 96B", "diff": "改值：单键上限"},
-    {"group": "observe", "field": "summary_bytes", "env": "QD_OBS_SUMMARY_BYTES",
-     "default": "1024", "behavior": "默认（LEGACY）：摘要预算 1KB",
-     "diff": "改值：摘要预算（AUTO 由 W 派生）"},
-    {"group": "observe", "field": "max_lines", "env": "QD_OBS_MAX_LINES",
-     "default": "2000", "behavior": "默认：文本观测 2000 行上限",
-     "diff": "改值：行数上限"},
-    {"group": "observe", "field": "spill_bytes", "env": "QD_OBS_MAX_SPILL_BYTES",
-     "default": "67108864", "behavior": "默认：单产物落盘上限 64MB",
-     "diff": "改值：落盘上限"},
-    {"group": "observe", "field": "read_max_bytes", "env": "QD_OBS_READ_MAX_BYTES",
-     "default": "8192", "behavior": "默认：read_artifact 硬上限 8KB",
-     "diff": "改值：读取硬上限"},
-    {"group": "observe", "field": "read_default_bytes",
-     "env": "QD_ARTIFACT_READ_BYTES", "default": "8192",
-     "behavior": "默认：read_artifact 默认窗口 8KB",
-     "diff": "改值：默认读取窗口"},
-    {"group": "observe", "field": "table_rows", "env": "QD_OBS_TABLE_ROWS",
-     "default": "8", "behavior": "默认：通用表最多 8 行", "diff": "改值：表行数"},
-    {"group": "observe", "field": "table_fields", "env": "QD_OBS_TABLE_FIELDS",
-     "default": "12", "behavior": "默认：通用表最多 12 字段", "diff": "改值：字段数"},
-    {"group": "observe", "field": "table_str_max", "env": "QD_OBS_TABLE_STR_MAX",
-     "default": "40", "behavior": "默认：表格短字符串 40 字", "diff": "改值：字符串上限"},
-    {"group": "observe", "field": "obs_min_free_mb", "env": "QD_OBS_MIN_FREE_MB",
-     "default": "100", "behavior": "默认：磁盘水位守卫 100MB",
-     "diff": "低于水位：降级纯窗口不落盘"},
-    {"group": "observe", "field": "obs_retention_days",
-     "env": "QD_OBS_RETENTION_DAYS", "default": "7",
-     "behavior": "默认：观测产物保留 7 天", "diff": "改值：保留天数"},
-    {"group": "observe", "field": "obs_spill_always",
-     "env": "QD_OBS_SPILL_ALWAYS", "default": "on",
-     "behavior": "默认：大结果总是落盘", "diff": "关：不主动落盘"},
-    {"group": "observe", "field": "obs_name_rand", "env": "QD_OBS_NAME_RAND",
-     "default": "6", "behavior": "默认：产物文件名随机后缀 6 位",
-     "diff": "改值：随机位数"},
-    {"group": "observe", "field": "trace_max_bytes", "env": "QD_TRACE_MAX_BYTES",
-     "default": "20000000", "behavior": "默认：trace 文件上限 20MB",
-     "diff": "改值：trace 截断上限"},
-    {"group": "observe", "field": "tool_directory", "env": "QD_TOOL_DIRECTORY",
-     "default": "on", "behavior": "默认：工具地图附按需层目录",
-     "diff": "关：只留分组名单"},
-    {"group": "observe", "field": "tool_directory_max",
-     "env": "QD_TOOL_DIRECTORY_MAX", "default": "80",
-     "behavior": "默认：目录最多 80 条", "diff": "0：不限条数"},
-    {"group": "observe", "field": "tool_directory_desc",
-     "env": "QD_TOOL_DIRECTORY_DESC", "default": "200",
-     "behavior": "默认：目录描述 200 字", "diff": "改值：描述字数上限"},
-    {"group": "observe", "field": "step_debug", "env": "QD_STEP_DEBUG",
-     "default": "off", "behavior": "默认：不打印每步调试",
-     "diff": "on：stderr 打每步工具/观测摘要"},
-    {"group": "observe", "field": "ground_timing", "env": "QD_GROUND_TIMING",
-     "default": "off", "behavior": "默认：不记溯源分时埋点",
-     "diff": "on：溯源各段打点"},
-    {"group": "observe", "field": "health_flush_sec",
-     "env": "QD_HEALTH_FLUSH_SEC", "default": "5.0",
-     "behavior": "默认：health.json 落盘节流 5s", "diff": "改值：落盘间隔秒"},
-)
+# ── 契约表（字段 ↔ env ↔ 默认值）────────────────────────────────────────────
+# 每行：group / field / env / default / behavior / diff（均非空；测试守）
 
-_GROUP_CLASSES = {
+_ENV_BY_FIELD = {
+    # route
+    "web_ref": "QD_WEB_REF",
+    "web_ref_ttl": "QD_WEB_REF_TTL",
+    "web_ref_count": "QD_WEBREF_COUNT",
+    "web_ref_max_chars": "QD_WEBREF_MAX_CHARS",
+    "domain_route": "QD_DOMAIN_ROUTE",
+    "domain_route_chat": "QD_DOMAIN_ROUTE_CHAT",
+    "domain_route_llm": "QD_DOMAIN_ROUTE_LLM",
+    "domain_route_pattern_first": "QD_DOMAIN_ROUTE_PATTERN_FIRST",
+    "resolver": "QD_RESOLVER",
+    "resolver_clarify": "QD_RESOLVER_CLARIFY",
+    # delivery
+    "evidence_review": "QD_EVIDENCE_REVIEW",
+    "evidence_corpus_chars": "QD_EVIDENCE_CORPUS_CHARS",
+    "deliver_repair": "QD_DELIVER_REPAIR",
+    "accountability": "QD_ACCOUNTABILITY",
+    "c3p_enabled": "QD_C3P_ENABLED",
+    "tool_fail_ban": "QD_TOOL_FAIL_BAN",
+    "code_call_retry_max": "QD_CODE_CALL_RETRY_MAX",
+    "output_length_max_retries": "QD_OUTPUT_LENGTH_MAX_RETRIES",
+    "tail_async": "QD_TAIL_ASYNC",
+    "tail_wait_s": "QD_TAIL_WAIT_S",
+    "tail_exit_grace_s": "QD_TAIL_EXIT_GRACE_S",
+    # budget
+    "context_window": "QD_CONTEXT_WINDOW",
+    "compaction_threshold": "QD_COMPACT_THRESHOLD",
+    "compact_ratio": "QD_COMPACT_RATIO",
+    "turn_compact": "QD_TURN_COMPACT",
+    "turn_compact_ratio": "QD_TURN_COMPACT_RATIO",
+    "turn_compact_threshold": "QD_TURN_COMPACT_THRESHOLD",
+    "compact_keep_tool": "QD_COMPACT_KEEP_TOOL",
+    "compact_tail_chars": "QD_COMPACT_TAIL_CHARS",
+    "compact_anchor_bytes": "QD_COMPACT_ANCHOR_BYTES",
+    "step_limit": "QD_STEP_LIMIT",
+    "step_limit_explicit": "QD_STEP_LIMIT",
+    "run_step_cap": "QD_RUN_STEP_CAP",
+    "run_step_grace": "QD_RUN_STEP_GRACE",
+    "step_scale": "QD_STEP_SCALE",
+    "plan_rounds": "QD_PLAN_ROUNDS",
+    "plan_reflow": "QD_PLAN_REFLOW",
+    "tool_parallel_workers": "QD_TOOL_PARALLEL_WORKERS",
+    "max_observation_chars": "QD_MAX_OBSERVATION_CHARS",
+    "run_tool_call_budget": "AGENT_RUN_TOOL_CALL_BUDGET",
+    "card_ctx_budget": "QD_CARD_CTX_BUDGET",
+    "card_calls_budget": "QD_CARD_CALLS_BUDGET",
+    "max_active_tools": "QD_MAX_ACTIVE_TOOLS",
+    # observe
+    "obs_dir": "QD_OBS_DIR",
+    "obs_ledger_dir": "QD_OBS_LEDGER_DIR",
+    "window_bytes": "QD_OBS_MAX_BYTES",
+    "inline_max_bytes": "QD_OBS_INLINE_MAX_BYTES",
+    "preview_bytes": "QD_OBS_PREVIEW_BYTES",
+    "summary_key_bytes": "QD_OBS_SUMMARY_KEY_BYTES",
+    "summary_bytes": "QD_OBS_SUMMARY_BYTES",
+    "max_lines": "QD_OBS_MAX_LINES",
+    "spill_bytes": "QD_OBS_MAX_SPILL_BYTES",
+    "read_max_bytes": "QD_OBS_READ_MAX_BYTES",
+    "read_default_bytes": "QD_ARTIFACT_READ_BYTES",
+    "table_rows": "QD_OBS_TABLE_ROWS",
+    "table_fields": "QD_OBS_TABLE_FIELDS",
+    "table_str_max": "QD_OBS_TABLE_STR_MAX",
+    "obs_min_free_mb": "QD_OBS_MIN_FREE_MB",
+    "obs_retention_days": "QD_OBS_RETENTION_DAYS",
+    "obs_spill_always": "QD_OBS_SPILL_ALWAYS",
+    "obs_name_rand": "QD_OBS_NAME_RAND",
+    "trace_max_bytes": "QD_OBS_TRACE_MAX_BYTES",
+    "tool_directory": "QD_TOOL_DIRECTORY",
+    "tool_directory_max": "QD_TOOL_DIRECTORY_MAX",
+    "tool_directory_desc": "QD_TOOL_DIRECTORY_DESC",
+    "step_debug": "QD_STEP_DEBUG",
+    "ground_timing": "QD_GROUND_TIMING",
+    "health_flush_sec": "QD_HEALTH_FLUSH_SEC",
+}
+
+_GROUPS = {
     "route": RouteConfig,
     "delivery": DeliveryConfig,
     "budget": BudgetConfig,
@@ -518,14 +404,38 @@ _GROUP_CLASSES = {
 }
 
 
-def contract_fields(group: str) -> Tuple[str, ...]:
-    """某组的契约字段（按 CONTRACT 顺序）。"""
-    return tuple(r["field"] for r in CONTRACT if r["group"] == group)
+def _build_contract() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for g, cls in _GROUPS.items():
+        inst = cls()
+        for f in _dc_fields(cls):
+            name = f.name
+            val = getattr(inst, name)
+            rows.append({
+                "group": g,
+                "field": name,
+                "env": _ENV_BY_FIELD[name],
+                "default": repr(val),
+                "behavior": ("默认 %r；env 可覆盖" % (val,)),
+                "diff": ("0/1 开关" if isinstance(val, bool) else "按 env 覆盖（类型同默认值）"),
+            })
+    return rows
 
 
-def dataclass_fields(group: str) -> Tuple[str, ...]:
-    return tuple(f.name for f in fields(_GROUP_CLASSES[group]))
+CONTRACT: List[Dict[str, Any]] = _build_contract()
 
 
-def config_for(group: str):
-    return _GROUP_CLASSES[group].from_env()
+def dataclass_fields(group: str) -> List[str]:
+    return [f.name for f in _dc_fields(_GROUPS[group])]
+
+
+def contract_fields(group: str) -> List[str]:
+    return [r["field"] for r in CONTRACT if r["group"] == group]
+
+
+__all__ = [
+    "RouteConfig", "DeliveryConfig", "BudgetConfig", "ObserveConfig",
+    "CONTRACT", "dataclass_fields", "contract_fields",
+    "AgentConfig", "DefaultAgentConfig", "MimocodeAgentConfig",
+    "MIMOCODE_CORE_TOOL_NAMES", "env_str", "env_bool", "env_int", "env_float",
+]

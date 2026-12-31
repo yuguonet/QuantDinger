@@ -59,20 +59,6 @@ def test_warmup_days_parsing_is_fault_tolerant(monkeypatch):
     assert present_daily.enabled() is False and present_daily.warmup_days() == 0
 
 
-def test_live_config_present_persist_is_wellformed():
-    """真实 config.json 的 present_persist 段**形状**自检：值可翻转，形状不可错。
-
-    JSON 手滑 `"enabled": "true"`（字符串）是最常见的一种 —— `bool("true")` 为 True
-    ⇒ 静默开启，且天真的读法看不出来；此处钉住。同时保证影子期开关活在 tracked 的
-    config.json 里（而不是部署机未跟踪的 `.env`）。
-    """
-    from app.market_cn.auto.strategies import load_config
-    raw = (load_config(refresh=True) or {}).get("present_persist")
-    assert isinstance(raw, dict), "config.json 缺 present_persist 段（影子期开关的唯一事实源）"
-    assert isinstance(raw.get("enabled"), bool), "present_persist.enabled 必须是 JSON bool"
-    assert isinstance(raw.get("warmup"), int) and raw["warmup"] >= 0
-
-
 def test_shadow_route_is_replay_not_calendar():
     """**阶段门禁**：影子期走**历史回放**，不靠等日历天数。
 

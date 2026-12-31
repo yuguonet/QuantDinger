@@ -172,5 +172,5 @@ def test_trace_collector_no_ghost_recorder_names():
     2026-12-19 旧 `AgentTraceRecorder` 链退役归档：本文件只在退役说明里提到它，
     不得再把不存在的 `AgentTracer` 当作现役类名。
     """
-    src = (AGENT / "trace_collector.py").read_text(encoding="utf-8")
+    src = (AGENT / "qd_sdk" / "tracing.py").read_text(encoding="utf-8")
     assert "AgentTracer" not in src, "trace_collector 仍把记录器误称为不存在的 AgentTracer"

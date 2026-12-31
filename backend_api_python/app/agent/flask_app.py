@@ -87,7 +87,7 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
     前端 agent.js 已实现 node/tool/step/progress 全部回调，事件契约不变。
     """
     import queue as _queue
-    from .message_queue import submit
+    from .qd_queue import submit
 
     ev_queue: _queue.Queue = _queue.Queue()
 
@@ -140,7 +140,7 @@ def _sse_stream(message: str, session_id: str, timeout: int = 300):
             # P1-3（2026-12-14）：SSE 收尾后仍留孤儿 run 烧 token——置停止位让
             # worker 在下一个步/工具边界协作自停（与 cli/message_queue 同链路）。
             try:
-                from app.agent.message_queue import request_stop
+                from app.agent.qd_hooks import request_stop
                 request_stop(session_id)
             except Exception:
                 pass
@@ -293,7 +293,7 @@ def stop():
         session_id = (data.get("session_id") or "").strip()
         if not session_id:
             return jsonify({"error": "session_id 不能为空"}), 400
-        from .message_queue import request_stop
+        from .qd_hooks import request_stop
         ns = _resolve_user_ns()
         # 只在本用户命名空间内解析：已带本用户前缀就直接用，否则补上前缀。
         # 带**他人**前缀的键一律拒绝（不原样投递）。

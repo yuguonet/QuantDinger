@@ -78,7 +78,7 @@ from typing import Any, Optional, Sequence
 
 from .runtime.model import get_model as _mimo_get_model
 
-from .kernel.model import read_cache_tokens, read_token_stats
+from .token_stats import read_cache_tokens, read_token_stats
 
 logger = logging.getLogger(__name__)
 
@@ -615,7 +615,7 @@ def _profile_call(model: Any, messages: Sequence[dict], t0: float, err: str = ""
             import traceback as _tb
             for fr in reversed(_tb.extract_stack()[:-2]):
                 fn = fr.filename.replace("\\", "/")
-                if "/app/agent/" in fn and not fn.endswith(("llm.py", "trace_collector.py")):
+                if "/app/agent/" in fn and not fn.endswith(("llm.py", "trace_collector.py", "tracing.py")):
                     caller = "%s:%d:%s" % (fn.split("/app/agent/")[-1], fr.lineno, fr.name)
                     break
         except Exception:

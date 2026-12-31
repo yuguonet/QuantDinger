@@ -94,7 +94,7 @@ except ImportError:
 # mimoagent 重装为纯净上游版后，其 QD_LLM_DEBUG 调试转储
 # （裸 print 摘要 + CWD 落 llm_inputs.log，历史调试产物）已从包内根除 ——
 # 原「默认关」策略（曾在本入口、后上移 mimo_boot）随之撤销。
-# 日志 handler 的 stderr 收口见 `_pin_mimo_log_to_stderr()` 与 mimo_boot，仍有效。
+# 日志 handler 的 stderr 收口见 `_pin_mimo_log_to_stderr()` 与 kernel_log 导入期收口，仍有效。
 
 
 def _pin_mimo_log_to_stderr():
@@ -105,7 +105,7 @@ def _pin_mimo_log_to_stderr():
       与 `log.py` import 期的收口都管不到；而 ripgrep / Git 工具链模块是
       **import 当场**就往 stdout 打就绪日志 —— 晚一步那几行就追不回来。
     """
-    import app.agent.mimo_boot  # noqa: F401  # 引导：内核日志收口 + 子 agent 提示词注入
+    import app.agent  # noqa: F401  # 包初始化：内核日志收口（kernel_log 导入即完成）
     from app.agent.log import ensure_console_on_stderr
     return ensure_console_on_stderr()
 
@@ -143,7 +143,7 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
     _future_sink: 可选列表，调用方传入后本次任务的 Future 会被 append 进去，
     供 SIGINT handler / KeyboardInterrupt 分支置取消位（Ctrl+C 协作中止）。
     """
-    from app.agent.message_queue import submit
+    from app.agent.qd_queue import submit
     from app.agent.session_names import cli_session
     session_id = session_id or cli_session()
 
@@ -167,7 +167,7 @@ async def _run_chat(message: str, session_id: str = None, _future_sink: list = N
     # 改为 0.5s 分片轮询：每个分片醒来查一次停止位；停止位由 SIGINT handler /
     # KeyboardInterrupt 分支置上（message_queue.request_stop）——
     # worker 的中断探针在工具/步边界中止 agent.run，这里随即收尾。
-    from app.agent.message_queue import request_stop as _req_stop, is_session_stop_requested
+    from app.agent.qd_hooks import request_stop as _req_stop, is_session_stop_requested
 
     _stop_asked = False
     deadline = time.time() + _timeout
@@ -359,7 +359,7 @@ def main():
         except Exception:
             pass
 
-        from app.agent.message_queue import init_workers
+        from app.agent.qd_queue import init_workers
         init_workers(4)
         asyncio.run(_run_chat(args.message, session_id))
         # ① 结果先出：收尾链在后台线程里（C3P 实测 80~155s）。此处显式等一次，
@@ -374,7 +374,7 @@ def main():
     else:
         # 交互模式（单个事件循环，避免 PostgresMemory 连接池随循环销毁重建）
         import signal
-        from app.agent.message_queue import init_workers
+        from app.agent.qd_queue import init_workers
         init_workers(4)
 
         _ctrl_c_count = 0
@@ -397,7 +397,7 @@ def main():
                     pass
                 os._exit(0)
             try:
-                from app.agent.message_queue import request_stop
+                from app.agent.qd_hooks import request_stop
                 request_stop(session_id)
             except Exception:
                 pass

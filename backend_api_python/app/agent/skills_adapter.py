@@ -358,6 +358,9 @@ class QDSkillAdapter:
             self._scan_markdown(d)  # SKILL.md 最终覆盖
         # frontmatter `tools:` 合同校验（修法 1+2，加载期 fail-loudly）
         self._enforce_tool_contract()
+        # 已淘汰/禁用的 auto- 技能不得再出现在技能目录/read_skill：
+        # 否则 skill_brewer give_up 写入 lifecycle=disabled 后仍会被每轮复用。
+        self._drop_retired_auto_skills()
         # ★ 总数**必须等两阶段都扫完**再打印。
         #   原实现只在 `_scan_python` 末尾打一句"已发现 N 个 Skill"（Python 阶段
         #   的数）⇒ 启动日志显示 1，而 `--list-skills` 显示 6 —— 同一进程两个
@@ -439,6 +442,26 @@ class QDSkillAdapter:
             issues = _validate_frontmatter(meta, skill_dir.name)
             if issues:
                 self._skill_issues[info.name] = issues
+
+    def _drop_retired_auto_skills(self) -> None:
+        auto_names = [n for n in self._skills if str(n).startswith("auto-")]
+        if not auto_names:
+            return
+        try:
+            from .skill_state import skill_registry as sr
+            states = sr.get_lifecycle_states(auto_names)
+        except Exception:
+            return
+        if not states:
+            return
+        retired = {"disabled", "archived", "superseded", "rejected"}
+        for n in auto_names:
+            if states.get(n) in retired:
+                info = self._skills.pop(n, None)
+                if info is not None:
+                    self._display_to_name.pop(getattr(info, "display_name", ""), None)
+                self._skill_issues.pop(n, None)
+                self._contract_issues.pop(n, None)
 
     def _enforce_tool_contract(self) -> None:
         """P6（2026-11-28）依赖合同校验：frontmatter `tools:` 逐名对注册表。

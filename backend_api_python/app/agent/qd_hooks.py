@@ -29,7 +29,8 @@ import contextvars
 import threading
 from typing import Optional
 
-from .kernel.errors import TerminatingException
+from .errors import TerminatingException
+from .log import logger
 
 
 class _UserInterruptError(RuntimeError):
@@ -140,3 +141,69 @@ def ensure_run_id(session_id: str) -> str:
     run_id = f"{session_id}_{next_run_turn()}"
     bind_run_id(run_id)
     return run_id
+
+
+# ── run 级停止位（2026-12-31 从 message_queue.py 迁入）─────────────────────
+# 停止位是 **run 粒度**（不是 session 粒度）：每个 submit 分配一个 run_id，停止位
+# 登记在 run_id 上。原因——同会话可并发多个 run（多标签页 / cron 多 job），若按
+# session 登记，一个 run 超时 `request_stop(session)` 会把同会话**其他正常运行的
+# run 一并误杀**（审计 A-02「误杀邻居」）。
+# 映射：_active[run_id] = session_id（worker 拉到任务时登记、结束时注销），供
+# `request_stop(session)` 把"用户停会话"翻译成"停该会话当前所有活跃 run"——
+# 已结束 / 尚未开始的 run 不受影响（既不误杀邻居，也不会因新任务启动把停止位误留）。
+_STOP_RUNS: set = set()              # 已请求停止的 run_id
+_ACTIVE_RUNS: dict = {}              # run_id -> session_id（当前正在执行的任务）
+_STOP_LOCK = threading.Lock()
+
+
+def request_stop(session_id: str) -> None:
+    """停止指定会话**当前正在执行**的所有任务（按 run 粒度，互不误杀）。
+
+    任何终端都可以调用：CLI Ctrl+C / Flask 端点 / Cron。把 session 翻译成当前活跃
+    run 后登记停止位；已结束或尚未开始的 run 不受影响。
+    """
+    if not session_id:
+        return
+    with _STOP_LOCK:
+        targets = [rid for rid, sid in _ACTIVE_RUNS.items() if sid == str(session_id)]
+        _STOP_RUNS.update(targets)
+    logger.warning("[QD] 已请求停止会话 %s 的当前任务（run=%s）", session_id, targets)
+
+
+def request_stop_run(run_id: str) -> None:
+    """停止单个 run（worker 超时分支用：只停自己的 run，不波及其他）。"""
+    if not run_id:
+        return
+    with _STOP_LOCK:
+        _STOP_RUNS.add(str(run_id))
+
+
+def clear_stop_run(run_id: str) -> None:
+    """清除单个 run 的停止位（任务真正开始执行时调用，防止残留位误杀新任务）。"""
+    with _STOP_LOCK:
+        _STOP_RUNS.discard(str(run_id))
+
+
+def is_stop_requested_run(run_id: str) -> bool:
+    with _STOP_LOCK:
+        return str(run_id) in _STOP_RUNS
+
+
+def is_session_stop_requested(session_id: str) -> bool:
+    """是否有**活跃** run 属于该会话且已被请求停止（供 CLI 轮询判定）。
+
+    已结束 run 已注销 active ⇒ 返回 False，避免把历史停止位误判为"仍在停"。
+    """
+    sid = str(session_id)
+    with _STOP_LOCK:
+        return any(s == sid and rid in _STOP_RUNS for rid, s in _ACTIVE_RUNS.items())
+
+
+def _register_active(run_id: str, session_id: str) -> None:
+    with _STOP_LOCK:
+        _ACTIVE_RUNS[str(run_id)] = str(session_id)
+
+
+def _clear_active(run_id: str) -> None:
+    with _STOP_LOCK:
+        _ACTIVE_RUNS.pop(str(run_id), None)

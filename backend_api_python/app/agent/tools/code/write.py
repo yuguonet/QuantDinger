@@ -6,9 +6,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ...kernel.tool import BaseTool, ToolException, ToolOutput
-from ...kernel.tools.paths import resolve_path
-from ...kernel.tools.prompts import load_tool_prompt
+from ...tool_base import BaseTool, ToolException, ToolOutput
+from .._paths import resolve_path
+from .._prompts import load_tool_prompt
 
 
 class WriteTool(BaseTool):

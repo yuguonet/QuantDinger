@@ -119,10 +119,7 @@ def test_async_tail_case_uses_submission_snapshot(monkeypatch):
 
     host = _host(_Collector(entered, release))
     host.model.token_stats = SimpleNamespace(total_tokens=7, cache_read_tokens=3)
-    host.current_plan = [{"step": "old", "status": "pending"}]
-    host._qd_plan_touched = True
     host._qd_uncovered = ["old-missing"]
-    host._qd_task_mode = "数据"
     host.tool_call_errors = ["old-error"]
     service = AftercareService(host)
 

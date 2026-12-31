@@ -61,10 +61,11 @@ def test_trace_adapter_core_event_contract(tmp_path: Path):
 
 def test_key_observation_event_emitters_present():
     root = Path(__file__).resolve().parents[1]
-    src_agent = (root / "qd_agent.py").read_text(encoding="utf-8")
+    src_agent = (root / "qd_sdk" / "agent.py").read_text(encoding="utf-8")  # 2026-12-31：legacy qd_agent 已归档，SDK 路径为准
     src_service = (root / "qd_service.py").read_text(encoding="utf-8")
     src_runtime = (root / "cards" / "runtime.py").read_text(encoding="utf-8")
     blob = "\n".join((src_agent, src_service, src_runtime))
+    # 注：delivery_check 已补回 SDK 路径（qd_sdk/agent.py::_emit_delivery_check，2026-12-31）
     for ev in ("prefetch", "claim_note_rejected", "deliver_repair",
                "evidence_review", "delivery_check", "card_hit", "card_metric"):
         assert ev in blob, "关键观测事件缺失/被改名: %s" % ev

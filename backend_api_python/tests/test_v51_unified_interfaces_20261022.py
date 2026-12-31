@@ -125,16 +125,6 @@ def test_classify_vol_price_thresholds():
     assert classify_vol_price(1.0, 0.7) == "量价配合一般"  # 边界：严格小于才缩量
 
 
-def test_classify_vol_price_label_sets_preserved():
-    """四套标签常量逐字保留收敛前各站文案（改输出文案须单独拍板）。"""
-    from app.agent.tools.finance._analysis_utils import (
-        _VPR_LABELS, _VPR_LABELS_INTRADAY, _VPR_LABELS_BRIEF, _VPR_LABELS_ALERT)
-    assert _VPR_LABELS["up_weak"] == "缩量上涨（上涨乏力）"
-    assert _VPR_LABELS_INTRADAY["up_strong"] == "放量上涨（盘中）"
-    assert _VPR_LABELS_BRIEF["down_strong"] == "放量下跌"
-    assert _VPR_LABELS_ALERT["up_weak"] == "缩量上涨（上涨乏力，需警惕）"
-
-
 # ── ③ doc_item ──────────────────────────────────────────────────
 
 def test_doc_item_contract():

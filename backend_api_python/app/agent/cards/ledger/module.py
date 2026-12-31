@@ -236,8 +236,8 @@ def _on_post_deliver(ctx: dict) -> List[Effect]:
 
 
 def register(rt, card) -> None:
+    # 2026-12-31：on_compact / on_replan 已删——SDK 路径 Runner 不派发这两个 hook，
+    # 注册的 Effect 从未被应用（死注册）。
     rt.register(card, "post_action", _on_post_action, priority=20)
     rt.register(card, "pre_deliver", _on_pre_deliver, priority=20)
     rt.register(card, "post_deliver", _on_post_deliver, priority=20)
-    rt.register(card, "on_compact", _on_compact, priority=30)
-    rt.register(card, "on_replan", _on_replan, priority=30)

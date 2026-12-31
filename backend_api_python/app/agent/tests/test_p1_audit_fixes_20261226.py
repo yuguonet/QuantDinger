@@ -91,28 +91,35 @@ def test_h6_eval_cycle_reads_evaluation_errors(monkeypatch):
 
 
 # ── H7 ────────────────────────────────────────────────────────────────────────
+#
+# 2026-12-31 合并：frozen_predict 改为委托 app.watchlist.predict 单一真源
+# （本侧不再有 _horizon_weights / 系数装载实现）。H7 契约迁到真源验证；
+# 真源的还原语义与旧 frozen 实现不同——旧实现用 `load_pred_weights(None)` 还原，
+# 真源用 `_snapshot_model_weights` + finally `_restore_model_weights(snap)`
+# （特征在装载系数**之前**计算，异常路径同样进 finally）。本侧另保留
+# "委托同一性 + 无内嵌实现"守卫（见 test_frozen_predict_single_source）。
 
 def test_h7_horizon_weights_restored_on_exception_and_success(monkeypatch):
-    from app.agent.chain.frozen_predict import predict as P
-    from app.agent.chain.frozen_predict import model as M
-    calls = []
+    from app.watchlist import predict as P
+    from app.watchlist import model as M
 
+    klines = [{"date": "2026-01-01"}] * P.MIN_BARS
+    snap = P._snapshot_model_weights()
+
+    # 异常路径：装载 horizon 系数后特征计算爆炸，finally 必须还原冻结系数
     monkeypatch.setattr(P, "_horizon_weights", lambda h: {"pred_bias": 9.9})
-    monkeypatch.setattr(M, "load_pred_weights",
-                        lambda data=None: calls.append(data) or True)
+    monkeypatch.setattr(M, "load_pred_weights", lambda data=None: True)
 
     def boom(*a, **k):
         raise RuntimeError("bad features")
 
     monkeypatch.setattr(P, "stock_raw_features", boom)
-    klines = [{"date": "2026-01-01"}] * P.MIN_BARS
     with pytest.raises(RuntimeError):
         P.predict_next_day(klines, [], horizon=2)
-    assert calls[0] == {"pred_bias": 9.9}
-    assert calls[-1] is None, "异常路径也必须还原冻结 T+1 系数"
+    assert P._snapshot_model_weights() == snap, \
+        "异常路径也必须还原冻结 T+1 系数（finally 快照还原）"
 
-    # 正常路径同样还原
-    calls.clear()
+    # 正常路径：装载→预测→还原，且返回标 horizon 与 fallback 标记
     monkeypatch.setattr(P, "stock_raw_features", lambda *a, **k: {})
     monkeypatch.setattr(P, "beta_regime", lambda *a, **k: {"regime": "x", "beta": 0.1})
     monkeypatch.setattr(P, "zhuang_signal", lambda *a, **k: {"score": 0.0})
@@ -121,7 +128,33 @@ def test_h7_horizon_weights_restored_on_exception_and_success(monkeypatch):
                                      "exp_ret_bp": 0.0, "breakdown": {}})
     out = P.predict_next_day(klines, [], horizon=2)
     assert out is not None and out["horizon"] == 2
-    assert calls == [{"pred_bias": 9.9}, None]
+    assert out.get("horizon_weight_fallback") is False, \
+        "horizon 系数存在时必须标 fallback=False（不谎报）"
+    assert P._snapshot_model_weights() == snap, "正常路径同样必须还原冻结系数"
+
+
+def test_frozen_predict_single_source():
+    """2026-12-31 合并守卫：frozen_predict 只许 re-export watchlist 真源。
+
+    红线：任何一份实现被复制回 frozen_predict（或 watchlist 反向 import
+    app.agent）都会让本测试红——这是"预测双真源"问题的闭环验收。
+    """
+    from app.agent.chain.frozen_predict import model as FM
+    from app.agent.chain.frozen_predict import predict as FP
+    from app.watchlist import model as WM
+    from app.watchlist import predict as WP
+
+    assert FP.predict_next_day is WP.predict_next_day
+    assert FP.load_market_klines is WP.load_market_klines
+    assert FP.stock_raw_features is WP.stock_raw_features
+    assert FP.market_raw_features is WP.market_raw_features
+    assert FP.beta_regime is WP.beta_regime
+    assert FP.zhuang_signal is WP.zhuang_signal
+    assert FP.MIN_BARS == WP.MIN_BARS
+    assert FM.predict_from_features is WM.predict_from_features
+    assert FM.load_pred_weights is WM.load_pred_weights
+    assert FM.market_p_up is WM.market_p_up
+    assert FM.zhuang_score is WM.zhuang_score
 
 
 # ── H8 ────────────────────────────────────────────────────────────────────────

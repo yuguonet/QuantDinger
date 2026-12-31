@@ -533,7 +533,7 @@ def format_case_injection(cases: Sequence[dict],
     ★ 2026-10-13 升级（v5 P1-3）：每条案例后追加**判别特征检查清单**
       （适用市况 / 判别特征 / 证伪条件），来源是 `outcome.evidence`（EV-1）。
     ★ **向后兼容红线**：返回串必须仍以 `【历史相似案例——仅作参考，不要照搬结构】`
-      开头 —— 压缩守卫（`tests/test_v5_compaction_guard.py`）与摘要指令
+      开头 —— 压缩守卫（旧压缩守卫（已归档））与摘要指令
       （`qd_agent._QD_COMPACT_NOTES` 第 6 条）都按这个指纹点名保护。
     """
     if not cases:

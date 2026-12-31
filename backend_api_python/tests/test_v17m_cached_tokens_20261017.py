@@ -26,7 +26,7 @@ import pytest
 BACKEND = Path(__file__).resolve().parents[1]
 STORE = BACKEND / "app" / "agent" / "chain" / "store.py"
 SCHEMA = BACKEND / "app" / "agent" / "chain" / "schema.py"
-COLLECTOR = BACKEND / "app" / "agent" / "trace_collector.py"
+COLLECTOR = BACKEND / "app" / "agent" / "qd_sdk" / "tracing.py"
 AFTERCARE = BACKEND / "app" / "agent" / "qd_aftercare.py"
 MIGRATION = BACKEND / "migrations" / "qd_traces.sql"
 
@@ -147,7 +147,7 @@ def test_app_side_ensure_runs_and_is_once_per_process():
 def test_collector_signature_is_backward_compatible():
     import inspect
 
-    from app.agent.trace_collector import TraceCollector
+    from app.agent.qd_sdk.tracing import SDKTraceCollector as TraceCollector
 
     sig = inspect.signature(TraceCollector.on_agent_finish)
     assert "cached_tokens" in sig.parameters, "on_agent_finish 必须收 cached_tokens"
@@ -174,7 +174,7 @@ def test_aftercare_passes_cache_read_tokens():
     `_finish_collector` 后，契约应钉住单一来源，而非恢复冗余调用点。
     """
     src = AFTERCARE.read_text(encoding="utf-8")
-    assert "from .kernel.model import read_cache_tokens" in src, \
+    assert "from .token_stats import read_cache_tokens" in src, \
         "qd_aftercare 必须经 kernel.model 读 cached（契约同址，2026-12-18 桥接清理）"
     n = src.count("read_cache_tokens(self._host.model) or 0")
     assert n == 1, f"qd_aftercare 只能在提交时读取一次 cached，实际 {n}"

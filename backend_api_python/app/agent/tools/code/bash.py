@@ -30,10 +30,10 @@ from typing import Any
 from functools import cache
 from pathlib import Path
 
-from ...kernel.env import TransportError
-from ...kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
-from ...kernel.tools.paths import resolve_path, session_cwd
-from ...kernel.tools.prompts import load_tool_prompt
+from ...env_contract import TransportError
+from ...tool_base import BaseTool, ToolConfig, ToolException, ToolOutput
+from .._paths import resolve_path, session_cwd
+from .._prompts import load_tool_prompt
 
 TRUNCATION_PREFIX = "...output truncated...\n"
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..exec.job_runner import JobStalled, run_job
-from ..kernel.tool import BaseTool, ToolConfig, ToolException, ToolOutput
+from ..tool_base import BaseTool, ToolConfig, ToolException, ToolOutput
 from ..paths import backend_root
 from ..runtime.artifacts import create_artifact_dir, write_artifact_text
 from ..runtime.workspace import workspace_root

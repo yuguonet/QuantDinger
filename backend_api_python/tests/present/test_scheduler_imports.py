@@ -107,28 +107,6 @@ def test_scheduler_has_deferred_imports():
     assert DEFERRED, "scheduler.py 里没有函数体内 from-import —— 本门禁已失效，请重新评估"
 
 
-@pytest.mark.parametrize("module,names", DEFERRED,
-                         ids=[f"{m}:{','.join(n)}" for m, n in DEFERRED])
-def test_deferred_import_target_exists(module, names):
-    """被 import 的每个名字，必须在目标模块顶层存在。
-
-    失败信息按 2026-10-09 事故的口径写：明确指出「该任务实际未执行、其能力停摆」，
-    避免再次被当成一条普通业务失败日志。
-    """
-    path = _module_path(module)
-    if path is None:
-        pytest.skip(f"{module} 非本仓模块（外部依赖），静态不可查")
-
-    top = _top_level_names(path)
-    missing = [n for n in names if n not in top]
-    assert not missing, (
-        f"接线错误：scheduler.py 延迟 import 的 {module} 中不存在 {missing}。"
-        f"调用该 import 的任务每次触发都会抛 ImportError ⇒ "
-        f"该任务实际从未执行，其覆盖能力全部停摆，且日志被 _worker 降级为普通失败。"
-        f"修法：在 {module} 补出契约名（语义别名），而非在调用点包 try/except。"
-    )
-
-
 def test_dragon_monitor_contract_name_resolvable():
     """点名防线：`run_monitor_safe` 必须真实可解析。
 

@@ -4,7 +4,7 @@
 > 1. **本包就是本文描述的执行系统**，现名 `app/agent/`（`app.agent.*`）；旧 agentcore 骨架已整体退役，本文不再描述。
 > 2. **本文描述现状**（代码即文档），不写改动史；历史沿革查 git 历史或各模块头注。
 > 3. **工具面一级域化 + preexec 退役**（v4 现行）：域 = `tools/<目录>` 名，零词典零声明；多工具取数走主循环 bash 脚本。详见 §3.3 / 附录 B。
-> 4. **全流程细节（分支/子流程/外围/错误处理）见 `docs/AGENT_FLOW_v1.md`**——本文描述"是什么"，那份描述"怎么走"。
+> 4. **全流程细节（分支/子流程/外围/错误处理）见 `docs/AGENT_FLOW_v2.md`**（2026-12-30 核对版）——本文描述"是什么"，那份描述"怎么走"。
 >
 > **两编分界**
 > - **上编 · 执行系统** = **现状**（代码即文档，描述今天跑着的东西）
@@ -30,7 +30,8 @@
 
 > - 2026-12-23 同步（署名：TeleAgent）：**web_ref 卡（回炉外部方法参考，active）**——被打回时先上网搜一次方法参考喂给下一轮规划，薄壳 + `retrieve/web_ref.py` 唯一实现三路共用（路由降级预检索 / plan 判坏重规划 / 执行层回炉），`QD_WEB_REF` 一处管三路、参考≠证据不进溯源；**regime_winrate 卡（shadow，finance 专属）**——市况格子历史命中率规划前注入；**回评链路四步法**——`auto_evaluate` 新增 `chain/judgment.extract_pending`（LLM 抽 code/verdict/expect，宽松契约），判对错改 pnl 算术（无 LLM），样本入库技能逐票/对话批量双来源互斥；卡片 14→16。冲突处以代码为准。
 
-> - 2026-12-27 同步（署名：TeleAgent）：**预选整体退役落地**（"del preplan" 提交）——`plan_prerun` 只剩 reset+域路由+续问内联，report selected/skill/plan_text/plan_mode 全空，工具交模型自选（Layer 1 目录 + search_resources/activate_tools）；§3.3 整节改写。**plan/ 瘦身 10→4 py**（tool_plan/plan_io/plan_cooc/plan_stats/tool_index/candidate_index 删除；prompts task_plan.yaml/tool_preselect.yaml 删除、wrapup.yaml 新增）。**maintenance JOBS**：plan_cooc 周级下线（共现权重失去调度触发），新增 **policy_brew**（卡片策略 LLM 迭代 overlay）+ **card_judge**（卡片裁判 correct 率定性）两个 daily job。**qd_deliver_repair**（12-26）：num_linter 命中后 validate→repair→revalidate 定向修复（QD_DELIVER_REPAIR，1 次 LLM，fail-open）。**kernel W-05**（12-26）：压缩后保留最近工具观测原文（单条 user 只读块，剥 context_usage 页脚）。**grounding**（12-24/26）：证据域只认子目录域、溯源门只在显式声明域生效、verdict 否定式/回声式「暂不判断」不再误判 hold。**权重 layer='tool'**（12-24 用户裁定）整体退役（五层现存：skill/factor/chain/domain/domain_calib）。**events.py** 成死代码（plan_cooc 退役后无调用方）。**交付核对恢复**（12-24 提智）：`task_spec` 恒空后以**问句确定性抽取**双源恢复「Idle 未覆盖 ⇒ 回炉」护栏（`domain_packs.wiring.deliverables` + 域门控，零 LLM；B1 12-26 改走组合根）。**no_progress 断路器**（12-26/27）：compact 豁免（压缩后历史已变不算无进展重复）+ 短路时摘除工具面（防弱模型无视文案原样重发）。**预算 AUTO 模式**（12-27 用户裁定）：`QD_CONTEXT_WINDOW`/`QD_COMPACT_WINDOW` 任一非空即按比例自动派生全部预算（runtime/budget）。**grounding span 千分位**（12-26）：`[tool#N] 219,636,530.94` 认作一个数。**cards/registry switch.default 归一**（12-26）。**新工具**：ast_grep（code）、market_breadth（finance 盘中实时宽度）。route 卡重挂 pre_plan。冲突处以代码为准。
+> - 2026-12-27 同步（署名：TeleAgent）：**预选整体退役落地**（"del preplan" 提交）——`plan_prerun` 只剩 reset+域路由+续问内联，report selected/skill/plan_text/plan_mode 全空，工具交模型自选（Layer 1 目录 + search_resources/activate_tools）；§3.3 整节改写。**plan/ 瘦身 10→4 py**（tool_plan/plan_io/plan_cooc/plan_stats/tool_index/candidate_index 删除；prompts task_plan.yaml/tool_preselect.yaml 删除、wrapup.yaml 新增）。**maintenance JOBS**：plan_cooc 周级下线（共现权重失去调度触发），新增 **policy_brew**（卡片策略 LLM 迭代 overlay）+ **card_judge**（卡片裁判 correct 率定性）两个 daily job。**qd_deliver_repair**（12-26）：num_linter 命中后 validate→repair→revalidate 定向修复（QD_DELIVER_REPAIR，1 次 LLM，fail-open）。**kernel W-05**（12-26）：压缩后保留最近工具观测原文（单条 user 只读块，剥 context_usage 页脚）。**grounding**（12-24/26）：证据域只认子目录域、溯源门只在显式声明域生效、verdict 否定式/回声式「暂不判断」不再误判 hold。**权重 layer='tool'**（12-24 用户裁定）整体退役（五层现存：skill/factor/chain/domain/domain_calib）。**events.py** 成死代码（plan_cooc 退役后无调用方）。**交付核对恢复**（12-24 提智）：`task_spec` 恒空后以**问句确定性抽取**双源恢复「Idle 未覆盖 ⇒ 回炉」护栏（`domain_packs.wiring.deliverables` + 域门控，零 LLM；B1 12-26 改走组合根）。**no_progress 断路器**（12-26/27）：compact 豁免 + 短路时摘除工具面。**预算 AUTO 模式**（12-27 用户裁定）。**grounding span 千分位**（12-26）。**cards/registry switch.default 归一**（12-26）。**新工具**：ast_grep（code）、market_breadth（finance 盘中实时宽度）。route 卡重挂 pre_plan。冲突处以代码为准。
+> - 2026-12-30 同步（署名：TeleAgent）：**对照 12-28~30 三提交（190 文件 +44k/-10k）全量同步**——① **plan report 预选时代字段整字段删除**（12-28 P1-1：selected/skill/plan_text/plan_mode/reference_skills/parsed/llm_selected 不再"恒空桩"，守卫测试锁"不得复活"；`_qd_task_spec`/`_qd_plan_flags`/`_qd_forged_name` 一并删，g 门删后修复 BM25 auto 段永不注入的行为缺陷，技能注入三路→两路）；② **events.py、chain/skill_forge.py、cards/route 整模块删除**（12-28 清死代码；skill_brew 发布改走 skill_registry.publish_skill_doc）；③ **代码通道**（12-28 裁定「取数一律写成代码」，12-29 落地，12-30 常开）：finance/sysctl/code 域 `TOOLS_VIA_CODE=True` → code_only 层，直调 `_code_channel_block` 拦截改道（无开关）；④ **Idle 即成功**（12-30 Codex 风格）：Idle+未覆盖不回炉，纠偏回归循环内建 observe→repair；update_plan 对齐 Codex（进度展示、不触发纠偏）；⑤ **预测契约链**（P0-5）：predict_* 五工具进 finance 面、prediction 卡五件套 pre_deliver+定向修复、交付时零 LLM claim 登记、概率对账（check_probability_grounding）与预测句豁免 hold；⑥ P0/P1 修复批：run_coro_blocking 专用线程 loop+停止位（P0-1）、plan_prerun 失败降级重建（P0-6）、实体解析降级转 clarify（P0-4）、RunState/TailSnapshot 收口（P1-3）、会话锁 inflight（P1-2）、warn-once+degraded 计数落 tmp/health.json（P1-5）、回评只认 factors.expect + qd_skill_feedback 影子链下线（P0-2）；⑦ snippet_batch/helper_guard 断路器 12-29 落地→12-30 随 Codex 风格裁定退役未接线；⑧ tools/knowledge 目录删除（顶层 15 py，递归 60）；snippet_batch/helper_guard 文件在 breakers/。tool_fail 保留 code_call 1 次修码重跑；runtime/workspace.py（Codex 风 run 级工作区）。**流程细节同步见 docs/AGENT_FLOW_v2.md（2026-12-30 核对版）**。冲突处以代码为准。
 
 ---
 
@@ -160,13 +161,17 @@ backend_api_python/app/agent/
 │
 │   ── 能力服务文件（P3 拆分 + K2 显式服务组合，qd_agent.py 只留 run 主干）──
 ├── qd_config.py / qd_hooks.py        # QDAgentConfig（窗口/压缩口径）/ 会话钩子表
+├── agent_config.py       # ★ 配置分组读口(12-28)：RouteConfig/ObserveConfig 等 from_env 单源，工具连接分组表（budget/observe…）
 ├── qd_guards.py / qd_budgeting.py    # 交易确认闸(action interceptor) / 成本记账+硬熔断
 ├── qd_plan.py / qd_tool_face.py       # 域路由+reset+续问内联（预选已退役）/ 工具注册·分层·激活
 ├── qd_aftercare.py / qd_grounding.py  # 收尾旁路（轨迹/追责/C3P/案例）/ 数字溯源门
 ├── qd_deliver_repair.py  # ★ 交付定向修复（12-26）：validate → repair → revalidate（num_linter 命中后）
-├── events.py           # ★ 进程内事件总线(2026-12-19)；12-24 后无调用方（plan_cooc 退役⇒成死代码，保留为扩展点）
+├── ~~events.py~~           # ✗ 整模块删除（12-28：原 chain→plan 的 plan_cooc 重建通知，零生产者零订阅者；守卫测试断言不存在）
 ├── routing.py          # ★ 词面域路由中性层(2026-12-19)：自 chain/claims 下沉，plan/chain 共用
 ├── run_context.py      # ★ RunContext run 级状态容器(P4-1)：轮内态随容器走，回炉重置=新实例
+├── qd_run_state.py     # ★ RunState 请求级运行态单一容器(P1-3，12-28)：唯一 RLock +
+  │                         #   reset_for_run/reset_for_round 两入口 + TailSnapshot(frozen)
+  │                         #   ——tail 收尾只读不可变快照，后台写 _qd_* 直接抛错（纪律强制化）
 ├── skills_adapter.py   # QDSkillAdapter：技能装载/渐进式注入/热刷新（agent.skills 单例）
 ├── models/             # K2 模型适配器（anthropic / openai_chat / openai_responses）
 │
@@ -182,7 +187,7 @@ backend_api_python/app/agent/
 │   ├── tools/                         # MimocodeToolRegistry + paths/prompts/read
 │   └── caps/                          # compact / task / actor / plan_tool(UpdatePlanTool) / subagent / state
 │
-├── tools/        [68 py 递归]  工具层:顶层 20 + finance 31 + knowledge 3 + code 12 + sysctl 2
+├── tools/        [60 py 递归]  工具层:顶层 15 + finance 31 + code 12 + sysctl 2（knowledge/ 目录已删）
 │   ├── tool_discovery.py     # search_tools / list_tools / activate_tools(两级装载)
 │   ├── skill_tools.py        # list_skills / read_skill / run_skill
 │   ├── capability_tools.py   # search_capabilities / call_capability / list_capabilities
@@ -196,7 +201,10 @@ backend_api_python/app/agent/
 │   ├── _fn_adapter.py        # FnToolAdapter:裸函数工具零改动适配 mimo BaseTool(F16:from_raw+metadata 合并)
 │   ├── _observe.py           # 观测层:全系统唯一裁切点+唯一落盘点(落盘 tmp/tool_output、开窗、footer、台账 traces/tool_io)
 │   ├── _availability.py      # 启动期工具可用性探测(进系统提示工具地图)
-│   ├── finance/(31) knowledge/(3) code/(12) sysctl/(2)
+│   ├── finance/(31) code/(12) sysctl/(2)   # knowledge/ 已删（2026-12-28）
+  │     ※ **tools/finance/ 新增 predict_tools**（12-28 P0-5 阶段 0：predict_tail_prob /
+  │       select_tail_topk / predict_direction_prob / market_context_frame /
+  │       domain_calibration / stat_mining_slices——预测概率从工具观测来，天然可溯源）
 │     ※ **tools/code/（K3）**：code_call（混合动作，§3.17）+ bash/edit/glob/grep/write/code_tools
 │       + **ast_grep**（12-27 AST 结构代码搜索，与 grep 双轨：文本/日志→grep，代码结构→ast_grep）
 │     ※ **tools/finance/ 新增 market_breadth**（12-27 盘中实时宽度：大盘五档+大小盘分化+板块截面）
@@ -264,7 +272,7 @@ backend_api_python/app/agent/
 │   ├── maintenance.py        # ★ 盘后维护 runner(2026-12-06)：JOBS 登记+门控,EvalWorker 每轮调一次
 │   ├── policy_brew.py        # ★ 卡片策略 LLM 迭代(12-21)：写 overlay 不改源码，删文件即回滚
 │   ├── card_judge.py         # ★ 卡片裁判(12-21)：有注入 vs 无注入 correct 率定性，只降不升
-│   ├── skill_forge.py        # ★ 模式F锻造发布器(2026-12-08)；12-24 后触发链已删，文件保留（route 卡复用指纹函数）
+│   └── ~~skill_forge.py~~     # ✗ 整模块删除（12-28：F 锻造发布链随预选退役后无人消费，route 卡亦删）
 │   └── experiment_config.json # ★ ②统计层预注册配置(approved+wired 才生效)
 │
 ├── runtime/       ★ K2/K3 运行支撑（packs → runtime → kernel 依赖方向的中间层）
@@ -273,23 +281,28 @@ backend_api_python/app/agent/
 │   ├── antihack.py    # ★ K2：SWE/git/eval 域规则（通用 AntiHackGuard 在 kernel/antihack.py，
 │   │                  #   由 QDAgentConfig 显式注入）
 │   ├── env.py / model.py   # K2：执行环境/模型支撑上移
+  │   ├── workspace.py       # ★ run 级工作区(12-29/30 Codex 风)：run_<id>/workspace/{data,scripts,out}，code_call cwd
+  │   ├── artifact_view.py   # ★ read_artifact 窗口读取组件(12-29 自 tools/artifact_tools.py 下沉)：窗口/json_paths/同参重复熔断
 │
 ├── retrieve/      ★ K2：工具+技能统一索引（两段式检索：域先验→域内 top-k→全局合并）
 │   ├── index.py      #   名/别名/关键词(BM25)/历史成功率；常驻核心集不参与检索
-│   └── web_ref.py    # ★ 外部方法参考唯一实现(2026-12-22)：三路共用检索/缓存/措辞
+│   └── web_ref.py    # ★ 外部方法参考唯一实现(2026-12-22)：仅剩执行层回炉一路（默认 off，12-24 用户裁定）
+  │   └── web_search.py # ★ 联网搜索两段式引擎层(12-29)：AnySearch/DeepSeek 串行主力 + 博查/SearXNG 并行兜底，tools/web_search_tools.py 是模型可见工具壳
 │
-├── breakers/      [11 py] ★ P4-1 断路器 interceptor 化(2026-12-15)：`_execute_action_impl`
-│                           #   的 7 段判据抽成独立模块，调度体收敛至百行内
-│   ├── no_progress.py        # ② 无进展断路（同参指纹连续 N 次短路）
-│   ├── tool_fail.py          # ③⑥ 工具失败熔断两半归一（预检 ban + 失败登记）
-│   ├── bash_spiral.py        # ④ bash 螺旋三阈值阶梯（advise→block→disable）
-│   ├── swap_spiral.py        # ⑤ 换参螺旋（advise-only，每工具至多一次）
-│   ├── spiral_replan.py      # run_skill 换参回炉闸（判死禁用 + 置回炉理由）
-│   ├── fabricated_entity.py  # ① 假造实体断路（run_skill 嵌 6 位码整会话未出现）
-│   ├── format_error.py       # ⑦ 参数级熔断（首败给 schema、二偏熔断）
-│   ├── methodology_gate.py   # 方法论轮门控（任务类型=方法论时拦域内数据工具）
-│   ├── skill_deviation.py    # 技能调用语句逐字偏离检测（首偏纠正、二偏熔断）
-│   └── _env.py               # 阈值 env 读取单源
+├── breakers/      [13 py] ★ P4-1 断路器 interceptor 化(2026-12-15)：`_execute_action_impl`
+  │                           #   的判据抽成独立模块，调度体收敛至百行内
+  │   ├── no_progress.py        # ② 无进展断路（同参指纹连续 N 次短路）
+  │   ├── tool_fail.py          # ③⑥ 工具失败熔断两半归一（code_call 保留 1 次修码重跑，12-29）
+  │   ├── bash_spiral.py        # ④ bash 螺旋三阈值阶梯（advise→block→disable）
+  │   ├── swap_spiral.py        # ⑤ 换参螺旋（advise-only，code_call 话术指向胖调用）
+  │   ├── spiral_replan.py      # run_skill 换参回炉闸（判死禁用 + 置回炉理由）
+  │   ├── fabricated_entity.py  # ① 假造实体断路（run_skill 嵌 6 位码整会话未出现）
+  │   ├── format_error.py       # ⑦ 参数级熔断（首败给 schema、二偏熔断）
+  │   ├── methodology_gate.py   # 方法论轮门控（任务类型=方法论时拦域内数据工具）
+  │   ├── skill_deviation.py    # 技能调用语句逐字偏离检测（首偏纠正、二偏熔断）
+  │   ├── snippet_batch.py      # ✗ 12-29 落地→12-30 随 Codex 风格裁定退役未接线（文件保留）
+  │   ├── helper_guard.py       # ✗ 同上（code_call helper 误用护栏）
+  │   └── _env.py               # 阈值 env 读取单源
 │
 ├── domain_packs/  ★ 域 pack 层（finance 六件，2026-12-15 落地）：pack.py 声明 +
 │   │                         #   adapter/context_blocks/prompts/backtest_bridge/extractors/vocab；
@@ -304,15 +317,15 @@ backend_api_python/app/agent/
 │                             #   对外 blocks/resolve/require/scan_targets 四函数；
 │                             #   域缺席 = resolve 返回 None → 调用方降级，不是 ImportError
 │
-├── cards/         [16 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
-│                           #   runtime.py(钩子总线) / registry.py(manifest 动态装载)
-│                           #   ledger / anti_pattern / num_linter / self_check /
-│                           #   memory_loop / failure_mining / fewshot / calibration /
-│                           #   eval_trio / prediction / route / termination /
-│                           #   actionable_error / caliber
-│                           #   + web_ref(回炉外部方法参考,active) / regime_winrate(市况胜率,shadow)
-│                           #   ※ route 卡 12-26 重挂 plan_lint→pre_plan（原挂点宿主从不派发）；
-│                           #     num_linter 命中后走 qd_deliver_repair 定向修复（§3.16）
+├── cards/         [15 卡] ★ 提智能力卡（宿主钩子总线，详见 §3.16）
+  │                           #   runtime.py(钩子总线) / registry.py(manifest 动态装载)
+  │                           #   ledger / anti_pattern / num_linter / self_check /
+  │                           #   memory_loop / failure_mining / fewshot / calibration /
+  │                           #   eval_trio / prediction / termination /
+  │                           #   actionable_error / caliber
+  │                           #   + web_ref(回炉外部方法参考,默认 off) / regime_winrate(市况胜率,shadow)
+  │                           #   ※ route 卡已整卡删除（12-28）；prediction 卡升级 v2：hooks []→[pre_deliver]
+  │                           #     五件套齐备性拦截+定向修复（P0-5，active，finance）
 │
 ├── skills/       [3 目录]  market-screener / market-prediction / auto-agent
 │                           （2026-12-19~20 删除 strategy-debug / auto-backtest / stock-analyzer
@@ -321,7 +334,9 @@ backend_api_python/app/agent/
 │                         #   kill_tree(杀进程树)/run_job(墙钟+停滞看门狗)/touch_progress；
 │                         #   bridge _kill_tree 已移交（留委托 seam），skill_run 经此出口
 ├── rag/          [7 py, 1314 行]  检索:BGE reranker + pgvector(PgVectorStore) + PG FTS + 聊天历史/关键词
-│     消费方 3:agent.py(_build_retriever 四路线 / _build_reranker)、tools/knowledge/knowledge_tools.py:62、utils/case_memory.py:200
+│     消费方 3:agent.py(_build_retriever 四路线 / _build_reranker)、utils/case_memory.py、
+  │     rag.knowledge.search_knowledge（12-28 起 knowledge 工具模块删除，检索改为可复用组件，
+  │     经 code_call 按需 `from app.agent.rag.knowledge import search_knowledge` 调用）
 │     ⚠️ 消费方**全用相对 import**(`.rag.X`) —— 只扫绝对形式会漏成"零引用"
 │       (2026-10-13 差点据此把它误判死代码归档,见 §7.1 三形式判据)
 ├── memory/       [5 py,  672 行]  跨会话记忆 remember/recall;base + local/postgres/redis 三后端
@@ -339,7 +354,7 @@ backend_api_python/app/agent/
 │     ※ text_match.py（28 行，2026-11-28 R3 清账）：names_in_text 统一单源
 │       （词边界判据，plan 两侧 re-export 原名）
 │     消费方 28(**全包最大枢纽**):chain×4、qd_*×4、scripts×3、tools/finance×11、
-│                                 tools/knowledge、trace_collector、tests×3
+  │                                 trace_collector、tests×3（tools/knowledge 已删，12-28）
 ├── resolvers/    [7 py] 实体/时间/复合解析 + 澄清优先(bridge 挂取数前,clarify 非空短路反问)
 │     + domain_resolvers/stock.py（域 resolver，三处同名对齐单位 = 域名）
 │     消费方 2:qd_service.py(296/451/454/467)、scripts/qd_smoke.py
@@ -514,7 +529,7 @@ backend_api_python/app/agent/
 | 级 | 定义 | 实测（窄口径，2026-10-22） |
 |---|---|---|
 | **一级 必注入** | `tools/` 顶层中 `common`+`meta` 域（宽口径另计元工具/`update_plan`/mimo 原生） | **8** |
-| **二级 域内** | `tools/finance` + `tools/knowledge`（+ `tools/code` / `tools/sysctl`） | 域内优先 |
+| **二级 域内** | `tools/finance`（+ `tools/code` / `tools/sysctl`；knowledge 域已删，12-28） | 域内优先 |
 | ~~三级 能力层~~ | ✗ `capabilities/` 已整体移除（2026-12）：准入制退役，注册纯目录扫描 | |
 
 - 注册表总量 **93**（必注入 **8** / 按需 **85**，窄口径）；宽口径（叠加 mimo 原生）10-17 快照为 **101**（必注入 15 / 按需 86）。与附录 Z 早期快照（92 / 21 / 71）的差异见该表。10-19 的 89 → 95 为附录 AN 无记录恢复事件（2026-10-19 用户裁定：保留恢复、正式登记）；**10-21 的 95 → 96 为附录 AO 的用户补丁（新增 `get_price_stats`，有记录）；10-22 的 96 → 98 为 v52 统一发现口新增两个 common 工具（附录 AP2）；10-22 的 98 → 93 为旧 5 发现动词从 LLM 工具面摘除（附录 AP.5，实现保留为内部 API）**。
@@ -578,24 +593,25 @@ resident 既有规则 extra_core / 非 FnToolAdapter / CORE_TOOL_DOMAINS ⇒ cor
 > ① **预选 LLM（点名工具 → 确定性 lint → 直接激活）已退役**：`qd_plan.py` 头注明写「工具面归模型自选」——`plan_prerun` 只剩 **reset + 域路由（`route_domains`）+ 续问内联**；报告里的预选时代字段 `selected`/`skill`/`plan_text`/`plan_mode`/`reference_skills`/`parsed`/`llm_selected` **已整体删除**（2026-12-28 P1-1：删字段而非留恒空桩），reason="模型自选工具"。`QD_PLAN_TOOLPRESELECT` 开关与 `_run_external_plan` 一并删除。
 > ② **工具面归模型自选**：Layer 1 目录（`qd_tool_face.tool_directory_summary`，必注入 common + 按需域「名称 + 一句话描述」，`QD_TOOL_DIRECTORY`/`_MAX`(80)/`_DESC`(60)）+ `search_resources` / `activate_tools` 由模型自行激活；未激活直调 fail-open 就地激活。
 > ③ **域 = `tools/<目录>` 名，一级**（finance/knowledge/schedule），注册表扫描即得——零词典、零工具级声明；新增领域 = 新建目录放工具文件，框架代码零改动。**域判定的唯一事实源 = 路由 LLM（`domain_router.route_domains`）**，`detect_domains` 恒 `[]`；域三表由注册表派生（`domain_state.init_domain_tables`，fail-open）。
-> ④ **技能依赖合同保留**：SKILL.md frontmatter `tools:` 加载期对注册表强校验（§3.4）；技能注入退化为 `_rank_skills` 三路候选汇总裁定（hint 恒空 / 显式点名扫描（词边界整词、绕过金融闸门）/ BM25 auto 段）+ g 门（恒不生效）；**`[技能目录]` 无条件常驻**（12-24 可见性修复：BM25/闸门只决定正文是否自动注入，不决定是否可知）。
+> ④ **技能依赖合同保留**：SKILL.md frontmatter `tools:` 加载期对注册表强校验（§3.4）；技能注入为 `_rank_skills` **两路**汇总裁定（① 显式点名扫描（词边界整词、绕过金融闸门）② BM25 auto 段，相关性达标即注入正文）——hint 恒空入参与恒真 g 门已删（12-28，删门同时修复 BM25 auto 永不注入的行为缺陷）；**`[技能目录]` 无条件常驻**（12-24 可见性修复：BM25/闸门只决定正文是否自动注入，不决定是否可知）。
 > ⑤ **PRESELECT_META / domain_builder / domain_lexicon / 指数治理表 / preexec 代跑全部退役**（宣言：**任何"工具名→属性"手维护名单都会静默腐烂**，派生表结构免疫）。
 
-**随预选下线的机制（代码保留、入口死/未接线）**：
-- **plan 三态 S/F/G**（task_plan.yaml 规划 LLM）→ 恒空；**F 锻造轮**（触发链 12-24 已删清死代码，skill_forge.py 文件保留、route 卡复用其指纹函数）；**G 动态 skill 正文**（plan_text 注入）→ 恒空。
-- **web_ref 路由降级预检索 / plan 判坏重规划** → 移除，只剩执行层回炉一路（cards/web_ref `on_replan`）。
-- **交付核对回炉**（Idle 未覆盖 ⇒ 回炉出新 skill）→ `task_spec` 不设置（report 全空），但 **12-24 以问句确定性抽取双源恢复**（`domain_packs.wiring.deliverables` + 域门控，零 LLM；B1 12-26 改走组合根主框架不直连 finance pack；泛问句返回 [] 不核对）——护栏不是下线而是换实现；交付完整性另靠 grounding 门 + 证据自审 + 用户显式字数约束 + **交付定向修复**（`qd_deliver_repair`，§3.16）。
-- **自适应步数放大**（按规划步数 3×step+2）→ 退化（plan_text 恒空，仅显式 `QD_STEP_LIMIT` 生效）。
+**随预选下线的机制（12-28 起连字段一并删清）**：
+- **plan 三态 S/F/G**（task_plan.yaml 规划 LLM）→ **字段已删**；**F 锻造轮**（触发链 12-24 删清，skill_forge.py 发布器 12-28 整模块删除）；**G 动态 skill 正文**（plan_text 注入）→ **字段已删**。
+- **web_ref 路由降级预检索 / plan 判坏重规划** → 移除，只剩执行层回炉一路（cards/web_ref `on_replan`，**默认 off**，12-24 用户裁定关停）。
+- **交付核对回炉**（Idle 未覆盖 ⇒ 回炉）→ 12-24 以问句确定性抽取恢复、12-28 扩到六类问句，**12-30 再次收敛**：Idle 即成功，未覆盖不再整轮回炉（纠偏回归循环内建 observe→repair）；交付齐备性由 pre_deliver 卡（num_linter/prediction 五件套 + 定向修复）在交付前拦截。
+- **自适应步数放大**（按规划步数 3×step+2）→ 链路随字段删除不存在（仅显式 `QD_STEP_LIMIT` 生效）。
 
 **run 前时序（qd_service._run_sync → qd_plan.plan_prerun）**：
 ```
 reset_run_activation()                        # 清上轮按需层激活（必须先于路由）
 route_domains(_q, history=_recent_history())   # 路由 LLM：pattern 单域先行 / llm / keyword 兜底 / off
-  ├── 空域 → report{selected:[], reason:"general_tools"}  # 走 core 工具链（common+原生），QD_DOMAIN_ROUTE_CHAT=0 可关
-  ├── 非空域 + 短追问 → 内联上一轮目标 + 禁 recall + 置证据继承
+  ├── 空域 → report{enabled:True, reason:"general_tools", domains:[]}  # 走 core 工具链，QD_DOMAIN_ROUTE_CHAT=0 可关
+  ├── 非空域 + 短追问 → 内联上一轮目标 + 置证据继承（12-29 起 recall 已退役不再禁）
   └── degraded（路由 LLM 尝试过但不可用）→ 直接当普通非空域走（不再预检索）
-report = {enabled:False, selected:[], skill:"", plan_text:"", plan_mode:"", task_mode:"数据",
-          reason:"模型自选工具", domains, route_signal, ...}   # 规划 LLM 不跑
+report = {enabled:False, reason:"模型自选工具", task_mode:"数据", domains,
+          route_signal, route_ms, catalog_size, query, raw:"", unknown:[], plan_ms:0}
+  # 预选时代字段 selected/skill/plan_text/plan_mode/reference_skills/parsed/llm_selected 已删（12-28）
 ```
 F25 阶段机：`idle → primed（service 预跑成功）→ running（_run_inner 已消费）→ idle（收尾/兜底）`，真源 `_qd_run_phase_value`，`_plan_prerun` 派生只读视图。
 
@@ -813,7 +829,7 @@ hold 只加标注（`_label_hold`：`【证据强度提示】本轮部分结论�
 **日更度量骨架（2026-12-15 落地）**：`chain/metrics.py` 把关键观测落 `tmp/` 日更 JSONL
 （aftercare 两采集点 fail-open 接线），`scripts/metrics_readout.py` 出五指标读数——
 候选管线命中率 / grounding 拦截率 / 案例命中率 / claim 丢弃率 / Brier 覆盖率。
-**度量先行已兑现**：改动前基线已可读（候选管线 0.744 / grounding 0.0015 / 案例 0.169），
+**度量先行已兜现**：改动前基线已可读（候选管线 0.744 / grounding 0.0015 / 案例 0.169），
 后续提智改动有对照读数。卡片指标（`card_metric` trace 事件 + `tmp/card_metrics.jsonl`）
 同格式双写，读数兼容。
 
@@ -845,9 +861,9 @@ run 级一次性 few-shot（CBR），填技能酿造的粒度空档。**增益�
 > **风险仍在两处**：① 多轮 session 复用 agent 时，第二轮的注入**不是** anchor ⇒ 压缩即丢；② anchor 永久占用上下文，注入块越大越挤。
 > 纵深防御：`_QD_COMPACT_NOTES` 已追加「must preserve the `[参考案例]`/`[参考资料]` injection blocks verbatim」；守卫见 `tests/test_v5_compaction_guard.py`。
 
-### 3.12 共现权重（`plan/plan_cooc.py` 已删，12-24）
+### 3.12 共现权重（整链已删，12-24/28）
 
-写侧（aftercare 每 run 落 pairs）/ 读侧（rank_candidates）仍在，但中间的 `build_weights` 失去调度触发（plan_cooc 周级 job 下线）⇒ 共现排序用旧快照/冷启动。详见 §4.3。
+`plan/plan_cooc.py` 已删（12-24）；`rank_candidates` 消费端随 candidate_index 删除（12-24）；`record_task_calls` 采集点全库无实现（缺陷分析 P0-2，未接线）——共现权重支**整链不存在**，非"用旧快照"。校准链（pairs→c3p/calib_feed/p_final_feed）是活链，未动。
 
 预选底座仍是启发式（token 倒排 + 域词典），此层给它加**可学习的排序权重**：
 
@@ -973,14 +989,25 @@ SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 
 `num_linter`（散文 vs 表格数字确定性交叉）/ `self_check`（prompt 卡，A/B 实测回归后 disabled）/
 `memory_loop`（近期教训 pre_plan 注入）/ `failure_mining`（trace 事故签名聚类 → 失败分布报告）/
 `fewshot`（检索命中改名 `fewshot_retrieved`）/ `calibration`（离线报告）/ `eval_trio`（评估入口归一）/
-`prediction`（契约快照）/ `route`（forge_key 指纹路由）/ `termination`（收尾提醒）/
+`prediction`（12-28 升级：契约快照 + **五件套齐备性 pre_deliver 拦截+定向修复**，active，finance）/ ~~`route`~~（✗ 12-28 整卡删除）/ `termination`（收尾提醒）/
 `actionable_error`（失败附正确参数形状）/ `caliber`（口径显式化，adapter 卡）。
 
 **trace 快照**：`run_finish` 落 `cards_active`/`cards_injected`（本 run 实际生效/注入卡 id）——
 卡级对照基线（`card_baseline.py --split-by`）的原料，准入判定（kill_criteria）的对照面。
 单测：`pytest app/agent/cards -q`（26 passed）；指标 JSONL `tmp/card_metrics.jsonl`。
 
-> ★ **新增两卡（2026-12-22）**：**web_ref（回炉外部方法参考，active，`on_replan` hook）**——被打回（失败/交付缺口/换参）时先上网搜一次「方法与排查方向」，把参考喂给下一轮规划，而不是让模型凭记忆重新规划。**薄壳**——检索/缓存/措辞全在 `retrieve/web_ref.py`（唯一实现，三路共用同一 query 拼装、同缓存、同「非证据」措辞、同一开关）：① 路由降级（`qd_plan.plan_prerun`：路由 LLM 不可用落正则/词面兜底 ⇒ 先检索再跑 plan）；② 首轮 plan 判坏（no_pick / lint 作废）⇒ 带参考重规划；③ 执行层回炉（卡 `on_replan`）⇒ 注入 `_replan_hint` 供下一轮规划。开关 `QD_WEB_REF=off|shadow|active`（默认 active，一处管三路）；进程内 TTL 缓存 `QD_WEB_REF_TTL`（默认 600s，底层 web_search 另有 120s 短缓存）。**参考 ≠ 证据**：只进规划输入，不进 `observation_corpus`，不参与数字溯源；结尾显式禁止引用其中数字。fail-open：检索异常/无结果 ⇒ 只回 metric 不注入。
+> ★ **新增两卡（2026-12-22）**：**web_ref（回炉外部方法参考，`on_replan` hook，**默认 off**——12-24 用户裁定关停：回炉注入的网络参考在代码/闲聊任务上是噪音、且诱导引用网络数字；实现保留待重新接线）**——被打回（失败/交付缺口/换参）时先上网搜一次「方法与排查方向」，把参考喂给下一轮规划，而不是让模型凭记忆重新规划。**薄壳**——检索/缓存/措辞全在 `retrieve/web_ref.py`（唯一实现；预选退役后仅剩执行层回炉一路，QD_WEB_REF=off|shadow|active）；进程内 TTL 缓存 `QD_WEB_REF_TTL`（默认 600s，底层 web_search 另有 120s 短缓存）。**参考 ≠ 证据**：只进规划输入，不进 `observation_corpus`，不参与数字溯源；结尾显式禁止引用其中数字。fail-open：检索异常/无结果 ⇒ 只回 metric 不注入。
+> **prediction 预测契约链（P0-5，12-28，使命级：历史分析→预测→决策）**：
+> ① **工具面**：`tools/finance/predict_tools.py`（predict_tail_prob / select_tail_topk /
+> predict_direction_prob / market_context_frame / domain_calibration / stat_mining_slices）——
+> 概率**从工具观测里来**，天然可溯源；② **prediction 卡五件套**（pre_deliver，active，finance）：
+> 已给多空判断的交付确定性核对「方向/概率(条件件)/时间窗/证伪/动作」，缺件 block+repair 走
+> 定向修复；概率件按观测语料条件化（无合法概率源不逼数字，降级 if-then 情景推演）；
+> ③ **交付时 claim 登记**：Idle 收尾零 LLM 解析契约格式预测句直接写 claims（附 claim_id 尾注），
+> resolve_due_claims 追责自动闭环；④ **概率对账**：`check_probability_grounding` 在
+> check_grounding 内先于比例门接入（编造概率通常仅 1~2 个数字，比例门拦不到）——契约格式概率必须能在观测语料/已登记 claims 溯源
+> （`chain.claims.probability_mentions` 单一真源），堵住 `_PROB_CTX_RE` 豁免盲区；
+> ⑤ **预测句豁免 hold**（`forecast_exempt_from_hold`）：置信低降级情景推演而非不判断。
 > **regime_winrate（市况胜率参考，shadow，`pre_plan` hook）**——把「当前市况格子里策略的历史命中率」在规划前注入，让档位/仓位跟着胜率走（此前只在统计报表里、从不影响选择）。finance 域专属（`domains: [finance]`，跨域装配不加载）；话术与阈值在 yaml 拔插配置（不写死档位名）；开关 `QD_CARD_REGIME_WINRATE` 默认 shadow（对照观测后再转正）。
 
 ### 3.17 混合动作与上下文外置（`code_call` + artifact，K3）
@@ -999,18 +1026,30 @@ SSE/停止/step_checks）**不互通**——禁止把 probes/event_cb 注册进 
 
 **`code_call`**（`tools/code/code_call.py`，domain=common 常驻）：
 
-- 经 `job_runner.run_job()` 启动子进程；`_code_call_runner.py` 注入两个 helper（2026-12-19 提智 P0）：
+- 经 `job_runner.run_job()` 启动子进程（12-29/30 起 **cwd = run 级工作区** `runtime/workspace.py`：
+  `run_<id>/workspace/{data,scripts,out}`，子进程内 QD_WORKSPACE 生效，工具落盘结果进 data/）；
+  `_code_call_runner.py` 注入 helper（2026-12-19 提智 P0）：
   `tools.<工具名>(**params)`（惰性命名空间，返回解析后的 payload，失败抛异常，`dir(tools)` 可发现）
-  与 `call_tool(name, **params)`（显式派发，返回 `{ok, payload, observation, out_file, error}`，不抛）。
+  与 `call_tool(name, **params)`（显式派发，返回 `{ok, payload, observation, out_file, error}`，不抛）；
+  12-28 另注入 `dump(name, payload)` → OUT_DIR/<name>.json（返回 path/bytes/rows/columns）与 OUT_DIR。
   两者只走 `_runner` 的 ToolProvider **函数面**——不开放 write/edit/bash，带确认闸的函数工具仍被拒绝。
   **code_call 不是安全边界或 import 沙箱**。
+- **代码通道（12-28 裁定「取数一律写成代码」，12-29 落地，12-30 常开无开关）**：域插件在
+  `tools/<域>/__init__.py` 声明 `TOOLS_VIA_CODE = True`（当前 finance/sysctl/code，目录自声明）
+  后，该域函数工具进 **code_only 层**——`_partition_tools` 第 5 组 `_code_only_names`
+  （⊄ core/on_demand、不可 activate_tools），工具地图/目录仍保留名字+签名+"仅代码调用"标注；
+  `qd_agent._code_channel_block` 在**所有断路器之前**拦住直调并返回改道指引
+  （emit code_only_redirect，不执行、不记 tool_fail ban；改道异常时 fail-closed 闭锁）。
+  例外：requires_confirm 工具（交易确认闸）与原生 BaseTool 保持直调。
+  编排主循环相应是：规划取数清单 → 一次 code_call 写完整取数（并发/落盘/末尾打印索引）
+  → read_artifact 按 json_paths 读块分析 → 缺口写**新代码**再跑。
 - Aftercare 从 `calls.jsonl` 逐条补记嵌套工具调用（不回放 observation 进父 messages）；
   `code_call_result` 事件只含 success/qd_run_id/嵌套数/失败数，供 `metrics_readout` 算成功率与省步估算。
 
 **终止收尾**（RunStatus 9 终态）：预算与步数耗尽**共用一次性无工具合成**——分别返回
 `budget_wrapped` / `step_wrapped`，合成失败才 `truncated`；三者均为外层 run 终态，不 replan、
 不重复消耗工具或 grounding 重写，两类成功收尾不进证据审查，`_spawn_tail` 恰好执行一次。
-**自适应规划沿用现有 `qd_plan` 预选与激活面**（K3 不新增第二套规划器）。
+（12-30 起 update_plan 为模型自主进度展示工具，步数预算经其结果尾注回注；纠偏内建 observe→repair。）
 
 ---
 
@@ -1072,13 +1111,13 @@ QDAgent._run_inner()
 | `stat_mining` | daily | ②统计层切片挖掘（只读，§5.4） |
 | `v5_collection` | daily | v5 盘后采集（情境帧 D1/D2，不可重建） |
 | `skill_brew` | daily | 技能酿造（`skill_brewer.brew_skills`） |
-| `plan_cooc` | ✗ 已下线（12-24） | 共现权重重建失去调度触发（写侧/读侧仍在，中间 build_weights 无调度） |
+| `plan_cooc` | ✗ 已下线（12-24），共现支整链已删（12-28 核验） | plan_cooc/rank_candidates/candidate_index 均删，record_task_calls 无实现；pairs→校准链（c3p/calib_feed/p_final_feed）为活链保留 |
 | `policy_brew` | daily（12-21） | LLM 迭代卡片策略配置（写 overlay，不改源码；排在 auto_evaluate 后） |
 | `card_judge` | daily（12-21） | 卡片裁判：有注入 vs 无注入 correct 率定性，只降不升（override 可删回滚） |
 
 > ★ **回评链路四步法（2026-12-22）**：`auto_evaluate` = ① `judgment.extract_pending`（LLM 一次调用抽 code/verdict/expect，**宽松契约**：能解析出三字段就进回评，解析不出就不进，框架不设 schema 门）→ ② `evaluate_pending`（读已落库 expect 与真实 pnl_pct 算术判对错，**无 LLM**——否则同一笔 pnl 今天判对明天判错，权重失去意义）→ ③ resolve → ④ weight_feed。样本入库两条互斥来源：技能逐票（技能脚本自己写 `qd_agent_traces`，确定性）+ 对话批量（`extract_pending`，LLM）；`extract_pending` SQL 排除 stock_code 非空的行，互不替代。
 
-各 job **独立 try（fail-soft，失败互不影响）**；`auto_evaluate` 失败仍 raise 回外层 except（保持 worker 健康计失败语义）。周幂等键记 `traces/maintenance_state.json`（比「today==周五」抗停摆；整周漏跑下周从全量历史重算，无实质损失）。
+ 各 job **独立 try（fail-soft，失败互不影响）**——12-28 起 `auto_evaluate` 也一样隔离（失败落 `out[name].error`，不再 raise 回外层）。周幂等键记 `traces/maintenance_state.json`（比「today==周五」抗停摆；整周漏跑下周从全量历史重算，无实质损失）。
 
 **停摆自愈 + 健康探针（2026-10-18 用户裁定 B+C，附录 AJ）**：
 
@@ -1314,7 +1353,7 @@ JSONL 一行字段：`ts / session_id / job_id / strategy_key / carrier / overla
 > 1. **overlay 三钩子**（批次A）：`strategies/__init__.py` 的 `_resolve_yaml_path`（`_yaml_doc` 的路径解析统一走它）与 `_import_overlay_modules`（`autodiscover` 尾部，模块名 `qd_overlay_<stem>` 防撞 sys.modules；AST 静态预检 key 必须 `agentbt_` 前缀——不 exec 就能拒；exec 失败 `sys.modules.pop` 清残留，防"命中即永不重试"）；`evaluate.py::_overlay_yaml_path`（core 不反向 import strategies，自带薄实现——刻意的双份路径逻辑，非漂移）。
 > 2. **桥核心 v4 修正**：existing 载体 key 单一事实源 = `carrier["key"]`（`strategy_key` 参数仅作回退，`carrier.get("key") or strategy_key`）；proposal 形状校验前移 Phase1（畸形入参不落任何盘）；`_assert_guards` 上移 **mkdir 前**（写域白名单先于任何写盘）；作业目录包含判断以 `os.sep` 锚定（`strategies_backup` 类兄弟目录不误拒）；`backtest_cli._build_report` 补 `meta` 纯字段透传（`report["meta"]` 回读 git_sha/effective_params 契约闭环）；`_manifest_is_stale` 判死超期 running（崩溃残留不锁桥）；posix `start_new_session` 杀树不误伤桥自己；scope=codes 空 codes 直接拒绝（堵 MAX_CODES 静默绕过）。
 > 3. **载体规整单源**（批次C，v5 根修）：`backtest_bridge.parse_carrier` 是工具面/技能面共用的唯一入口——分发、days 归一、形状校验只此一份，技能 `run.py` 不再有降级副本（半③档不再静默路由成 existing）。失败形态统一 finance 域约定**裸 `{"error": ...}`**（`_fn_adapter._to_output` 单键判据才置 success=False；双键 `{"ok","error"}` 会把失败误标成功）。
-> 4. **源码守卫单源**（批次D）：`tests/_ast_guard.py::_ast_violations(source, *, import_prefixes, call_names, package)`——import 前缀边界匹配 + 调用名（Attribute/Name）断言 + 相对 import 按 package 解析（解析不了 = fail-closed）；三静态 import 形态全闭环。svc CLI 守卫 3 个全部 AST 级（docstring 解释权恢复，改进 N 兑现）。
+> 4. **源码守卫单源**（批次D）：`tests/_ast_guard.py::_ast_violations(source, *, import_prefixes, call_names, package)`——import 前缀边界匹配 + 调用名（Attribute/Name）断言 + 相对 import 按 package 解析（解析不了 = fail-closed）；三静态 import 形态全闭环。svc CLI 守卫 3 个全部 AST 级（docstring 解释权恢复，改进 N 兜现）。
 > 5. **svc 泳道与口径诚实**（批次E）：manifest 以 `lane` 字段区分双泳道、`_spawn_and_wait` 共用；`backtest_svc_cli.py` 只调 `run_strategy_snapshot`，persist_run/ensure_storage_schema 仅存于 docstring（零落库是铁律不是开关）；market 枚举单源 = `app/data_sources/factory.py::SUPPORTED_MARKETS`（7 市场公开 frozenset，工厂加市场自动跟进，桥不硬编码）；`cost_model` 口径标注——显式 `0` = 零费率毛收益、`None` = 引擎默认，summary 记 `source`，不造隐式费率默认值；svc 结论按「探索性参考」进 answer（问责边界在工具 docstring，`lane=svc` JSONL 可过滤）；user_id 全链透传（工具→桥→snapshot spec→CLI→Resolver，CLI spec 驱动故不加 argv）。
 > 6. **不变量**：`services/backtest.py` **零改动**（桥只读消费，回填时已核实零引用桥/钩子符号）；测试终态 `tests/test_backtest_bridge.py` 23 例 / `tests/test_auto_bt_tools.py` 24 例 / `tests/test_auto_overlay_hooks.py` 8 例，各自独立全绿（venv 解释器、backend 根 cwd，不与现网基线混跑判成败）。
 > 7. **执行域钉死**（改进 F，终态约束）：一期 `exec_engine="daily"`——双泳道回测引擎执行域固定 daily（桥签名默认值即 `"daily"`，`backtest_bridge.py` 作业入口注明"由调用方保证"），intraday/auto 的 1m 精修路径取数缓存行为未验证，二期验证只读后再放开；manifest/summary 记 `exec_engine` 供审计。

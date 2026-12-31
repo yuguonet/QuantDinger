@@ -39,7 +39,7 @@ from typing import List, Optional
 
 from .qd_hooks import current_session_id
 from .utils.jsonl_io import append_jsonl
-from .kernel.model import read_cache_tokens, read_token_stats
+from .token_stats import read_cache_tokens, read_token_stats
 from .qd_config import _safe_env_float as _safe_env_float
 from .agent_config import DeliveryConfig as _DeliveryConfig
 import os
@@ -312,7 +312,7 @@ class AftercareService:
     # qd_traces DB 链（闭环②：TraceCollector → chain.store）
     def _make_collector(self, task):
         try:
-            from .trace_collector import TraceCollector
+            from .qd_sdk.tracing import SDKTraceCollector
             sid = current_session_id() or "default"
             query = _strip_prefetch(task if isinstance(task, str) else str(task))
             # 续跑轮（2026-12-22）：task 是「（续跑第N轮）…」摘要，不是用户原问；
@@ -321,7 +321,7 @@ class AftercareService:
                 _orig = _strip_prefetch(getattr(self._host, "last_user_query", "") or "")
                 if _orig:
                     query = _orig
-            return TraceCollector(session_id=sid, user_query=query[:2000])
+            return SDKTraceCollector(session_id=sid, user_query=query[:2000])
         except Exception:
             return None
 
@@ -384,15 +384,23 @@ class AftercareService:
         #   （qd_service._get_agent）⇒ 后台线程**不能**读 self._host.* 的易变字段，
         #   否则第 N+1 轮会把 _steps_taken 归零 / 改写，run_finish 就会把
         #   下一轮的 steps/tokens/model 记到本轮账上。此处一次性取值。
-        stats = read_token_stats(self._host.model)
+        # S-4 修：SDK 路径 usage 快照由 _flush_usage_to_model 直挂 host（单源），
+        #   legacy 路径仍走 read_token_stats(model)——按 host 是否带 _usage_snapshot 分流。
+        _usnap = getattr(self._host, "_usage_snapshot", None)
+        if _usnap is not None:
+            _tokens = int(_usnap.get("tokens") or 0)
+            _cached = int(_usnap.get("cached") or 0)
+        else:
+            stats = read_token_stats(self._host.model)
+            _tokens = int(getattr(stats, "total_tokens", 0) or 0)
+            _cached = read_cache_tokens(self._host.model) or 0
         _snap = {
             "steps": int(getattr(self._host, "_steps_taken", 0) or 0),
             "err": [e for e in (getattr(self._host, "tool_call_errors", None) or []) if e],
-            "tokens": int(getattr(stats, "total_tokens", 0) or 0),
+            "tokens": _tokens,
             # F10：网关回填的前缀缓存 input token（含在 tokens 内）。
             # 缺省 0=网关未上报，写库侧据此落 NULL，不与"真实 0"混淆。
-            # F15b：经 kernel.model 读（契约同址）——未上报时 None 落 NULL，不失真为 0。
-            "cached": read_cache_tokens(self._host.model) or 0,
+            "cached": _cached,
             "model": str(getattr(getattr(self._host.model, "config", None),
                                 "model_name", "") or ""),
             # §16 A（2026-12-17 复核）：卡片对照基线字段必须随快照走——后台线程
@@ -402,10 +410,6 @@ class AftercareService:
             "cards_injected": list(getattr(self._host, "_qd_cards_injected", None) or []),
             # 预选诊断（2026-12-22）：只留判据字段，供 factors.plan_diag 落库。
             "plan_diag": _plan_diag(getattr(self._host, "last_plan_report", None)),
-            # 续跑轮合并（2026-12-22）：同一 run 的所有轮共享 run_key，
-            # store 按它把本轮并入首轮 root；round 仅用于日志对账。
-            "run_key": str(getattr(self._host, "_qd_run_key", "") or ""),
-            "round": int(getattr(self._host, "_qd_round_no", 0) or 0),
             # B'（2026-12-26）：域错配观测（只记不判）。mismatch = 本轮路由域与实际
             # 成功调用工具域不一致的次数；session_domains = 会话级域画像（仅观测）。
             "domain_mismatch": list(getattr(self._host, "_qd_domain_mismatches", None) or []),
@@ -572,38 +576,25 @@ class AftercareService:
                 failures.append("数字溯源未通过（结论含不可溯源数字）")
             if status in _ABNORMAL_RUN_STATUS:
                 failures.append("run 未正常收尾（status=%s）" % status)
-            try:
-                #  收尾（评审切片，署名：Loomy agent）：模型没用过
-                # update_plan ⇒ 播种的 pending 清单**不构成**「计划未清账」——
-                # 假坑会污染案例记忆的失败标签（ 起每轮带工作流的 run 都播种
-                # current_plan，无触达闸则全部背坑）。触达标记在 execute_action
-                # 置位（模型调 update_plan 即 True）、_run_inner 每轮重置。
-                if getattr(self._host, "_qd_plan_touched", False):
-                    residue = [p.get("step", "") for p in (getattr(self._host, "current_plan", None) or [])
-                               if isinstance(p, dict)
-                               and p.get("status") in ("in_progress", "pending")]
-                    if residue:
-                        failures.append("计划未清账：" + "、".join(str(s) for s in residue[:3]))
-            except Exception:
-                pass
             errs = [str(e)[:80] for e in (getattr(self._host, "tool_call_errors", None) or [])
                     if e][:3]
             if errs:
                 failures.append("工具调用错误：" + "；".join(errs))
-            # 交付覆盖率失败标签（2026-12-11 闭环）：数据轮交付核对仍有未覆盖项
-            # ⇒ 案例带「交付未覆盖 N/M」标签——案例记忆从此可按交付质量检索。方法论轮
-            # 豁免（合成散文词面核对天然脆弱，标注无意义、会污染标签）。
-            if getattr(self._host, "_qd_task_mode", "数据") == "数据":
-                try:
-                    _unc = [str(u) for u in
-                            (getattr(self._host, "_qd_uncovered", None) or []) if str(u)]
-                    if _unc:
-                        # E（2026-12-28）：交付清单总量改由问句抽取产出（旧 spec 已删）
-                        # ⇒ 这里只能报"已知未覆盖项"，不再给 N/M 分母。
-                        failures.append(
-                            "交付未覆盖 %d 项：%s" % (len(_unc), "、".join(_unc[:3])))
-                except Exception:
-                    pass
+            # 交付覆盖率失败标签（2026-12-11 闭环）：交付核对仍有未覆盖项
+            # ⇒ 案例带「交付未覆盖」标签——案例记忆从此可按交付质量检索。
+            # 【2026-12-31 F4】原按 `_qd_task_mode` 分「数据轮/方法论轮」豁免，
+            #   该字段写点随 legacy `_run_inner` 删除后恒默认「数据」⇒ 门恒真，
+            #   直接内联（行为不变）。
+            try:
+                _unc = [str(u) for u in
+                        (getattr(self._host, "_qd_uncovered", None) or []) if str(u)]
+                if _unc:
+                    # E（2026-12-28）：交付清单总量改由问句抽取产出（旧 spec 已删）
+                    # ⇒ 这里只能报"已知未覆盖项"，不再给 N/M 分母。
+                    failures.append(
+                        "交付未覆盖 %d 项：%s" % (len(_unc), "、".join(_unc[:3])))
+            except Exception:
+                pass
             cost = {
                 "steps": snapshot["steps"],
                 "tokens": snapshot["tokens"],

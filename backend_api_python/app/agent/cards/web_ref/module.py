@@ -78,4 +78,6 @@ def _on_replan(ctx: Dict) -> List[Effect]:
 
 
 def register(rt, card) -> None:
-    rt.register(card, "on_replan", _on_replan, priority=20)
+    # 2026-12-31：web_ref 卡挂 on_replan hook，SDK 路径 Runner 不派发 on_replan
+    #   ⇒ 注册零派发（死注册）。retrieve/web_ref 模块保留备用，本卡暂不注册。
+    pass
