@@ -443,14 +443,12 @@ def _turn_compact_threshold() -> int:
     return _AgentBudgetConfig.from_env().turn_compact_threshold
 
 
-def _activate_priority_enabled() -> bool:
-    """F24 激活优先级栈开关（默认开）。
-
-    `QD_ACTIVATE_PRIORITY=0/false/off` ⇒ 退回纯 FIFO 淘汰（旧行为）。
-    为什么默认开：FIFO 只按插入序淘汰，会让 `search_tools` 中途检索自动激活的
-    工具把模型**刚点名**的那几个挤掉（点名不生效 = 降智）。旋钮只为出问题时一键回退。
-    """
-    return str(os.getenv("QD_ACTIVATE_PRIORITY", "1")).strip().lower() not in ("0", "false", "off")
+# ★ 2026-12-31（openclaw 助手修，修改文档 C-2）：`_activate_priority_enabled()` 已删除。
+#   它是 F24「激活优先级栈」的开关，但**全仓零调用**（分层激活已随 SDK 移植退役：
+#   `qd_sdk/agent.py::is_tool_enabled` 的现行为是「非 code-only 工具全量常驻，不再分层/激活」，
+#   且它依赖的 `qd_tool_face._ACTIVATION_SOURCE_RANK` 全仓已不存在）。
+#   留着一个读 env 却无人消费的开关，比删掉更糟 —— 用户会以为 QD_ACTIVATE_PRIORITY 还能调。
+#   对应地：不要再往 env 契约文档里写 QD_ACTIVATE_PRIORITY。
 
 
 @dataclass
@@ -541,9 +539,9 @@ class QDAgentConfig(MimocodeAgentConfig):
     # （F6 抬闸）原值 12 = 「点名上限 8 + 技能补位 4」的数值巧合；
     #   但 F6 裁定「技能声明工具是方法论合同，补位不截断」⇒ 技能声明可达 15 个
     #   （auto-stock-analyze），12 会在 FIFO 淘汰里**顶掉模型刚点名的工具**。
-    #   抬到 20 让「点名(≤8) + 技能声明(≤15)」在常见情形下不触发淘汰；真正的
-    #   容量治理与优先级（点名 > 声明补位 > 域兜底）已由 F24 优先级栈实现
-    #   （qd_tool_face._ACTIVATION_SOURCE_RANK，回退旋钮 QD_ACTIVATE_PRIORITY=0）。
+    #   抬到 20 让「点名(≤8) + 技能声明(≤15)」在常见情形下不触发淘汰；容量治理原由 F24 优先级栈实现，**该栈已随分层激活退役**
+    #   （`_ACTIVATION_SOURCE_RANK` 全仓不存在，`QD_ACTIVATE_PRIORITY` 开关本次一并删除）
+    #   ⇒ SDK 路径下 `is_tool_enabled` 让非 code-only 工具全量常驻，本字段目前仅作配置保留。
     max_active_domain_tools: int = field(
         default_factory=lambda: _AgentBudgetConfig.from_env().max_active_tools)
     # 工具并行度（A 方案）

@@ -700,6 +700,15 @@ class SDKBridgeAgent:
             tf = self._trim_filter()
             if tf is not None:
                 kw["call_model_input_filter"] = tf
+        # ★ 2026-12-31（openclaw 助手修，修改文档 A-6）：
+        #   SDK 的 RunConfig.tool_not_found_behavior 默认是 "raise_error"（openai-agents
+        #   0.30.0 上实例化 RunConfig() 实测），而模型会幻觉出不存在的工具名 —— 尤其工具地图
+        #   里标注「仅代码调用」的 code-only 工具名被当直调时（tool_bridge 用 is_enabled 把它们
+        #   挡在下发面之外，但模型仍可能从工具地图文本里见到并直接调用）。
+        #   默认 raise_error 会让**整轮抛异常**，项目代码零处理。
+        #   改成 return_error_to_model：错误当结果回给模型，让它自我纠正 —— 与
+        #   tool_bridge 的 timeout_behavior="error_as_result" 同一口径。
+        kw["tool_not_found_behavior"] = "return_error_to_model"
         return RunConfig(**kw)
 
     def _rewrite_round(self, prompt: str):
@@ -810,16 +819,32 @@ class SDKBridgeAgent:
         self._usage_snapshot = None
         self._qd_cards_active = []
         # pre_plan 卡片（memory_loop / fewshot 注入；与 QDAgent._run_inner 同口径）
+        # ★ 2026-12-31（openclaw 助手修，修改文档 A-5）：
+        #   原实现把注入走 self.add_message(...) 只写进 host.messages（宿主投影）。
+        #   但本类实际调用是 —— session 可用时（SQLiteSession 可导入，恒成立）：
+        #       Runner.run_sync(self._agent, text if _input_items is None else _input_items, ...)
+        #   而 _input_items 只在 _session is None 时才构造 ⇒ **input 就是 text**。
+        #   于是 add_message 写的注入既不在 input 里、也没写进 SDK session ⇒ **模型看不到**。
+        #   后果：fewshot 与 memory_loop 两张卡的「工作记忆注入」在生产路径上完全无效。
+        #   修法：与下方【动态上下文】、【校准参考】两段同口径 —— **改 text 本身**。
+        #
+        #   ⚠️ 两个返回值的语义**不同**，别混用（看 `_card_dispatch` 的 return）：
+        #     · 第一个 block —— 仅当某张卡返回了 **terminal block** 时才非 None，
+        #       内容是**拒绝/阻断消息**（形如 {"output": ..., "success": False}）；
+        #     · 第二个 inject_text —— 才是**注入文本**（advise / inject_context / rewrite 的拼接）。
+        #     fewshot 与 memory_loop 产出的都是 `Effect("advise", ...)` ⇒ 走 injects ⇒ **在 inject_text 里**。
+        #     所以：只有 inject_text 该拼进任务文本；block 绝不能拼（会把拒绝消息当成上下文）。
         try:
             self._pblock, pinj = self._card_dispatch("pre_plan", task=task, query=task)
+            if pinj and str(pinj).strip():
+                text = text + ("\n\n【工作记忆注入】\n" + str(pinj) + "\n"
+                               "以上为外置工作记忆参考——据当前任务选取有用条目，"
+                               "不重复上面已记录的探索；以本轮工具取数为准。")
             if self._pblock:
-                self.add_message("user", str(self._pblock.get("output")
-                                            if isinstance(self._pblock, dict) else self._pblock))
-            if pinj:
-                self.add_message("user",
-                                 "【工作记忆注入】\n" + pinj + "\n"
-                                 "以上为外置工作记忆参考——据当前任务选取有用条目，"
-                                 "不重复上面已记录的探索；以本轮工具取数为准。")
+                # pre_plan 阶段出现 terminal block：不拼进任务文本（那会污染上下文），
+                # 也不静默丢弃 —— 留日志，便于发现哪张卡在 pre_plan 就阻断了。
+                logger.warning("[qd_sdk] pre_plan 卡片返回 block（未拼入任务文本）：%s",
+                               str(self._pblock)[:200])
         except Exception:  # noqa: BLE001
             pass
         try:

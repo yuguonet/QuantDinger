@@ -172,6 +172,21 @@ def fetch_actual(subject: str, subject_kind: str, horizon: str,
         return None                     #  不支持板块指数取数 ⇒ data_missing
     if kind not in ("stock", "index", "symbol"):
         return None
+    # ★ 2026-12-31（openclaw 助手修，修改文档 A-1）：exec_date 缺失**不再静默回落到今天**。
+    #   原实现 `_get_actual_return(subject, exec_date or date.today(), ...)` 是兜底方案，
+    #   而本模块 :615-618 自己的注释已记载该路径会错算（「用 today 作基准 ⇒ K 线里找不到
+    #   今天之后的窗口 ⇒ base_idx=None ⇒ 全部退化成 data_missing，实测 3/3 全 undecidable」）。
+    #   更坏的另一种形态是**静默产出错误标签**：若今天已有 K 线（盘中/盘后已入库），
+    #   base_idx 会指向今天，exit_idx = min(base_idx+hold, len-1) 被夹到最后一根，
+    #   而 truncated 标记只在 ei-base_idx < hold 时为 True ⇒ K 线恰好够时**不标 truncated**，
+    #   于是基于当日/半截日线的收益被当作正常 T+N 标签写入 resolution。
+    #   按项目纪律「不使用兜底方案，要找到问题根源」：缺 exec_date ⇒ 直接不判定（返回 None，
+    #   由 _resolve_finance 落 attribution="data_missing"），绝不用今天冒充决策日。
+    if exec_date is None:
+        logger.warning("[Resolver] exec_date 缺失，拒绝用今天冒充决策日 ⇒ 不判定 "
+                       "(subject=%s horizon=%s)；请检查 claim 写入侧 created_at 是否为空",
+                       subject, horizon)
+        return None
     main = (horizon or "T+3").strip().upper()
     hold = _horizon_days(main)
     # 附加窗口：剔除与主窗口相同的标签（主窗口**恒在**，不重复算）
@@ -181,7 +196,7 @@ def fetch_actual(subject: str, subject_kind: str, horizon: str,
     holds = [_horizon_days(w) for w in extra]
     try:
         from .evaluator import _get_actual_return
-        r = _get_actual_return(subject, exec_date or date.today(), hold,
+        r = _get_actual_return(subject, exec_date, hold,
                                with_extremes=True, extra_holds=holds)
     except Exception as e:
         logger.debug("[Resolver] 取真实数据失败 %s: %s", subject, e)
