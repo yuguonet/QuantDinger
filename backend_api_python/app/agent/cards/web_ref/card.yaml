@@ -5,11 +5,11 @@ generic: true
 version: 1
 kind: online
 fail_mode: fail-open
-status: active
+status: disabled
 idea: 被打回（失败/交付缺口/换参）时先上网搜一次「方法与排查方向」，把参考喂给下一轮规划，而不是让模型凭记忆重新规划
 purpose: 提高回炉轮的重规划质量（方法层面提智）；参考只进规划输入，不当本轮证据
 impl: app/agent/cards/web_ref/module.py
-hooks: [on_replan]
+hooks: []
 depends: []
 metrics: [web_ref_searched, web_ref_hit]
 # 与 retrieve/web_ref.py 的 mode() 默认值保持同值。

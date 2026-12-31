@@ -213,22 +213,6 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     return effs
 
 
-def _on_compact(ctx: dict) -> List[Effect]:
-    # 每次压缩都**重算**：缓存只在首次压缩时是对的；同轮第二次压缩（模型自查 +
-    # 轮界强压）若复用旧 summary，压缩后挂回的台账会缺后段新取的数据。
-    st = _state(_run_id(ctx))
-    st["summary"] = _summary(st, _toolio_rows(_run_id(ctx)))
-    return [Effect("inject_context", st["summary"])]
-
-
-def _on_replan(ctx: dict) -> List[Effect]:
-    st = _state(_run_id(ctx))
-    brief = (st.get("summary") or "")[:1200]
-    if brief:
-        return [Effect("inject_context", "【回炉台账摘要】\n" + brief)]
-    return []
-
-
 def _on_post_deliver(ctx: dict) -> List[Effect]:
     with _LOCK:
         _RUNS.pop(_run_id(ctx), None)

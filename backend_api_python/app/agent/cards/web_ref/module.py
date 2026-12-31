@@ -53,30 +53,6 @@ def _query(ctx: Dict) -> str:
     return _wref.build_query(base, bits)
 
 
-def _on_replan(ctx: Dict) -> List[Effect]:
-    """回炉时检索一次方法参考；任何异常都 fail-open（回炉照常进行）。"""
-    try:
-        if not _wref.enabled():
-            return []
-        q = _query(ctx)
-        if not q:
-            return []
-        m = _wref.fetch_reference(q)
-        if not m.get("ok"):
-            return [Effect("metric", {"metric": "web_ref_hit", "value": 0.0,
-                                      "query": q[:80]})]
-        return [
-            Effect("inject_context", str(m.get("text") or "")),
-            Effect("metric", {"metric": "web_ref_searched", "value": 1.0,
-                              "query": q[:80]}),
-            Effect("metric", {"metric": "web_ref_hit",
-                              "value": float(m.get("hits") or 0)}),
-        ]
-    except Exception as e:  # noqa: BLE001 —— 提智旁支，绝不阻断回炉
-        logger.warning("[card] web_ref 检索失败(fail-open): %s", e)
-        return []
-
-
 def register(rt, card) -> None:
     # 2026-12-31：web_ref 卡挂 on_replan hook，SDK 路径 Runner 不派发 on_replan
     #   ⇒ 注册零派发（死注册）。retrieve/web_ref 模块保留备用，本卡暂不注册。
