@@ -104,10 +104,19 @@ def _dim_breakdown(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             int(r.get("hit") or 0), int(r.get("miss") or 0),
             int(r.get("partial") or 0), int(r.get("undecidable") or 0),
             int(r.get("empty") or 0))
+        # 空桶与「消失样本」计数：分类合计若 < total，说明有行未被任何 FILTER 命中
+        # （典型根因：verdict 为 NULL —— SQL 里 NULL='' 为 NULL，不进任何 FILTER）。
+        total = int(r.get("total") or hits + misses + partials + undec + empty)
+        unclassified = total - (hits + misses + partials + undec + empty)
+        if unclassified:
+            logger.warning("[accuracy_baseline] 维度 %s 有 %d 行未落入任何 verdict 分类（疑 verdict 为 NULL，"
+                           "或新增了未登记的 verdict 值）", key, unclassified)
         out[key] = {
-            "total": int(r.get("total") or hits + misses + partials + undec + empty),
+            "total": total,
             "hit": hits, "miss": misses, "partial": partials,
-            "undecidable": undec, "win_rate": _rate(hits, misses),
+            "undecidable": undec, "empty": empty,
+            "unclassified": unclassified,
+            "win_rate": _rate(hits, misses),
         }
     return out
 
@@ -115,11 +124,16 @@ def _dim_breakdown(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 # ─────────────────────────── 主计算 ───────────────────────────
 
 # 公共聚合片段（outcomes 侧）—— 所有维度共享，口径一致
+# empty 用 coalesce(verdict,'') 而非 verdict=''：该列定义为 VARCHAR(24) 可空无默认
+# （evaluation_store.py 建表），SQL 里 NULL = '' 结果为 NULL（非 TRUE），
+# 故 FILTER (WHERE o.verdict='') 会把 NULL 行漏掉，而 count(*) 仍计入它们
+# ⇒ 各维度 total > 分类合计，且总体口径（Python 侧 `(v or "") == ""`）与各维度对不上。
+# evaluation_store.py 自身已用 COALESCE(verdict,'') 处理同类问题，此处与之统一。
 _AGG = ("count(*) FILTER (WHERE o.verdict='hit') AS hit, "
         "count(*) FILTER (WHERE o.verdict='miss') AS miss, "
         "count(*) FILTER (WHERE o.verdict='partial') AS partial, "
         "count(*) FILTER (WHERE o.verdict='undecidable') AS undecidable, "
-        "count(*) FILTER (WHERE o.verdict='') AS empty, count(*) AS total")
+        "count(*) FILTER (WHERE coalesce(o.verdict,'')='') AS empty, count(*) AS total")
 
 _BASE_O = "FROM qd_agent_evaluation_outcomes o WHERE o.canonical = TRUE"
 _BASE_C = ("FROM qd_agent_evaluation_outcomes o "

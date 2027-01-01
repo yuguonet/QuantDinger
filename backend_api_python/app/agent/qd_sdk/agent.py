@@ -354,7 +354,11 @@ class SDKBridgeAgent:
     def _record_tool_result(self, name: str, text, *, ok: bool = True,
                             args_json: str = "", tool_call_id: str = "",
                             params: dict | None = None,
-                            metadata: dict | None = None) -> None:
+                            metadata: dict | None = None) -> str:
+        """回写工具结果到宿主副本，返回 post_action 卡要给模型的补充文本（无则 ""）。
+
+        ★ 返回值必须由调用方并进**模型可见的** observation —— 写进 self.messages 只影响
+          宿主副本（grounding/卡片/兜底读它），模型看不到。"""
         out = str(text or "")
         # 与 mimo messages 同形：assistant(tool_calls) + tool —— 证据门按此识别本轮工具域
         # S-3 修：host 副本恒写（grounding/卡片/兜底路径都读它）；session 正常时
@@ -376,19 +380,28 @@ class SDKBridgeAgent:
                    tool_call_id=tool_call_id, args_sha=_sha(args_json))
         self._emit("tool_result", step=self._steps_taken, tool=name,
                    tool_call_id=tool_call_id, ok=bool(ok), out_sha=_sha(out[:2000]))
+        # 返回值 = post_action 卡给模型的补充（advise/inject）或拦截文案（block）。
+        #   调用方（tool_bridge.to_function_tool）负责并进**模型真正看到的** observation ——
+        #   这是主循环内唯一能把话说到模型面前的通道（guardrail 只有 allow/reject 二值）。
         try:
-            self._card_dispatch("post_action",
-                                action={"tool": name, "params": params or {}},
-                                result={"success": bool(ok), "output": out})
+            _pblock, _pinj = self._card_dispatch(
+                "post_action",
+                action={"tool": name, "params": params or {}},
+                result={"success": bool(ok), "output": out})
         except Exception:  # noqa: BLE001 —— 卡片旁路 fail-open
-            pass
+            _pblock, _pinj = None, ""
         # 轨迹树：hook 路径记工具调用（含 code_call 嵌套 manifest；SDK span 并入时按同参去重）
+        #   ★ 必须在 return 之前执行 —— 提前返回会静默丢掉本轮的轨迹记录。
         try:
             self._aftercare._trace_tool(
                 {"tool": name, "params": params or {}},
                 {"success": bool(ok), "output": out, "metadata": metadata}, 0.0)
         except Exception:  # noqa: BLE001 —— 轨迹旁路 fail-open
             pass
+        if _pblock:
+            return (str(_pblock.get("output") or "")
+                    if isinstance(_pblock, dict) else str(_pblock))
+        return str(_pinj or "")
 
     # ---- 卡片派发（复用 CardRuntime；薄应用层）-------------------------------
     def _run_domains(self) -> list:
@@ -453,18 +466,8 @@ class SDKBridgeAgent:
         """派发卡片并应用 active Effect（shadow 只记账不生效）。返回 (block, inject_text)。"""
         try:
             from ..cards.runtime import get_runtime
-            from ..qd_hooks import current_run_id
             rt = get_runtime()
-            rid = str(ctx.get("run_id") or current_run_id() or "")
-            if rid and getattr(self, "_card_turn_started", "") != rid:
-                rt.begin_turn(rid)
-                self._card_turn_started = rid
-            ctx.setdefault("run_id", rid)
-            ctx.setdefault("agent", self)
-            ctx.setdefault("trace", self.trace)
-            ctx.setdefault("step", getattr(self, "_steps_taken", 0))
-            ctx.setdefault("step_limit", int(getattr(self.config, "step_limit", 0) or 0))
-            ctx.setdefault("domains", self._run_domains())
+            ctx = _card_ctx(self, **ctx)
             ems = rt.emit(hook, ctx)
         except Exception as exc:  # noqa: BLE001 —— 卡片派发 fail-open
             logger.debug("[qd_sdk] card emit %s 失败: %s", hook, exc)
@@ -1150,6 +1153,43 @@ def ensure_cards_loaded() -> None:
     _CARDS_LOADED["done"] = True
 
 
+def _card_ctx(host, **ctx) -> dict:
+    """卡片派发 ctx 的**单一构造点**（run_id / agent / trace / step / step_limit / domains）。
+
+    【为什么必须单一真源】`cards/runtime.emit` 依赖其中三个键，缺任一个都是**静默降级**，
+    不报错、不告警：
+      · `run_id`  —— 去重集合按 run 分桶；缺失 ⇒ 全部挤进 "" 同一个桶，**跨 run 互相抑制**，
+                     且 begin_turn 不按轮开启。
+      · `trace`   —— `_leave_trace` 首行 `if trace is None: return` ⇒ card_hit/card_skip
+                     **永不落盘**，事后无法回答「这张卡本轮到底生效了吗」。
+      · `domains` —— `run_domains=[]` 按语义是「域未知 ⇒ 通用执行」⇒ **域过滤恒放行**，
+                     金融域卡会串进非金融轮。
+    此前 pre_action 走 run_cards 自拼 {agent, tool, action} 三键，上述三项降级**同时发生**。
+    """
+    try:
+        from ..qd_hooks import current_run_id
+        rid = str(ctx.get("run_id") or current_run_id() or "")
+        if rid and getattr(host, "_card_turn_started", "") != rid:
+            from ..cards.runtime import get_runtime
+            get_runtime().begin_turn(rid)
+            host._card_turn_started = rid
+    except Exception:  # noqa: BLE001 —— ctx 组装绝不阻断主链
+        rid = str(ctx.get("run_id") or "")
+    ctx.setdefault("run_id", rid)
+    ctx.setdefault("agent", host)
+    if host is None:
+        return ctx
+    try:
+        ctx.setdefault("trace", getattr(host, "trace", None))
+        ctx.setdefault("step", getattr(host, "_steps_taken", 0))
+        ctx.setdefault("step_limit",
+                       int(getattr(getattr(host, "config", None), "step_limit", 0) or 0))
+        ctx.setdefault("domains", host._run_domains())
+    except Exception:  # noqa: BLE001 —— 单键取不到就缺，不影响其余键
+        pass
+    return ctx
+
+
 def dispatch(hook: str, ctx: dict, runtime=None) -> list:
     """派发卡片，返回 Emission 列表。runtime 仅供测试注入，生产走单例。"""
     ensure_cards_loaded()
@@ -1202,9 +1242,9 @@ def make_pre_action_guardrail():
                 params = json.loads(raw) if isinstance(raw, str) else (raw or {})
             except Exception:  # noqa: BLE001 —— 参数非 JSON 时按空对象派发
                 params = {}
-            effs = run_cards("pre_action", {
-                "agent": host, "tool": tool_name,
-                "action": {"tool": tool_name, "params": params}})
+            effs = run_cards("pre_action", _card_ctx(
+                host, tool=tool_name,
+                action={"tool": tool_name, "params": params}))
             block = first_block(effs)
             if block is not None:
                 payload = getattr(block, "payload", None)

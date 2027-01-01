@@ -7,8 +7,17 @@
   - `call_tool(name, **params)`：显式派发，返回结果字典
     `{ok, tool, out_file, error, observation, payload}`（兼容旧写法）。
   - `parallel_call(specs, max_workers=None)`：并发派发多个
-    `(name, params)` / `{"name":..., "params":...}`，返回同序的 call_tool 结果列表，
-    用于把互不依赖的取数合并进一个 code_call 并发执行。
+    `(name, params)` / `{"name":..., "params":...}`，返回同序的 call_tool 结果列表。
+    **便利封装**（保序 + 逐项容错 + 省 token），不是并发治理手段。
+  - `gate_stats()`：返回并发闸门计数快照（inflight/peak_inflight/dispatches/
+    wait_ms_total/cap），供片段内自证并发是否受限。
+
+【并发治理装在哪·2027-01-01】
+  并发上限由 call_tool → run_tool 路径上的进程级 Semaphore 统一管控，
+  **与模型写法无关**：模型自写 `ThreadPoolExecutor` 调 call_tool，同样被闸住。
+  此前只在 parallel_call 里限并发，而它 ① max_workers 可被模型自行调大（实测
+  100 并发，配置上限 4 失效）；② 模型自写并发连它都不经过 —— 护栏装在可选 helper 上，
+  等于让被监管者自定监管上限。现治理下沉到必经路径，是否用 parallel_call 由模型自己决定。
 
 【为什么不再只回句柄·2026-12-19 提智 P0】
   旧实现只回 `{ok, out_file, error}`：代码里拿到的是文件路径，每个嵌套调用都要
@@ -47,9 +56,24 @@ from app.agent.runtime.artifacts import artifact_run_dir, atomic_write_text
 from app.agent.tools._runner import run_tool
 
 _MANIFEST_LOCK = threading.Lock()
-# 代码内并发工具调用默认并发度（对齐框架层 tool_parallel_workers 口径：重工具
-# 并发过高会打爆数据源限流；0/1 走串行，QD_CODE_CALL_PARALLEL_WORKERS 可调）。
+# 代码内并发工具调用的**硬上限**（对齐框架层 tool_parallel_workers 口径：重工具
+# 并发过高会打爆数据源限流）。语义（2027-01-01 明确）：
+#   · 这是**上限**而非“默认值”——操作者用 QD_CODE_CALL_PARALLEL_WORKERS 调整它；
+#   · 模型无法绕过：它不再是 parallel_call 的默认参数，而是 call_tool 内的进程级闸门；
+#   · 模型可以写 stdlib 并发（ThreadPoolExecutor 等），同样受此闸门约束。
 _PARALLEL_WORKERS = max(1, int(os.getenv("QD_CODE_CALL_PARALLEL_WORKERS", "4")))
+
+# 派发闸门：装在 call_tool → run_tool 这条**唯一必经路径**上，而非可选的 parallel_call。
+# 旧实现只在 parallel_call 里限并发，而：① parallel_call 的 max_workers 可被模型自行调大
+# （实测 max_workers=100 → 100 并发，配置上限 4 失效）；② 模型自写 ThreadPoolExecutor
+# 连 parallel_call 都不经过。护栏装在“可选的便利 helper”上等于让被监管者自定监管上限。
+# 现改为：并发治理与写法无关——不管模型怎么写并发，真正派发都过这里。
+_TOOL_GATE = threading.Semaphore(_PARALLEL_WORKERS)
+
+# 闸门可观测性：没有这个数字就无法知道闸门在生产里是否真的生效。
+_GATE_STATS_LOCK = threading.Lock()
+_GATE_STATS = {"inflight": 0, "peak_inflight": 0, "dispatches": 0,
+               "wait_ms_total": 0, "cap": _PARALLEL_WORKERS}
 
 # payload 内联上限：超过则只回 out_file（防把百 MB 原件读进内存）。
 _PAYLOAD_MAX_BYTES = int(os.getenv("QD_CODE_CALL_PAYLOAD_MAX_BYTES", str(8 * 1024 * 1024)))
@@ -74,6 +98,38 @@ def _load_payload(out_file) -> object:
         return json.loads(text)
     except ValueError:
         return text
+
+
+def gate_stats() -> dict:
+    """当前闸门计数快照（inflight / peak_inflight / dispatches / wait_ms_total / cap）。
+
+    供片段内自证并发是否被限流，也供测试断言“模型自写并发同样受约束”。
+    """
+    with _GATE_STATS_LOCK:
+        return dict(_GATE_STATS)
+
+
+def _dispatch_gated(name: str, params: dict) -> dict:
+    """经并发闸门派发一次工具调用；这是**唯一**真正打数据源的路径。
+
+    为什么不把闸门包在整个 call_tool 上：缓存命中路径不碰数据源，把它也串行化
+    只会白白拖慢廉价的重复调用，且与“保护数据源限流”的目的无关。
+    故闸门只包 run_tool 这一层。
+    """
+    wait_started = time.perf_counter()
+    with _TOOL_GATE:
+        waited_ms = int((time.perf_counter() - wait_started) * 1000)
+        with _GATE_STATS_LOCK:
+            _GATE_STATS["inflight"] += 1
+            _GATE_STATS["dispatches"] += 1
+            _GATE_STATS["wait_ms_total"] += waited_ms
+            if _GATE_STATS["inflight"] > _GATE_STATS["peak_inflight"]:
+                _GATE_STATS["peak_inflight"] = _GATE_STATS["inflight"]
+        try:
+            return run_tool(str(name), dict(params))
+        finally:
+            with _GATE_STATS_LOCK:
+                _GATE_STATS["inflight"] -= 1
 
 
 def main(argv=None) -> int:
@@ -133,7 +189,7 @@ def main(argv=None) -> int:
             rich["payload"] = _load_payload(row.get("out_file"))
             return rich
         started = time.perf_counter()
-        result = run_tool(str(name), dict(params))
+        result = _dispatch_gated(name, params)
         row = {
             "tool": str(name), "params": dict(params), "ok": bool(result.get("ok")),
             "elapsed_ms": int(result.get("elapsed_ms") or 0),
@@ -158,6 +214,15 @@ def main(argv=None) -> int:
         specs 形态宽容：[(name, params), ...] 或 [{"name":..., "params":...}, ...]，
         元素可省略 params（默认 {}）。用于把互不依赖的取数/搜索合并到一个 code_call
         里并发执行，缩短墙钟时间；失败不中断其余调用（逐项独立记录到 calls 台账）。
+
+        定位（2027-01-01 调整）：本函数是**便利封装**（保序返回 + 逐项容错 + 省 token），
+        **不是并发治理手段**。并发上限由 call_tool 内的进程级闸门统一管控，
+        故模型自写 ThreadPoolExecutor 也同样受限；要不要用本函数由模型自己决定。
+
+        max_workers 现在被**钳制**到配置上限 QD_CODE_CALL_PARALLEL_WORKERS：
+        调小有效（更保守），调大无效（此前可自行调到任意值，实测 max_workers=100
+        得到 100 并发，使该配置的限流保护失效）。即便这里开了更多线程，超出的线程
+        也会阻塞在闸门上，不会形成真实并发。
         """
         items = list(specs or [])
         if not items:
@@ -178,7 +243,8 @@ def main(argv=None) -> int:
         if not normalized:
             return []
         workers = int(max_workers or _PARALLEL_WORKERS)
-        workers = max(1, min(workers, len(normalized)))
+        # 硬钳制：不超过配置上限，也不超过任务数；下限 1。
+        workers = max(1, min(workers, len(normalized), _PARALLEL_WORKERS))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             return list(executor.map(lambda item: call_tool(item[0], **item[1]),
                                      normalized))
@@ -255,6 +321,7 @@ def main(argv=None) -> int:
     helper_module.call_tool = call_tool
     helper_module.parallel_call = parallel_call
     helper_module.tools = tools
+    helper_module.gate_stats = gate_stats
     sys.modules["call_tool"] = helper_module
 
     # 让 `import tools` / `from tools import <name>` 也成立（Codex 风格下模型常写 import）。
@@ -270,10 +337,12 @@ def main(argv=None) -> int:
         "call_tool": call_tool,
         "parallel_call": parallel_call,
         "tools": tools,
+        "gate_stats": gate_stats,
         # 保留名预清洗后的用户变量初始别名；赋值只覆盖别名，不覆盖真正 helper。
         "_qd_call_tool_value": call_tool,
         "_qd_tools_value": tools,
         "_qd_parallel_call_value": parallel_call,
+        "_qd_gate_stats_value": gate_stats,
     }
     source = snippet.read_text(encoding="utf-8")
     # 冷导入完成后、用户片段开始前记真实活性，避免看门狗误用父级建文件时间。

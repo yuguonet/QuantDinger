@@ -142,15 +142,20 @@ def to_function_tool(t, *, input_guardrails=None) -> FunctionTool:
         out = t.execute(params, context=context)
         text = getattr(out, "output", out)
         # 把工具结果回写宿主（tool 消息进 grounding 语料 / trace / post_action 卡片）
+        # ★ 回写顺带拿回 post_action 卡给模型的补充文本：下面的 return 才是**模型真正
+        #   看到的** observation —— 写进宿主副本的话模型看不到，这曾是主循环内唯一
+        #   能把话说到模型面前的通道（guardrail 只有 allow/reject 二值）。
+        inject = ""
         rec = getattr(run_ctx, "_record_tool_result", None)
         if callable(rec):
             try:
-                rec(d["name"], text, ok=bool(getattr(out, "success", True)),
-                    args_json=args_json, tool_call_id=str(getattr(ctx, "tool_call_id", "") or ""),
-                    params=params, metadata=getattr(out, "metadata", None))
+                inject = rec(d["name"], text, ok=bool(getattr(out, "success", True)),
+                             args_json=args_json, tool_call_id=str(getattr(ctx, "tool_call_id", "") or ""),
+                             params=params, metadata=getattr(out, "metadata", None)) or ""
             except Exception:  # noqa: BLE001 —— 观测旁路不可打断工具结果
-                pass
-        return text
+                inject = ""
+        inject = str(inject).strip()
+        return f"{text}\n\n{inject}" if inject else text
 
     def _is_enabled(ctx, agent) -> bool:
         host = getattr(getattr(ctx, "context", None), "is_tool_enabled", None)

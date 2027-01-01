@@ -44,6 +44,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import label_spec
+from .probability_semantics import ProbabilityKind
 from ..domain_profiles import ProfileCoverageError, epoch as _registry_epoch, load_profile, registered_domains
 from ..domain_profiles import _policy as _dom_policy
 # 词面域路由已下沉中性层（2026-12-19 P3 边界收口）：本文件薄再导出，
@@ -170,9 +171,9 @@ def probability_mentions(text: str) -> List[Dict[str, Any]]:
         except (TypeError, ValueError):
             continue
         if 0.0 <= v <= 1.0:
-            out.append({"kind": "heuristic_confidence", "value": v})
+            out.append({"kind": ProbabilityKind.HEURISTIC_CONFIDENCE.value, "value": v})
     for lab, v in _pup_values(t):
-        out.append({"kind": "calibrated", "horizon": lab, "value": v})
+        out.append({"kind": ProbabilityKind.CALIBRATED.value, "horizon": lab, "value": v})
     for m in _PTAIL_RE.finditer(t):
         raw = (m.group(1) or "").strip()
         try:
@@ -180,7 +181,7 @@ def probability_mentions(text: str) -> List[Dict[str, Any]]:
         except (TypeError, ValueError):
             continue
         if 0.0 <= v <= 1.0:
-            out.append({"kind": "tail_event", "horizon": "T+1", "value": v})
+            out.append({"kind": ProbabilityKind.TAIL_EVENT.value, "horizon": "T+1", "value": v})
     return out
 
 

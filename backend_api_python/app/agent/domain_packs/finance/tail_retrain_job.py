@@ -322,24 +322,64 @@ def _should_switch(cmp: Dict[str, Any], tol: float) -> Tuple[bool, str]:
 
 
 def _switch_live(candidate_path: Path, live_path: Path) -> Dict[str, Any]:
-    """备份当前 live → del/models_backup_<日期>/，候选覆盖 live（原子性靠文件 rename）。"""
+    """备份当前 live → del/models_backup_<日期>/，候选**原子替换** live。
+
+    原子性（本函数在无人值守的盘后子进程里调用，失败时无人现场介入）：
+      旧实现用 shutil.move 把 live 移走再写候选 —— 两步之间失败（子进程被 kill、磁盘满、
+      候选损坏）会**丢失 live 模型**，而注释却声称「任一环节失败保留现场不破坏 live」。
+      现改为两步保安全：
+        ① 备份用 copy2 —— **不移除 live**，备份失败也不影响 live；
+        ② 候选先写到同目录临时名，再 os.replace —— 同分区内 rename 是原子的。
+      任一环节失败，live 要么是旧版完整、要么是新版完整，不存在「两个都没有」的中间态。
+      与 accuracy_baseline._atomic_write_json / _save_state 同思路。
+    """
+    import os
     import shutil
     date_tag = datetime.now().strftime("%Y%m%d")
     backup_dir = _repo_root() / "del" / f"models_backup_{date_tag}"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backed: List[str] = []
-    # 先备份 live（txt + meta），再用候选覆盖 —— 任一环节失败保留现场不破坏 live
-    for ext in (".txt", ".meta.json"):
-        src = live_path if ext == ".txt" else live_path.with_name(live_path.stem + ".meta.json")
+    replaced: List[str] = []
+
+    def _pairs() -> List[tuple]:
+        return [(".txt", candidate_path, live_path),
+                (".meta.json",
+                 candidate_path.with_name(candidate_path.stem + ".meta.json"),
+                 live_path.with_name(live_path.stem + ".meta.json"))]
+
+    # ① 备份 live（txt + meta）：copy2，**不移除 live**
+    for _ext, _c, src in _pairs():
         if src.exists():
-            dst = backup_dir / src.name
-            shutil.move(str(src), str(dst))
-            backed.append(str(dst))
-    for ext in (".txt", ".meta.json"):
-        c = candidate_path if ext == ".txt" else candidate_path.with_name(candidate_path.stem + ".meta.json")
-        t = live_path if ext == ".txt" else live_path.with_name(live_path.stem + ".meta.json")
-        shutil.copy2(str(c), str(t))
-    return {"backup_dir": str(backup_dir), "backed_up": backed}
+            try:
+                dst = backup_dir / src.name
+                shutil.copy2(str(src), str(dst))
+                backed.append(str(dst))
+            except Exception as e:  # noqa: BLE001 —— 备份失败不阻断，但必须留痕
+                logger.warning("[tail_retrain] 备份 %s 失败（live 未受影响）: %s", src.name, e)
+
+    # ② 候选原子替换 live：写同目录临时名 → os.replace（同分区 rename 原子）
+    for _ext, cand, tgt in _pairs():
+        if not cand.exists():
+            continue
+        tmp = tgt.with_name(tgt.name + ".new")
+        try:
+            shutil.copy2(str(cand), str(tmp))
+            os.replace(str(tmp), str(tgt))
+            replaced.append(str(tgt))
+        except Exception as e:  # noqa: BLE001
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+            # live 未被破坏：要么完全没动，要么已被原子替换为完整新版
+            logger.error("[tail_retrain] 替换 %s 失败: %s（live 仍存在=%s）",
+                         tgt.name, e, tgt.exists())
+            return {"ok": False, "backup_dir": str(backup_dir), "backed_up": backed,
+                    "replaced": replaced, "error": f"{tgt.name}: {e}",
+                    "live_intact": tgt.exists()}
+    return {"ok": True, "backup_dir": str(backup_dir),
+            "backed_up": backed, "replaced": replaced, "live_intact": live_path.exists()}
 
 
 def run_pipeline(as_of: str) -> Dict[str, Any]:
@@ -370,8 +410,15 @@ def run_pipeline(as_of: str) -> Dict[str, Any]:
         }
         if ok:
             result["switch"] = _switch_live(candidate, live)
-            result["switched"] = True
-            logger.info("[tail_retrain] 切换成功: %s", result["switch"])
+            # 状态必须与事实一致：切换可能失败（原子替换报错），此时不得报“切换成功”
+            sw_ok = bool((result["switch"] or {}).get("ok"))
+            result["switched"] = sw_ok
+            if sw_ok:
+                logger.info("[tail_retrain] 切换成功: %s", result["switch"])
+            else:
+                result["last_error"] = str((result["switch"] or {}).get("error") or "切换失败")
+                logger.error("[tail_retrain] 切换失败（live 完好=%s）：%s",
+                             (result["switch"] or {}).get("live_intact"), result["switch"])
         else:
             result["switched"] = False
             logger.warning("[tail_retrain] 拒绝切换: %s", reason)

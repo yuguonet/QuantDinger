@@ -9,9 +9,9 @@ status: active
 idea: 汇总 prediction_contract 版本/合法概率源/T+N 口径；答案已给多空判断时，交付前确定性核对「方向/概率(条件)/时间窗/证伪/动作」
 purpose: 把预测从「可选项」变成可核对项——缺件 1 轮定向修复，修不好才贴横幅（不改原文）
 impl: app/agent/cards/prediction/module.py
-hooks: [pre_deliver]
+hooks: [pre_plan, pre_deliver]
 depends: []
-metrics: [prediction_contract_version, prediction_structure_miss_rate, prediction_prob_untraced_rate]
+metrics: [prediction_contract_version, prediction_structure_miss_rate, prediction_prob_untraced_rate, prediction_baseline_injected]
 switch: {env: QD_CARD_PREDICTION, default: active}
 budget: {token: 0, calls: 0}
 anti_pattern:

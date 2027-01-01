@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Union
 
+from ...chain.probability_semantics import ProbabilityKind
 from ...log import logger
 
 ProbabilityNote = ("prob = P(次日涨幅>7% 或达涨停板) 的尾部事件概率；"
@@ -86,7 +87,7 @@ def predict_tail_prob(codes: str = "", as_of: str = "",
         "as_of_requested": meta.get("as_of_requested"),
         "degraded": meta.get("degraded"),
         "probability_meaning": ProbabilityNote,
-        "probability_kind": "tail_event",
+        "probability_kind": ProbabilityKind.TAIL_EVENT.value,
         "probability_format_example": _tail_format_example(_rows(df, top_n)),
         "probability_format_rule": (
             "引用时按 probability_format_example 写（prob=0.647 即 64.7%）；"),
@@ -133,7 +134,7 @@ def select_tail_topk(as_of: str = "", top_k: int = 200) -> Dict[str, Any]:
         "as_of_requested": meta.get("as_of_requested"),
         "degraded": meta.get("degraded"),
         "probability_meaning": ProbabilityNote,
-        "probability_kind": "tail_event",
+        "probability_kind": ProbabilityKind.TAIL_EVENT.value,
         "probability_format_example": _tail_format_example(items),
         "probability_format_rule": (
             "引用时按 probability_format_example 写（prob=0.647 即 64.7%）；"),
@@ -217,7 +218,7 @@ def predict_direction_prob(codes: str = "", horizon: str = "T+1",
                 if _it.get("ok") and isinstance(_it.get("p_up"), (int, float)):
                     _probs[(str(_it.get("code") or ""), hz)] = {
                         "p": round(float(_it["p_up"]), 4),
-                        "source": "calibrated",
+                        "source": ProbabilityKind.CALIBRATED.value,
                     }
     except Exception:  # noqa: BLE001 —— 旁路绝不阻断工具返回
         pass
@@ -325,4 +326,9 @@ def stat_mining_slices(horizon: str = "T+1", run_date: str = "") -> Dict[str, An
                 "reason": f"{type(e).__name__}: {e}"}
     out = dict(rep or {})
     out["ok"] = str(out.get("status") or "") == "ok"
+    # 第四类概率（CONDITIONAL）：让产出方声明 kind，消费方据语义表校验「必须带条件」
+    out["probability_kind"] = ProbabilityKind.CONDITIONAL.value
+    out["probability_meaning"] = (
+        "条件概率：给定某条件下的历史胜率/lift；引用必须说明「在 X 条件下」，"
+        "不得裸用数值（见 chain/probability_semantics）")
     return out

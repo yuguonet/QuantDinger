@@ -534,8 +534,8 @@ def _non_data_ranges(text: str) -> list:
 # 与文件头「数值词法只有一套 `_NUM_FULL_RE`」自相矛盾：模型真实写出的
 # `[算式:219,636,530.94÷1e8≈2.20]` 5/5 被判「算式格式不支持或无效」→ 重写死循环。
 _FORMULA_NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+")
-_F_REL_TOL_ABS = 0.05
-_F_REL_TOL_REL = 0.005
+# 注：算式等式偏差匹配现统一走 numbers_match（allow_pct_scale=True），
+# 原 _F_REL_TOL_ABS/_F_REL_TOL_REL 已无引用，于 2027-01-01 清理。
 
 
 def _f_tokenize(s: str):
@@ -549,6 +549,18 @@ def _f_tokenize(s: str):
     归一化到 ASCII '-' 后走原有解析，不改变求值语义。
     """
     s = str(s).replace("−", "-").replace("–", "-").replace("—", "-")
+    # 2027-01-01 修复：截断算式正文里夹带的中文来源说明——模型常把来源写进
+    # [算式:…] 正文（如 "(1−0.2664)×100=73.4%，来源 predict_direction_prob"），
+    # 旧实现遇到「，」「来」等非数学字符即返回 None ⇒ 整条算式判「格式不支持」
+    # ⇒ verify_spans L2b 失败 ⇒ grounding_failed。只取开头的合法数学字符前缀，
+    # 来源说明丢弃（来源应由 [工具名#N] 标注，不属于算式本体）。
+    _allowed = set("0123456789.+-×*/÷()=≈%亿万千,eE \t")
+    _end = 0
+    for _i, _ch in enumerate(s):
+        if _ch not in _allowed:
+            break
+        _end = _i + 1
+    s = s[:_end]
     toks = []
     i, n = 0, len(s)
     while i < n:
@@ -692,6 +704,22 @@ def _eval_formula(body: str, corpus_vals: list):
     if not toks:
         return "算式格式不支持或无效", None
     rel = [k for k, t in enumerate(toks) if t[0] == "rel"]
+    if len(rel) == 0:
+        # 2027-01-01 修复：纯表达式算式（无 =/≈，如 "(17.53−16.72)/(16.72−15.72)"）
+        # ——模型把等式结果写在正文外部、算式只给推导过程。旧实现要求恰好一个
+        # 关系符 ⇒ 判「格式不支持」⇒ grounding_failed。这里只求值 + 校验输入
+        # 操作数在语料，结果值供概率对账（_formula_prob_values）；正文外部的
+        # 结果数字由 L2a 兜底溯源，不在这里重复校验。
+        try:
+            v, ins = _f_eval(toks)
+        except (OverflowError, ValueError):
+            return "算式格式不支持或无效", None
+        for val, is_scale in ins:
+            if is_scale or val == 1.0:
+                continue
+            if not _operand_grounded(val, corpus_vals):
+                return "输入操作数不在语料（%.6g）" % val, None
+        return None, v
     if len(rel) != 1:
         return "算式格式不支持或无效", None
     k = rel[0]
@@ -714,7 +742,11 @@ def _eval_formula(body: str, corpus_vals: list):
     elif right_lit:                             # 表达式 = A（或 ≈ A）
         result, inputs, calc = rv, li, lv
     else:
-        if abs(lv - rv) > max(_F_REL_TOL_ABS, _F_REL_TOL_REL * max(abs(lv), abs(rv))):
+        # 2027-01-01 修复：等式两边匹配改用 numbers_match(allow_pct_scale=True)
+        # ——模型写 "(1−0.2664)×100=73.4%" 时右边 73.4% 被 _f_tokenize 除以 100
+        # 归一成 0.734，左边算出 73.36，旧实现硬比 abs 差 ⇒ 判「重算偏差」⇒ 失败。
+        # numbers_match 会试 a vs b/100（73.36 vs 73.4）⇒ 匹配，与 L2a 比例门同口径。
+        if not numbers_match(lv, rv, allow_pct_scale=True):
             return "重算偏差（%.4f vs %.4f）" % (lv, rv), None
         result, inputs, calc = lv, li + ri, rv
     for v, is_scale in inputs:
@@ -722,7 +754,7 @@ def _eval_formula(body: str, corpus_vals: list):
             continue
         if not _operand_grounded(v, corpus_vals):
             return "输入操作数不在语料（%.6g）" % v, None
-    if abs(result - calc) > max(_F_REL_TOL_ABS, abs(result) * _F_REL_TOL_REL):
+    if not numbers_match(result, calc, allow_pct_scale=True):
         return "重算偏差（%.4f vs %.4f）" % (result, calc), None
     return None, result
 

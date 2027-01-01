@@ -35,16 +35,30 @@ resolve_due_claims / domain_calib）都在，却没有任何一道门管「没�
 （按 0.5pp 容差覆盖两位小数/百分号形态），找不到 ⇒ 与缺件同走定向修复，提示改为
 情景推演或删数字。`(把握%)` 是模型自报的 heuristic confidence（契约明示不是标定
 概率、不进 Brier），不参与数值对账（否则会把契约允许的定性把握度误杀）。
+
+【P2-1（2027-01-01）：pre_plan 注入历史命中率参考】盘后自动刷新的
+`chain.accuracy_baseline` 物化为 `data/metrics/accuracy_baseline.json`（含 by_domain
+命中率），但此前没有任何卡片在决策前把它告诉模型——模型对系统自身历史表现
+毫无感知。本卡新增 `pre_plan` hook 注入当前域命中率，口径：
+  · 只读 `accuracy_baseline.read_latest()`，不写库、不触发 LLM；
+  · fail-open：快照缺失 / 无域数据 / 有效样本(hit+miss) < 30 ⇒ 不注入；
+  · 进程内 TTL 缓存 600s（盘后一天一变，与 regime_winrate 同哲学）；
+  · env `QD_CARD_PREDICTION_BASELINE=0` 可单独关闭注入（不影响 pre_deliver 校验）。
+注入文本明确标注「非本轮个股依据」，避免模型把历史命中率当成本股预测。
 """
 from __future__ import annotations
 
+import os
 import re
+import threading
+import time
 from typing import Any, Dict, List
 
 from ..runtime import Effect
+from ...chain.probability_semantics import ProbabilityKind, enters_brier
 
 __all__ = ["snapshot", "_forecast_elements", "_untraced_calibrated_probs",
-           "_on_pre_deliver", "register"]
+           "_on_pre_plan", "_on_pre_deliver", "register"]
 
 # 触发词：只认**明确多空**判断（中性/震荡是状态描述，不构成预测，不触发核对）
 _DIR_RE = re.compile(r"看多|看涨|偏多|做多|看空|看跌|偏空")
@@ -177,7 +191,7 @@ def _prob_in_corpus(value: float, corpus: str) -> bool:
 def _untraced_calibrated_probs(text: str, corpus: str) -> List[Dict[str, Any]]:
     """`calibrated` 概率（P(T+N涨)=x）中无法在本轮工具语料溯源的那些。
 
-    只看 `kind == "calibrated"`（标定概率，唯一进 Brier 的源）：它声称来自工具观测，
+    只看 `enters_brier(kind)`（=calibrated，唯一进 Brier 的源，见 chain/probability_semantics）：它声称来自工具观测，
     编造就是编数据。`heuristic_confidence`（`(把握65%)`）是模型自报的把握度，
     契约明示不是标定概率，不参与数值对账。
 
@@ -203,6 +217,80 @@ def _untraced_calibrated_probs(text: str, corpus: str) -> List[Dict[str, Any]]:
     return out
 
 
+# ─────────────────────── P2-1: pre_plan 历史命中率注入 ───────────────────────
+_BASELINE_TTL = 600.0      # 盘后一天一变；与 regime_winrate 同哲学
+_BASELINE_MIN_N = 30       # 有效样本(hit+miss)低于此不注入：样本不足的数字会误导模型
+_baseline_cache: Dict[str, Any] = {"ts": 0.0, "data": {}}
+_baseline_lock = threading.Lock()
+
+
+def _read_baseline() -> Dict[str, Any]:
+    """带 TTL 的 accuracy_baseline 快照读取（fail-open：失败返回 {}，不抛）。"""
+    now = time.time()
+    if _baseline_cache["ts"] and (now - _baseline_cache["ts"]) < _BASELINE_TTL:
+        return _baseline_cache["data"]
+    with _baseline_lock:
+        if _baseline_cache["ts"] and (now - _baseline_cache["ts"]) < _BASELINE_TTL:
+            return _baseline_cache["data"]
+        try:
+            from ...chain.accuracy_baseline import read_latest
+            data = read_latest() or {}
+        except Exception:
+            data = {}
+        _baseline_cache["data"] = data
+        _baseline_cache["ts"] = now
+        return data
+
+
+def _baseline_hint(ctx: dict) -> str:
+    """构造历史命中率注入文本；无数据 / 样本不足 ⇒ 空串（沉默，不给误导性数字）。"""
+    data = _read_baseline()
+    if not data:
+        return ""
+    domains = (ctx or {}).get("domains") or []
+    domain = domains[0] if domains else ""
+    by_dom = data.get("by_domain") or {}
+    overall = data.get("overall") or {}
+    target = by_dom.get(domain) if domain else None
+    if not isinstance(target, dict) or target.get("win_rate") is None:
+        target = overall          # 当前域无数据 ⇒ 回退全样本口径
+    if not isinstance(target, dict):
+        return ""
+    wr = target.get("win_rate")
+    hit = int(target.get("hit") or 0)
+    miss = int(target.get("miss") or 0)
+    n = hit + miss
+    if wr is None or n < _BASELINE_MIN_N:
+        return ""
+    as_of = data.get("as_of_date") or ""
+    scope = f"{domain}域" if domain else "全样本"
+    return (
+        f"【历史命中率参考】截至 {as_of}，{scope}预测命中 {wr:.1%}"
+        f"（{hit}/{n}，partial/undecidable 不计分母；"
+        f"数据源=盘后自动刷新的 accuracy_baseline）。"
+        f"这是系统历史表现，非本轮个股依据，请结合当轮数据独立判断。"
+    )
+
+
+def _on_pre_plan(ctx: dict) -> List[Effect]:
+    """pre_plan 注入：当前域历史命中率（样本不足则沉默）。"""
+    if (os.getenv("QD_CARD_PREDICTION_BASELINE", "1") or "1").strip().lower() in (
+            "0", "off", "false"):
+        return []
+    text = _baseline_hint(ctx)
+    if not text:
+        return [Effect("metric", {"metric": "prediction_baseline_injected",
+                                   "value": 0.0, "window": "run",
+                                   "card_id": "prediction", "card_version": 2,
+                                   "reason": "no_data"})]
+    return [
+        Effect("inject_context", text),
+        Effect("metric", {"metric": "prediction_baseline_injected",
+                          "value": 1.0, "window": "run",
+                          "card_id": "prediction", "card_version": 2}),
+    ]
+
+
 def _on_pre_deliver(ctx: dict) -> List[Effect]:
     text = str((ctx or {}).get("message") or "")
     if not text.strip():
@@ -223,7 +311,7 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     if _untraced:
         _vals = "、".join(
             ("P(T+%s涨)=%s" % (m.get("horizon") or "?", m.get("value"))
-             if str(m.get("kind") or "") == "calibrated"
+             if enters_brier(m.get("kind"))
              else "P(次日涨幅>7%或涨停)=%s" % m.get("value"))
             for m in _untraced[:3])
         missing.append(
@@ -233,7 +321,7 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
     try:
         from ...chain.claims import probability_mentions
         _low = [m for m in probability_mentions(text)
-                if str(m.get("kind") or "") == "heuristic_confidence"
+                if str(m.get("kind") or "") == ProbabilityKind.HEURISTIC_CONFIDENCE.value
                 and float(m.get("value") or 1.0) < 0.5]
     except Exception:
         _low = []
@@ -264,4 +352,5 @@ def _on_pre_deliver(ctx: dict) -> List[Effect]:
 
 
 def register(rt, card) -> None:
+    rt.register(card, "pre_plan", _on_pre_plan, priority=42)
     rt.register(card, "pre_deliver", _on_pre_deliver, priority=45)

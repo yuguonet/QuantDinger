@@ -27,7 +27,7 @@ from ._observe import _resolve_run_id
 logger = logging.getLogger(__name__)
 
 
-_RESERVED_HELPERS = ("call_tool", "tools", "parallel_call")
+_RESERVED_HELPERS = ("call_tool", "tools", "parallel_call", "gate_stats")
 
 
 def _preclean_reserved_assignment(code: str,
@@ -197,10 +197,11 @@ class CodeCallTool(BaseTool):
             "Execute Python for composition, exact calculation, batch reads and codebase inspection. "
             "★ Plan the full retrieval list first (all codes/fields/periods/conditions), then write "
             "the COMPLETE logic in ONE snippet: fire ALL independent reads/searches/tool calls "
-            "**concurrently** with `parallel_call([(name, params), ...])` (runs in parallel, "
-            "returns results in input order) — do NOT wrap independent calls in try/except and run "
-            "them one by one. Only call sequentially when a later call depends on a previous "
-            "result. "
+            "**concurrently** — either `parallel_call([(name, params), ...])` or your own "
+            "`concurrent.futures` pool, whichever is clearer. Do NOT wrap independent calls in "
+            "try/except and run them one by one. Only call sequentially when a later call depends "
+            "on a previous result. Concurrency is capped process-wide by the runner regardless of "
+            "how you write it, so you never need to tune `max_workers` to be safe. "
             "Print ONLY the final compact result you will cite (one line per item, only the "
             "fields you will reference). NEVER truncate a long result with `[:N]` and print it. "
             "The current cwd is the run workspace; nested tool outputs are saved under "
@@ -214,8 +215,9 @@ class CodeCallTool(BaseTool):
             "Pre-injected helpers: `tools.<tool_name>(**params)` returns parsed data "
             "(dict/list/str) and raises on failure; `dir(tools)` lists available tool names; "
             "`parallel_call(specs, max_workers=None)` runs multiple `(name, params)` calls "
-            "concurrently and returns a list of `call_tool`-style result dicts in input order; "
-            "e.g. `rs = parallel_call([('tool_a', {'x': 1}), ('tool_b', {'y': 2})])`. "
+            "concurrently and returns a list of `call_tool`-style result dicts in input order "
+            "(a convenience: ordering + per-item failure isolation); `gate_stats()` reports the "
+            "observed concurrency cap. "
             "The `parallel_call` / `call_tool` helpers are accessible as bare globals AND as "
             "`tools.parallel_call` / `tools.call_tool` (both spellings work). "
             "Every tool is also callable as `call_tool(name, **params)`, which never raises and "
@@ -358,8 +360,9 @@ class CodeCallTool(BaseTool):
             output.append("error: " + error)
         if success and len(call_rows) == 1 and "parallel_call" not in code:
             output.append(
-                "提示：本次 snippet 只调用了 1 个工具。若还有互不依赖的取数，下一次请把多个 "
-                "(工具, 参数) 放进同一个 snippet 的 parallel_call([...]) 批量执行，不要逐个工具分开调。")
+                "提示：本次 snippet 只调用了 1 个工具。若还有互不依赖的取数，下一次请在同一个 "
+                "snippet 里并发执行多个工具调用（parallel_call([...]) 或自建线程池均可），"
+                "不要逐个工具分开调。")
         if preview:
             output.extend(["output_preview (head+tail):", preview])
             if preview_capped:

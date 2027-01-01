@@ -210,11 +210,18 @@ def _bar_is_today(last_bar_date=None, last_bar_ts=None, now=None) -> bool:
 
 def volume_ratio_summary(vols: List[float], last_bar_date=None, last_bar_ts=None,
                          daily: bool = True, now=None) -> Dict[str, Any]:
-    """近5日均量 + 量比，盘中自动做交易时间归一化（口径见本节头注释）。
+    """近5日均量 + 前5日均量 + 量比，盘中自动做交易时间归一化（口径见本节头注释）。
 
-    返回键：vol_ma5 / vol_ratio / vol_ratio_normalized；窗口不足 → **不给键**
-    （缺就是缺，不回落 0）。盘中模式基准取今天之前 5 根**完整**日线（
-    vol_ma5 语义 = 近5个完整交易日均量），完整日不足 5 根则不给量比。
+    返回键：vol_ma5 / vol_ma5_prev / vol_ratio / vol_ratio_normalized；
+    窗口不足 → **不给键**（缺就是缺，不回落 0）。盘中模式基准取今天之前
+    5 根**完整**日线（vol_ma5 语义 = 近5个完整交易日均量），完整日不足
+    5 根则不给量比。
+      · vol_ma5      = 近 5 个完整交易日均量；
+      · vol_ma5_prev = vol_ma5 基准再往前 5 根的均量（量能缩/放量的对比基准）。
+        2027-01-01 增补：实测模型会自行从逐根 K 线算出这个值且算得对
+        （如真实 2.367 亿写成 2.37 亿），但工具输出缺该聚合值的文本形式，
+        数字溯源校验找不到来源 ⇒ 误判编造 ⇒ 答复被拦。给现成聚合值后，
+        模型直接引用、grounding 也能溯源。再往前不足 5 根则不给该键。
     """
     out: Dict[str, Any] = {}
     n = len(vols)
@@ -226,12 +233,15 @@ def volume_ratio_summary(vols: List[float], last_bar_date=None, last_bar_ts=None
                         and 0.0 < frac < 1.0)
     if intraday_partial:
         base = vols[-6:-1] if n >= 6 else []      # 今天之前的 5 根完整日线
+        prev = vols[-11:-6] if n >= 11 else []    # 再往前 5 根（vol_ma5_prev 基准）
         if len(base) < 5 or sum(base) <= 0:
             return out
         avg5 = sum(base) / 5.0
         out["vol_ma5"] = round(avg5, 0)
         out["vol_ratio"] = round((vols[-1] / frac) / avg5, 3)
         out["vol_ratio_normalized"] = True
+        if len(prev) == 5 and sum(prev) > 0:
+            out["vol_ma5_prev"] = round(sum(prev) / 5.0, 0)
     else:
         if n < 5:
             return out
@@ -240,6 +250,8 @@ def volume_ratio_summary(vols: List[float], last_bar_date=None, last_bar_ts=None
         if avg5 > 0:
             out["vol_ratio"] = round(vols[-1] / avg5, 3)
             out["vol_ratio_normalized"] = False
+        if n >= 10 and sum(vols[-10:-5]) > 0:
+            out["vol_ma5_prev"] = round(sum(vols[-10:-5]) / 5.0, 0)
     return out
 
 
