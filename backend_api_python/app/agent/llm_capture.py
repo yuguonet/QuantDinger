@@ -21,6 +21,11 @@
     messages 深拷贝 + 总耗时 + TokenStats 差分 + 结果/异常 + 调用方归因 + 输出内容。
   · Level 2（HTTP 尝试级）：patch openai SDK `Completions.create` ——
     tenacity 每次重试的计时 + 异常 + **服务端 usage 真值**（对拍计费）。
+  · Level 2 异步（2027-01-01 补）：patch `AsyncCompletions.create` —— SDK 主循环
+    用 `AsyncOpenAI`，同步 L1/L2 都拦不到 ⇒ 主循环调用一个都不落盘（实测 jsonl
+    只剩 meta）。类层 patch 且安装时机（`maybe_install` 在 `QDAgentService.__init__`）
+    早于任何 `build_sdk_model` ⇒ `qd_sdk/reasoning.py` 实例层 wrap 捕获的 `orig`
+    已是 patch 版，必命中。一次调用同时落 logical + http 两条，与同步口径一致。
   两級用 threading.local 的 seq 关联：Level1 进入时压栈，Level2 直接读栈顶，
   ⇒ 重试可与逻辑调用一一对应（原 tmp 探针靠时间邻近配对，不可靠）。
 
@@ -54,7 +59,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +163,60 @@ def _env_snapshot() -> dict:
             # API key 只留长度，防泄进日志/交付物
             snap[k] = ("<len:%d>" % len(v)) if "KEY" in k else v
     return snap
+
+
+def _augment_from_resp(resp: Any, rec_logical: dict, rec_http: dict) -> None:
+    """从 ChatCompletion 响应抽取 usage / 正文 / 工具调用，回填两条记录。
+
+    best-effort：取不到的字段留空，绝不抛错。流式 resp 是异步生成器（无
+    usage/choices）⇒ 自然跳过，且不消费流本身（patch 透传返回值）。
+    与同步 L1/L2 字段对齐：logical 拿 token_usage / resp_content* /
+    resp_tool_call*，http 拿 usage / resp_id / finish_reason。
+    """
+    usage = getattr(resp, "usage", None)
+    if usage is not None:
+        pt = getattr(usage, "prompt_tokens", None)
+        ct = getattr(usage, "completion_tokens", None)
+        rec_http["usage"] = {
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": getattr(usage, "total_tokens", None),
+        }
+        # 与 L1 token_usage 字段对齐（cache 未上报 → None，不写 0 误导命中率）
+        rec_logical["token_usage"] = {
+            "input_tokens": pt, "output_tokens": ct,
+            "cache_read_tokens": None, "cache_creation_tokens": None,
+        }
+    rec_http["resp_id"] = getattr(resp, "id", None)
+    choices = getattr(resp, "choices", None) or []
+    if not choices:
+        return
+    ch0 = choices[0]
+    rec_http["finish_reason"] = getattr(ch0, "finish_reason", None)
+    msg = getattr(ch0, "message", None)
+    if msg is None:
+        return
+    content = getattr(msg, "content", None)
+    rec_logical["resp_content_chars"] = len(str(content or ""))
+    if isinstance(content, str) and content:
+        rec_logical["resp_content"] = content[:_MAX_CHARS]
+    tcs = getattr(msg, "tool_calls", None) or []
+    rec_logical["resp_tool_calls"] = len(tcs)
+    if not tcs:
+        return
+    names, details = [], []
+    for tc in tcs:
+        fn = getattr(tc, "function", None)
+        if fn is None and isinstance(tc, dict):
+            fn = tc.get("function") or {}
+        is_dict_fn = isinstance(fn, dict)
+        nm = (fn or {}).get("name") if is_dict_fn else getattr(fn, "name", None)
+        args = (fn or {}).get("arguments") if is_dict_fn else getattr(fn, "arguments", None)
+        tc_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+        names.append(nm)
+        details.append({"id": tc_id, "name": nm, "arguments": str(args or "")[:_MAX_CHARS]})
+    rec_logical["resp_tool_call_names"] = names
+    rec_logical["resp_tool_call_details"] = details
 
 
 _INSTALLED_PATH: Optional[str] = None   # P1-7（2026-12-14）：进程级幂等标记——二次 maybe_install 直接跳过
@@ -310,6 +369,84 @@ def install_hooks(out_path: str, level: str = "12") -> bool:
 
         Completions.create = patched_create
         installed.append("L2")
+
+    # Level 2 异步：SDK 主循环走 AsyncOpenAI → AsyncCompletions.create，同步 L1/L2
+    # 都拦不到。类层 patch；_qd_cap_async 防重复装。安装时机早于 build_sdk_model
+    # （maybe_install 在 QDAgentService.__init__）⇒ reasoning 实例层 wrap 捕获的
+    # orig 已是本 patch 版，必命中。一次调用同时落 logical + http 两条。
+    if "2" in level:
+        try:
+            from openai.resources.chat.completions import AsyncCompletions
+        except Exception:
+            AsyncCompletions = None
+        if AsyncCompletions is not None and not getattr(AsyncCompletions, "_qd_cap_async", False):
+            _orig_async_create = AsyncCompletions.create
+
+            async def _patched_async_create(self, *args, **kwargs):
+                global _CALL_SEQ
+                t0 = time.perf_counter()
+                model = kwargs.get("model") or (args[0] if args else "")
+                stream = bool(kwargs.get("stream"))
+                n_msgs = len(kwargs.get("messages") or [])
+                # 深拷贝入站：异步调用返回前 messages 虽不会被改，但复放要忠实快照
+                msgs_snap = copy.deepcopy(list(kwargs.get("messages") or []))
+                tools_snap = copy.deepcopy(kwargs.get("tools")) if kwargs.get("tools") else None
+                with _LOCK:
+                    _CALL_SEQ += 1
+                    seq = _CALL_SEQ
+                _stack_push(seq)
+                rec_logical = {
+                    "event": "llm_logical_call",
+                    "seq": seq,
+                    "thread": threading.current_thread().name,
+                    "caller": _caller_frame(),
+                    "model": model,
+                    "stream": stream,
+                    "msg_count": n_msgs,
+                    "messages": msgs_snap,
+                    "kwargs_tools": tools_snap,
+                    "kwargs_tool_choice": kwargs.get("tool_choice"),
+                    "transport": "async",
+                }
+                rec_http = {
+                    "event": "llm_http_attempt",
+                    "seq": seq,
+                    "thread": threading.current_thread().name,
+                    "model": model,
+                    "stream": stream,
+                    "msg_count": n_msgs,
+                    "max_tokens": kwargs.get("max_tokens"),
+                    "transport": "async",
+                }
+                try:
+                    resp = await _orig_async_create(self, *args, **kwargs)
+                    rec_logical["outcome"] = "ok"
+                    rec_http["outcome"] = "ok"
+                    try:
+                        _augment_from_resp(resp, rec_logical, rec_http)
+                    except Exception:
+                        pass
+                    return resp
+                except BaseException as e:
+                    rec_logical["outcome"] = "error"
+                    rec_logical["error"] = "%s: %s" % (type(e).__name__, str(e)[:500])
+                    rec_http["outcome"] = "error"
+                    rec_http["error"] = "%s: %s" % (type(e).__name__, str(e)[:300])
+                    raise
+                finally:
+                    _stack_pop()
+                    elapsed = round(time.perf_counter() - t0, 3)
+                    rec_logical["elapsed_s"] = elapsed
+                    rec_http["elapsed_s"] = elapsed
+                    try:
+                        _append(out_path, rec_logical)
+                        _append(out_path, rec_http)
+                    except Exception:
+                        pass
+
+            AsyncCompletions.create = _patched_async_create
+            AsyncCompletions._qd_cap_async = True
+            installed.append("L2a")
 
     if installed:
         logger.info("[llm_capture] hooks %s -> %s", "+".join(installed), out_path)

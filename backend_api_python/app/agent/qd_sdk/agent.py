@@ -29,6 +29,7 @@ from agents import Agent, RunConfig, Runner
 from agents.lifecycle import AgentHooksBase
 
 from ..chain.run_status import RunStatus
+from ..llm import emit_llm_profile, next_llm_seq
 from ..log import logger
 from .cards import make_pre_action_guardrail
 from .deliver_repair import apply_pre_deliver_gate
@@ -42,7 +43,22 @@ class _SdkStopRequested(Exception):
 
 class _SdkStopHooks(AgentHooksBase):
     """F1 修 D1：SDK Runner 无 step 边界钩子，借 on_llm_start 在 LLM 轮
-    边界查停止位，命中即中断当前 run。"""
+    边界查停止位，命中即中断当前 run。
+
+    【LLM 调用画像（2026-01-01 增补）】SDK 主循环（规划/取数/收尾）的 LLM 调用走
+    `Runner.run_sync` 内部的 `OpenAIChatCompletionsModel`，**不经过** `llm.get_model()`
+    的 `_wrap_query_logging` ⇒ 这些调用从不打 `[LLM #N]` 画像（日志只看到 complete()
+    的 3 次，实际 5~6+）。这里在 on_llm_start 记 t0/输入消息数，on_llm_end 用与 mimo
+    路径**同一计数器**（`next_llm_seq`）+ **同一格式化函数**（`emit_llm_profile`）
+    补打画像，两条出口口径完全一致。整段 fail-open：埋点任何异常绝不阻断 run。
+    """
+
+    def __init__(self):
+        super().__init__()
+        # per-call 状态按 context id 键控：同一次 LLM 调用的 start/end 共享同一 context；
+        # 主代理与子代理（actor）的 context 不同 ⇒ 各自独立计时，互不串扰。
+        self._t0: dict = {}
+        self._n_msgs: dict = {}
 
     async def on_llm_start(self, context, agent, system_prompt, input_items):
         try:
@@ -53,6 +69,51 @@ class _SdkStopHooks(AgentHooksBase):
         except _SdkStopRequested:
             raise
         except Exception:  # noqa: BLE001 —— 探针不阻断 run（fail-open）
+            pass
+        # 画像埋点：记录本轮起点与输入消息数（context id 作键，end 时取走）
+        try:
+            _k = id(context)
+            self._t0[_k] = _time.perf_counter()
+            self._n_msgs[_k] = len(input_items or [])
+        except Exception:  # noqa: BLE001 —— 埋点 fail-open
+            pass
+
+    async def on_llm_end(self, context, agent, response):
+        # 与 mimo `_log_llm_call` 同口径：seq 全局递增、tokens 取本次单响应计量。
+        try:
+            _k = id(context)
+            t0 = self._t0.pop(_k, None)
+            n_msgs = self._n_msgs.pop(_k, 0)
+            elapsed = (_time.perf_counter() - t0) if t0 is not None else 0.0
+            seq = next_llm_seq()
+            # 模型名：agent.model 是 SDK model 实例，其 .model 是名字字符串
+            name = str(getattr(getattr(agent, "model", None), "model", "") or "")
+            # build_sdk_model 未开流式 ⇒ 恒 False（与 mimo 路径 stream 字段同口径）
+            stream_on = False
+            # usage：ModelResponse.usage 是本次单响应计量（非累计；_note_usage 读的是
+            # RunResult.context_wrapper.usage 累计值，两者不同源）
+            u = getattr(response, "usage", None)
+            d_in = int(getattr(u, "input_tokens", 0) or 0) if u is not None else 0
+            d_out = int(getattr(u, "output_tokens", 0) or 0) if u is not None else 0
+            d_cache = None
+            if u is not None:
+                det = getattr(u, "input_tokens_details", None)
+                if det is not None:
+                    d_cache = int(getattr(det, "cached_tokens", 0) or 0)
+            # 本轮模型请求调用的工具名（best-effort；FunctionToolCall 带 .name，其余无）
+            tool_names = ""
+            try:
+                _names = []
+                for it in (getattr(response, "output", None) or []):
+                    _n = getattr(it, "name", None)
+                    if _n:
+                        _names.append(str(_n))
+                tool_names = ", ".join(_names)
+            except Exception:  # noqa: BLE001
+                tool_names = ""
+            emit_llm_profile(seq, name, stream_on, elapsed, n_msgs,
+                             0, tool_names, d_in, d_out, d_cache, "")
+        except Exception:  # noqa: BLE001 —— 画像埋点绝不阻断 run
             pass
 
 

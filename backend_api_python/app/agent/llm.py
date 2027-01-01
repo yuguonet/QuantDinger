@@ -376,6 +376,60 @@ _LLM_CALL_SEQ = 0
 _SEQ_LOCK = threading.Lock()   # P1-9（2026-12-14）：_LLM_CALL_SEQ += 1 多 worker 并发必漂移；加锁
 
 
+def next_llm_seq() -> int:
+    """取一个全局递增的 LLM 调用序号。
+
+    mimo `Model.query`（经 `_wrap_query_logging`）与 SDK Runner（经
+    `_SdkStopHooks.on_llm_end`）共用同一计数器，保证两条出口的画像行序号
+    连续、不重复、不漂移（多 worker 并发也由 `_SEQ_LOCK` 保护）。
+    """
+    global _LLM_CALL_SEQ
+    with _SEQ_LOCK:
+        _LLM_CALL_SEQ += 1
+        return _LLM_CALL_SEQ
+
+
+def emit_llm_profile(seq: int, name: str, stream_on: bool, elapsed_s: float,
+                     n_msgs: int, attempts: int, tool_names: str,
+                     d_in: int, d_out: int, d_cache: Optional[int], err: str) -> None:
+    """组装并打印一次 [LLM #N] 调用画像（纯函数，不读 model 状态）。
+
+    mimo `complete()` 路径与 SDK Runner 路径共用本函数 + 同一计数器，
+    保证两条出口的画像口径完全一致。d_cache=None 表示 cache 未上报
+    （不写 0，否则会把命中率算成 0% 误导排障）。
+    """
+    try:
+        total = d_in + d_out
+        rate = (d_out / elapsed_s) if elapsed_s > 0 and d_out else 0.0
+        cache_part = "n/a"
+        if d_cache is not None and d_in > 0:
+            cache_part = "%s (%.1f%%)" % (f"{d_cache:,}", 100.0 * d_cache / d_in)
+        bar = "=" * 72
+        # attempts>1 打醒目标记：这就是「超时/空回复 → tenacity 全量重发」
+        att_part = ""
+        if attempts:
+            att_part = " attempt=%d" % attempts
+            if attempts > 1:
+                att_part += " [!]重试"
+        lines = [
+            bar,
+            "[LLM #%d] %s stream=%s elapsed=%.2fs msgs=%d%s%s%s" % (
+                seq, name, stream_on, elapsed_s, n_msgs,
+                att_part,
+                (" tools=[%s]" % tool_names) if tool_names else "",
+                ("  ERR=" + err) if err else ""),
+        ]
+        # 2026-12-29 收紧：输入/输出字符数对排障无信息量，去掉；工具名并入首行，
+        # 一眼看清本轮 LLM 调了什么（尤其 code_call/read_artifact 的步数膨胀）。
+        lines.append(
+            "  tokens: prompt=%s  completion=%s  total=%s  cache_read=%s  (%.1f tok/s out)" % (
+                f"{d_in:,}", f"{d_out:,}", f"{total:,}", cache_part, rate))
+        lines.append(bar)
+        logger.info("\n".join(lines))
+    except Exception:
+        pass
+
+
 def _snap_tokens(model: Any) -> tuple[int, int, Optional[int]]:
     """token_stats 快照 (input, output, cache_read)；cache 未上报 → None。
 
@@ -403,36 +457,12 @@ def _log_llm_call(model: Any, seq: int, messages: Sequence[dict],
         d_in, d_out = max(0, inp1 - inp0), max(0, out1 - out0)
         # cache 任一侧未上报 → None（别写 0，会把命中率算成 0% 误导）
         d_cache = None if (cache0 is None or cache1 is None) else max(0, cache1 - cache0)
-        total = d_in + d_out
         cfg = getattr(model, "config", None)
         name = str(getattr(cfg, "model_name", "") or "")
         stream_on = bool((getattr(cfg, "model_kwargs", None) or {}).get("stream"))
-        rate = (d_out / elapsed_s) if elapsed_s > 0 and d_out else 0.0
-        cache_part = "n/a"
-        if d_cache is not None and d_in > 0:
-            cache_part = "%s (%.1f%%)" % (f"{d_cache:,}", 100.0 * d_cache / d_in)
-        bar = "=" * 72
-        # attempts>1 打醒目标记：这就是「超时/空回复 → tenacity 全量重发」
-        att_part = ""
-        if attempts:
-            att_part = " attempt=%d" % attempts
-            if attempts > 1:
-                att_part += " [!]重试"
-        lines = [
-            bar,
-            "[LLM #%d] %s stream=%s elapsed=%.2fs msgs=%d%s%s%s" % (
-                seq, name, stream_on, elapsed_s, len(list(messages or [])),
-                att_part,
-                (" tools=[%s]" % tool_names) if tool_names else "",
-                ("  ERR=" + err) if err else ""),
-        ]
-        # 2026-12-29 收紧：输入/输出字符数对排障无信息量，去掉；工具名并入首行，
-        # 一眼看清本轮 LLM 调了什么（尤其 code_call/read_artifact 的步数膨胀）。
-        lines.append(
-            "  tokens: prompt=%s  completion=%s  total=%s  cache_read=%s  (%.1f tok/s out)" % (
-                f"{d_in:,}", f"{d_out:,}", f"{total:,}", cache_part, rate))
-        lines.append(bar)
-        logger.info("\n".join(lines))
+        emit_llm_profile(seq, name, stream_on, elapsed_s,
+                         len(list(messages or [])), attempts, tool_names,
+                         d_in, d_out, d_cache, err)
     except Exception:
         pass
 
@@ -480,10 +510,7 @@ def _wrap_query_logging(model: Any) -> Any:
     attempt_state = _instrument_create_counter(model)
 
     def query_with_log(messages, **kwargs):
-        global _LLM_CALL_SEQ
-        with _SEQ_LOCK:
-            _LLM_CALL_SEQ += 1
-            seq = _LLM_CALL_SEQ
+        seq = next_llm_seq()
         t0 = _perf_counter()
         before = _snap_tokens(model)
         attempt_state.n = 0

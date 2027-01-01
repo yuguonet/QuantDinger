@@ -263,9 +263,8 @@ class CodeCallTool(BaseTool):
         job_dir = create_artifact_dir(run_id, prefix="code_call")
         workspace = workspace_root(run_id, create=True)
         snippet_meta = write_artifact_text(job_dir / "snippet.py.txt", code)
-        # 2026-12-29：生成的代码在执行前先落盘并打一行日志，便于 CLI 调试时
-        # 直接定位到 tmp 里的 job 目录（snippet.py.txt 即生成代码）。
-        logger.info("[code_call] 生成代码落盘 job=%s（snippet.py.txt）", job_dir)
+        # snippet.py.txt 即本次生成的原始代码；job 目录与执行结果由下方"完成"
+        # 日志统一打出，不再单独打一行"生成代码落盘"（用户判定为噪声，2027-01-01）。
         error = ""
         try:
             executed = _preclean_reserved_assignment(code)
