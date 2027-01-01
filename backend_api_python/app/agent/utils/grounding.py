@@ -539,7 +539,16 @@ _F_REL_TOL_REL = 0.005
 
 
 def _f_tokenize(s: str):
-    """[算式:…] 正文 → token 列表（num/op/rel）；含不认识字符返回 None。"""
+    """[算式:…] 正文 → token 列表（num/op/rel）；含不认识字符返回 None。
+
+    2027-01-01 修复：入口归一化 Unicode 减号——模型（Xing4.1 等）写算式常用
+    U+2212（− MINUS SIGN）/ U+2013（– EN DASH）/ U+2014（— EM DASH）代替
+    ASCII '-'，旧实现 op 集合只认 '-' → 遇到即返回 None → 整个 [算式:…]
+    标注被判「格式不支持或无效」→ verify_spans L2b 失败 → grounding_failed
+    （实测 2027-01-01「分析华胜天成」：(16.72−30.11)/30.11=−44.5% 被误杀）。
+    归一化到 ASCII '-' 后走原有解析，不改变求值语义。
+    """
+    s = str(s).replace("−", "-").replace("–", "-").replace("—", "-")
     toks = []
     i, n = 0, len(s)
     while i < n:
