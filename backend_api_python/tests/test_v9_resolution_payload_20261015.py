@@ -39,6 +39,7 @@ from datetime import date, timedelta
 import pytest
 
 from app.agent.chain import resolver as rs
+from app.agent.domain_packs.finance.resolver import resolve_finance
 
 
 def _raw_kline_result(exit_day: str = "2026-10-09", pnl: float = 1.5,
@@ -82,7 +83,7 @@ def test_resolve_finance_payload_is_json_serializable(monkeypatch):
              "horizon": "T+1", "claim_type": "direction",
              "predicted": {"dir": "bullish"}, "domain": "finance",
              "verify_fail_count": 0}
-    res = rs._resolve_finance(claim, date(2026, 10, 8), use_judge=False)
+    res = resolve_finance(claim, date(2026, 10, 8), use_judge=False, deps=rs._resolver_deps())
     json.dumps(res, ensure_ascii=False)             # 不抛即过
     assert res["verdict"] == "hit", f"方向一致应判 hit: {res}"
     assert res["actual"]["as_of"] == "2026-10-09"
@@ -149,7 +150,7 @@ def test_delisted_branch_reachable_when_retries_exhausted(monkeypatch):
                                          "as_of": stale, "source": "x",
                                          "hold_days": 1, "hold_days_expected": 1,
                                          "truncated": False, "windows": {}})
-    res = rs._resolve_finance(_stale_claim(fail_n=5), date.today(), use_judge=False)
+    res = resolve_finance(_stale_claim(fail_n=5), date.today(), use_judge=False, deps=rs._resolver_deps())
     assert res["verdict"] == "delisted" and res["verdict_score"] == 0.0, (
         f"重试耗尽+数据陈旧必须判 delisted: {res}")
 
@@ -163,5 +164,5 @@ def test_delisted_branch_not_taken_when_retries_remain(monkeypatch):
                                          "as_of": stale, "source": "x",
                                          "hold_days": 1, "hold_days_expected": 1,
                                          "truncated": False, "windows": {}})
-    res = rs._resolve_finance(_stale_claim(fail_n=1), date.today(), use_judge=False)
+    res = resolve_finance(_stale_claim(fail_n=1), date.today(), use_judge=False, deps=rs._resolver_deps())
     assert res["verdict"] != "delisted", f"重试未尽不能判 delisted: {res}"

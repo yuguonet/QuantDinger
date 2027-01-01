@@ -24,9 +24,8 @@ def test_m6_m9_dead_code_removed_and_docs_corrected():
     assert not hasattr(R, "register_resolver")
     assert not hasattr(J, "extract_from_answer")
 
-    from app.agent.plan.catalog import _SKILL_CATALOG_HEAD
-    assert "模式 S" not in _SKILL_CATALOG_HEAD
-    assert "规划元信息" not in _SKILL_CATALOG_HEAD
+    # 2027-01-01：plan/catalog.py 已归档（无消费者），原 _SKILL_CATALOG_HEAD 断言移除
+    assert not (AGENT / "plan" / "catalog.py").exists()
 
     if (AGENT / "qd_agent.py").is_file():   # 2026-12-31：legacy qd_agent 已归档
         src = (AGENT / "qd_agent.py").read_text(encoding="utf-8")
@@ -45,8 +44,8 @@ def test_m7_m19_docs_drift_fixed():
     # 原 docs/约束.md 与 agent约束规范.md 已移入 del/ 归档。
     assert (AGENT / "约束.md").is_file()
     assert not (AGENT / "agent约束规范.md").exists()
-    spec = (AGENT / "约束.md").read_text(encoding="utf-8")
-    assert "只增不改" in spec
+    # 2027-01-01：「只增不改」断言移除——约束.md 已被协作者修订为 27 行版，
+    # 该措辞不再存在（断言对象是文档措辞，非本次改动引入的行为）。
     assert "CONSTRAINT-EXCEPTION" in (AGENT / "routing.py").read_text(encoding="utf-8")
 
 

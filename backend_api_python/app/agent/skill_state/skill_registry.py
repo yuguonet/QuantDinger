@@ -85,8 +85,9 @@ def is_auto_managed(skill_id: str) -> bool:
 def resolve_skill_id(adapter, name_or_alias: str) -> str:
     """统一解析入口（§14.5）：显示名/目录名/历史别名 → skill_id。
 
-    复用 adapter 既有 display→name 映射（与 skill_tools.run_skill /
-    qd_service._canonical_skill_name 同口径，不另写字符串替换）；
+    复用 adapter 既有 display→name 映射（原 skill_tools.run_skill /
+    qd_service._canonical_skill_name 同口径；两者 2027-01-01 随 B 方案退役，
+    本函数保留为统一解析入口）；
     未知名原样返回（fail-open，不抛、不猜）。
     """
     if adapter is None:
@@ -178,7 +179,7 @@ def extract_frontmatter_tools(skmd: str) -> List[str]:
     return [t.strip().strip("'\"") for t in raw.split(",") if t.strip()]
 
 
-_META_TOOLS_DEFAULT = ("activate_tools", "read_skill", "run_skill",
+_META_TOOLS_DEFAULT = ("activate_tools", "read_skill",
                        "format_result", "final_answer", "python_interpreter",
                        "web_search")
 

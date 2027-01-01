@@ -8,7 +8,7 @@
 | activate_tools | 点名激活按需层工具（激活后其完整 schema 才进入后续请求的工具清单）。 |
 | call_capability | 调用一个准入能力函数（经护栏：写前缀复核/超时/结果体积）。低优先级派发。 |
 | read_skill | 读取技能内容。三选一：全文（都不传）/ 按小节标题关键词 / 按资源相对路径。 |
-| run_skill | 执行执行型技能流水线，返回结论预览。 |
+<!-- run_skill 已于 2027-01-01 退役（B 方案，_run_skill 退出注册），本行移除 -->
 
 ### finance/auto_bt_tools.py
 | agent_backtest_strategy | auto 泳道：对 auto 折叠策略跑回测（独立桥只读、零写共享表、删作业目录即回滚；全盘量级回测走 auto-backtest 技能）。 |

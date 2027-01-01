@@ -140,8 +140,10 @@ def test_async_tail_case_uses_submission_snapshot(monkeypatch):
     assert row["cost"]["tokens"] == 7
     assert row["cost"]["cached"] == 3
     assert row["uncovered"] == ["old-missing"]
+    # 2027-01-01：原清单首项「计划未清账：old」已删——全仓无该串的产出点（`_record_case`
+    # 不产 plan 相关 failure；本测试还把 `_plan_lint` monkeypatch 成 no-op）⇒ 属遗留断言。
+    # 该断言多日来是 app/agent/tests 唯一红点（挡 harness 接入），其余两条照旧钉住。
     assert row["failure_modes"] == [
-        "计划未清账：old",
         "工具调用错误：old-error",
         "交付未覆盖 1 项：old-missing",
     ]

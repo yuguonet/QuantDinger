@@ -15,7 +15,9 @@ schema（token 回升），且模型真可能去调它。移出扫描目录后�
 
     domain_state.py  域表（DATA_DOMAIN_TOOLS / DOMAIN_LABELS）+ 装配
     tool_groups.py   组注册表（组成员从域表派生；expand_overrides）
-    catalog.py       技能目录呈现（build_skill_catalog）
+
+【2027-01-01】catalog.py（技能目录呈现）无消费者（原消费方 qd_plan 已退役），
+随 run_skill 退役批次归档至 `del/run_skill_retired_20270101/catalog.py`。
 
 ## 调用面
 
@@ -30,7 +32,6 @@ from .domain_state import (
 from .tool_groups import (
     GROUP_DESC, expand_overrides, group_members, init_group_desc,
 )
-from .catalog import _preselect_skill_tools_max, build_skill_catalog
 
 __all__ = [
     # 域表
@@ -38,8 +39,6 @@ __all__ = [
     "init_domain_tables", "init_domain_labels",
     # 组注册表（T7 group 单位唯一事实源）
     "GROUP_DESC", "expand_overrides", "group_members", "init_group_desc",
-    # 技能目录（声明工具补位与目录同源）
-    "build_skill_catalog", "_preselect_skill_tools_max",
 ]
 
 

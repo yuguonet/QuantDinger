@@ -51,7 +51,7 @@ _run_sync(message, session_id)
   ├── 4. _prefetch(_run_message, session_id, resolve_info)
   │     ├── _memory_block / _rag_block / fragment_patch
   │     ├── 技能注入两路：① 显式点名扫描（整词、绕闸门）② BM25 auto 段（相关性达标即注入）
-  │     │   [技能目录] 无条件常驻；执行型技能 → 分发卡片 + 声明工具补位
+  │     │   [技能目录] 无条件常驻（执行型技能分发卡片已随 run_skill 退役，见 §3.3）
   │     └── task = 拼接后主任务；prefetch_report 落 trace（trace_prefetch）
   │
   ├── 5. skill_events.record_selection（prefetch 之后，候选快照 = skill_candidates，零 LLM）
@@ -176,7 +176,7 @@ _prefetch（qd_service，run 前一次调用）
   │   [技能目录] 无条件常驻：未注入正文技能逐行「名字：一句话适用场景」；
   │     命中技能正文由 _prefetch 直接注入（渐进式：首段+大纲+路标），
   │     超大技能给「按需读」指针文案（read_skill 文案，工具未注册）
-  ├── 执行型技能 → 分发卡片（run_skill 入口）+ 声明工具补位（prefetch_force_tools）
+  │   （执行型技能分发卡片随 run_skill 于 2027-01-01 B 方案退役，本节仅存历史口径）
   └── 方法论型技能 → 使用场景 + [技能大纲] + [按需读取] 路标
 ```
 
@@ -275,7 +275,10 @@ CardRuntime（cards/runtime.py，宿主钩子总线；qd_sdk/agent.py 内联薄�
 
 **错误处理**：卡异常 → debug/warning fail-open；卡装载失败跳过 + warning；shadow 卡效果必须按 status=="active" 过滤（否则溜进主链）。
 
-### 3.3 技能执行（run_skill → 子进程）
+### 3.3 技能执行（run_skill → 子进程）【已退役，2027-01-01 B 方案】
+
+> run_skill 已退役（`_run_skill` 退出工具面注册）；`exec/skill_params.py` 与
+> `scripts/skill_run.py`（`_run_skill` 子进程依赖）已归档至 `del/`。以下为历史口径。
 
 ```
 run_skill(name, arguments)

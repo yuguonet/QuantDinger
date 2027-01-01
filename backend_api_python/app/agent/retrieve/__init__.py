@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
-"""retrieve — 工具/技能统一检索层（K0 原型）。
+"""retrieve — 检索组件包（web_search / web_ref 等）。
 
-域只是检索先验，不是硬隔阂；见 index.py 头部说明。
+【2027-01-01】index.py（K0 工具检索原型）无消费者，随 run_skill 退役批次归档
+至 `del/run_skill_retired_20270101/retrieve_index.py`；本包只保留在用组件。
 """
-from .index import ToolDoc, ToolIndex, RESIDENT_DEFAULT  # noqa: F401
-
-__all__ = ["ToolDoc", "ToolIndex", "RESIDENT_DEFAULT"]

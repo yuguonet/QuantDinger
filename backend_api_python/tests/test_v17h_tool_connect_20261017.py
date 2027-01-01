@@ -138,7 +138,8 @@ def test_default_derivation_unchanged(monkeypatch):
     """
     from app.agent import qd_config
 
-    assert qd_config.tool_connect("run_skill") == "deferred"
+    # 2027-01-01 B 方案：run_skill 已退役并从默认按需名单移除 ⇒ 派生为 resident
+    assert qd_config.tool_connect("run_skill") == "resident"
     assert qd_config.tool_connect("edit") == "deferred"
     assert qd_config.tool_connect("get_realtime_quote") == "resident"
     monkeypatch.setenv("QD_ON_DEMAND_TOOLS", "")
@@ -151,18 +152,8 @@ def test_default_derivation_unchanged(monkeypatch):
 
 # ── ② 三分组派生（G1）─────────────────────────────────────────────────
 
-def test_disabled_excluded_but_registered(monkeypatch):
-    """disabled：面/目录消失，但注册表与 defs 仍在（回退可救）。"""
-    s = _face_stand(_fn_tools(("fin_tool", "finance"), ("meta_tool", "common")))
-    monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disabled")
-    s._tool_face._sync_tool_tiers()
-    assert "fin_tool" not in s._core_names and "fin_tool" not in s._on_demand_names
-    assert "fin_tool" in s._disabled_names, s._disabled_names
-    assert "fin_tool" in s._defs_by_name, "defs 快照必须保留（execute_action 回退放行）"
-    assert "fin_tool" not in s._tool_face._active_tool_definitions()
-    assert "fin_tool" not in s._tool_face._deferred_names(), "目录（延迟层名单）不得出现 disabled"
-    # meta 不受影响
-    assert "meta_tool" in s._core_names
+# 2027-01-01：原 test_disabled_excluded_but_registered 已移除——`_active_tool_definitions`
+# / `_deferred_names` 随 F4 瘦身退役（分层激活栈整体退役），测试无对象保留。
 
 
 def test_ast_partition_consumes_tool_connect():
@@ -188,17 +179,8 @@ def test_ast_partition_consumes_tool_connect():
 
 
 # ── ④ 快照验收字段（G5）───────────────────────────────────────────────
-
-
-def test_snapshot_invalid_surfaced(monkeypatch):
-    """非法 state 必须透出到快照（审计可见），不是只藏在日志里。"""
-    from app.agent.qd_sdk.tracing import tool_face_snapshot
-
-    s = _face_stand(_fn_tools(("fin_tool", "finance")))
-    monkeypatch.setenv("QD_TOOL_CONNECT", "fin_tool=disable")
-    s._tool_face._sync_tool_tiers()
-    snap = tool_face_snapshot(s)
-    assert "fin_tool=disable" in snap["connect_invalid"], snap
+# 2027-01-01：原 test_snapshot_invalid_surfaced 已移除——`tool_face_snapshot` 随
+# F4 瘦身退役，connect_invalid 登记仍在 qd_config（经 _warn_once 可观测）。
 
 
 # ── ⑤ 四旋钮对账（F17 / A5 / G5）───────────────────────────────────────

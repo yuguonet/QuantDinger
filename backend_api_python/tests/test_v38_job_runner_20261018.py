@@ -8,13 +8,11 @@
   ④ `skill_run` 经 runner 起的子进程超时被杀（真进程，含孙进程finally不执行证据）；
   ⑤ 缺 `last_progress` 退回墙钟且**明示**（不静默）；
   ⑥ bridge 目录/manifest/审计结构未被改动；
-  + D2：run_skill 建作业目录+manifest（running→终态）、child 写 result.json/last_progress、
-        无 job env 时回落旧扁平输出（人工直跑兼容）、非 0 退出抛错、stall env 三态。
+  + D2（2027-01-01 移除）：run_skill 作业目录测试随 skill_run.py 退役归档。
 """
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import subprocess
 import sys
@@ -25,7 +23,6 @@ import pytest
 
 BACKEND = Path(__file__).resolve().parent.parent
 AGENT = BACKEND / "app" / "agent"
-SKILL_RUN = AGENT / "scripts" / "skill_run.py"
 
 
 # ─────────────────────────────────────────────────── 替身与夹具
@@ -231,34 +228,4 @@ def test_stall_env_three_states(monkeypatch):
     assert jr._stall_default() is None                    # 0/负 = 不启用提前杀
     monkeypatch.setenv("QD_JOB_STALL_SECONDS", "abc")
     assert jr._stall_default() is None                    # 非法值不静默生效
-
-
-# ─────────────────────────────────────────────────── D2：skill_run 作业目录
-
-def _load_skill_run():
-    spec = importlib.util.spec_from_file_location("v38_skill_run", SKILL_RUN)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _fake_skill_module():
-    import types
-    return types.SimpleNamespace(debug_strategy=lambda **kw: {"ok": True, "n": 1})
-
-
-def test_child_fallback_flat_output_without_job_env(monkeypatch, tmp_path, capsys):
-    """人工直跑（无 QD_SKILL_JOB_DIR）保持旧扁平输出 —— 不是兜底，是文档化的直跑用法。"""
-    mod = _load_skill_run()
-    monkeypatch.setattr(mod, "_executable_skills",
-                        lambda: {"fake-skill": ("skills.fake.scripts.run",
-                                                ("debug_strategy",), "debug_strategy")})
-    monkeypatch.setattr("app.agent.modpath.import_module", lambda p: _fake_skill_module())
-    monkeypatch.delenv("QD_SKILL_JOB_DIR", raising=False)
-    monkeypatch.setattr(mod, "_OUT_DIR", tmp_path / "flat")
-    monkeypatch.setattr(sys, "argv",
-                        ["skill_run.py", "fake-skill", '{"fn": "debug_strategy"}'])
-    rc = mod.main()
-    assert rc == 0
-    assert len(list((tmp_path / "flat").glob("*.json"))) == 1
-    assert capsys.readouterr().out.strip()
+    # 2027-01-01：D2 skill_run 作业目录测试已移除（skill_run.py 随 B 方案归档至 del/）

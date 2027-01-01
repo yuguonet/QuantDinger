@@ -801,8 +801,16 @@ def verify_spans(text: str, corpus: str) -> Tuple[bool, str]:
         unannotated.append((n, _v))
     _cvals = _corpus_values(corpus or "")
     _allow_pct = "%" in (corpus or "")
+    # 2027-01-01 修复：L2a 未溯源判定与比例门 _grounded_count 同口径——复用
+    # _token_grounded（先原始子串 tok in corpus，再归一值匹配）。旧实现只做归一值
+    # 匹配：答复侧「15.02 亿」被 _NUM_FULL_RE 归一成 1502000000，而语料 json 存
+    # "rz_balance_yi":15.02（单位「亿」在字段名后缀、数字旁无「亿」字）⇒ 归一值
+    # 匹配不上 ⇒ 真数据被误判编造 ⇒ verify_spans 失败 ⇒ grounding_failed，整篇被
+    # 替换成安全文案（实测 2027-01-01「分析华胜天成」：90 个数值 90/90 可溯源，
+    # 唯独 15.02 亿 / 183.33 亿被 L2a 误杀）。子串兜底与比例门一致，且不会误放
+    # 真编造——编造数字根本不在语料里，子串同样不命中。
     _ungrounded = [n for n, v in unannotated
-                   if not any(numbers_match(v, c, allow_pct_scale=_allow_pct) for c in _cvals)]
+                   if not _token_grounded(n, v, corpus or "", _cvals, _allow_pct)]
     if _ungrounded:
         guide = (
             "数字溯源失败（%d 个数值既无 [工具名#N]/[算式:…] 标注，也不在本轮工具输出中，"

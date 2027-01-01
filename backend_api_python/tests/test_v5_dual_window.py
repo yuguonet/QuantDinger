@@ -30,6 +30,9 @@ from typing import List
 
 import pytest
 
+from app.agent.chain import resolver
+from app.agent.domain_packs.finance.resolver import resolve_finance
+
 # 假 K 线起始日 —— 也是本文件所有测试的 from_date（决策日）
 BASE_DAY = date(2026, 9, 1)
 
@@ -116,7 +119,6 @@ def test_short_window_complete_while_main_truncated(monkeypatch):
 
 def test_fetch_actual_labels_windows_with_horizon(monkeypatch):
     """`fetch_actual` 输出的 windows 键必须是 **horizon 标签**（T+1/T+3），不是裸数字。"""
-    from app.agent.chain import resolver
 
     _patch_kline(monkeypatch)
     a = resolver.fetch_actual("600000", "stock", "T+3", BASE_DAY)
@@ -132,13 +134,12 @@ def test_fetch_actual_labels_windows_with_horizon(monkeypatch):
 
 def test_deviation_has_both_windows(monkeypatch):
     """判定偏差要按窗口分列记（T+1 与 T+3 各一份），供后续分层诊断。"""
-    from app.agent.chain import resolver
 
     _patch_kline(monkeypatch)
     claim = {"id": 1, "domain": "finance", "claim_type": "direction",
              "subject": "600000", "subject_kind": "stock", "horizon": "T+3",
              "predicted": {"dir": "bullish"}, "verify_fail_count": 0}
-    res = resolver._resolve_finance(claim, BASE_DAY, False)
+    res = resolve_finance(claim, BASE_DAY, False, deps=resolver._resolver_deps())
     assert res.get("verdict") != "undecidable", f"假源下不该无法判定: {res}"
     dv = res.get("deviation") or {}
     wins = dv.get("windows") or {}
@@ -152,7 +153,6 @@ def test_verdict_uses_main_window_only(monkeypatch):
     构造：T+1 跌、T+3 涨（预测 bullish）⇒ 若 verdict 被 T+1 带偏就会判 miss，
     正确行为是 hit。这条同时锁死「T+1 只报告不进权重」。
     """
-    from app.agent.chain import resolver
 
     # 第 1 根跌（相对决策日），第 3 根涨回并超过
     rows = _klines()
@@ -164,7 +164,7 @@ def test_verdict_uses_main_window_only(monkeypatch):
     claim = {"id": 1, "domain": "finance", "claim_type": "direction",
              "subject": "600000", "subject_kind": "stock", "horizon": "T+3",
              "predicted": {"dir": "bullish"}, "verify_fail_count": 0}
-    res = resolver._resolve_finance(claim, BASE_DAY, False)
+    res = resolve_finance(claim, BASE_DAY, False, deps=resolver._resolver_deps())
     a_wins = (res.get("actual") or {}).get("windows") or {}
     assert a_wins.get("T+1", {}).get("dir") == "bearish", "前提：T+1 必须是跌"
     assert a_wins.get("T+3", {}).get("dir") == "bullish", "前提：T+3 必须是涨"
@@ -174,7 +174,6 @@ def test_verdict_uses_main_window_only(monkeypatch):
 
 def test_windows_come_from_env(monkeypatch):
     """窗口集合走 env `QD_LABEL_WINDOWS`，禁止硬编码窗口列表。"""
-    from app.agent.chain import resolver
 
     _patch_kline(monkeypatch)
     monkeypatch.setenv("QD_LABEL_WINDOWS", "T+5")
@@ -204,7 +203,6 @@ def test_main_window_unchanged_without_extra_holds(monkeypatch):
 
 def test_legacy_resolution_without_windows_is_tolerated():
     """老 resolution 行没有 windows 键 ⇒ 读取侧**不得炸**（向前兼容）。"""
-    from app.agent.chain import resolver
 
     legacy = {"pct": 1.2, "dir": "bullish", "high": 1.0, "low": 0.9,
               "close": 1.0, "as_of": None, "source": "x", "truncated": False}

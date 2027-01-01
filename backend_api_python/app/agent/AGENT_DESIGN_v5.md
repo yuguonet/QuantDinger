@@ -96,11 +96,11 @@ app/agent/
 
 ### 3.2 技能
 
-双格式装载（skills_adapter）：① **Python 类技能**（`skills/*.py` 继承 `base.Skill`，现网唯一实例形态）；② SKILL.md 技能（`skills/*/SKILL.md`，Anthropic 标准，兼容契约保留、现网无实例）。frontmatter `tools:` 加载期对注册表强校验（幽灵名 ⇒ unavailable + 启动期告警，fail-loud）；正文工具引用 lint；注入渐进式（使用场景+大纲+路标，执行型技能注分发卡片）；`[技能目录]` 无条件常驻。
+双格式装载（skills_adapter）：① **Python 类技能**（`skills/*.py` 继承 `base.Skill`，现网唯一实例形态）；② SKILL.md 技能（`skills/*/SKILL.md`，Anthropic 标准，兼容契约保留、现网无实例）。frontmatter `tools:` 加载期对注册表强校验（幽灵名 ⇒ unavailable + 启动期告警，fail-loud）；正文工具引用 lint；注入渐进式（使用场景+大纲+路标；执行型技能分发卡片已随 run_skill 于 2027-01-01 退役）；`[技能目录]` 无条件常驻。
 
 ### 3.3 子代理
 
-唯一同进程子代理 = `qd_sdk/actors.py`（SDK `Agent.as_tool` → actor_explore/actor_general）；角色资产 `subagent_presets.py`；`task` 是任务账本、`run_skill` 是子进程流水线，三者不是重复实现。
+唯一同进程子代理 = `qd_sdk/actors.py`（SDK `Agent.as_tool` → actor_explore/actor_general）；角色资产 `subagent_presets.py`；`task` 是任务账本，不是重复实现（`run_skill` 子进程流水线已于 2027-01-01 B 方案退役，实现保留供恢复）。
 
 ### 3.4 域卡片
 
@@ -156,7 +156,7 @@ pre_plan 卡片（fewshot/memory_loop 注入拼进任务文本；terminal block 
 
 ## 7 技能系统
 
-见 §3.2。注入两路（显式点名扫描 + BM25 auto）；执行型技能分发卡片 + 声明工具补位；run_skill 子进程（白名单自动映射 `_EXECUTABLE_SKILLS_CACHE` → 签名拦截 → job_runner → 产物回传）；酿造链（skill_brewer：LLM 修订→门禁→publish_skill_doc→幂等跳过→refresh）。
+见 §3.2。注入两路（显式点名扫描 + BM25 auto）；酿造链（skill_brewer：LLM 修订→门禁→publish_skill_doc→幂等跳过→refresh）。（执行型技能分发卡片 + run_skill 子进程已于 2027-01-01 B 方案退役；`_run_skill` 实现在 `tools/exec_tools.py`，其依赖 `exec/skill_params.py` / `scripts/skill_run.py` 已归档至 `del/`。）
 
 ## 8 交付质量门
 

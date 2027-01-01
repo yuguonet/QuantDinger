@@ -13,7 +13,6 @@
 都从 agent.py 拿 `agent` 对象调 chat()/run_agent()。
 """
 from __future__ import annotations
-from .tools._provider import _SKILL_DISPATCH_TOOL
 
 import asyncio
 import logging
@@ -32,7 +31,6 @@ from .qd_hooks import (bind_run_session, register_run_hooks, unregister_run_hook
                        _hooks_now)
 from .qd_config import is_transient_control, _safe_env_int as _safe_env_int, _safe_env_float as _safe_env_float
 from .chain.run_status import RunStatus  # run 终态单源（P1-1 停止判定）
-from .prompts import load_prompt as _load_prompt
 from .session_names import normalize_session_id
 from .utils.env_helpers import _warn_once
 
@@ -379,6 +377,27 @@ def _domain_blocks(dom: str, resolve_info: Optional[dict]) -> tuple[str, dict]:
     return name, _blocks
 
 
+def _apply_run_domain_backfill(agent: Any, prefetch_report: Optional[dict]) -> None:
+    """P0-1（2027-01-01）：把 `_prefetch` 的域事实回填给宿主（`_qd_run_domains` 唯一写点）。
+
+    背景：`_qd_run_domains` 此前恒空（plan_prerun 写 []；预选退役后无人回填）⇒ 卡片域过滤
+    （cards/runtime.py:219）/ domain_calib 校准参考 / deliverables 域门全部失效。
+    域取 `_prefetch` report["domain"]（resolve_info.domain → _domain_blocks 归一 →
+    词面 classify_domain）；未判出（NO_DOMAIN 哨兵 / 空）⇒ 空列表（全部卡按通用执行，
+    fail-open）。`plan_prerun` 保持「不产域」语义（避免双源）。
+    """
+    try:
+        from .routing import NO_DOMAIN as _NO_DOMAIN
+        _run_dom = str((prefetch_report or {}).get("domain") or "").strip().lower()
+        if _run_dom == _NO_DOMAIN:
+            _run_dom = ""
+        agent._qd_run_domains = [_run_dom] if _run_dom else []
+        agent._qd_pending_run_domains = list(agent._qd_run_domains)
+    except Exception as e:
+        logger.debug("[domain-backfill] 域事实回填跳过(fail-open): %s: %s",
+                     type(e).__name__, e)
+
+
 def _entity_codes(text: str, dom: str) -> list:
     """按域卡片 `subject.code_pattern` 抽标的代码（多标的 p_up 注入循环用）。
 
@@ -579,77 +598,19 @@ def _session_max() -> int:
     return v if v >= 1 else _SESSION_MAX_DEFAULT
 
 
-_EXECUTABLE_SKILLS_CACHE: Optional[dict] = None
+# 2027-01-01（用户裁定 B）：执行型技能退役，原 `_EXECUTABLE_SKILLS_CACHE` /
+# `_executable_skills()` 删除——执行型技能（scripts/run.py）已于 2026-12-28 全部删除，
+# 白名单恒空，这条分支只会制造「技能可执行但实际不可执行」的半通状态。
+# 技能统一走提示型路径：正文注入（下方 `_skill_block`）+ `read_skill` 按需读取。
 
 
-def _executable_skills() -> dict:
-    """执行型技能白名单（单一真源：全自动发现）。
-
-    2026-11-28：去掉手工维护的 skill_run.EXECUTABLE_SKILLS 合并，
-    改为纯自动发现 `QDSkillAdapter._build_executable_skills_map()`。
-
-    【加载方式】包内相对导入，避免 sys.path 查找与双实例隐患。
-    fail-open：取不到返回 {}（退化为注正文，行为等同改前，不会更坏）。
-    """
-    global _EXECUTABLE_SKILLS_CACHE
-    if _EXECUTABLE_SKILLS_CACHE is not None:
-        return _EXECUTABLE_SKILLS_CACHE
-    try:
-        # 自动发现（零配置，目录即技能）
-        from .skills_adapter import QDSkillAdapter
-        adapter = QDSkillAdapter()
-        auto_map = adapter._build_executable_skills_map()
-        
-        if auto_map:
-            _EXECUTABLE_SKILLS_CACHE = auto_map
-            logger.info(
-                "[skill_block] 执行型白名单：自动发现完成 共 %d 个",
-                len(auto_map)
-            )
-        else:
-            _EXECUTABLE_SKILLS_CACHE = {}
-            logger.warning("[skill_block] 执行型白名单为空（自动发现无技能）")
-    except Exception as e:
-        logger.debug("[skill_block] 执行型白名单加载失败（fail-open 退化为注正文）: %s", e)
-        # 异常只是本轮 fail-open，不写成终身缓存；合法空表仍沿上方路径缓存。
-        return {}
-    return _EXECUTABLE_SKILLS_CACHE
-
-
-def _canonical_skill_name(skills, name: str) -> str:
-    """显示名 → 目录名。
-
-    `list_skills()` 返回的是 frontmatter **显示名**，与 `EXECUTABLE_SKILLS` 的键
-    （**目录名**）同口径。历史遗留里显示名（连字符）与目录名（下划线）不同口径，
-    不归一化会让 `
-    `_executable_skills().get(显示名)` 恒为 None ⇒ 执行型技能永远进不了
-    分发卡片分支、退化成灌方法论正文（实测注 2529 字正文而非 407 字卡片）。
-    复用 adapter 既有的 display→name 映射（`skills.get()`，与 `skill_tools.run_skill`
-    同口径，见其 2026-10-12 注释），不另写字符串替换。取不到时原样返回（fail-open）。
-    """
-    try:
-        info = skills.get(name)
-        if info is not None and getattr(info, "name", ""):
-            return info.name
-    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
-        _warn_once("qd_service.py:634", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
-    return name
-
-
-# 分发卡片模板（外置）：卡片正文规则在 prompts/dispatch_card.md，
-# 本文件只保留参数计算与 format 填充——改卡片措辞无需动代码。模板是模块
-# import 时加载的常量（prompts/ 加载器约定），改 .md 后需重启进程生效。
-# 【逐字保文】模板输出必须与  起的 f-string 版本逐字节一致：
-# qd_smoke.test_38 对卡片有内容断言（run_skill 签名/入口/结果读法/空结果
-# 纪律/非空纪律），改措辞前先 dump 基线做字节级比对（tmp/dispatch_card_verify.py）。
-_DISPATCH_CARD_TPL = _load_prompt("dispatch_card")
+# （原 `_canonical_skill_name` / `_DISPATCH_CARD_TPL` / `_dispatch_card` 随执行型技能退役删除）
 
 
 def _with_fragment_patch(text: str, name: str, catalog=None) -> str:
     """片段呈现文本后附片段补丁（A1）。
 
-    仅 `QD_FRAGMENT_PATCH=active` 且有命中时才有内容；默认 shadow 下返回原文，
-    保证与旧行为逐字节一致（`qd_smoke.test_38` 的卡片断言不受影响）。
+    仅 `QD_FRAGMENT_PATCH=active` 且有命中时才有内容；默认 shadow 下返回原文。
     任何异常 fail-open 返回原文 —— 补丁是增益层，不能影响片段注入。
     """
     try:
@@ -658,32 +619,6 @@ def _with_fragment_patch(text: str, name: str, catalog=None) -> str:
     except Exception:
         hint = ""
     return f"{text}\n\n{hint}" if hint else text
-
-
-def _dispatch_card(name: str, spec) -> str:
-    """执行型技能 → 分发卡片（2026-10-10）：不注方法论正文，只注
-    「何时派 / 怎么派 / 入口 / 结果怎么读」。
-
-    【为什么执行型不注正文】正文是分步方法论，注进主上下文有两个害处：
-    ① 正确姿势是 run_skill 一行派活、只回预览摘要，正文全量注入违背 B 的
-    「上下文 O(摘要)」；② 模型照着分步方法论在主对话硬跑的概率上升——与
-    system_template §重活分发**抢方向盘**。正文并未删除：read_skill 按需读
-    兜底仍在，模型真要方法论仍拿得到。
-
-    【外置·2026-10-16】卡片正文外置到 prompts/dispatch_card.md（占位符
-    {name}/{fn_note}/{default_fn}；字面花括号写 {{ }}），本函数只算三个实参。
-    `default_fn or "run"` 的落空逻辑保留在此处算完再传 str 进模板——模板里
-    不放表达式，避免措辞之外的行为也散进 .md。
-    """
-    try:
-        _mod_path, entries, default_fn = list(spec)[:3]
-    except Exception:
-        entries, default_fn = (), "run"
-    entries = list(entries or ())
-    fn_note = "、".join(entries) if entries else str(default_fn or "run")
-    card = _DISPATCH_CARD_TPL.format(
-        name=name, fn_note=fn_note, default_fn=str(default_fn or "run"))
-    return _with_fragment_patch(card, name)
 
 
 def _extract_declared_calls(body: str) -> dict:
@@ -1166,12 +1101,6 @@ class QDAgentService:
         # 来源身份与正文，供 trace_prefetch 之后登记 candidate 经验。
         # 只记 injected 的块，正文在落 report 前脱敏+截断（见尾部推导）。
         capture_items: list[dict] = []
-        # 执行型技能注入时卡片点名的工具（解耦修复）：卡片让模型用
-        # `run_skill` 派活，但 `run_skill` 是**按需工具**（QD_ON_DEMAND_TOOLS 默认
-        # 含它），而预选看的是剥掉注入后的**用户原始问题**、看不到技能
-        # ⇒ 预选不会点它 ⇒ 模型要白花一轮 `search_resources` 才发现（实测 trace step1）。
-        # 这里收集卡片点名的工具，经 report 传给 agent 在预选后就地激活。
-        force_tools: list[str] = []
         # 实体解析结果：标的/领域/时间口径进上下文。
         # 澄清（clarify）不在这里处理——它在 _run_sync 里**短路反问**，不进执行。
         # ★ 2026-12-26：原 [PLANNER_ONLY] resolve 块随外部规划器退役一并无消费者，
@@ -1261,7 +1190,7 @@ class QDAgentService:
         #   记忆/案例已由 fewshot / memory_loop 卡片在主 agent 侧 pre_plan 注入，
         #   旧块构造后被 _run_sync 剥离、任何 LLM 都读不到（纯检索浪费）。
         # skill block(提智点 A + skill 进预选)——保留内联,二期再拆:
-        #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/force_tools/
+        #    原因:本块带 self._skill_seen_for 的 LRU 副作用 + 三出文本/技能解析/
         #    skill_resolved,拆分要改返回契约且 LRU 缓存语义不能被破坏;当前保留但
         #    内联区域已与其它三块隔离,主流程可读。
         _skill_resolved = ""
@@ -1386,40 +1315,19 @@ class QDAgentService:
                 _skill_chars = 0
                 _skill_probe = ""   # W-26：本块注入正文的代表串（首段实际入盘的文本），供尾部真值断言
                 for _skill_name in _inject_list:
-                    _best_canon = _canonical_skill_name(self.skills, _skill_name)
                     if _skill_name in seen:
-                        _exec_spec = _executable_skills().get(_best_canon)
-                        if _exec_spec is not None:
-                            force_tools.append(_SKILL_DISPATCH_TOOL)
-                        _ptr_tail = ("（执行型技能：重活直接派 run_skill，别读正文硬跑）"
-                                     if _exec_spec is not None else "")
-                        _route = ("" if _exec_spec is not None else
-                                  "（按序执行：技能已给出⇒**先走技能流程**；"
+                        _route = ("（按序执行：技能已给出⇒**先走技能流程**；"
                                   "取数工具见 [工具目录]（域工具用 code_call 的 tools.<name>），无需再检索工具名）")
                         _ptr = (
                             f"[技能指针：{_skill_name}] 正文本会话已注入过；"
                             f"要完整正文用 read_skill(name=\"{_skill_name}\"),"
-                            f"只看某小节用 read_skill(name=\"{_skill_name}\", heading=\"…\")。{_ptr_tail}{_route}")
+                            f"只看某小节用 read_skill(name=\"{_skill_name}\", heading=\"…\")。{_route}")
                         parts.append(_ptr)
                         _skill_chars += len(_ptr)
                         _skill_probe = _skill_probe or _ptr
                         capture_items.append({"kind": "skill", "text": _ptr,
                                               "chars": len(_ptr),
                                               "source_ref": f"skill:{_skill_name}:pointer"})
-                        _injected_names.append(_skill_name)
-                        hit = True
-                        continue
-                    _spec_exec = _executable_skills().get(_best_canon)
-                    if _spec_exec is not None:
-                        blk = _dispatch_card(_skill_name, _spec_exec)
-                        parts.append(f"[技能分发卡片：{_skill_name}]\n{blk}")
-                        _skill_chars += len(blk) + len(_skill_name) + 10
-                        _skill_probe = _skill_probe or f"[技能分发卡片：{_skill_name}]\n{blk}"
-                        capture_items.append({"kind": "skill", "text": blk,
-                                              "chars": len(blk),
-                                              "source_ref": f"skill:{_skill_name}:dispatch"})
-                        force_tools.append(_SKILL_DISPATCH_TOOL)
-                        seen.add(_skill_name)
                         _injected_names.append(_skill_name)
                         hit = True
                         continue
@@ -1508,7 +1416,7 @@ class QDAgentService:
                           "拼装替代（那会绕过技能内规定的判断与准入规则）；"
                           "不适用则忽略本目录，不要为了用技能而改题。"
                           "本目录未列出的技能名一律不存在——不要凭记忆调用 "
-                          "read_skill/run_skill；报「技能不存在/未知技能」后立即改用 "
+                          "read_skill；报「技能不存在/未知技能」后立即改用 "
                           "[工具目录] 的工具（域工具用 code_call 的 tools.<name>）完成任务，"
                           "不要转去翻源码查原因。")
                     parts.append(_rank_hint)
@@ -1625,11 +1533,14 @@ class QDAgentService:
                                 + "｜W-26 真值断言：正文未出现在最终 task，注入标记回写为假")
         report = {
             "blocks": blocks,
+            # P0-1（2027-01-01）：域事实（_prefetch 的最终域：resolve_info.domain →
+            # _domain_blocks 归一 / 词面 classify_domain）。供 `_run_sync` 单一回填点写
+            # `agent._qd_run_domains`（修复「域事实恒空」断链）；纯增量字段，旧消费方忽略即可。
+            "domain": _dom,
             "injected_kinds": [b["kind"] for b in blocks if b.get("injected")],
             "dropped_kinds": [b["kind"] for b in blocks if not b.get("injected")],
             "chars_total": sum(len(p) for p in parts),
             "elapsed_ms": round((_time.perf_counter() - _t0) * 1000, 2),
-            "skill_force_tools": list(dict.fromkeys(force_tools)),
             "skill_resolved": _skill_resolved,
             "skill_candidates": _skill_candidates,
             "capture_items": [
@@ -1803,6 +1714,10 @@ class QDAgentService:
             # 状态位本身也失去意义（plan 已不产技能结论），删字段而非留恒空桩。
             task, prefetch_report = self._prefetch(_run_message, session_id, resolve_info)
             task = re.sub(r'\n{3,}', '\n\n', task).strip()
+            # ── P0-1 域事实回填（2027-01-01）──────────────────────────────────
+            # 单点回填（唯一写点；plan_prerun 仍写 []，避免双源）。逻辑见
+            # `_apply_run_domain_backfill`（纯函数、可直测·P0-2 守卫）。
+            _apply_run_domain_backfill(agent, prefetch_report)
             # ★ 阶段4（P1-1 2026-12-28）：选择事件在 prefetch 之后落——候选快照取
             #   prefetch 产出的 `skill_candidates`（目录全集 + 真实排序分 + 曝光标记，
             #   零 LLM），"选中"= 本轮实际注入的技能（预选退役后无 planner 点名）。

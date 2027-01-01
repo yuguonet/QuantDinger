@@ -107,6 +107,9 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
 # collector。故以「run_skill 调用点」作为 skill 层信号——每次 run_skill 开一个 skill
 # 节点，其后的 on_tool_call（本次即 run_skill 自身）归入该节点，让「Chain→Skill→Tool」
 # 三层树真正生效（plan_digest / 案例聚类的 step 维度不再恒为 _orphan）。
+# 【2027-01-01 B 方案】run_skill 已退役（`_run_skill` 退出工具面注册）⇒ 本信号
+# 恒不命中，skill 层节点暂由代码路径（`read_skill` 注入正文）缺失；保留此分支
+# 以便执行型技能恢复时零改动复用。
 from .tools._provider import _SKILL_DISPATCH_TOOL
 _SKILL_DISPATCH_TOOLS = (_SKILL_DISPATCH_TOOL,)
 

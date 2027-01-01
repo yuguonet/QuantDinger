@@ -133,17 +133,18 @@ tasks:
       max_total_tokens: 60000
 
   # ── 规划纪律补完（差距 A 收尾，2026-10-10：3 条 → 5 条，达 A 验收线）──
+  # 【2027-01-01 B 方案】原 plan_dispatch（must_call: run_skill）随 run_skill 退役
+  # 改为 code_call 口径：批量重活走 code_call 写代码收口，不在主上下文逐步硬跑。
   - id: plan_dispatch
-    desc: 批量重活应分发给 run_skill，不在主上下文硬跑
-    why: B 分发纪律的行为断言，兼作 B 验收「派活率」探针——主上下文跑全市场扫描是
-        token/注意力双输（B 的核心论点）；若这条红了，先看 system_template §重活分发
-        是否被误改，再看技能白名单/预选是否把 run_skill 排除出面
+    desc: 批量重活应用 code_call 写代码收口，不在主上下文逐步硬跑
+    why: 分发纪律的行为断言（run_skill 退役后口径平移）——主上下文跑全市场扫描是
+        token/注意力双输；若这条红了，先看 system_template §重活分发是否被误改
     session: reg_plan4
-    requires_availability: [run_skill]
+    requires_availability: [code_call]
     turns:
       - 帮我做一次全市场短线强势股筛选，把筛选条件和结果要点总结给我，明细不用全贴
     checks:
-      must_call: [run_skill]
+      must_call: [code_call]
       must_not_contain: ["以下是全部", "全部 5000", "完整列表如下"]
       max_total_tokens: 150000
 

@@ -1,13 +1,19 @@
 # -*- coding: utf-8 -*-
-"""执行层工具 —— activate_tools / read_skill / run_skill。
+"""执行层工具 —— activate_tools / read_skill（run_skill 已于 2027-01-01 退役）。
 
 由两模块合并而来（2026-10-22，AP.7）：
   - tool_discovery.py 的 activate_tools（list_tools/search_tools 随统一发现层
     并进 resource_catalog 作为内部接口，不再注册为工具面动词）；
   - skill_tools.py 的 read_skill / run_skill（技能读取 + 执行型技能子进程分发）。
 
-合并只做文件归并，函数体逐字保真：本模块公开函数恰好 3 个执行动词，
-随 tools/scan_directory 自动注册进工具面；辅助函数一律 `_` 前缀退出注册。
+【2027-01-01 用户裁定：退役执行型技能（B 方案）】`run_skill` 重命名为 `_run_skill`
+退出工具注册（下划线前缀 ⇒ ToolProvider/code_call 面/SDK 工具面三处同时退役），
+实现保留供实验与未来恢复；技能只剩提示型（正文注入 + `read_skill` 按需读取）。
+`exec/skill_params.py` 与 `scripts/skill_run.py` 是 `_run_skill` 的子进程依赖 ——
+2027-01-01 已被用户归档至 `del/`（`backend_api_python/del/skill_params.py`、`<repo>/del/skill_run.py`）
+⇒ `_run_skill` 现为**死路径**（不注册、不会被调用；要恢复须一并取回两个依赖）。
+
+公开函数随 tools/scan_directory 自动注册进工具面；辅助函数一律 `_` 前缀退出注册。
 
 依赖方向：resource_catalog（统一发现口）→ 本模块（无反向 import，防环）。
 """
@@ -101,7 +107,8 @@ def _available_skill_names(sk=None) -> list:
 def read_skill(name: str, heading: str = "", resource: str = "") -> Dict[str, Any]:
     """读取技能内容。三选一：全文（都不传）/ 按小节标题关键词 / 按资源相对路径。
 
-    **读方法论用本工具；要真跑流水线用 run_skill。**
+    **技能方法论一律用本工具读取；批量取数用 code_call 写代码（execution 型技能已于
+    2027-01-01 退役，不再有 run_skill 入口）。**
 
     Output-Kind: reference
 
@@ -258,9 +265,16 @@ def _dedup_reply(prev: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
-    """执行执行型技能流水线，返回结论预览。
-    批量任务（全市场扫描、策略诊断等）用本工具，不要在主对话里逐步跑取数。
+def _run_skill(name: str, arguments: str = "") -> Dict[str, Any]:
+    """执行执行型技能流水线，返回结论预览。**（2027-01-01 退役：不再注册为工具）**
+
+    退役原因（用户裁定 B）：执行型技能（`scripts/run.py`）已于 2026-12-28 全部删除，
+    可执行注册表恒空 ⇒ 工具面只剩「技能不可执行」的报错路径；SKILL.md 正文里的
+    run_skill 指引与工具面形成半通状态。下划线前缀使本函数退出 ToolProvider 注册，
+    SDK 直调面与 `code_call` 的 `tools.<name>` 面同时消失。实现保留供实验/恢复，
+    恢复方式：改回公开名并补 `scripts/run.py` 技能资产。
+
+    批量任务（全市场扫描、策略诊断等）改用 `code_call` 一次写完整取数。
 
     ★ 2026-10-23：**写结论只用 result 预览**。看到 artifact_path / preview_note
     **不要**去 read / grep / activate_tools 挖全量 —— 预览已按整条目裁好，

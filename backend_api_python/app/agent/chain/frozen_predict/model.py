@@ -9,16 +9,17 @@
   · `load_pred_weights` / `predict_from_features` / `market_p_up` / `zhuang_score`
     等函数与真源同一实现；
   · `PRED_BIAS` / `MARKET_LOGIT_W` / `STOCK_LOGIT_W` / `PRED_EXTRA_W` /
-    `SCORE_VERSION` 等模块级系数**仍从 watchlist.model 读**（`from ... import *`
-    语义），调用方对它们的 `monkeypatch.setattr` 只改本命名空间、**不会**传导到
-    真源——需要改系数请直接用 `app.watchlist.model`（或 calibrate.apply_weights）。
+    `SCORE_VERSION` 等模块级系数**仍从 watchlist.model 读**（显式 import 同名，
+    与 star import 同语义），调用方对它们的 `monkeypatch.setattr` 只改本命名空间、
+    **不会**传导到真源——需要改系数请直接用 `app.watchlist.model`（或 calibrate.apply_weights）。
 
 系数唯一落盘真源 = `app/watchlist/pred_weights.json`（watchlist.model 导入时
 读它）。本目录原 `pred_weights.json` 已移入 del/ 归档，不再参与任何读写。
 """
 from __future__ import annotations
 
-from app.watchlist.model import *  # noqa: F401,F403
+# 显式 re-export（star import 已禁：test_v51_no_star_imports 守卫）；
+# 下列名单为冻结预测面全部公开符号，漏项会静默丢能力。
 from app.watchlist.model import (  # noqa: F401
     PRED_BIAS, MARKET_LOGIT_W, STOCK_LOGIT_W, PRED_EXTRA_W, SCORE_VERSION,
     load_pred_weights, predict_from_features, market_p_up, zhuang_score,

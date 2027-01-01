@@ -78,9 +78,11 @@ def _tool_connect_defaults() -> "list":
 #   任何时候都加载的工具层），常驻是名实相符。此前那次"越界"的根因不是它常驻，
 #   而是文件在 tools/code/ 子目录（= code 领域）却声明 domain="common" ——
 #   等于让领域工具占 common 的全域名额。修正方式是移文件，不是降级。
+    # 2027-01-01：run_skill 已退役（B 方案），从默认按需名单移除——工具面不再注册，
+    # 留在名单只会误导（回退口径见下方注释块）。
     return [w.strip() for w in
             (os.getenv("QD_ON_DEMAND_TOOLS")
-             or "run_skill,task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
+             or "task,edit,read,write,glob,grep,bash").split(",") if w.strip()]
 
 
 def _flag_tool_connect_invalid(item: str) -> None:
@@ -558,12 +560,9 @@ class QDAgentConfig(MimocodeAgentConfig):
     extra_core_tools: List[str] = field(default_factory=lambda: [
         n.strip() for n in os.getenv("QD_EXTRA_CORE_TOOLS", "").split(",") if n.strip()])
     # 反向旋钮：把本来必注入的工具**降级**为按需（token 再压缩用）。
-    # 默认降级 run_skill：
-    #   run_skill（≈0.3k/轮， 新增）只服务"全市场扫描/策略诊断"这类批量
-    #     流水线，命中率极低 ⇒ 每轮白挂不划算。降级后仍拿得到，三条兜底：
-    #     ① 分层 fail-open（execute_action）：未激活直调就地激活放行；
-    #     ② 工具预选目录由 _on_demand_names 构建 ⇒ 相关任务首轮就能被点名激活；
-    #     ③ system_template 的"重活分发"小节直接点名 run_skill，模型知道名字。
+    # 【2027-01-01 B 方案】run_skill 已从默认名单移除并整体退役（`_run_skill`
+    #   下划线化退出注册 + `_SDK_HIDDEN_TOOLS` 双保险）；批量重活改走 code_call。
+    #   下方 T2 注释中的 run_skill 表述仅作历史背景保留。
     # （T2）默认再追加 7 个**原生编码工具**（task/edit/read/write/glob/grep）：
     #   现场 trace 的 30 次工具调用里，这 6 类**一次都没出现**（业务走域工具 + 技能
     #   流水线 run_skill）；8 个 SKILL.md 对它们零引用，相关技能甚至
@@ -577,8 +576,7 @@ class QDAgentConfig(MimocodeAgentConfig):
     #   38%（单工具最贵）且现场零调用 ⇒ 已并入本名册按需化。技能脚本调试若真需要，
     #   走三入口（地图/list_tools/search_tools）点名或 execute_action 直调 fail-open。
     #   compact 与会话收尾相关，常驻（不降级）。
-    #   【怎么回退】QD_ON_DEMAND_TOOLS="run_skill" 即恢复 T2 前的行为；
-    #   要单独把 bash 放回必注入层，用不含 bash 的名册覆盖即可（非 FnToolAdapter
+    #   【怎么回退】用不含 bash 的名册覆盖即可把 bash 放回必注入层（非 FnToolAdapter
     #   在 resident 分支恒必注入，见 qd_tool_face._partition_tools）。
     on_demand_tools: List[str] = field(default_factory=_tool_connect_defaults)
     # ★ 域特征闸门（preselect_gate / preselect_hints）已退役（用户裁定：简洁性

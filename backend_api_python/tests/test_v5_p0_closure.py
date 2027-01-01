@@ -32,6 +32,9 @@ from datetime import date, timedelta
 
 import pytest
 
+from app.agent.chain import resolver
+from app.agent.domain_packs.finance.resolver import resolve_finance
+
 # ── 判据用到的口径（与实现共享，不许在测试里另写一份阈值）────────────────
 # 若实现侧改了 env 名/默认值，这里要同步，否则守卫失效。
 STALE_EXIT_DATE = "2025-01-01"      # 远早于任何合理阈值 ⇒ 必判「过旧」
@@ -71,14 +74,13 @@ def _fresh_actual() -> dict:
 
 def test_delisted_verdict_exists(monkeypatch):
     """退市/长期停牌必须单列 delisted，而不是混进 data_missing（v4 G18）。"""
-    from app.agent.chain import resolver
 
     monkeypatch.setattr(resolver, "fetch_actual", lambda *a, **k: _stale_actual())
     claim = {
         "subject": "999999", "subject_kind": "stock", "horizon": "T+3",
         "verify_fail_count": RETRY_EXHAUSTED,
     }
-    out = resolver._resolve_finance(claim, date.today(), False)
+    out = resolve_finance(claim, date.today(), False, deps=resolver._resolver_deps())
 
     assert out.get("verdict") == "delisted", (
         "退市/长期停牌仍被归为 "
@@ -226,14 +228,13 @@ def test_domain_stats_counts_delisted_in_denominator():
 
 def test_normal_stock_not_delisted(monkeypatch):
     """反向守卫：正常标的不得被误判为 delisted（误判会污染战绩）。"""
-    from app.agent.chain import resolver
 
     monkeypatch.setattr(resolver, "fetch_actual", lambda *a, **k: _fresh_actual())
     claim = {
         "subject": "600519", "subject_kind": "stock", "horizon": "T+3",
         "verify_fail_count": 0,
     }
-    out = resolver._resolve_finance(claim, date.today(), False)
+    out = resolve_finance(claim, date.today(), False, deps=resolver._resolver_deps())
 
     assert out.get("verdict") != "delisted", (
         "正常标的被误判为 delisted：退市判据过宽。判据必须同时要求"

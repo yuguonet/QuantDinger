@@ -31,6 +31,7 @@ from agents.lifecycle import AgentHooksBase
 from ..chain.run_status import RunStatus
 from ..llm import emit_llm_profile, next_llm_seq
 from ..log import logger
+from ..utils.env_helpers import _warn_once
 from .tool_bridge import build_tool_registry, to_function_tool, _make_stop_probe_guardrail
 
 
@@ -126,7 +127,7 @@ def _sha(obj) -> str:
 #   compact —— 只置 mimo 宿主 _compact_requested，SDK 宿主不消费（空操作假话）；
 #              SDK 代理（Chat Completions）没有内置 compaction 会话，上下文治理留给后续
 #              SDK 能力（ToolOutputTrimmer / SessionSettings.limit）或自建，先把假工具摘掉。
-_SDK_HIDDEN_TOOLS = ("activate_tools", "actor", "compact")
+_SDK_HIDDEN_TOOLS = ("activate_tools", "actor", "compact", "run_skill")
 
 # 交付物闭合核对（自 legacy qd_agent._run_inner 迁入，2026-12-31）
 _DELIVERY_CHECK_PROMPT = (
@@ -1140,8 +1141,12 @@ def ensure_cards_loaded() -> None:
     try:
         from ..cards.runtime import load_cards
         load_cards()
-    except Exception:  # noqa: BLE001 —— 卡片装载失败不阻断主链
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 卡片装载失败不阻断主链
+        # 2027-01-01（2.1 装载失败可见）：原 `pass` 静默 ⇒ 卡片全废也无人知；
+        # 改 _warn_once（每进程一次告警 + health 计 degraded）。
+        _warn_once("qd_sdk/agent.py:ensure_cards_loaded",
+                   "【qd_sdk/agent.py】卡片装载失败（fail-open，本轮卡片面不可用）: %s: %s",
+                   type(_swallowed).__name__, _swallowed)
     _CARDS_LOADED["done"] = True
 
 

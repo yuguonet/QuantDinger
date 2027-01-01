@@ -147,7 +147,7 @@ def run_job(cmd, *, job_dir=None, timeout_s: int, stall_s: Optional[int] = None,
       check_rc:    True（缺省）= 非 0 退出抛 RuntimeError（尾部输出在消息里）；
                    False = 不抛，把 rc 交还调用方——供"stdout 结构化错误通道"型
                    子进程用（如 skill_run：rc≠0 时 stdout 仍是给模型的 ok=False
-                   JSON，含重试指引；父进程必须照常解析，见 run_skill）。
+                   JSON，含重试指引；父进程必须照常解析，见 _run_skill）。
 
     异常：
       TimeoutExpired  墙钟到（已杀树，完整双路输出在 output/stderr）
