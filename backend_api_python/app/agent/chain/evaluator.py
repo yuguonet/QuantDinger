@@ -854,6 +854,8 @@ def update_weights(days: int = 90) -> Dict[str, Any]:
     _updated = stats["skill_updated"] + stats["factor_updated"]
     if _updated > 0:
         try:
+            # 2027-01-01 skill_brewer 已退役：maybe_revise 恒返回 []，
+            # 本调度保留作占位（不改权重链逻辑，不断链）。
             from .skill_brewer import maybe_revise
             from .store import get_skill_weight_rows as _gswr
             _rev_results = maybe_revise(_gswr())

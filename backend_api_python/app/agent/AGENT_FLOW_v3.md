@@ -459,7 +459,7 @@ SDK tracing：QDTraceProcessor 采集 agent/function/generation/guardrail span �
 
 | 开关/常量 | 默认 | 作用 |
 |---|---|---|
-| `QD_SDK_SESSION_LIMIT` | 400 | SDK SessionSettings 轮次上限 |
+| `QD_SDK_SESSION_LIMIT` | 400 | SDK SessionSettings **历史条数**上限（限的是 item 数**不是轮数**：一轮可含多条 assistant/tool item，超限即静默丢弃最早的历史。<=0 = 不限） |
 | `QD_SDK_MAX_TURNS` | 60（>step_limit>默认） | Runner 单 run 最大轮次 |
 | `QD_SDK_TRIM_TOOL_OUTPUTS` | 开 | ToolOutputTrimmer（旧轮超大 tool 输出→预览） |
 | `QD_SDK_TRIM_RECENT_TURNS` / `_MAX_CHARS` / `_PREVIEW_CHARS` | 2 / 6000 / 1000 | 修剪窗口参数 |

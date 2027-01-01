@@ -48,7 +48,11 @@ def _job_v5_collection(run_date: date) -> Any:
 
 
 def _job_skill_brew(run_date: date) -> Any:
-    """daily：技能酿造 + adapter 刷新（仅当日有 brew 时才刷新）。"""
+    """daily：技能酿造 + adapter 刷新（仅当日有 brew 时才刷新）。
+
+    2027-01-01 酿造器已退役：brew_skills 恒返回 []，本 job 现为空操作占位
+    （保留在 _JOBS 注册表以稳定 job 结构，不断链）。
+    """
     from .skill_brewer import brew_skills, refresh_skill_adapter
     brewed = brew_skills(trigger="auto") or []
     hit = [r for r in brewed if r.get("status") == "brewed"]

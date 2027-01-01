@@ -6,7 +6,7 @@
   · 会话记忆：SDK `SQLiteSession`（`agents.memory.sqlite_session`）；同步入口用 SDK
     `Runner.run_sync`（线程默认 loop 由 SDK 维护），模型客户端按线程各建一个（AsyncOpenAI
     不能跨 loop 复用）；
-  · 工具分层/激活：复用 `ToolFaceService`（分层激活已作废：非 code-only 全量直调）；
+  · 工具分层/激活：复用 `qd_tool_face` 模块函数（分层激活已作废：非 code-only 全量直调）；
   · 域路由/续问内联/技能声明补位：已随 `qd_plan.py` 一并删除（方案 §6.2：LLM 域路由纯装饰）；
     会话上下文由 SDK `SQLiteSession` 承载；
   · 系统提示词：复用 `qd_config._load_system_template()` + 现有模板变量渲染；
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time as _time
 
 from agents import Agent, RunConfig, Runner
@@ -33,6 +34,12 @@ from ..llm import emit_llm_profile, next_llm_seq
 from ..log import logger
 from ..utils.env_helpers import _warn_once
 from .tool_bridge import build_tool_registry, to_function_tool, _make_stop_probe_guardrail
+
+
+# 动态上下文描述段缓存（2027-01-01 效率）：key=(工具名单, code-only 名单) → 渲染块。
+# 工具面静态（描述/目录不变），names 只在 disabled/code-only 变化时变 ⇒ 每轮只重算时间行。
+_DYN_CTX_CACHE: dict = {}
+_DYN_CTX_CACHE_MAX = 32
 
 
 class _SdkStopRequested(Exception):
@@ -144,7 +151,7 @@ class SDKBridgeAgent:
         from ..qd_aftercare import AftercareService
         from ..qd_config import QDAgentConfig
         from ..qd_grounding import GroundingService
-        from ..qd_tool_face import ToolFaceService
+        from ..qd_tool_face import sync_tool_tiers, tool_availability_text
 
         self.config = cfg.get("config") or QDAgentConfig()
         self.env = env
@@ -200,17 +207,15 @@ class SDKBridgeAgent:
                       if getattr(self.config, "trace_enabled", True) else None)
 
         self.tool_registry = build_tool_registry()
-        self._tool_face = ToolFaceService(self)
         try:
-            self._tool_face._sync_tool_tiers()
+            sync_tool_tiers(self)
         except Exception as exc:  # noqa: BLE001 —— 分层失败不拖垮装配（fail-open 全暴露）
             logger.warning("[qd_sdk] 工具分层失败（fail-open）: %s", exc)
         self._grounding = GroundingService(self)
         self._aftercare = AftercareService(self)
 
         try:
-            self.extra_template_vars["tool_availability"] = (
-                self._tool_face._tool_availability_text())
+            self.extra_template_vars["tool_availability"] = tool_availability_text(self)
         except Exception:  # noqa: BLE001
             self.extra_template_vars["tool_availability"] = "（未探测）"
 
@@ -355,6 +360,24 @@ class SDKBridgeAgent:
                             args_json: str = "", tool_call_id: str = "",
                             params: dict | None = None,
                             metadata: dict | None = None) -> str:
+        """回写工具结果到宿主副本（P2-3：只读工具并发执行 ⇒ 回写加锁串行）。
+
+        锁保护 host.messages 追加 / _steps_taken / tool_call_errors / trace emit /
+        post_action 卡片派发——这些此前假定单线程顺序调用。RLock 可重入（卡片
+        派发若回调宿主不会自锁）。"""
+        lock = getattr(self, "_tool_result_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._tool_result_lock = lock
+        with lock:
+            return self._record_tool_result_locked(
+                name, text, ok=ok, args_json=args_json,
+                tool_call_id=tool_call_id, params=params, metadata=metadata)
+
+    def _record_tool_result_locked(self, name: str, text, *, ok: bool = True,
+                                   args_json: str = "", tool_call_id: str = "",
+                                   params: dict | None = None,
+                                   metadata: dict | None = None) -> str:
         """回写工具结果到宿主副本，返回 post_action 卡要给模型的补充文本（无则 ""）。
 
         ★ 返回值必须由调用方并进**模型可见的** observation —— 写进 self.messages 只影响
@@ -411,35 +434,45 @@ class SDKBridgeAgent:
         """SDK 路径动态上下文：当前时间 + 全量直调工具名单 + code-only 目录。
 
         不再出现 legacy 的「需先 activate_tools 点名激活」（分层激活已作废）。
+        【2027-01-01 效率】描述段按 (工具名单, code-only 名单) 指纹缓存，每轮只
+        重算时间行 + 拼接（此前每轮重排序 + 重读 60 条描述 + 重渲染目录）。
         """
         if not isinstance(task, str):
             return task
         import os
         try:
             from datetime import datetime
-            head = "[当前时间] " + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             names = sorted(set(n for n in self.tool_registry.list_tools()
                                if self.is_tool_enabled(n))
                            | set((getattr(self, "_actor_tools", None) or {}).keys()))
-            lines = ["[本轮工具面·可直接调用]", "  " + ", ".join(names)]
-            defs = getattr(self, "_defs_by_name", {}) or {}
-            descs = []
-            for n in names:
-                fn = (defs.get(n) or {}).get("function") or {}
-                d = str(fn.get("description") or "").strip().replace("\n", " ")
-                if not d:
-                    _at = (getattr(self, "_actor_tools", None) or {}).get(n)
-                    if _at is not None:
-                        d = str(getattr(_at, "description", "") or "").strip().replace("\n", " ")
-                if d:
-                    descs.append("- %s（%s）" % (n, d[:60]))
-            if descs:
-                lines.append("[可直接调用·工具说明]")
-                lines.extend(descs)
-            _cod = self._tool_face._code_only_directory_summary()
-            if _cod:
-                lines.append(_cod)
-            head += "\n" + "\n".join(lines)
+            _cod_names = tuple(getattr(self, "_code_only_names", None) or [])
+            key = (tuple(names), _cod_names)
+            block = _DYN_CTX_CACHE.get(key)
+            if block is None:
+                lines = ["[本轮工具面·可直接调用]", "  " + ", ".join(names)]
+                defs = getattr(self, "_defs_by_name", {}) or {}
+                descs = []
+                for n in names:
+                    fn = (defs.get(n) or {}).get("function") or {}
+                    d = str(fn.get("description") or "").strip().replace("\n", " ")
+                    if not d:
+                        _at = (getattr(self, "_actor_tools", None) or {}).get(n)
+                        if _at is not None:
+                            d = str(getattr(_at, "description", "") or "").strip().replace("\n", " ")
+                    if d:
+                        descs.append("- %s（%s）" % (n, d[:60]))
+                if descs:
+                    lines.append("[可直接调用·工具说明]")
+                    lines.extend(descs)
+                from ..qd_tool_face import code_only_directory_summary
+                _cod = code_only_directory_summary(self)
+                if _cod:
+                    lines.append(_cod)
+                block = "\n".join(lines)
+                if len(_DYN_CTX_CACHE) >= _DYN_CTX_CACHE_MAX:
+                    _DYN_CTX_CACHE.clear()
+                _DYN_CTX_CACHE[key] = block
+            head = "[当前时间] " + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n" + block
             if (os.getenv("QD_DYNAMIC_CTX_TAIL") or "1").strip() not in ("0", "false", "False"):
                 return task + "\n\n" + head
             return head + "\n\n" + task
@@ -637,8 +670,32 @@ class SDKBridgeAgent:
             tl.model = m
         return m
 
+    def _session_db_path(self) -> str:
+        """会话 SQLite 落盘路径（P1-1，2027-01-01）。
+
+        env `QD_SDK_SESSION_DB`：绝对路径原样用 / 相对路径锚定 AGENT_ROOT（默认
+        `tmp/sessions.db`）；显式设 `:memory:`（或 0/off/false）退回进程内。
+        """
+        import os
+        raw = (os.getenv("QD_SDK_SESSION_DB") or "").strip()
+        if raw.lower() in (":memory:", "0", "off", "false", "no"):
+            return ":memory:"
+        try:
+            from ..paths import anchored_path
+            p = anchored_path("QD_SDK_SESSION_DB", "tmp/sessions.db")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            return str(p)
+        except Exception as exc:  # noqa: BLE001 —— 落盘不可用退回内存（行为同旧）
+            logger.warning("[qd_sdk] 会话库路径不可用，退回 :memory:: %s", exc)
+            return ":memory:"
+
     def _get_session(self):
-        """SDK 原生会话记忆（SQLiteSession, :memory:）：跨轮上下文交给 SDK 管理。"""
+        """SDK 原生会话记忆（SQLiteSession）：跨轮上下文交给 SDK 管理。
+
+        P1-1（2027-01-01）：落盘到 `tmp/sessions.db`（env `QD_SDK_SESSION_DB` 可覆盖），
+        session_id 用当前会话 id（`qd_hooks.current_session_id`）稳定键 ⇒ 进程重启 /
+        `_sessions` LRU 淘汰后同会话仍能续上上下文；未绑定会话 id 时退回随机 id。
+        """
         s = getattr(self, "_sdk_session", None)
         if s is None:
             try:
@@ -647,7 +704,19 @@ class SDKBridgeAgent:
                 logger.warning("[qd_sdk] SQLiteSession 不可用: %s", exc)
                 return None
             import uuid
-            s = SQLiteSession(session_id="qd_sdk_" + uuid.uuid4().hex[:12])
+            _sid = ""
+            try:
+                from ..qd_hooks import current_session_id
+                _sid = str(current_session_id() or "").strip()
+            except Exception:  # noqa: BLE001 —— 钩子不可用退回随机 id（不阻断）
+                _sid = ""
+            session_id = ("qd_sdk_" + _sid) if _sid else ("qd_sdk_" + uuid.uuid4().hex[:12])
+            db_path = self._session_db_path()
+            try:
+                s = SQLiteSession(session_id=session_id, db_path=db_path)
+            except Exception as exc:  # noqa: BLE001 —— 文件库不可用退回内存（行为同旧）
+                logger.warning("[qd_sdk] SQLiteSession 落盘初始化失败，退回 :memory:: %s", exc)
+                s = SQLiteSession(session_id=session_id)
             self._sdk_session = s
         return s
 

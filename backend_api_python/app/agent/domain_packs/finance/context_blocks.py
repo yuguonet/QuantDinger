@@ -190,6 +190,11 @@ def _market_rules_block(domain: str = "", date: str = "") -> str:
         return ""
 
 
+try:  # 四类概率不可混用规则（真源=chain.probability_semantics；缺席则只发基础契约）
+    from ...chain.probability_semantics import NON_MIXING_RULES as _NON_MIXING_RULES
+except Exception:  # noqa: BLE001 —— 规则缺席不阻断契约文本
+    _NON_MIXING_RULES = ()
+
 _PROB_CONTRACT_TEXT = (
     "[预测概率契约]\n"
     "- 个股/指数的涨跌判断按 T+1 / T+3 / T+5 三档分别给方向，写成"
@@ -197,7 +202,8 @@ _PROB_CONTRACT_TEXT = (
     "- 某档无方向写中性/证据不足/未知，不附把握度。\n"
     "- 把握度是你对该档结论的概率估计（0~100 整数），不是行情数字。\n"
     "- 工具返回过 T+1 上涨概率时，在结论段原样写一次「P(T+1涨)=0.62」；"
-    "- 没给就不写，禁止自拟标定分。"
+    "- 没给就不写，禁止自拟标定分。\n"
+    + "".join("- 概率不可混用：%s\n" % r for r in _NON_MIXING_RULES)
 )
 
 

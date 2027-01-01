@@ -1681,7 +1681,8 @@ class QDAgentService:
                            "[preselect] run 前预跑失败（降级重建 reset+路由）"
                            ": %s: %s", type(e).__name__, e)
                 try:
-                    agent._tool_face.reset_run_activation()
+                    from .qd_tool_face import reset_run_activation as _reset_tool_face
+                    _reset_tool_face(agent)
                 except Exception as _re:
                     logger.debug("[preselect] 降级 reset 失败: %s: %s",
                                  type(_re).__name__, _re)

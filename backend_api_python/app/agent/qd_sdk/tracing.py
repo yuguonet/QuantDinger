@@ -90,6 +90,36 @@ def _extractors():
     return _EXTRACTORS or _EMPTY_EXTRACTORS
 
 
+def _extract_expect(user_query: str, final_answer: str) -> Optional[str]:
+    """P1-3（2027-01-01）：确定性抽根节点 `factors.expect`（up/down），抽不出返回 None。
+
+    【为什么必须有】`evaluator._judge_correct` 只认 `factors.expect`（up/down）；SDK
+    根节点此前只写 cards_injected/cards_active/plan_diag ⇒ correct 恒 NULL ⇒
+    `update_weights(layer='skill')` 无样本 ⇒ skill 层权重闭环断掉。
+
+    【口径（宁漏不脏，不引入 LLM）】
+      · 复用 `chain.claims.extract_claims`（域门控 / intake_gate / 否定与条件剥离同源），
+        只在能抽出标的（subject）时才产 claim ⇒ 无标的轮自然不写（evaluator 也取不到 pnl）；
+      · 多档方向**一致**才采信（T+1 看多 / T+3 看空 这种分歧 ⇒ None）；
+      · 任何异常 ⇒ None（fail-soft，不阻断收尾链）。
+    """
+    try:
+        from ..chain.claims import extract_claims
+        claims = extract_claims(user_query or "", final_answer or "") or []
+    except Exception:  # noqa: BLE001 —— 抽取失败不写（fail-soft）
+        return None
+    vals = set()
+    for c in claims:
+        if c.get("claim_type") != "direction":
+            continue
+        d = (c.get("predicted") or {}).get("dir")
+        if d == "bullish":
+            vals.add("up")
+        elif d == "bearish":
+            vals.add("down")
+    return vals.pop() if len(vals) == 1 else None
+
+
 class SDKTraceCollector:
     """Agent 执行过程中的自动追踪器。
 
@@ -433,6 +463,11 @@ class SDKTraceCollector:
             # 预选/路由诊断（2026-12-22）：与卡片字段同袋，供事后按原因聚合。
             if isinstance(plan_diag, dict) and plan_diag:
                 root.factors["plan_diag"] = plan_diag
+            # P1-3（2027-01-01）：根节点补 factors.expect（up/down）—— evaluator
+            # 只认它；确定性抽取（chain.claims 同源），抽不出不写。
+            _exp = _extract_expect(self.user_query, final_answer)
+            if _exp:
+                root.factors["expect"] = _exp
         except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
             _warn_once("tracing.py:436", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 

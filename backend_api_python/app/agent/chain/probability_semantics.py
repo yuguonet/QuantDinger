@@ -39,7 +39,7 @@ SEMANTICS: Dict[str, Dict[str, Any]] = {
     ProbabilityKind.TAIL_EVENT.value: {
         "name": "尾部事件概率",
         "meaning": "P(某极端事件发生)，如次日涨幅>阈值或达涨停板",
-        "enters_brier": False,          # 走尾部胜负判定，不进方向 Brier
+        "enters_brier": False,          # 暂无评估回路（2027-01-01 核查：无 claim 挂载/Brier/胜负判定）
         "source_traceable": True,        # 来自工具观测，可溯源
         "is_tool_prob": True,
         "must_carry_condition": False,
@@ -76,7 +76,7 @@ NON_MIXING_RULES: List[str] = [
     "工具概率 > LLM 研判：同段落同时出现时以工具概率为准，LLM 把握度仅作参考",
     "尾部概率 ≠ 上涨概率：tail_event 不可当成 direction 用",
     "条件概率必须带条件：CONDITIONAL 引用必须说明「在 X 条件下」，不得裸用数值",
-    "仅 CALIBRATED 进 Brier：tail_event 走尾部胜负判定，heuristic_confidence 不计分",
+    "仅 CALIBRATED 进 Brier：tail_event 暂无评估回路（不进方向 Brier、也不参与胜负判定），heuristic_confidence 不计分",
 ]
 
 

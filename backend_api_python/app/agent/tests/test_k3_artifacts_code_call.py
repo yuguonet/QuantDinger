@@ -249,7 +249,7 @@ def test_code_call_stall_preserves_full_dual_streams(artifact_env, monkeypatch):
 
 def test_code_call_is_common_core_while_bash_stays_on_demand():
     from app.agent.tools.read import ReadTool
-    from app.agent.qd_tool_face import ToolFaceService
+    from app.agent.qd_tool_face import sync_tool_tiers
     from app.agent.tools.code.bash import BashTool
 
     tools = {"code_call": CodeCallTool({}), "bash": BashTool({}), "read": ReadTool({})}
@@ -268,8 +268,7 @@ def test_code_call_is_common_core_while_bash_stays_on_demand():
         tool_registry=Registry(), _activated=[],
         config=SimpleNamespace(on_demand_tools=[], extra_core_tools=[],
                                tool_tier_mode="tiered", max_active_domain_tools=20))
-    host._tool_face = ToolFaceService(host)
-    host._tool_face._sync_tool_tiers()
+    sync_tool_tiers(host)
     assert "code_call" in host._core_names
     assert "bash" not in host._core_names and "bash" in host._on_demand_names
     assert "read" in host._core_names

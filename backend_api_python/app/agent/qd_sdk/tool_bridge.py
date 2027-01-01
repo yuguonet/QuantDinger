@@ -11,23 +11,43 @@ name/description/parameters 原样塞进去 ⇒ 零转换、零漂移。
   · 内核机制工具 read / task：直接实例化（actor/compact 已在 SDK 路径退役，update_plan 按
     方案「直接删」不再注册）；
   · `ToolProvider` 公开函数经 `FnToolAdapter` 挂载（45 个域函数工具，多为 code-only 走 code_call）。
-  容器 `ToolBox` 只给 ToolFaceService 的 `list_tools/get/get_function_definitions` 用
+  容器 `ToolBox` 只给 `qd_tool_face` 的 `list_tools/get/get_function_definitions` 用
   （替代 MimocodeToolRegistry）。
 
 【域边界与分层】is_enabled 在 SDKBridgeAgent 宿主上走 `host.is_tool_enabled(name)`
-（复用 ToolFaceService 的 core / activated / disabled / code-only 判定，与生产同源）；
+（复用 `qd_tool_face` 的 core / disabled / code-only 判定，与生产同源）；
 无宿主时回落静态 `_should_expose`（code-only 域默认不直调，requires_confirm 例外）。
 
 【易错点】strict_json_schema 必须 False：现有 schema 未必符合 OpenAI strict 模式。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
+import threading
 
 from agents import FunctionTool
 
 logger = logging.getLogger("qd_sdk")
+
+# 进程级工具注册表缓存（2027-01-01 效率）：见 build_tool_registry docstring。
+_REGISTRY_CACHE: dict = {"box": None}
+_REGISTRY_LOCK = threading.Lock()
+
+# P2-3（2027-01-01）：只读/幂等工具走 asyncio.to_thread ⇒ SDK 同轮多工具真并行。
+# 写类工具（bash/write/edit/code_call/ast_grep）**刻意不并行**：保持串行语义
+# （同步执行阻塞 loop ⇒ 同轮其他工具排队），避免同轮文件写竞态。
+# env `QD_SDK_TOOL_PARALLEL=0` 一键退回全串行。
+_PARALLEL_SAFE_TOOLS = frozenset({
+    "read", "read_artifact", "read_skill", "glob", "grep", "web_search",
+})
+
+
+def _parallel_enabled() -> bool:
+    return (os.getenv("QD_SDK_TOOL_PARALLEL") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
 
 
 class ToolBox:
@@ -55,28 +75,45 @@ class ToolBox:
         return out
 
 
-def build_tool_registry():
-    """SDK 路径直接装配工具（不再用 MimocodeToolRegistry / _default_tool_specs）。"""
-    from ..tools._base import ToolProvider
-    from ..tools._discovery import discover_all_tool_classes
-    from ..tools._fn_adapter import FnToolAdapter
+def build_tool_registry(force: bool = False) -> ToolBox:
+    """SDK 路径直接装配工具（不再用 MimocodeToolRegistry / _default_tool_specs）。
 
-    tools = {}
-    for name, cls in discover_all_tool_classes().items():
-        try:
-            tools[name] = cls({})
-        except Exception as exc:  # noqa: BLE001 —— 单工具失败不拖垮整层
-            logger.warning("[qd_sdk] BaseTool 实例化跳过 %s: %s", name, exc)
-    # read / task 已迁入 tools/（根目录），由 discover_all_tool_classes 一并发现（2026-12-31 清理批次1）
-    provider = ToolProvider.get_or_build()
-    for name, fn in provider.get_functions().items():
-        if name in tools:
-            continue
-        try:
-            tools[name] = FnToolAdapter(fn, domain=provider.get_domain(name))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[qd_sdk] 函数工具适配跳过 %s: %s", name, exc)
-    return ToolBox(tools)
+    进程级复用（2027-01-01 效率）：工具实例无会话态（read_files/tasks 在
+    host._tool_state 的 context 里，ToolBox 全仓无 register 写点），此前每会话
+    new 一次 60 个适配器是纯浪费。`force=True` 重建（测试/热更新用）；
+    构建失败不写缓存（下次仍重试）。
+    """
+    if not force:
+        box = _REGISTRY_CACHE.get("box")
+        if box is not None:
+            return box
+    with _REGISTRY_LOCK:
+        if not force:
+            box = _REGISTRY_CACHE.get("box")
+            if box is not None:
+                return box
+        from ..tools._base import ToolProvider
+        from ..tools._discovery import discover_all_tool_classes
+        from ..tools._fn_adapter import FnToolAdapter
+
+        tools = {}
+        for name, cls in discover_all_tool_classes().items():
+            try:
+                tools[name] = cls({})
+            except Exception as exc:  # noqa: BLE001 —— 单工具失败不拖垮整层
+                logger.warning("[qd_sdk] BaseTool 实例化跳过 %s: %s", name, exc)
+        # read / task 已迁入 tools/（根目录），由 discover_all_tool_classes 一并发现（2026-12-31 清理批次1）
+        provider = ToolProvider.get_or_build()
+        for name, fn in provider.get_functions().items():
+            if name in tools:
+                continue
+            try:
+                tools[name] = FnToolAdapter(fn, domain=provider.get_domain(name))
+            except Exception as exc:  # noqa: BLE001 —— 函数工具适配跳过
+                logger.warning("[qd_sdk] 函数工具适配跳过 %s: %s", name, exc)
+        box = ToolBox(tools)
+        _REGISTRY_CACHE["box"] = box
+        return box
 
 
 def _should_expose(tool) -> bool:
@@ -139,7 +176,12 @@ def to_function_tool(t, *, input_guardrails=None) -> FunctionTool:
             st = getattr(run_ctx, "_tool_state", None)
             if isinstance(st, dict):
                 context["state"] = st
-        out = t.execute(params, context=context)
+        # P2-3（2027-01-01）：只读/幂等工具放到线程池执行，SDK 同轮多工具不再被
+        # 同步 execute 串行化；写类工具保持同步（顺序语义不变）。
+        if d["name"] in _PARALLEL_SAFE_TOOLS and _parallel_enabled():
+            out = await asyncio.to_thread(t.execute, params, context=context)
+        else:
+            out = t.execute(params, context=context)
         text = getattr(out, "output", out)
         # 把工具结果回写宿主（tool 消息进 grounding 语料 / trace / post_action 卡片）
         # ★ 回写顺带拿回 post_action 卡给模型的补充文本：下面的 return 才是**模型真正

@@ -80,6 +80,8 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         # 框架经 post_market_jobs() 统一收集，不写域名；新增域 job 在此声明即可，零改框架。
         "post_market_jobs": {
             "tail_retrain": "finance.tail_retrain_job:trigger_if_due",
+            # 尾部概率评估回路（2027-01-01）：落 top-k 预测台账 + 次日实现事件/Brier。
+            "tail_eval": "finance.tail_eval:run_daily",
         },
     },
 }
