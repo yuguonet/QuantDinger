@@ -31,9 +31,6 @@ from agents.lifecycle import AgentHooksBase
 from ..chain.run_status import RunStatus
 from ..llm import emit_llm_profile, next_llm_seq
 from ..log import logger
-from .cards import make_pre_action_guardrail
-from .deliver_repair import apply_pre_deliver_gate
-from .model import build_sdk_model
 from .tool_bridge import build_tool_registry, to_function_tool, _make_stop_probe_guardrail
 
 
@@ -187,6 +184,10 @@ class SDKBridgeAgent:
         self._qd_cards_injected: list = []
         self._card_turn_started = ""
         self._qd_delivery_acc = None
+        # 工作流2·病D：本轮工具产出的标定概率旁路（{(code,horizon):{p,source}}），
+        # 由领域工具（predict_direction_prob 等）填充，chain/intake 落库前注入 claim；
+        # 每 run 开始清空（见 run()），避免跨轮污染。主框架只认此通用 dict，不认领域名。
+        self._qd_pred_probs: dict = {}
         self._qd_domain_mismatches: list = []
         self._qd_session_domains: list = []
         self._collector = None
@@ -439,9 +440,9 @@ class SDKBridgeAgent:
             data.setdefault("ts", _time.strftime("%Y-%m-%dT%H:%M:%S"))
             self._emit("card_metric", **data)
             try:
-                from ..paths import AGENT_ROOT
+                from ..paths import metrics_dir
                 from ..utils.jsonl_io import append_jsonl
-                append_jsonl(AGENT_ROOT / "tmp" / "card_metrics.jsonl", [data])
+                append_jsonl(metrics_dir() / "card_metrics.jsonl", [data])
             except Exception:  # noqa: BLE001
                 pass
         except Exception:  # noqa: BLE001
@@ -522,7 +523,8 @@ class SDKBridgeAgent:
                 run_id=str(current_run_id() or ""),
                 model=str(getattr(getattr(self.model, "config", None),
                                   "model_name", "") or ""),
-                exec_date=_exec)
+                exec_date=_exec,
+                tool_probs=getattr(self, "_qd_pred_probs", None) or {})
             self._qd_delivery_acc = _acc if _acc.get("tracked") else None
             if not self._qd_delivery_acc:
                 return ""
@@ -876,6 +878,8 @@ class SDKBridgeAgent:
         self._qd_uncovered = None
         # D-E 修（2026-12-31）：跨 run 状态泄漏——上轮残留会污染本轮
         self._qd_delivery_acc = None
+        # 病D：每轮清空工具概率旁路，避免上轮概率注入本轮 claim
+        self._qd_pred_probs = {}
         self._sdk_usage = {"input": 0, "output": 0, "cached": 0}
         self._usage_snapshot = None
         self._qd_cards_active = []
@@ -1118,3 +1122,201 @@ class SDKBridgeAgent:
 
 def build_sdk_agent(model, env, **cfg):
     return SDKBridgeAgent(model, env, **cfg)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 卡片薄适配 / 交付闸 / SDK 模型构建
+#（2027-01-01 自 qd_sdk/cards.py、qd_sdk/deliver_repair.py、qd_sdk/model.py
+#  原样内联：删文件不删逻辑；三文件均为薄转发/薄编排，调用方只本模块）
+# ═══════════════════════════════════════════════════════════════
+
+_CARDS_LOADED = {"done": False}
+
+
+def ensure_cards_loaded() -> None:
+    """启动期装载卡片（幂等；失败 fail-open，与 QDAgent.__init__ 同口径）。"""
+    if _CARDS_LOADED["done"]:
+        return
+    try:
+        from ..cards.runtime import load_cards
+        load_cards()
+    except Exception:  # noqa: BLE001 —— 卡片装载失败不阻断主链
+        pass
+    _CARDS_LOADED["done"] = True
+
+
+def dispatch(hook: str, ctx: dict, runtime=None) -> list:
+    """派发卡片，返回 Emission 列表。runtime 仅供测试注入，生产走单例。"""
+    ensure_cards_loaded()
+    rt = runtime
+    if rt is None:
+        from ..cards.runtime import get_runtime
+        rt = get_runtime()
+    return list(rt.emit(hook, ctx or {}))
+
+
+def active_effects(emissions) -> list:
+    """只取 active 身份的 Effect（shadow 只记账不生效，见 cards/runtime.py:215-255）。"""
+    out: list = []
+    for em in emissions or []:
+        if getattr(em, "status", "") != "active":
+            continue
+        out.extend(getattr(em, "effects", []) or [])
+    return out
+
+
+def run_cards(hook: str, ctx: dict, runtime=None) -> list:
+    """派发并返回 active 卡的 Effect 列表。"""
+    return active_effects(dispatch(hook, ctx, runtime=runtime))
+
+
+def first_block(effects):
+    """取第一条 kind == 'block' 的 Effect（pre_action / pre_deliver 用）。"""
+    for e in effects or []:
+        if getattr(e, "kind", "") == "block":
+            return e
+    return None
+
+
+def make_pre_action_guardrail():
+    """pre_action 卡 → SDK ToolInputGuardrail（命中 block 即 reject_content，run 不终止）。
+
+    ⚠ SDK 只有 allow / reject 二值：卡片 advise 在此路径无注入通道（生产是 add_message），
+    仅 block 生效——与 anti_pattern 当前主要产出（block/metric）不冲突。
+    """
+    from agents import ToolGuardrailFunctionOutput, tool_input_guardrail
+
+    @tool_input_guardrail
+    def _pre_action_guardrail(data):
+        try:
+            tc = getattr(data, "context", None)
+            host = getattr(tc, "context", None) if tc is not None else None
+            tool_name = str(getattr(tc, "tool_name", "") or "")
+            raw = getattr(tc, "tool_arguments", "") or "{}"
+            try:
+                params = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:  # noqa: BLE001 —— 参数非 JSON 时按空对象派发
+                params = {}
+            effs = run_cards("pre_action", {
+                "agent": host, "tool": tool_name,
+                "action": {"tool": tool_name, "params": params}})
+            block = first_block(effs)
+            if block is not None:
+                payload = getattr(block, "payload", None)
+                msg = (payload.get("message") if isinstance(payload, dict)
+                       else str(payload or "")) or f"card blocked {tool_name}"
+                return ToolGuardrailFunctionOutput.reject_content(msg)
+        except Exception:  # noqa: BLE001 —— 卡片异常 fail-open，不阻断主链
+            pass
+        return ToolGuardrailFunctionOutput.allow()
+
+    return _pre_action_guardrail
+
+
+def apply_pre_deliver_gate(host, message, status):
+    """对最终交付文本跑 pre_deliver 卡片：返回可能被修复/贴横幅/追加注入后的 message。
+
+    【为什么不用 SDK output_guardrail 承载 pre_deliver】
+    SDK output_guardrail 只在 Runner.run 返回前跑；而既有交付契约要求 pre_deliver 发生在
+    「数字溯源门（grounding 重写）/证据审查之后」。顺序无法由 guardrail 表达 ⇒ 桥接为
+    post-processing（本函数），语义与 legacy qd_agent.run() 的 pre_deliver 段逐条对齐：
+      validate → 命中可修复 block 时定向修 1 轮 → 复验（revalidate=True，不重复记账）→
+      通过用修复稿；否则贴横幅/原文不改（fail-open）。
+    【易错点】修复/复验函数一律复用 qd_deliver_repair / GroundingService，不重写文案。
+    """
+    from ..chain.run_status import RunStatus
+    from ..qd_deliver_repair import repair_blocked_text, repair_enabled
+
+    msg = str(message or "")
+    try:
+        dblock, dinj = host._card_dispatch("pre_deliver", message=msg, status=status)
+    except Exception:  # noqa: BLE001 —— 卡片旁路 fail-open
+        return msg
+
+    if (dblock and isinstance(dblock, dict)
+            and (dblock.get("metadata") or {}).get("repair")
+            and status == RunStatus.IDLE.value
+            and repair_enabled()):
+        rbtxt = str(dblock.get("output") or dblock.get("message") or "")
+        try:
+            fixed = repair_blocked_text(msg, rbtxt)
+        except Exception:  # noqa: BLE001 —— 修复是增强
+            fixed = None
+        rwhy = ("no_repair" if not fixed else
+                host._grounding.guard_deliver_segment(fixed, base_len=0, max_total=0))
+        if fixed and not rwhy:
+            db2, dj2 = host._card_dispatch("pre_deliver", message=fixed,
+                                           status=status, revalidate=True)
+            if not db2:
+                msg = fixed
+                dblock = None
+                dinj = dj2
+                host._emit("deliver_repair", ok=True)
+            else:
+                host._emit("deliver_repair", ok=False, reason="still_hit")
+        else:
+            host._emit("deliver_repair", ok=False, reason=str(rwhy)[:60])
+
+    if (dblock and isinstance(dblock, dict)
+            and (dblock.get("metadata") or {}).get("repair")
+            and status == RunStatus.IDLE.value
+            and not repair_enabled()):
+        host._emit("deliver_repair", ok=False, reason="disabled")
+
+    if dblock:
+        if isinstance(dblock, dict):
+            btxt = str(dblock.get("message") or dblock.get("output") or "")
+        else:
+            btxt = str(dblock or "")
+        if btxt.strip():
+            msg = btxt + "\n\n" + msg
+
+    if dinj:
+        why = host._grounding.guard_deliver_segment(
+            dinj, base_len=len(msg), max_total=0)
+        if why:
+            host._emit("card_inject_rejected", kind="inject_context",
+                       reason=why, chars=len(str(dinj)))
+        else:
+            msg = msg + "\n\n" + dinj
+    return msg
+
+
+def build_sdk_model(
+    provider=None, model=None, base_url=None, api_key=None,
+    timeout=None, signature_store=None,
+):
+    """构建 SDK 模型（并可选接上 reasoning_signature 保链）。
+
+    【为什么不另写 provider 表】`llm.py::PROVIDERS` 是 agent 链路唯一口径，另写一份必然漂移。
+    本函数只做「翻译成 SDK 对象」，base_url / api_key / model 一律由 resolve_provider 从 env 读。
+    【易错点】google 的 base_url 必须带 /openai（llm.py 注释已警告：原生 /v1beta 会 404）。
+
+    Args:
+        timeout：秒（float/int），传入对应 mimo 的 ``QD_LLM_TIMEOUT`` 语义；
+            None 时走 AsyncOpenAI 默认（600s）。
+        signature_store：本 host 专属的 `SignatureStore`。传 None 时新建一个（仍然保链，
+            但调用方拿不到 store，无法跨 Model 复用）；传入则保链共用该 store。
+
+    Returns:
+        `OpenAIChatCompletionsModel`。保链失败/不适用时静默退化为不保链，不抛错。
+    """
+    from openai import AsyncOpenAI
+    from agents import OpenAIChatCompletionsModel
+    from .. import llm as _llm
+    from .reasoning import SignatureStore, install_reasoning_signature_chain
+
+    spec = _llm.resolve_provider(provider=provider, model=model,
+                                 base_url=base_url, api_key=api_key)
+    client = AsyncOpenAI(api_key=spec.api_key, base_url=spec.base_url,
+                         timeout=timeout)
+    # A-2：把 reasoning_signature 保链接到 client 上（在 create 这一层，不经 Converter）。
+    store = signature_store if signature_store is not None else SignatureStore()
+    install_reasoning_signature_chain(client, store)
+    m = OpenAIChatCompletionsModel(model=spec.model, openai_client=client)
+    # 把 store 挂到 model 上，便于 host 持有/测试断言（SDK 不认这个属性，无副作用）。
+    try:
+        m._qd_signature_store = store        # type: ignore[attr-defined]
+    except Exception:                       # noqa: BLE001
+        pass
+    return m

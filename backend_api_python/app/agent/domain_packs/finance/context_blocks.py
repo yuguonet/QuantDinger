@@ -3,11 +3,12 @@
 
 **平移契约**：由 `qd_service.py` 五个注入块原地迁来——实现一字不改（触发条件/
 文案/block_dict 口径全冻结），服务层只留编排（prefetch 消费点不变，签名同名 wrapper
-转发）。五个块：
+转发）。注入块：
   · `_pup_inject_block`       冻结基线当日 P(T+1涨) 标定概率（C3P p_base_of）
   · `_market_today_facts_block` 今日市场事实（涨停池/炸板率触发）
   · `_market_rules_block`     制度宪法层（静态 market_rules.md + 可选今日事实）
   · `_finance_discipline_block` 域纪律层（finance_discipline.md）
+  · `_analysis_method_block`  分析方法层（analysis_method.md，正面推理脚手架）
   · `_prob_contract_block`    概率契约文本（T+N 三档）
 """
 from __future__ import annotations
@@ -232,6 +233,42 @@ def _finance_discipline_block(domain: str = "") -> str:
     if dom != "finance":
         return ""
     return _FINANCE_DISCIPLINE_TEXT
+
+
+def _load_analysis_method_text() -> str:
+    """拔插化金融域分析方法:读 prompts/analysis_method.md,失败 fail-open 回空串并 warn。
+    与 _load_finance_discipline_text 同构（pack prompts/ 读取）。"""
+    try:
+        here = _prompts_path("analysis_method.md")
+        txt = here.read_text(encoding="utf-8").strip()
+        if not txt:
+            logger.warning("[analysis_method] prompts/analysis_method.md 为空,分析方法层未注入")
+            return ""
+        return txt
+    except Exception as e:
+        logger.warning("[analysis_method] 分析方法层加载失败(fail-open): %s", e)
+        return ""
+
+
+_ANALYSIS_METHOD_TEXT = _load_analysis_method_text()
+
+
+def _analysis_method_block(domain: str = "") -> str:
+    """金融域分析方法注入块（正面推理脚手架，T1 提智·2027-01-01）。
+
+    与 _finance_discipline_block 完全同构：domain 门控 + env 可关 + fail-open 空串返回。
+    职责分工：纪律层（finance_discipline.md）管"不许做什么"（禁令/取证契约/数值口径），
+    本层管"该怎么想"（假设驱动/多空对照/基率/口径先行）——正面引导，与禁令互补。
+    仅 finance 域注入；code 等域不接收——域专属推理脚手架不得污染全局 system prompt
+    （约束 2/15：域内容只在拔插点；2027-01-01 自 qd_system.txt 迁回，纠正放全局的错误）。
+    """
+    _flag = (os.getenv("QD_ANALYSIS_METHOD_INJECT") or "").strip().lower()
+    if _flag in ("0", "false", "off"):
+        return ""
+    dom = str(domain or "").strip().lower()
+    if dom != "finance":
+        return ""
+    return _ANALYSIS_METHOD_TEXT
 
 
 def _prob_contract_block() -> Tuple[str, dict]:

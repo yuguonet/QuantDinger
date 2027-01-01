@@ -152,15 +152,24 @@ def select_tail_topk(as_of: str = "", top_k: int = 200) -> Dict[str, Any]:
     }
 
 
-def predict_direction_prob(codes: str = "", horizon: str = "T+1") -> Dict[str, Any]:
+def predict_direction_prob(codes: str = "", horizon: str = "T+1",
+                           _context: Any = None) -> Dict[str, Any]:
     """对给定个股给出冻结基线的方向概率 P(T+N涨)（标定分，只读；数据不足返回 null，不兜底 0.5）。
 
     概率源 = 冻结基线模型（C3P `p_base_of`；calibrated）；p_up 是「上涨概率」，不是期望收益。
     只支持个股代码（指数/板块不适用该个股模型）；数据不足/取数失败逐条返回 ok=false。
 
+    【旁路概率暴露（2027-01-01 工作流2·病D根因修复）】执行后把 ok 的标定概率结构化写入
+    `_context["agent"]._qd_pred_probs`（key=(code, horizon_label)，value={p, source}），
+    供 chain/intake 在 claim 落库前注入 —— 不再依赖 LLM 把 `P(T+N涨)=` 回显进回答文本
+    （旧口径覆盖率仅 ~10%）。主框架只认通用 dict `_qd_pred_probs`，不认领域名；
+    领域工具负责填充（约束2：主框架零领域硬编码）。`_context` 由 _fn_adapter 自动注入，
+    下划线前缀不进工具 schema（模型看不到也传不了）。
+
     Args:
         codes: 个股代码，逗号/空格分隔（如 "600519,000001"）。
         horizon: 视界标签 T+1 / T+3 / T+5 / T+10 / T+20（默认 T+1）。
+        _context: 执行上下文（_fn_adapter 注入；含 agent）。外部直接调用可省略。
 
     Returns:
         {as_of, horizon, horizon_days, probability_meaning, items:[{code,p_up,ok,reason}],
@@ -198,6 +207,20 @@ def predict_direction_prob(codes: str = "", horizon: str = "T+1") -> Dict[str, A
         })
     logger.info("[predict] direction prob codes=%d horizon=%s ok=%d/%d",
                 len(code_list), hz, sum(1 for x in items if x["ok"]), len(items))
+    # 旁路：结构化暴露标定概率给 claim 注入（病D根因修复，详见 docstring）。
+    # 只记 ok 的；失败/None 不写（与 c3p 不兜底 0.5 同口径）。
+    try:
+        _agent = (_context or {}).get("agent") if isinstance(_context, dict) else None
+        _probs = getattr(_agent, "_qd_pred_probs", None)
+        if isinstance(_probs, dict):
+            for _it in items:
+                if _it.get("ok") and isinstance(_it.get("p_up"), (int, float)):
+                    _probs[(str(_it.get("code") or ""), hz)] = {
+                        "p": round(float(_it["p_up"]), 4),
+                        "source": "calibrated",
+                    }
+    except Exception:  # noqa: BLE001 —— 旁路绝不阻断工具返回
+        pass
     return {
         "as_of": as_of,
         "horizon": hz,

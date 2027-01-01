@@ -31,6 +31,10 @@ from . import store
 from . import label_spec as _ls
 from ..utils.env_helpers import _env_int as _env_int_impl
 
+# 2027-01-01 吞异常可观测：原静默 except 改 _warn_once（见各文件）
+from ..utils.env_helpers import _warn_once
+
+
 def _env_int(name, default, lo, hi):
     return _env_int_impl(name, default, lo=lo, hi=hi, min_value=None, log=True)
 # timeframe → 验证窗口映射
@@ -429,8 +433,8 @@ def evaluate_pending(days_old: int = 1, market: str = "CNStock",
             if actual.get("exit_date"):
                 try:
                     exit_date = date.fromisoformat(actual["exit_date"])
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("evaluator.py:432", "【evaluator.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
             store.update_verify_results(
                 root_id=root_id,
@@ -562,8 +566,8 @@ def _sp(cur, name: str):
     """
     try:
         cur.execute("SAVEPOINT " + name)
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("evaluator.py:565", "【evaluator.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     failed = False
     try:
         yield
@@ -573,13 +577,13 @@ def _sp(cur, name: str):
                        name, type(e).__name__, e)
         try:
             cur.execute("ROLLBACK TO SAVEPOINT " + name)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("evaluator.py:576", "【evaluator.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     if not failed:
         try:
             cur.execute("RELEASE SAVEPOINT " + name)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("evaluator.py:581", "【evaluator.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def update_weights(days: int = 90) -> Dict[str, Any]:

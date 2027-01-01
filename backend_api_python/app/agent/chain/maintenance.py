@@ -80,9 +80,23 @@ def _job_card_judge(run_date: date) -> Any:
     return judge()
 
 
+def _job_accuracy_baseline(run_date: date) -> Any:
+    """daily：物化准确率基线快照（工作流1，2027-01-01）。
+
+    必须排在 `auto_evaluate` 之后：verdict 还没回填时算的是旧数据。
+    让「系统准确率 / 3 可治的病维度（按 horizon/claim_type/model/subject_kind 分解 +
+    概率校准分桶 + 月度趋势）/ 数据健康对账（resolution 丢失、pending 积压）」成为
+    盘后自动刷新的单一真源——此前这些数字全靠临时脚本按需查原始表，跑完就过时。
+    fail-soft：accuracy_baseline 内部 + 此处外层双重兜底，绝不阻断主链。
+    """
+    from .accuracy_baseline import refresh
+    return refresh()
+
+
 # 注册表：(name, cadence, fn)
 _JOBS = (
     ("auto_evaluate", "daily", _job_auto_evaluate),
+    ("accuracy_baseline", "daily", _job_accuracy_baseline),
     ("stat_mining", "daily", _job_stat_mining),
     ("v5_collection", "daily", _job_v5_collection),
     ("skill_brew", "daily", _job_skill_brew),
@@ -92,12 +106,40 @@ _JOBS = (
 
 
 def run_post_market_maintenance(run_date: Optional[str] = None) -> Dict[str, Any]:
-    """跑一轮 agent 盘后维护。逐 job 独立 try（fail-soft），返回 {job_name: result}。"""
+    """跑一轮 agent 盘后维护。逐 job 独立 try（fail-soft），返回 {job_name: result}。
+
+    两部分 job：
+      1. `_JOBS` —— chain 内置 daily job（auto_evaluate / accuracy_baseline …），签名 fn(date)。
+      2. 域 pack 声明的盘后 job —— 经 `domain_packs.wiring.post_market_jobs()` 收集
+         （框架不写域名），签名 fn()，自管门控（开关/频率/去重）。如 finance 的
+         tail_retrain：触发是异步的（拉起子进程即返回），不阻塞本循环。
+    """
     d = date.fromisoformat(str(run_date)[:10]) if run_date else date.today()
     out: Dict[str, Any] = {}
     for name, cadence, fn in _JOBS:
         try:
             res = fn(d)
+            out[name] = res
+            if isinstance(res, dict) and res.get("skipped"):
+                logger.info("[maintenance] %s 跳过: %s", name, res.get("skipped"))
+            else:
+                logger.info("[maintenance] %s 完成", name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[maintenance] %s 失败(已隔离): %s: %s", name, type(e).__name__, e)
+            out[name] = {"error": f"{type(e).__name__}: {e}"}
+
+    # 域 pack 盘后 job（组合根收集，不写域名；缺席/解析失败降级为空，不阻断）
+    try:
+        from ..domain_packs import wiring as _wiring
+        _dom_jobs = _wiring.post_market_jobs()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[maintenance] 域盘后 job 收集失败(已隔离): %s: %s", type(e).__name__, e)
+        _dom_jobs = {}
+    for name, fn in _dom_jobs.items():
+        if name in out:
+            continue   # 不覆盖内置同名 job
+        try:
+            res = fn()
             out[name] = res
             if isinstance(res, dict) and res.get("skipped"):
                 logger.info("[maintenance] %s 跳过: %s", name, res.get("skipped"))

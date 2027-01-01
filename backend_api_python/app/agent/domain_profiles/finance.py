@@ -59,6 +59,9 @@ PROFILE = DomainProfile(
             ("北证50", "899050.BJ"),
         ),
         sector_pattern=r"([\u4e00-\u9fa5A-Za-z0-9]{2,8})\s*(?:板块|概念|题材)",
+        # 工作流2·病B：方向模型（c3p）只支撑个股；指数/板块无方向模型，方向预测
+        # 胜率 ~16% 是噪音，能力降级不产 direction claim（不影响 level 等其他 claim）。
+        direction_kinds=("stock",),
     ),
     time=TimeProfile(
         horizon_model="trading_days",

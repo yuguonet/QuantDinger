@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import app.agent.qd_deliver_repair as _qdr
 from app.agent.cards.runtime import CardRuntime, CardSpec, Effect
-from app.agent.qd_sdk.cards import first_block, run_cards
-from app.agent.qd_sdk.deliver_repair import apply_pre_deliver_gate
+from app.agent.qd_sdk.agent import apply_pre_deliver_gate, first_block, run_cards
 
 
 def _card(cid, status="active", fail_mode="fail-open"):

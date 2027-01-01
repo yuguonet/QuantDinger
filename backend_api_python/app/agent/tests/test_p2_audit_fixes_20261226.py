@@ -57,7 +57,8 @@ def test_m8_live_bindings_and_pack_lint(monkeypatch):
     keys = set(wiring.PACK_BINDINGS["finance"])
     assert keys == {"context_blocks", "extractors", "adapter",
                     "summary_projectors", "tool_hints", "deliverables",
-                    "soft_notes", "outcome_extra_keys"}
+                    "soft_notes", "outcome_extra_keys", "resolver",
+                    "post_market_jobs"}
     assert pack_lint.lint_bindings()["bindings"] == []
     for dead in ("core_order.py", "vocab.py", "capability_scan.json"):
         assert not (AGENT / "domain_packs" / "finance" / dead).exists()

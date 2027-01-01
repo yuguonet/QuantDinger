@@ -61,6 +61,10 @@ _EVIDENCE_HOLD_REASON_FALLBACK = "证据链不足（审查未给出具体理由�
 _HOLD_REASON_MAX = 120
 
 
+# 2027-01-01 吞异常可观测：原静默 except 改 _warn_once（见各文件）
+from .utils.env_helpers import _warn_once
+
+
 def evidence_review_enabled() -> bool:
     """QD_EVIDENCE_REVIEW 开关——P0-3（2026-12-15）**默认开**。
     A/B 实测（达标者开）：20 条存量真实答案过审查回合,
@@ -193,8 +197,8 @@ def forecast_exempt_from_hold(answer: str, verdict: dict) -> dict:
             return {"verdict": "pass",
                     "reason": "contract_forecast_exempt",
                     "original_reason": str(verdict.get("reason") or "")[:120]}
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_grounding.py:196", "【qd_grounding.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     return verdict
 
 
@@ -410,8 +414,8 @@ class GroundingService:
         if callable(fn):
             try:
                 return list(fn() or [])
-            except Exception:  # noqa: BLE001 —— 窗口计算失败才回落全量
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 窗口计算失败才回落全量
+                _warn_once("qd_grounding.py:413", "【qd_grounding.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         return list(getattr(self._host, "messages", None) or [])
 
     def _observation_parts(self) -> List[str]:
@@ -470,8 +474,8 @@ class GroundingService:
                 _extra = _ledger_corpus(str(current_run_id() or ""))
                 if _extra:
                     parts.append(_extra)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_grounding.py:473", "【qd_grounding.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         return parts
 
     def _observation_corpus(self) -> str:
@@ -683,8 +687,8 @@ class GroundingService:
             try:
                 logger.warning("[evidence-review] 反问轮失败(fail-open unknown): %s: %s",
                                type(e).__name__, e)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_grounding.py:686", "【qd_grounding.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             return {"verdict": "unknown", "reason": ""}
 
     # 溯源分时埋点（QD_GROUND_TIMING=1 /）
@@ -698,8 +702,8 @@ class GroundingService:
         try:
             _lg.getLogger("app.agent.grounding").warning(
                 "[GROUND] %s 耗时 %.1fs %s", tag, _time.perf_counter() - t0, extra)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_grounding.py:701", "【qd_grounding.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     @staticmethod
     def _grounding_violation(text: str, corpus: str, out_files=None) -> Optional[str]:

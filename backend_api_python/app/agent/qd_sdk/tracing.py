@@ -219,8 +219,8 @@ class SDKTraceCollector:
         try:
             key = (str(tool_name or ""), _norm_args(arguments))
             self._hook_calls.add(key)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:222", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         self._add_tool_call(tool_name, arguments, result, elapsed_ms,
                             error=error, metadata=metadata)
 
@@ -285,8 +285,8 @@ class SDKTraceCollector:
         # SDK span 并入时按同一 key 回填 elapsed_ms（2026-12-31 实测 code_call 节点 ms=0）。
         try:
             self._tool_nodes.append(((str(tool_name or ""), _norm_args(arguments)), node))
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:288", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     # ── SDK tracing 接入 ─────────────────────────────────────────────────────
 
@@ -433,8 +433,8 @@ class SDKTraceCollector:
             # 预选/路由诊断（2026-12-22）：与卡片字段同袋，供事后按原因聚合。
             if isinstance(plan_diag, dict) and plan_diag:
                 root.factors["plan_diag"] = plan_diag
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:436", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
         # 挂载 skill 节点（每个 skill 已包含其 tool 子节点）
         for skill_node in self._skill_nodes:
@@ -682,8 +682,8 @@ class QDTraceProcessor:
                 }
                 while len(self._records) > self._cap:
                     self._records.popitem(last=False)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:685", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     def on_trace_end(self, trace) -> None:
         try:
@@ -691,8 +691,8 @@ class QDTraceProcessor:
                 rec = self._records.get(getattr(trace, "trace_id", ""))
                 if rec is not None:
                     rec["ended"] = True
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:694", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     def on_span_start(self, span) -> None:
         return None
@@ -730,8 +730,8 @@ class QDTraceProcessor:
                     while len(self._records) > self._cap:
                         self._records.popitem(last=False)
                 rec["spans"].append(item)
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("tracing.py:733", "【tracing.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     def shutdown(self) -> None:
         return None

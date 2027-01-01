@@ -291,8 +291,8 @@ def _rag_block(retriever, message: str, session_id: str = "", memory=None,
                       if _subj_rx is not None else [])
             if _codes:
                 _rag_query = message + "（标的 " + _codes[-1] + "）"
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_service.py:294", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     try:
         docs = _mem_read("rag", retriever.retrieve(_rag_query, top_k=3, intent=""), [])
         if not docs:
@@ -631,8 +631,8 @@ def _canonical_skill_name(skills, name: str) -> str:
         info = skills.get(name)
         if info is not None and getattr(info, "name", ""):
             return info.name
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_service.py:634", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     return name
 
 
@@ -933,8 +933,8 @@ class QDAgentService:
         try:
             from .llm_capture import maybe_install as _llm_cap_install
             _llm_cap_install()
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_service.py:936", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         self._model = model            # None → 首次 chat 时按 .env 构建
         self.memory = memory
         self.retriever = retriever
@@ -1201,6 +1201,7 @@ class QDAgentService:
         _discipline_block = _blocks.get("discipline")
         _prob_contract_block = _blocks.get("prob_contract")
         _pup_inject_block = _blocks.get("pup_inject")
+        _analysis_method_block = _blocks.get("analysis_method")
         if _blocks:
             if _market_rules_block:
                 _mr = _market_rules_block(_dom)
@@ -1218,6 +1219,15 @@ class QDAgentService:
                     blocks.append({"kind": "discipline", "injected": True, "chars": len(_dc),
                                    "_probe": _dc,
                                    "reason": "域纪律(取证契约/数值口径/输出格式)"})
+            # 分析方法（T1 提智·2027-01-01）：finance 域正面推理脚手架，仅 finance 注入；
+            # 与纪律（禁令）互补。域专属内容只在拔插点，不进全局 system prompt（约束 2/15）。
+            if _analysis_method_block:
+                _am = _analysis_method_block(_dom)
+                if _am:
+                    parts.append(_am)
+                    blocks.append({"kind": "analysis_method", "injected": True,
+                                   "chars": len(_am), "_probe": _am,
+                                   "reason": "域分析方法(假设驱动/多空对照/基率/口径先行)"})
             if _prob_contract_block:
                 _pc, _pc_blk = _prob_contract_block()
                 if _pc:
@@ -1426,8 +1436,8 @@ class QDAgentService:
                             if _ag is not None:
                                 _existing = getattr(_ag, "_qd_declared_calls", None) or {}
                                 _ag._qd_declared_calls = {**_existing, **_dc}
-                    except Exception:
-                        pass
+                    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                        _warn_once("qd_service.py:1429", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
                     parts.append(
                         f"[相关技能：{_skill_name}]\n{blk}\n"
                         f"（按序执行：技能已给出⇒**先走技能流程**；"
@@ -1651,8 +1661,8 @@ class QDAgentService:
         if lk is None:
             try:
                 unregister_run_hooks(session_id)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1654", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             try:
                 from .qd_hooks import clear_stop_run
                 clear_stop_run(_run_id)
@@ -1672,16 +1682,16 @@ class QDAgentService:
                     self._release_session_lock(session_id, lk)
                     try:
                         unregister_run_hooks(session_id)
-                    except Exception:
-                        pass
+                    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                        _warn_once("qd_service.py:1675", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
                     try:
                         from .qd_hooks import clear_stop_run
                         clear_stop_run(_run_id)
-                    except Exception:
-                        pass
+                    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                        _warn_once("qd_service.py:1680", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
                     return ""
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1683", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         agent = None                 # 供 finally 清 `_plan_prerun`（防跨 run 残留）
         # S-1 修（2026-12-31）：原 service 路径注册 step_checks 无人消费——
         #   SDK 路径停止位已由 _SdkStopHooks.on_llm_start 接管（F1），死注册删除。
@@ -1720,8 +1730,8 @@ class QDAgentService:
             # 只增不清会让上一轮的技能声明永久参与偏离检测（评审实测）。
             try:
                 agent._qd_declared_calls = {}
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1723", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # ★ 把**用户原始问题**挂在 agent 上，供工具预选使用。
             #   预选绝不能用 prefetch 增强后的 task：那里面塞着记忆/RAG/技能块，
             #   实测把"今天北京天气"的预选 goal 带成了"个股综合分析"（历史记忆是
@@ -1733,8 +1743,8 @@ class QDAgentService:
                 agent.last_resolve_info = resolve_info or {}
                 # 技能对象挂给 agent 供预选构**技能目录**（ skill 进预选，
                 # 同 last_user_query 范式）：技能体系在服务侧，预选在 agent 侧。
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1736", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # ★ 2026-12-26：原「[PLANNER_ONLY] 先于 run 前预跑 + 挂 _planner_context」
             #   随外部规划器退役整体删除——构造出的 5 类块会被下方剥离，任何 LLM 都
             #   读不到（纯检索浪费 + trace 谎报 injected）。现只有 RAG 在 _prefetch 内
@@ -1772,14 +1782,14 @@ class QDAgentService:
                     # 审核修正（2026-12-28）：预跑中途失败时 last_plan_report 可能仍是
                     # 上一轮的旧报告（含旧 domains/route_signal），会污染本轮 trace/诊断。
                     agent.last_plan_report = {}
-                except Exception:
-                    pass
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_service.py:1775", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
                 try:
                     if getattr(agent, "trace", None) is not None:
                         agent.trace.emit("plan_prerun_degraded", domains=list(_doms),
                                          error=f"{type(e).__name__}: {e}"[:200])
-                except Exception:
-                    pass
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_service.py:1781", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # ★ 阶段4（影子）：技能选择事件链（fail-soft，不换排序）。
             #   P1-1（2026-12-28）：候选快照必须等 prefetch 产出（目录全集 + 真实排序分 +
             #   曝光标记）后再落——旧实现在 prefetch **之前**读预选 report 的
@@ -1928,20 +1938,20 @@ class QDAgentService:
             # 误读才会「误停止」，故此处无脑清理优于泄漏）。
             try:
                 self._release_session_lock(session_id, lk)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1931", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # 清一次性标记（skill 进预选）：run 中途异常/用户停止时
             # `_run_inner` 可能根本没跑到消费点 ⇒ 标记残留会让**下一次** run
             # 跳过 reset+预选（上轮激活残留 + 无技能提示），是跨 run 污染源。
             if agent is not None:
                 try:
                     agent._plan_prerun = False
-                except Exception:
-                    pass
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_service.py:1939", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             try:
                 unregister_run_hooks(session_id)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_service.py:1943", "【qd_service.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             try:
                 from .qd_hooks import clear_stop_run
                 clear_stop_run(_run_id)

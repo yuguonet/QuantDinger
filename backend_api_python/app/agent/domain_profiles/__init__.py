@@ -94,12 +94,18 @@ class SubjectProfile:
                     字符串间接只多一套注册表 + 拼错运行时才炸）
       index_alias   指数别名 → 代码（guess_subject 标的猜测，逐字搬入）
       sector_pattern 板块/题材正则（guess_subject；空 = 不抽板块）
+      direction_kinds 有方向模型支撑的 subject_kind 白名单（如 ("stock",)）。
+                    非空时，claims.extract_claims 只对名单内 kind 产 direction claim；
+                    名单外（如 index/sector 无方向模型）能力降级不产——避免无模型
+                    支撑的噪音方向预测污染胜率统计（工作流2·病B）。
+                    空 = 域未声明 = 保持原行为（所有 kind 都产，向后兼容）。
     """
     kind: str
     code_pattern: str
     resolver: type
     index_alias: Tuple[Tuple[str, str], ...] = ()
     sector_pattern: str = ""
+    direction_kinds: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -9,8 +9,10 @@ resolver 兜底、不当负面 outcome。阈值与能力声明全在版本化配
   `evaluation_store.sync_outcome_from_resolution` → `load_config` + `validate`；
   `validate` 的「是否内建 adapter」判定走 `domain_packs.wiring.resolve(domain,"adapter")`。
   `retrieval_policy()` 无消费者已删（M6/M9 2026-12-26）。
-【与 `chain/adapter.py` 区别】本模块 = 能力/快照校验配置注册表（可选 JSON 声明）；
-`chain/adapter.py` = T+N 取数适配器实例入口（`domain_adapter()`）。
+【与 `chain/adapter.py` 区别】本模块 = 能力/快照校验配置注册表（默认空配置
+`DEFAULT_ADAPTERS_CONFIG` 已内联在本模块，2027-01-01 起无独立 JSON；外部覆盖仍可经
+env `QD_DOMAIN_ADAPTER_CONFIG` 指文件）；`chain/adapter.py` = T+N 取数适配器实例入口
+（`domain_adapter()`）。
 """
 from __future__ import annotations
 
@@ -21,20 +23,31 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 SCHEMA_VERSION = "domain-adapter-config-v1"
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("domain_adapters.json")
 CONFIG_PATH_ENV = "QD_DOMAIN_ADAPTER_CONFIG"
 
 UNSUPPORTED = "unsupported_domain"
 INCOMPATIBLE = "schema_incompatible"
 
+# ── 默认配置（2027-01-01 自 chain/domain_adapters.json 内联；见 load_config 注释）──
+DEFAULT_ADAPTERS_CONFIG: Dict[str, Any] = {
+    "schema_version": SCHEMA_VERSION,
+    "adapters": {},
+}
 
-def config_path() -> Path:
+
+def config_path() -> Optional[Path]:
+    """外部覆盖配置文件路径（env `QD_DOMAIN_ADAPTER_CONFIG`）；未设 ⇒ None（走内联默认）。"""
     raw = os.getenv(CONFIG_PATH_ENV, "").strip()
-    return Path(raw) if raw else DEFAULT_CONFIG_PATH
+    return Path(raw) if raw else None
 
 
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:
+    # 2027-01-01：原 chain/domain_adapters.json（空模板 adapters={}，2026-12-15 落地起
+    #   从未变更、全仓无写方、env 从未设置）已内联为本模块 DEFAULT_ADAPTERS_CONFIG；
+    #   只有显式 path 或 env 覆盖才读文件。
     p = Path(path) if path else config_path()
+    if p is None:
+        return copy.deepcopy(DEFAULT_ADAPTERS_CONFIG)
     with open(p, encoding="utf-8") as fh:
         cfg = json.load(fh)
     if not isinstance(cfg, dict) or cfg.get("schema_version") != SCHEMA_VERSION:

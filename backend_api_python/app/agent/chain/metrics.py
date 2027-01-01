@@ -2,7 +2,7 @@
 """metrics —— 提智度量骨架（路线图 0-2，2026-12-15）。
 
 **度量先行**（路线图硬约束 4）：读数没有的改动不做。骨架 = 每个 run 落一行日更
-JSONL（`tmp/metrics/daily_metrics.jsonl`），五指标由 `scripts/metrics_readout.py`
+JSONL（`data/metrics/daily_metrics.jsonl`，持久化运行产物目录），五指标由 `scripts/metrics_readout.py`
 按 trace 段聚合计算：
 
   · 候选管线命中率（0-0 口径）：候选池（tool_plan 事件 selected）覆盖最终被用工具
@@ -17,13 +17,16 @@ JSONL（`tmp/metrics/daily_metrics.jsonl`），五指标由 `scripts/metrics_rea
 五指标均可从 trace + 本 JSONL 计算——无采集点改行为（fail-open，绝不阻断主链）。
 """
 from __future__ import annotations
-from ..paths import AGENT_ROOT, backend_root
+from ..paths import metrics_dir
 
 import time
 from pathlib import Path
 
-_METRICS_DIR = AGENT_ROOT / "tmp" / "metrics"
+_METRICS_DIR = metrics_dir()
 _DAILY = _METRICS_DIR / "daily_metrics.jsonl"
+# 公共导出：消费方（读数脚本等）统一引用此路径，避免各自硬编码导致迁移漏改。
+# 目录单一事实源 = paths.metrics_dir()（迁移目录只改 paths 一处，2027-01-01 收敛）。
+DAILY_METRICS_PATH = _DAILY
 
 
 def _ensure_dir() -> None:

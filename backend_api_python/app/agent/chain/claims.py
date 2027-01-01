@@ -732,7 +732,11 @@ def extract_claims(query: str, answer: str, domain: Optional[str] = None,
     # ① 方向：优先**多周期**（T+1/T+3/T+5 各立 claim）；
     #    把握度括注落 predicted.p（heuristic_confidence，非标定概率）
     # 【段缺席】direction 段为空 ⇒ 方向类 claim 不抽取（能力降级，不报错）
-    if prof.direction:
+    # 【病B 2027-01-01】域声明 direction_kinds 时，只对有方向模型支撑的 kind 产
+    #   direction claim；index/sector 无模型（c3p 只认 stock）⇒ 胜率 ~16% 是噪音，
+    #   能力降级不产。空 = 域未声明 = 保持原行为（向后兼容）。level 等其他 claim 不受影响。
+    _dir_kinds = getattr(prof.subject, "direction_kinds", ()) if prof.subject is not None else ()
+    if prof.direction and (not _dir_kinds or subject_kind in _dir_kinds):
         hz_dirs = extract_horizon_directions(answer)
         if hz_dirs:
             for lab, d, p in hz_dirs:

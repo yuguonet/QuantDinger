@@ -128,6 +128,10 @@ _KEY_ENV = {
 }
 
 
+# 2027-01-01 吞异常可观测：原静默 except 改 _warn_once（见各文件）
+from .utils.env_helpers import _warn_once
+
+
 def _env(name: str) -> str:
     return (os.getenv(name) or "").strip()
 
@@ -426,8 +430,8 @@ def emit_llm_profile(seq: int, name: str, stream_on: bool, elapsed_s: float,
                 f"{d_in:,}", f"{d_out:,}", f"{total:,}", cache_part, rate))
         lines.append(bar)
         logger.info("\n".join(lines))
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("llm.py:429", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _snap_tokens(model: Any) -> tuple[int, int, Optional[int]]:
@@ -463,8 +467,8 @@ def _log_llm_call(model: Any, seq: int, messages: Sequence[dict],
         emit_llm_profile(seq, name, stream_on, elapsed_s,
                          len(list(messages or [])), attempts, tool_names,
                          d_in, d_out, d_cache, err)
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("llm.py:466", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _instrument_create_counter(model: Any) -> dict:
@@ -526,8 +530,8 @@ def _wrap_query_logging(model: Any) -> Any:
                     if isinstance(tc, dict):
                         names.append(str((tc.get("function") or {}).get("name") or tc.get("name") or "?"))
                 tool_names = ", ".join(names)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("llm.py:529", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # P0-1（2026-12-14）：原 print 直写 stdout 击穿"stdout=结果通道"契约
             # （被 SSE/前端误当答答正文）；改 env 开关 + stderr 折中，保留可开调试能力。
             try:
@@ -547,8 +551,8 @@ def _wrap_query_logging(model: Any) -> Any:
                                 break
                         _out_head = str((payload or {}).get("content") or "")[:1200].replace("\n", " ")
                         sys.stderr.write(f"[LLM] seq={seq} IN={_in_head} | OUT={_out_head}\n")
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("llm.py:550", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             return payload
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, str(e)[:160])
@@ -559,8 +563,8 @@ def _wrap_query_logging(model: Any) -> Any:
                               before, _perf_counter() - t0, err,
                               attempts=attempt_state.n,
                               tool_names=tool_names)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("llm.py:562", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     model.query = query_with_log
     model._qd_query_logged = True
@@ -645,8 +649,8 @@ def _profile_call(model: Any, messages: Sequence[dict], t0: float, err: str = ""
                 if "/app/agent/" in fn and not fn.endswith(("llm.py", "trace_collector.py", "tracing.py")):
                     caller = "%s:%d:%s" % (fn.split("/app/agent/")[-1], fr.lineno, fr.name)
                     break
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("llm.py:648", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         rec = {
             "event": "llm_call",
             "caller": caller,
@@ -668,10 +672,10 @@ def _profile_call(model: Any, messages: Sequence[dict], t0: float, err: str = ""
                 _sink = _resolve_profile_sink()
                 if _sink is not None:
                     _sink.emit("llm_call", **rec)
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("llm.py:671", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("llm.py:673", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def complete(
@@ -824,8 +828,8 @@ def _log_direct_call(spec: ProviderSpec, messages: Sequence[dict],
             "error": err,
         }
         logger.warning("[LLM-PROFILE] %s", json.dumps(rec, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("llm.py:827", "【llm.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 async def acomplete(messages: Sequence[dict], **kwargs: Any) -> LLMResponse:

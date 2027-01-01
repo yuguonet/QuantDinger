@@ -54,14 +54,18 @@ _DUMPED_FINAL: "set" = set()   # P5-2（2026-12-14）+ H11 修复（2026-12-17 �
 _DUMPED_FINAL_MAX = 4096
 
 
+# 2027-01-01 吞异常可观测：原静默 except 改 _warn_once（见各文件）
+from .utils.env_helpers import _warn_once
+
+
 def _prune_dumped_final() -> None:
     """H11：_DUMPED_FINAL 有界化——溢出清一半（set 无序，取一半近似最旧）。"""
     try:
         if len(_DUMPED_FINAL) > _DUMPED_FINAL_MAX:
             _items = list(_DUMPED_FINAL)[: _DUMPED_FINAL_MAX // 2]
             _DUMPED_FINAL.difference_update(_items)
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_aftercare.py:63", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 _FINAL_ANSWERS = os.getenv("QD_FINAL_ANSWERS", "")
@@ -94,8 +98,8 @@ def _dump_final_answer(answer: str, run_id: str) -> None:
         append_jsonl(p, [{"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "run_id": run_id,
                           "final_answer": _mask_user_text(answer)}])
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_aftercare.py:97", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 # 技能归属信号（/）
 # `TraceCollector.begin_skill` 原设计由 planner_node 输出 current_skill 驱动，但本项目
@@ -162,19 +166,19 @@ def _register_inflight(ev, fut) -> None:
     """登记"在飞收尾"（ev=落库阶段完成事件）。完成后自动摘除。"""
     try:
         _TAIL_INFLIGHT.append((ev, fut))
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_aftercare.py:165", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     try:
         fut.add_done_callback(lambda _f: _drop_inflight(ev))
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_aftercare.py:169", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _drop_inflight(ev) -> None:
     try:
         _TAIL_INFLIGHT[:] = [x for x in _TAIL_INFLIGHT if x[0] is not ev]
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("qd_aftercare.py:176", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _drop_pending_tail(agent, fut) -> None:
@@ -218,15 +222,15 @@ def _wait_pending_tails() -> None:
             try:
                 logger.warning("[tail] 退出前等待收尾超时/失败（%.0fs 上限），"
                                "本轮落库可能不完整", _TAIL_WAIT_S)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_aftercare.py:221", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 try:
     import atexit as _atexit
     _atexit.register(_wait_pending_tails)
-except Exception:
-    pass
+except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+    _warn_once("qd_aftercare.py:228", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def wait_tail_grace(grace_s: float = None) -> bool:
@@ -365,8 +369,8 @@ class AftercareService:
                                 coverage=(f"{_done_n}/{len(items)}"
                                           if items else "0/0"),
                                 plan_explanation=getattr(self._host, "plan_explanation", ""))
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_aftercare.py:368", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
     # ① 结果先出：收尾链异步
     def _spawn_tail(self, message: str, status: str, trace=None) -> None:
@@ -460,8 +464,8 @@ class AftercareService:
                     plan_diag=_snap.get("plan_diag") or {},
                 )
                 root_id = collector.flush(run_key=_snap.get("run_key") or None)
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_aftercare.py:463", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
             tail_service._intake_accountability(collector, message or "", root_id, _snap)
             # ★ 落库阶段到此为止（traces=flush / decisions+claims=intake）。
@@ -476,8 +480,8 @@ class AftercareService:
                     _sa._qd_cards_active = _snap["cards_active"]
                     _sa._qd_cards_injected = _snap["cards_injected"]
                     trace.run_finish(_sa, message or "", status)
-                except Exception:
-                    pass
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_aftercare.py:479", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             # 0-2 度量骨架（fail-open：每 run 一行日更 JSONL，五指标由读数脚本聚合）
             try:
                 from .chain.metrics import capture_run_metrics
@@ -487,12 +491,12 @@ class AftercareService:
                                    cached=_snap.get("cached") or 0,
                                    domain_mismatch=len(_snap.get("domain_mismatch") or []),
                                    session_domains=_snap.get("session_domains") or [])
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_aftercare.py:490", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             try:
                 _db_ev.set()
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_aftercare.py:494", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             tail_service._c3p_pipeline(collector, message or "")
             tail_service._record_case(collector, message or "", status, root_id, _snap)
             return root_id
@@ -593,8 +597,8 @@ class AftercareService:
                     # ⇒ 这里只能报"已知未覆盖项"，不再给 N/M 分母。
                     failures.append(
                         "交付未覆盖 %d 项：%s" % (len(_unc), "、".join(_unc[:3])))
-            except Exception:
-                pass
+            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                _warn_once("qd_aftercare.py:596", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
             cost = {
                 "steps": snapshot["steps"],
                 "tokens": snapshot["tokens"],
@@ -683,6 +687,7 @@ class AftercareService:
                                            "elapsed_ms", 0) or 0),
                     exec_date=_exec_date,
                     snapshot_context=_snap_ctx,
+                    tool_probs=getattr(self._host, "_qd_pred_probs", None) or {},
                 )
         except Exception as e:
             logger.debug("[accountability] 入库跳过(fail-open): %s: %s",
@@ -756,14 +761,14 @@ class AftercareService:
                     qd_run_id=str(meta.get("qd_run_id") or ""),
                     nested_calls=int(meta.get("nested_calls") or 0),
                     failed_nested_calls=int(meta.get("failed_nested_calls") or 0))
-        except Exception:
-            pass
+        except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+            _warn_once("qd_aftercare.py:759", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
         finally:
             if skill:
                 try:
                     collector.end_skill()
-                except Exception:
-                    pass
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_aftercare.py:765", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _aftercare_on_tool_call(ctx: dict) -> None:

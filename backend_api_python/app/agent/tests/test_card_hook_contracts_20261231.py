@@ -15,8 +15,8 @@
   ② 从 card.yaml 与卡实现中删掉该 hook 声明（按「能扔就扔」，多数情况应走这条）。
 
 【为什么用源码文本扫描而非运行时探针】派发点是 `host._card_dispatch("<name>", ...)`，
-分散在 `qd_sdk/agent.py` 与 `qd_sdk/deliver_repair.py`。静态扫描不触发 import
-（本仓部分模块依赖 psycopg2 等外部件），在任何环境都能跑，且与实现同源。
+分散在 `qd_sdk/agent.py`（2027-01-01 起 cards/deliver_repair 已内联至此，单文件）。
+静态扫描不触发 import（本仓部分模块依赖 psycopg2 等外部件），在任何环境都能跑，且与实现同源。
 
 【为什么不 skip】skip 等于把假契约重新变回静默——正是本测试要消灭的东西。
 """
@@ -38,9 +38,9 @@ def _dispatched_hooks() -> set[str]:
     """扫出 qd_sdk/ 里所有 hook 派发点的 hook 名。
 
     ★ 2026-12-31（openclaw 助手修正）：本仓有两种派发写法，必须**都**认 ——
-      ① `host._card_dispatch("<hook>", ...)` —— qd_sdk/agent.py、deliver_repair.py
-      ② `run_cards("<hook>", ...)`        —— qd_sdk/cards.py（pre_action 走这条，
-         经 make_pre_action_guardrail 包成 SDK ToolInputGuardrail）
+    ① `host._card_dispatch("<hook>", ...)` —— qd_sdk/agent.py
+    ② `run_cards("<hook>", ...)`        —— qd_sdk/agent.py（pre_action 走这条，
+       经 make_pre_action_guardrail 包成 SDK ToolInputGuardrail）
       初版只扫 ①，导致 `anti_pattern` 的 `pre_action` 被误报为「无派发源」。
       误报比漏报更糟 —— 会让人去删一个**正常工作**的接线。故此处两式并扫，
       且下方 test_dispatch_sites_are_discoverable 额外断言 `pre_action` 在集合内，

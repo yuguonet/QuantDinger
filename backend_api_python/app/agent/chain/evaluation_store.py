@@ -47,6 +47,10 @@ SCHEMA_VERSION = "tn-eval-p0-v2"
 OUTCOME_POLICY_VERSION = "canonical-resolution-v1"
 
 
+# 2027-01-01 吞异常可观测：原静默 except 改 _warn_once（见各文件）
+from ..utils.env_helpers import _warn_once
+
+
 def outcome_policy_version_of(resolver_ver: Any = "") -> str:
     """outcome 策略版本 = 基础口径 + resolver/数据口径版本，避免同源不同版本混算。"""
     suffix = str(resolver_ver or "").strip()
@@ -263,15 +267,15 @@ def _db():
 def _warn(msg: str, *args) -> None:
     try:
         logger.warning("[EvalStore] " + msg, *args)
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("evaluation_store.py:266", "【evaluation_store.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 def _debug(msg: str, *args) -> None:
     try:
         logger.debug("[EvalStore] " + msg, *args)
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("evaluation_store.py:273", "【evaluation_store.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 
 
 # 列约束行首关键字（对账解析时跳过，不当列名）
@@ -949,8 +953,8 @@ def _has_falsifiers(r: dict, dec_date) -> bool:
                         return True
             except Exception:
                 continue
-    except Exception:
-        pass
+    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+        _warn_once("evaluation_store.py:952", "【evaluation_store.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
     return False
 
 

@@ -33,7 +33,8 @@ from pathlib import Path
 
 AGENT = AGENT_ROOT
 TRACE = AGENT / "traces" / "qd_agent_runs.jsonl"
-DAILY = AGENT / "tmp" / "metrics" / "daily_metrics.jsonl"
+# daily_metrics.jsonl 路径的单一事实源 = chain.metrics.DAILY_METRICS_PATH；
+# 本脚本的日更读数经 read_daily() 读取（见 main），已随 metrics.py 迁移，无需在此硬编码。
 
 
 def _segments(days: int) -> list:

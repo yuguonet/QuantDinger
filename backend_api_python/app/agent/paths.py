@@ -80,3 +80,17 @@ def anchored_path(env_name: str, default_rel: str) -> Path:
     raw = (os.getenv(env_name) or "").strip() or default_rel
     p = Path(raw).expanduser()
     return p if p.is_absolute() else AGENT_ROOT / p
+
+
+def metrics_dir() -> Path:
+    """agent 度量产物目录（单一事实源）：`data/metrics/`——持久化运行产物目录。
+
+    【为什么收敛到这】daily_metrics / accuracy_baseline / claim_extract_divergence
+    等度量 JSONL 此前在 metrics.py / accuracy_baseline.py / intake.py 三处各自
+    硬编码 `AGENT_ROOT / "data" / "metrics"`——再迁一次目录要改三处、易漏。
+    收敛后改这里一处即全链路跟随（2027-01-01 从 tmp/metrics 迁入 data/metrics 时收敛）。
+
+    可用 env `QD_METRICS_DIR` 覆盖（绝对路径原样用，相对路径锚定 `AGENT_ROOT`），
+    口径与 `anchored_path` 一致。默认 `data/metrics`（持久化目录，非 tmp 临时区）。
+    """
+    return anchored_path("QD_METRICS_DIR", "data/metrics")

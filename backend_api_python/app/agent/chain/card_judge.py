@@ -3,7 +3,7 @@
 
 ## 解决什么问题
 
-此前 `Effect("metric")` 只写 trace 与 `tmp/card_metrics.jsonl`，**没有任何消费方**
+此前 `Effect("metric")` 只写 trace 与 `data/metrics/card_metrics.jsonl`，**没有任何消费方**
 ⇒ 除 `regime_winrate`（自带 policy_brew 闭环）外，其余卡的 `kill_criteria` /
 `review_anchor` 都只写给人看，从来不会自动执行。本模块就是那个缺失的消费方。
 

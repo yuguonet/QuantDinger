@@ -273,7 +273,10 @@ def _score_claims(task: dict, answer: str) -> float:
     归一化，保持各维度相对权重、与历史分数可比。"""
     try:
         from app.agent.chain.claims import extract_claims
-        cs = extract_claims(task.get("query", ""), answer, "finance") or []
+        # 2027-01-01 去域字面量：域取自组合根声明（唯一声明域），不再硬编码 "finance"
+        from app.agent.domain_packs import wiring as _wiring
+        _dom = next(iter(_wiring.PACK_BINDINGS), None)
+        cs = extract_claims(task.get("query", ""), answer, _dom) or []
     except Exception:
         return 0.0
     if not cs:

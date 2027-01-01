@@ -116,7 +116,12 @@ def lookback_days() -> int:
 
 
 def exclude_degraded() -> bool:
-    """降级样本（`extra.degraded`）是否**排除出拟合**（默认排除）。
+    """降级样本（`extra.degraded`）是否**排除出拟合**（**默认不排除**，2027-01-01 翻转）。
+
+    ★ 翻转依据（2027-01-01 核查）：默认排除时 T+1 可用样本仅 202（其中 up|mid 仅 6 簇
+      < 30 门槛、走 global 池化）；按下方「样本量不够 ⇒ 关掉本开关」的既定分支放回
+      降级样本后 202 → 832，各格簇数 39→55 / 50→98，b0 方向一致（负、过度自信）。
+      env `QD_CALIB_EXCLUDE_DEGRADED=1` 可回退回旧口径。
 
     ★ 为什么走 env 而不是写死：这是**口径**，不是实现细节。
       v3 §19.1：「没有证伪条件 ⇒ 本次预测降级，**不给经验加成**」。
@@ -129,7 +134,7 @@ def exclude_degraded() -> bool:
       ⇒ 若日后判定"样本量不够、格子迟迟达不到 30 簇"，把本开关关掉即可让
       降级样本回流（**样本量会明显变多**），不必改代码。
     """
-    return str(os.getenv("QD_CALIB_EXCLUDE_DEGRADED", "1")).strip().lower() not in (
+    return str(os.getenv("QD_CALIB_EXCLUDE_DEGRADED", "0")).strip().lower() not in (
         "0", "false", "no", "off", "")
 
 

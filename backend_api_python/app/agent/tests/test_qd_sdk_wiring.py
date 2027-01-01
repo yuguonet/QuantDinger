@@ -61,7 +61,10 @@ def test_sdk_session_is_sqlite_session_and_reused(host):
 
 def test_sdk_usage_flows_to_model_token_stats(host):
     from types import SimpleNamespace
-    from app.agent.qd_sdk.agent import _ModelTokenStats as TokenStats
+    # 既有欠账（2027-01-01 发现）：此处原写 `from app.agent.qd_sdk.agent import _ModelTokenStats`，
+    # 但全仓查无此符号（从未定义）。按测试 intent（宿主 _note_usage 回填 model.token_stats 四字段）
+    # 改为复用真实 TokenStats 类（token_stats.py）。
+    from app.agent.token_stats import TokenStats
     fake_model = SimpleNamespace(token_stats=TokenStats(), config=None)
     old_model = host.model
     host.model = fake_model

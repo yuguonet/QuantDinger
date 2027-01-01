@@ -44,6 +44,10 @@ _LIVE_BINDING_KEYS = {
     # 2026-12-28（P0-3）：软提醒（只提醒不拦）——消费方是任务拼装处
     "soft_notes": "wiring.soft_notes ← qd_service._prefetch",
     "outcome_extra_keys": "chain/evaluation_store",
+    # 2027-01-01：域 claim 判定实现（原 chain/resolver._RESOLVERS 字面量迁出）
+    "resolver": "chain/resolver.resolve_claim ← 域分派（wiring.resolve(dom,'resolver')）",
+    # 2027-01-01：域盘后维护 job（自动重训闭环）——消费方 chain/maintenance
+    "post_market_jobs": "wiring.post_market_jobs ← chain/maintenance.run_post_market_maintenance",
 }
 
 # 依赖面判据（约束 C1 / 拔插化，2026-12-19 P1-7）：
@@ -196,6 +200,20 @@ def lint_bindings() -> Dict[str, List[str]]:
             if key not in _LIVE_BINDING_KEYS:
                 out["bindings"].append(
                     f"{domain}.{key} 无消费者登记（死绑定；登记表见 _LIVE_BINDING_KEYS）")
+                continue
+            if isinstance(spec[key], dict):
+                # dict-of-refs（如 post_market_jobs: {job名: 引用}）：逐个内部 ref 解析校验
+                for sub_name, sub_ref in (spec[key] or {}).items():
+                    if not isinstance(sub_ref, str) or not sub_ref:
+                        out["bindings"].append(
+                            f"{domain}.{key}[{sub_name}] 非字符串引用")
+                        continue
+                    try:
+                        wiring._load_ref(sub_ref)
+                    except Exception as e:  # noqa: BLE001
+                        out["bindings"].append(
+                            f"{domain}.{key}[{sub_name}]={sub_ref} 解析失败: "
+                            f"{type(e).__name__}: {e}")
                 continue
             if key == "scan_targets":
                 p = _PACKS / str(spec[key])

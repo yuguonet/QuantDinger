@@ -38,7 +38,7 @@ from ..utils.env_helpers import _warn_once
 __all__ = [
     "PACK_BINDINGS", "PackBindingError",
     "blocks", "resolve", "resolve_first", "require", "scan_targets", "summary_projector",
-    "deliverables", "soft_notes", "outcome_extra_keys",
+    "deliverables", "soft_notes", "outcome_extra_keys", "post_market_jobs",
 ]
 
 
@@ -55,6 +55,7 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         "context_blocks": {
             "market_rules": "finance.context_blocks:_market_rules_block",
             "discipline": "finance.context_blocks:_finance_discipline_block",
+            "analysis_method": "finance.context_blocks:_analysis_method_block",
             "prob_contract": "finance.context_blocks:_prob_contract_block",
             "pup_inject": "finance.context_blocks:_pup_inject_block",
         },
@@ -73,6 +74,13 @@ PACK_BINDINGS: Dict[str, Dict[str, Any]] = {
         "soft_notes": "finance.query_deliverables:soft_notes",
         # outcome 扩展字段键（evaluation_store adapter_data 过滤；B4 2026-12-26 迁入）
         "outcome_extra_keys": "finance.outcome_keys:OUTCOME_EXTRA_KEYS",
+        # claim 追责判定实现（域 → resolver 函数；2027-01-01 自 chain/resolver._RESOLVERS 迁）
+        "resolver": "finance.resolver:resolve_finance",
+        # 盘后维护 job（域 → {job名: 触发函数引用}；2027-01-01 自动重训闭环）。
+        # 框架经 post_market_jobs() 统一收集，不写域名；新增域 job 在此声明即可，零改框架。
+        "post_market_jobs": {
+            "tail_retrain": "finance.tail_retrain_job:trigger_if_due",
+        },
     },
 }
 
@@ -326,3 +334,28 @@ def scan_targets(domain: Any, default: Optional[List[str]] = None) -> List[str]:
                        "[wiring] scan_targets 声明读取失败（回退框架默认）%s: %s: %s",
                        ref, type(e).__name__, e)
     return list(default or ())
+
+
+def post_market_jobs() -> Dict[str, Any]:
+    """收集所有声明域的盘后维护 job：`{job_name: callable}`（缺席/失败跳过，不抛）。
+
+    框架（chain/maintenance）只调本函数、不写域名：域 pack 在
+    `PACK_BINDINGS[域]["post_market_jobs"]` 声明 `{name: "pkg.module:fn"}` 引用，
+    此处统一解析合并。单个 job 解析失败只跳过该 job（warn-once），不影响同域/
+    他域 job 与主链——与 `blocks()` 同口径。新增域的盘后 job 零改框架。
+    """
+    out: Dict[str, Any] = {}
+    for domain in PACK_BINDINGS:
+        refs = _spec(domain).get("post_market_jobs") or {}
+        if not isinstance(refs, dict):
+            continue
+        for name, ref in refs.items():
+            if not isinstance(ref, str) or not ref:
+                continue
+            try:
+                out[name] = _load_ref(ref)
+            except Exception as e:      # noqa: BLE001 —— 单 job 缺席 = 降级，不阻断
+                _warn_once(f"wiring.post_market_jobs:{domain}:{name}",
+                           "[wiring] 盘后 job 解析失败（该 job 跳过）%s.%s=%s: %s: %s",
+                           domain, name, ref, type(e).__name__, e)
+    return out

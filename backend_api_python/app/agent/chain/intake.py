@@ -31,15 +31,76 @@
 from __future__ import annotations
 
 import os
+import re
 import time as _time
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..log import logger
 
 # 域策略缓存：避免每轮对话都查库（策略极少变，60s 足够）
 _POLICY_CACHE: Dict[str, Any] = {"ts": 0.0, "policy": None}
 _POLICY_TTL = 60.0
+
+# 病D：从 claim.subject 提取 6 位证券代码（与 c3p._CODE_RE 同口径；不复用私有符号）
+_SUBJECT_CODE_RE = re.compile(r"(\d{6})")
+
+
+def _inject_tool_probs(claims: List[Dict[str, Any]],
+                       tool_probs: Optional[Dict[Tuple[str, str], Dict[str, Any]]]
+                       ) -> List[Dict[str, Any]]:
+    """把本轮工具产出的标定概率注入 direction claim（工作流2·病D根因修复）。
+
+    【为什么需要】旧口径只从 LLM 回答文本解析概率（把握括注 / P(T+N涨)=），覆盖率
+    仅 ~10%；工具返回的 c3p 标定概率没有结构化进入 claim ⇒ 概率指标在 10% 样本上
+    瞎评，且 T+3/T+5 的 heuristic 过度自信无法被 calibrated 覆盖。本函数把
+    `host._qd_pred_probs`（领域工具旁路填充的通用 dict）按 (code, horizon) 匹配
+    注入，不依赖 LLM 文本回显。
+
+    【口径（与 claims.py:748-759 文本解析一致，不双标）】
+      · 只匹配 direction claim；level 等不注入。
+      · 仅 bullish 注入：p_up 是「涨」概率，bearish 语义不等价（宁漏不脏）。
+      · 已有 p_source=calibrated 的不覆盖（文本解析优先，保持原口径）。
+      · source 必须合法（在 prediction_contract.PROBABILITY_SOURCES 内），否则不注入
+        （避免 unknown_p_source 让概率作废还不如没有）。
+
+    【fail-open】无 tool_probs / 解析异常 ⇒ 原样返回，绝不阻断落库。
+    """
+    if not claims or not tool_probs:
+        return claims
+    try:
+        from .prediction_contract import PROBABILITY_SOURCES
+        for c in claims:
+            if not isinstance(c, dict):
+                continue
+            if str(c.get("claim_type") or "") != "direction":
+                continue
+            pred = c.get("predicted")
+            if not isinstance(pred, dict):
+                continue
+            if str(pred.get("p_source") or "") == "calibrated":
+                continue   # 文本已解析出标定概率，不覆盖
+            if str(pred.get("dir") or "") != "bullish":
+                continue   # p_up 是涨概率，bearish 不注入
+            m = _SUBJECT_CODE_RE.search(str(c.get("subject") or ""))
+            if not m:
+                continue
+            hit = tool_probs.get((m.group(1), str(c.get("horizon") or "")))
+            if not isinstance(hit, dict):
+                continue
+            src = str(hit.get("source") or "")
+            if src not in PROBABILITY_SOURCES:
+                continue
+            p = hit.get("p")
+            if not isinstance(p, (int, float)) or not (0.0 <= float(p) <= 1.0):
+                continue
+            pred["p"] = round(float(p), 4)
+            pred["p_source"] = src
+            pred["p_target"] = "up"
+            pred["p_horizon"] = str(c.get("horizon") or "")
+    except Exception:  # noqa: BLE001 —— 注入是旁路，绝不阻断落库
+        pass
+    return claims
 
 
 def _llm_claims_enabled() -> bool:
@@ -207,7 +268,9 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
                     trace_root_id: Optional[int] = None, run_id: str = "",
                     model: str = "", total_tokens: int = 0, latency_ms: int = 0,
                     intent: str = "", exec_date: Optional[date] = None,
-                    snapshot_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    snapshot_context: Optional[Dict[str, Any]] = None,
+                    tool_probs: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
+                    ) -> Dict[str, Any]:
     """一条问答结束后调用：过闸门 → 抽 claim → 落库。
 
     `exec_date` 必为**回答生成日**（实时=`current_data_day()`，历史回放=记录保存
@@ -290,9 +353,9 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
                             for c in _rule_fallback if isinstance(c, dict)}
                 _div = 1.0 if not _llm_set and not _rule_set else (
                     1.0 - len(_llm_set & _rule_set) / max(1, len(_llm_set | _rule_set)))
-                from ..paths import AGENT_ROOT
+                from ..paths import metrics_dir
                 from ..utils.jsonl_io import append_jsonl as _app
-                _app(AGENT_ROOT / "tmp" / "metrics" / "claim_extract_divergence.jsonl", [{
+                _app(metrics_dir() / "claim_extract_divergence.jsonl", [{
                     "ts": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
                     "run_id": str(run_id or ""),
                     "domain": str(domain or ""),
@@ -303,6 +366,8 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
                 }])
         except Exception:
             pass
+        # 病D：本轮工具标定概率注入 direction claim（结构化，不依赖 LLM 文本回显）
+        extracted = _inject_tool_probs(extracted or [], tool_probs)
         _persisted = _persist_decision(
             session_id=session_id, trace_root_id=trace_root_id, run_id=run_id,
             domain=domain, intent=intent, user_query=user_query, answer=answer,
@@ -321,7 +386,9 @@ def record_decision(*, user_query: str, answer: str, session_id: str = "",
 def record_delivery_claims(*, user_query: str, answer: str, session_id: str = "",
                            run_id: str = "", model: str = "",
                            exec_date: Optional[date] = None,
-                           intent: str = "") -> Dict[str, Any]:
+                           intent: str = "",
+                           tool_probs: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
+                           ) -> Dict[str, Any]:
     """交付时**确定性**登记预测 claim（零 LLM，2026-12-28 P0-5 阶段 1）。
 
     【为什么单独入口】预测句必须可靠进入追责闭环，不能只靠 run 收尾的 LLM 抽取
@@ -366,6 +433,8 @@ def record_delivery_claims(*, user_query: str, answer: str, session_id: str = ""
         if not extracted:
             out["reason"] = "no_claim_extracted"
             return out
+        # 病D：本轮工具标定概率注入 direction claim（结构化，不依赖 LLM 文本回显）
+        extracted = _inject_tool_probs(extracted, tool_probs)
         out.update(_persist_decision(
             session_id=session_id, run_id=run_id, domain=domain, intent=intent,
             user_query=user_query, answer=answer, model=model,
