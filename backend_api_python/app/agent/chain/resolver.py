@@ -136,6 +136,9 @@ def _actual_view(r: Dict[str, Any]) -> Dict[str, Any]:
         #   resolve_due_claims 还把失败计成 resolved ⇒ 报表显示一切正常）。
         #   在**生产者**保证类型正确，而不是在消费侧逐个补推导。
         "as_of": as_of.isoformat() if as_of else None,
+        # P0-5（2027-01-02）：最后一根真实 K 线日期（退市/长期停牌判据②读它，
+        # 不读 as_of——数据完整时 as_of 是计划退出日，老 claim 恒 >15 天会误判）
+        "last_bar_date": str(r.get("last_bar_date") or "")[:10] or None,
         "source": "CNStockDataSource.get_kline(1D)",
         "hold_days": ah,
         "hold_days_expected": exp,

@@ -64,8 +64,16 @@ class _SdkStopHooks(AgentHooksBase):
         # 主代理与子代理（actor）的 context 不同 ⇒ 各自独立计时，互不串扰。
         self._t0: dict = {}
         self._n_msgs: dict = {}
+        # 2027-01-02 轮次预算：累计本轮 run（含 stray 重试/交付续跑）的模型调用次数。
+        # 旧实现 max_turns 只作用于单次 Runner.run ⇒ 一次用户消息最多可跑
+        # 3×max_turns（实测 112 轮）；由宿主据此扣减剩余预算。
+        self.calls = 0
 
     async def on_llm_start(self, context, agent, system_prompt, input_items):
+        try:
+            self.calls += 1
+        except Exception:  # noqa: BLE001
+            pass
         try:
             from ..qd_hooks import is_stop_requested_run, current_run_id
             _rid = str(current_run_id() or "")
@@ -224,6 +232,13 @@ class SDKBridgeAgent:
         self._sdk_usage = {"input": 0, "output": 0, "cached": 0}  # 本轮 SDK usage
         self._usage_snapshot = None  # S-4：flush 时生成的 usage 快照（aftercare 读）
         self._tool_state: dict = {}   # 跨轮工具状态（read_files / tasks，与 legacy tool_state 同口径）
+        # 2027-01-02 死循环治理（工具摘除法）：本轮 run 内被摘除的工具名。
+        # 摘除后 `is_tool_enabled` 返回 False ⇒ SDK 每轮按 FunctionTool.is_enabled
+        # 重新过滤 schema（tool_execution.resolve_enabled_function_tools）⇒ 模型
+        # 下一轮起看不到该工具、无工具可用只能直接输出文本作答（标准停止法）。
+        self._run_disabled_tools: set = set()
+        self._tool_streak_name = ""
+        self._tool_streak = 0
 
         pre_guard = make_pre_action_guardrail()
         _stop_probe_guardrail = _make_stop_probe_guardrail()
@@ -285,6 +300,8 @@ class SDKBridgeAgent:
         try:
             if name in _SDK_HIDDEN_TOOLS:
                 return False
+            if name in getattr(self, "_run_disabled_tools", ()):   # 循环摘除（本轮）
+                return False
             if name in set(getattr(self, "_disabled_names", None) or []):
                 return False
             if name in set(getattr(self, "_code_only_names", None) or []):
@@ -329,6 +346,18 @@ class SDKBridgeAgent:
         """
         try:
             post = res.to_input_list()
+            # P1-5 最低成本档（2027-01-02）：接近上限（≥90%）先告警——超限会静默丢
+            # 最早历史（通常含用户原始问题）。只告警不改行为；摘要压缩/指针待 P2-6。
+            try:
+                _n_items = len(post) if isinstance(post, list) else 0
+                _lim = self._session_limit()
+                if _lim > 0 and _n_items >= int(_lim * 0.9):
+                    _warn_once("qd_sdk:session_near_limit",
+                               "[qd_sdk] 会话历史 %d 条已接近上限 %d"
+                               "（超限将静默丢最早历史；QD_SDK_SESSION_LIMIT 可调）",
+                               _n_items, _lim)
+            except Exception:  # noqa: BLE001 —— 告警旁路不可阻断投影
+                pass
             pre = getattr(self, "_pre_items", None) or []
             if not isinstance(post, list) or len(post) <= len(pre):
                 return
@@ -403,6 +432,9 @@ class SDKBridgeAgent:
                    tool_call_id=tool_call_id, args_sha=_sha(args_json))
         self._emit("tool_result", step=self._steps_taken, tool=name,
                    tool_call_id=tool_call_id, ok=bool(ok), out_sha=_sha(out[:2000]))
+        # 2027-01-02 死循环治理：同工具连续调用达阈值 ⇒ 从本轮工具面摘除（下一轮
+        # 起 schema 里没有该工具 ⇒ 模型无工具可用，只能直接输出最终文本）。
+        _loop_hint = self._note_tool_streak(name)
         # 返回值 = post_action 卡给模型的补充（advise/inject）或拦截文案（block）。
         #   调用方（tool_bridge.to_function_tool）负责并进**模型真正看到的** observation ——
         #   这是主循环内唯一能把话说到模型面前的通道（guardrail 只有 allow/reject 二值）。
@@ -424,7 +456,44 @@ class SDKBridgeAgent:
         if _pblock:
             return (str(_pblock.get("output") or "")
                     if isinstance(_pblock, dict) else str(_pblock))
-        return str(_pinj or "")
+        _inj = str(_pinj or "")
+        if _loop_hint:
+            _inj = (_inj + "\n\n" + _loop_hint).strip()
+        return _inj
+
+    def _note_tool_streak(self, name: str) -> str:
+        """同工具连续调用计数；达阈值 ⇒ 本轮摘除该工具（见 `_run_disabled_tools`）。
+
+        2027-01-02：实测某模型连续 113 次 code_call（其中 50+ 次纯 print 复述）
+        把单轮 run 打到 465s。不做内容判据（脆），改用通用「同一工具连续调用」
+        信号 + 标准停止法（摘掉工具面 ⇒ 无工具可用 ⇒ 模型输出文本）。
+        env `QD_SDK_TOOL_LOOP_LIMIT`（默认 20；0=关闭）。
+        """
+        try:
+            if name == getattr(self, "_tool_streak_name", ""):
+                self._tool_streak = int(getattr(self, "_tool_streak", 0)) + 1
+            else:
+                self._tool_streak_name, self._tool_streak = name, 1
+            import os
+            try:
+                _lim = int(os.getenv("QD_SDK_TOOL_LOOP_LIMIT") or 20)
+            except ValueError:
+                _lim = 20
+            if _lim > 0 and self._tool_streak >= _lim \
+                    and name not in self._run_disabled_tools:
+                self._run_disabled_tools.add(name)
+                logger.warning(
+                    "[qd_sdk] 工具 %s 连续调用 %d 次（≥%d）⇒ 本轮从工具面摘除"
+                    "（模型下一轮起无该工具可用，只能输出文本）",
+                    name, self._tool_streak, _lim)
+                self._emit("tool_loop_removed", tool=name,
+                           streak=self._tool_streak, limit=_lim)
+                return ("【工具面变更】%s 已连续调用 %d 次，已从本轮工具面摘除；"
+                        "不要再尝试调用它——请直接基于已取到的数据在回复正文中给出最终答案。"
+                        % (name, self._tool_streak))
+        except Exception:  # noqa: BLE001 —— 护栏旁路失败不阻断工具结果
+            pass
+        return ""
 
     # ---- 卡片派发（复用 CardRuntime；薄应用层）-------------------------------
     def _run_domains(self) -> list:
@@ -764,6 +833,16 @@ class SDKBridgeAgent:
         sl = int(getattr(self.config, "step_limit", 0) or 0)
         return sl if sl > 0 else 60
 
+    def _turns_left(self, cap: int) -> int:
+        """本轮 run 剩余模型调用预算（2027-01-02）：cap − 本轮已用（含各 Runner 调用）。
+        预算跨「主跑 / stray 重试 / 交付续跑」共用同一上限，避免单条消息最多跑
+        3×max_turns（实测 112 轮）。读不到计数时退回 cap（fail-open）。"""
+        try:
+            used = int(getattr(self._stop_hooks, "calls", 0) or 0)
+        except Exception:  # noqa: BLE001
+            return int(cap)
+        return max(0, int(cap) - used)
+
     def _trim_filter(self):
         """SDK ToolOutputTrimmer：旧轮超大 tool 输出→预览（RunConfig.call_model_input_filter）。"""
         import os
@@ -780,14 +859,18 @@ class SDKBridgeAgent:
         except Exception:  # noqa: BLE001
             return None
 
-    def _session_settings(self):
-        """SDK SessionSettings(limit)：按条数限制会话历史取回（<=0 = 不限）。"""
+    def _session_limit(self) -> int:
+        """会话历史条数上限（<=0 ⇒ 不限）。单一解析点（_session_settings 与告警共用）。"""
         import os
         raw = (os.getenv("QD_SDK_SESSION_LIMIT") or "").strip()
         try:
-            limit = int(raw) if raw else 400
+            return int(raw) if raw else 400
         except ValueError:
-            limit = 400
+            return 400
+
+    def _session_settings(self):
+        """SDK SessionSettings(limit)：按条数限制会话历史取回（<=0 = 不限）。"""
+        limit = self._session_limit()
         if limit <= 0:
             return None
         try:
@@ -847,6 +930,51 @@ class SDKBridgeAgent:
         kw["tool_not_found_behavior"] = "return_error_to_model"
         return RunConfig(**kw)
 
+    def _main_model_settings(self):
+        """主循环的模型质量旋钮（P1-4）。**未配置任何项时返回 `None`** ⇒ 与不传完全等价。
+
+        【为什么需要】`_run_config` 早就接受 `model_settings`，但主循环三处调用**全部无参**，
+        只有辅助的 `_rewrite_round` 传了 `ModelSettings(tool_choice="none")`。结果是：
+        整条链上“想得最多的那次调用”（主推理循环）恰恰是唯一没有智力旋钮的，而
+        temperature / thinking 只接在 `llm.complete()`、`claim_extract_llm` 等旁路。
+
+        【为什么不自己解析 env】复用已有真源，不另立一套名字：
+          · `AGENT_LLM_TEMPERATURE` —— 运行档早已把它当 temperature 的记录名
+            （`audit/trace_adapter.py` 写进复现元数据），这里沿用同一个名字，避免
+            “记录用一个名、实际用另一个名”导致复现元数据说谎；
+          · `QD_LLM_THINKING` —— 判据直接调 `llm._thinking_disabled()`，与 `complete()`
+            / direct 通道**共用同一份实现**（M15 注释已强调“共用同一判据”）。
+
+        【为什么 thinking 走 extra_body】与 `llm._with_thinking_default` 同口径：
+        `{"thinking": {"type": "disabled"}}` 经 extra_body 透传给服务端；
+        只在**显式关闭**时才注入，缺省不注入（避免换 provider 时把未知字段打进请求体）。
+
+        Returns:
+            `agents.ModelSettings` 或 `None`（未配置 ⇒ 调用方不传该 kwarg，行为不变）。
+        """
+        kw: dict = {}
+        import os
+        raw = (os.getenv("AGENT_LLM_TEMPERATURE") or "").strip()
+        if raw:
+            try:
+                kw["temperature"] = float(raw)
+            except (TypeError, ValueError):
+                logger.warning("[qd_sdk] AGENT_LLM_TEMPERATURE 非数值，忽略: %r", raw)
+        try:
+            from ..llm import _thinking_disabled
+            if _thinking_disabled():
+                kw["extra_body"] = {"thinking": {"type": "disabled"}}
+        except Exception as _e:  # noqa: BLE001 —— 旋钮不可用绝不阻断主循环
+            logger.debug("[qd_sdk] thinking 开关读取失败(忽略): %s", _e)
+        if not kw:
+            return None
+        try:
+            from agents import ModelSettings
+            return ModelSettings(**kw)
+        except Exception as _e:  # noqa: BLE001 —— SDK 不接受这些字段时退回原行为
+            logger.warning("[qd_sdk] 主循环 ModelSettings 构造失败，退回默认行为: %s", _e)
+            return None
+
     def _rewrite_round(self, prompt: str):
         """grounding 重写轮：带历史（to_input_list）跑一次纯文字回合。
 
@@ -879,13 +1007,19 @@ class SDKBridgeAgent:
             return RunStatus.ERROR.value, f"[rewrite_error] {type(exc).__name__}: {exc}"
 
     def _delivery_check_enabled(self) -> bool:
-        """交付词面核对是否适用（域卡片 `policy.delivery_check`，默认适用）。"""
+        """交付词面核对是否适用（域卡片 `policy.delivery_check`，默认适用）。
+
+        P1-1（2027-01-02）：**域未知 ⇒ 不做域特定核对**（返回 False）。
+        旧实现空域 return True，而 `wiring.deliverables([], q)` 会把空域扩成全域 ⇒
+        纯代码问句被塞进金融交付要求、可能触发整轮 LLM 续跑（同类 bug
+        qd_service.py:1499 修过一次，这条是漏网的）。域未知时不做域特定要求。
+        """
         try:
             doms = list(self._run_domains() or [])
         except Exception:  # noqa: BLE001
             doms = []
         if not doms:
-            return True
+            return False
         try:
             from ..domain_profiles import load_profile
             return any(bool(load_profile(str(d)).policy.get("delivery_check", True))
@@ -945,6 +1079,18 @@ class SDKBridgeAgent:
         self._steps_taken = 0
         self.tool_call_errors = []
         self._sdk_trace_ids = []
+        # 2027-01-02：本轮 run 的模型调用计数清零（轮次预算跨 Runner 调用共用）
+        try:
+            self._stop_hooks.calls = 0
+        except Exception:  # noqa: BLE001
+            pass
+        # 2027-01-02：循环摘除状态按 run 重置（工具面恢复，避免跨轮残留）
+        try:
+            self._run_disabled_tools = set()
+            self._tool_streak_name = ""
+            self._tool_streak = 0
+        except Exception:  # noqa: BLE001
+            pass
         self._qd_run_msg_anchor_idx = len(self.messages)
         self._last_input_items = None
         self._qd_continuation_used = False
@@ -1035,12 +1181,18 @@ class SDKBridgeAgent:
             _input_items = self._host_input_items() + [{"role": "user", "content": text}]
         # S-3 修：投影差值基线（session 新增 item 的起点）
         self._pre_items = list(getattr(self, "_last_input_items", None) or [])
+        # 主循环质量旋钮（P1-4）：取一次复用三处 Runner.run_sync（主跑 / stray 重试 /
+        # 交付续跑），保证同一次 run 内三次调用的采样参数一致。未配置时为 None ⇒
+        # _run_config 不加 model_settings kwarg，与改动前逐字节一致。
+        _main_ms = self._main_model_settings()
+        # 2027-01-02 轮次预算：本轮总上限（跨 主跑 / stray / 交付续跑 共用）
+        _turns_cap = self._max_turns()
         try:
             res = Runner.run_sync(self._agent,
                                   text if _input_items is None else _input_items,
                                   context=self,
-                                  run_config=self._run_config(),
-                                  max_turns=self._max_turns(),
+                                  run_config=self._run_config(model_settings=_main_ms),
+                                  max_turns=_turns_cap,
                                   error_handlers=self._error_handlers(),
                                   session=_session)
             self._capture_result(res)
@@ -1057,6 +1209,10 @@ class SDKBridgeAgent:
         while (status == RunStatus.IDLE.value and "<tool_call>" in str(message or "")
                and _stray < 2):
             _stray += 1
+            # 2027-01-02：重试不得绕开总轮次预算
+            _left = self._turns_left(_turns_cap)
+            if _left <= 0:
+                break
             try:
                 _corr = ("上一次回复把工具调用写成了 <tool_call> 文本，无法被解析执行。"
                          "请改用标准工具调用（function call）；若无需再调用工具，"
@@ -1065,8 +1221,8 @@ class SDKBridgeAgent:
                           else (list(getattr(self, "_last_input_items", None) or [])
                                 + [{"role": "user", "content": _corr}]))
                 res = Runner.run_sync(self._agent, _input, context=self,
-                                      run_config=self._run_config(),
-                                      max_turns=self._max_turns(),
+                                      run_config=self._run_config(model_settings=_main_ms),
+                                      max_turns=_left,
                                       error_handlers=self._error_handlers(),
                                       session=_session)
                 self._capture_result(res)
@@ -1090,12 +1246,17 @@ class SDKBridgeAgent:
             _v, _unc = self._delivery_verdicts(message)
             _cont_used = bool(getattr(self, "_qd_continuation_used", False))
             self._qd_uncovered = _unc or None
-            self._emit_delivery_check(_v, _unc, bool(_unc) and not _cont_used)
+            # P1-1：continuation 标记也受域门控（trace 与真实行为一致）
+            self._emit_delivery_check(_v, _unc,
+                                      bool(_unc) and not _cont_used
+                                      and self._delivery_check_enabled())
             if (_unc and not _cont_used and status == RunStatus.IDLE.value
-                    and self._delivery_check_enabled()):
+                    and self._delivery_check_enabled()
+                    and self._turns_left(_turns_cap) > 0):
                 # L1+F3 修：_session is None 时主 run 已用 `_host_input_items()` 兜底，
                 #   `_last_input_items` 含完整历史 → 可安全续跑（不再 fail-closed 跳过）。
                 self._qd_continuation_used = True
+                _left = self._turns_left(_turns_cap)
                 _prompt = _DELIVERY_CHECK_PROMPT.format(items="；".join(_unc))
                 # S-3 修：session 正常时续跑 user 由 SDK 记录、投影接管
                 if _session is None:
@@ -1104,8 +1265,8 @@ class SDKBridgeAgent:
                           else (list(getattr(self, "_last_input_items", None) or [])
                                 + [{"role": "user", "content": _prompt}]))
                 res = Runner.run_sync(self._agent, _input, context=self,
-                                      run_config=self._run_config(),
-                                      max_turns=self._max_turns(),
+                                      run_config=self._run_config(model_settings=_main_ms),
+                                      max_turns=_left,
                                       error_handlers=self._error_handlers(),
                                       session=_session)
                 self._capture_result(res)

@@ -25,7 +25,10 @@ logger = logging.getLogger(__name__)
 class DomainAdapter:
     """领域适配器协议（T+N 取数面）。"""
 
-    def get_daily_bars(self, code: str, n: int = 30) -> List[Dict[str, Any]]:
+    def get_daily_bars(self, code: str, n: int = 30,
+                       adjust: str = "") -> List[Dict[str, Any]]:
+        """日 K 线。adjust=""（默认，兼容旧调用）= 适配器自身口径；
+        adjust="none" = 不复权（回评链路用，与 universe_stats 裸 close 基准对齐）。"""
         raise NotImplementedError
 
     def kline_1d_tables(self, y0: int, y1: int) -> List[str]:

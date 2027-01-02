@@ -460,6 +460,8 @@ SDK tracing：QDTraceProcessor 采集 agent/function/generation/guardrail span �
 | 开关/常量 | 默认 | 作用 |
 |---|---|---|
 | `QD_SDK_SESSION_LIMIT` | 400 | SDK SessionSettings **历史条数**上限（限的是 item 数**不是轮数**：一轮可含多条 assistant/tool item，超限即静默丢弃最早的历史。<=0 = 不限） |
+| `AGENT_LLM_TEMPERATURE` | （不设置） | **主循环**（SDK Runner.run_sync）采样温度。未设置 ⇒ 不注入 model_settings，行为与不配完全一致；非数值 ⇒ 忽略并告警。与 `audit/trace_adapter.py` 写进复现元数据的 temperature **同一个名字**，避免记录与实际不符 |
+| `QD_LLM_THINKING` | （不设置） | 思考（reasoning）开关；off/0/false/disabled ⇒ 主循环经 `extra_body` 注入 `{"thinking":{"type":"disabled"}}`，与 `llm.complete()` 同判据（M15） |
 | `QD_SDK_MAX_TURNS` | 60（>step_limit>默认） | Runner 单 run 最大轮次 |
 | `QD_SDK_TRIM_TOOL_OUTPUTS` | 开 | ToolOutputTrimmer（旧轮超大 tool 输出→预览） |
 | `QD_SDK_TRIM_RECENT_TURNS` / `_MAX_CHARS` / `_PREVIEW_CHARS` | 2 / 6000 / 1000 | 修剪窗口参数 |

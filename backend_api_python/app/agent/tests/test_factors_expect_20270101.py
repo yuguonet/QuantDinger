@@ -78,3 +78,11 @@ def test_prob_contract_text_carries_non_mixing_rules():
     from app.agent.chain.probability_semantics import NON_MIXING_RULES
     for rule in NON_MIXING_RULES:
         assert rule in _PROB_CONTRACT_TEXT
+
+
+def test_pack_rules_copy_matches_chain_source():
+    """pack 内联副本必须与 chain 真源逐条一致（pack 不得反向 import 消费层，
+    故副本内联；改了一边忘了另一边在这里红）。"""
+    from app.agent.chain.probability_semantics import NON_MIXING_RULES
+    from app.agent.domain_packs.finance.context_blocks import _NON_MIXING_RULES
+    assert list(_NON_MIXING_RULES) == list(NON_MIXING_RULES)

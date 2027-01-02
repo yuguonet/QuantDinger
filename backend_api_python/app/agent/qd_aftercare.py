@@ -38,6 +38,19 @@ import weakref as _weakref
 from typing import List, Optional
 
 from .qd_hooks import current_session_id
+
+
+def _current_run_id() -> str:
+    """当前上下文绑定的 run_id，取不到 ⇒ 空串（**绝不抛**）。
+
+    快照构造点调用它。run_id 存在 contextvars.ContextVar 里，因此**只有在调用方
+    线程**才拿得到——收尾后台线程里恒为 None，故必须在构造快照时就取走（见 _snap）。
+    """
+    try:
+        from .qd_hooks import current_run_id
+        return str(current_run_id() or "")
+    except Exception:  # noqa: BLE001 —— 取 run_id 失败绝不阻断收尾链
+        return ""
 from .utils.jsonl_io import append_jsonl
 from .token_stats import read_cache_tokens, read_token_stats
 from .qd_config import _safe_env_float as _safe_env_float
@@ -421,6 +434,15 @@ class AftercareService:
             # 成功调用工具域不一致的次数；session_domains = 会话级域画像（仅观测）。
             "domain_mismatch": list(getattr(self._host, "_qd_domain_mismatches", None) or []),
             "session_domains": list(getattr(self._host, "_qd_session_domains", None) or []),
+            # 本轮 run_id（<session>_<turn>）在**构造快照的这一刻**捕获。
+            # ★ 为什么必须在这里取、而不是到 _collect() 里调 current_run_id()：
+            #   `qd_hooks._RUN_ID` 是 contextvars.ContextVar，而收尾默认跑在线程池
+            #   （`_tail_executor().submit(_job)`）—— ContextVar **不跨线程传播**，后台线程
+            #   里 current_run_id() 恒为 None（已最小复现验证）。在那里取会得到一个
+            #   “看似已修、实则什么也没做”的空操作。此处仍在调用方线程，绑定有效。
+            # 消费方：① `cards.runtime.end_turn` 回收每 run 三张表；② `collector.flush`
+            # 的 run_key（续跑轮合并到同一 root）。
+            "run_id": _current_run_id() or "",
         }
 
         # 追责 / C3P / 案例同样必须绑定本轮快照，不能在后台读取已复用的宿主。
@@ -451,58 +473,77 @@ class AftercareService:
 
         def _collect():
             """落库 + 追责 + 增益收尾；调用次序是契约。"""
-            if collector is None:
-                return None
-            root_id = None
             try:
-                collector.on_agent_finish(
-                    final_answer=message or "",
-                    total_steps=_snap["steps"],
-                    total_tokens=_snap["tokens"],
-                    model=_snap["model"],
-                    cached_tokens=_snap["cached"],
-                    # 卡对照原料：本轮真正生效/注入的卡 id（此前只在内存，落库丢弃）
-                    cards_injected=_snap.get("cards_injected") or [],
-                    cards_active=_snap.get("cards_active") or [],
-                    plan_diag=_snap.get("plan_diag") or {},
-                )
-                root_id = collector.flush(run_key=_snap.get("run_key") or None)
-            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
-                _warn_once("qd_aftercare.py:463", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
-            _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
-            tail_service._intake_accountability(collector, message or "", root_id, _snap)
-            # ★ 落库阶段到此为止（traces=flush / decisions+claims=intake）。
-            #   先放行退出点，再跑增益层（C3P 实测 80~155s、案例依赖其 evidence）。
-            if trace is not None:
+                if collector is None:
+                    return None
+                root_id = None
                 try:
-                    class _SnapAgent:               # run_finish 只读这四个字段
-                        pass
-                    _sa = _SnapAgent()
-                    _sa._steps_taken = _snap["steps"]
-                    _sa.tool_call_errors = _snap["err"]
-                    _sa._qd_cards_active = _snap["cards_active"]
-                    _sa._qd_cards_injected = _snap["cards_injected"]
-                    trace.run_finish(_sa, message or "", status)
+                    collector.on_agent_finish(
+                        final_answer=message or "",
+                        total_steps=_snap["steps"],
+                        total_tokens=_snap["tokens"],
+                        model=_snap["model"],
+                        cached_tokens=_snap["cached"],
+                        # 卡对照原料：本轮真正生效/注入的卡 id（此前只在内存，落库丢弃）
+                        cards_injected=_snap.get("cards_injected") or [],
+                        cards_active=_snap.get("cards_active") or [],
+                        plan_diag=_snap.get("plan_diag") or {},
+                    )
+                    # run_key 传本轮 run_id：同一 run 的续跑轮据此合并到首轮 root
+                    # （`chain/store._find_root_by_run_key`）；单轮 run 查不到首轮 ⇒ 行为不变，
+                    # 只在 root.factors 多留一个 run_key 审计痕迹。
+                    root_id = collector.flush(run_key=_snap.get("run_id") or None)
                 except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
-                    _warn_once("qd_aftercare.py:479", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
-            # 0-2 度量骨架（fail-open：每 run 一行日更 JSONL，五指标由读数脚本聚合）
-            try:
-                from .chain.metrics import capture_run_metrics
-                capture_run_metrics(getattr(trace, "run_id", "") or "",
-                                   status, _snap.get("steps"),
-                                   tokens=_snap.get("tokens") or 0,
-                                   cached=_snap.get("cached") or 0,
-                                   domain_mismatch=len(_snap.get("domain_mismatch") or []),
-                                   session_domains=_snap.get("session_domains") or [])
-            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
-                _warn_once("qd_aftercare.py:490", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
-            try:
-                _db_ev.set()
-            except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
-                _warn_once("qd_aftercare.py:494", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
-            tail_service._c3p_pipeline(collector, message or "")
-            tail_service._record_case(collector, message or "", status, root_id, _snap)
-            return root_id
+                    _warn_once("qd_aftercare.py:463", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
+                _dump_final_answer(message or "", getattr(collector, "session_id", "") or "")
+                tail_service._intake_accountability(collector, message or "", root_id, _snap)
+                # ★ 落库阶段到此为止（traces=flush / decisions+claims=intake）。
+                #   先放行退出点，再跑增益层（C3P 实测 80~155s、案例依赖其 evidence）。
+                if trace is not None:
+                    try:
+                        class _SnapAgent:               # run_finish 只读这四个字段
+                            pass
+                        _sa = _SnapAgent()
+                        _sa._steps_taken = _snap["steps"]
+                        _sa.tool_call_errors = _snap["err"]
+                        _sa._qd_cards_active = _snap["cards_active"]
+                        _sa._qd_cards_injected = _snap["cards_injected"]
+                        trace.run_finish(_sa, message or "", status)
+                    except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                        _warn_once("qd_aftercare.py:479", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
+                # 0-2 度量骨架（fail-open：每 run 一行日更 JSONL，五指标由读数脚本聚合）
+                try:
+                    from .chain.metrics import capture_run_metrics
+                    capture_run_metrics(getattr(trace, "run_id", "") or "",
+                                       status, _snap.get("steps"),
+                                       tokens=_snap.get("tokens") or 0,
+                                       cached=_snap.get("cached") or 0,
+                                       domain_mismatch=len(_snap.get("domain_mismatch") or []),
+                                       session_domains=_snap.get("session_domains") or [])
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_aftercare.py:490", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
+                try:
+                    _db_ev.set()
+                except Exception as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
+                    _warn_once("qd_aftercare.py:494", "【qd_aftercare.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
+                tail_service._c3p_pipeline(collector, message or "")
+                tail_service._record_case(collector, message or "", status, root_id, _snap)
+                return root_id
+            finally:
+                # 卡片运行态回收（P1-3）。`cards.runtime.begin_turn` 在每轮开始时按 run_id
+                # 建三张表（_turn_usage / _calls / _seen），`end_turn` 是唯一的弹出点却
+                # **从来没有任何调用方** ⇒ 每 run 泄漏三份记录，进程活得越久越大。
+                # 放 finally：无论上面落库/追责/C3P 哪一步抛了，都要回收。
+                # 用快照里的 run_id 而非 current_run_id()——本函数可能跑在线程池里，
+                # ContextVar 不跨线程，在那里取恒为 None（详见 _snap 里 run_id 的注释）。
+                try:
+                    _rid = _snap.get("run_id") or ""
+                    if _rid:
+                        from .cards.runtime import get_runtime
+                        get_runtime().end_turn(_rid)
+                except Exception as _swallowed:  # noqa: BLE001 —— 回收失败绝不冒泡
+                    _warn_once("qd_aftercare.py:end_turn", "【qd_aftercare.py】卡片运行态回收失败: %s: %s",
+                               type(_swallowed).__name__, _swallowed)
 
         if not _TAIL_ASYNC_ON:
             tail_service._plan_lint(status)

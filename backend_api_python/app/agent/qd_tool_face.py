@@ -86,7 +86,7 @@ def _probe_unavailable(name: str) -> bool:
         return False
 
 
-def partition_tools(host) -> tuple:
+def _partition_tools(host) -> tuple:
     """按「config 基座 + T7 覆盖」派生 (core, on_demand, disabled, states, code_only)。
 
     ★ T7 接线（2026-10-17，审计 G1）：分层不再裸读 config.on_demand_tools，
@@ -208,7 +208,7 @@ def apply_tool_connect(host) -> None:
     【为什么不重建 defs】`_defs_by_name` 是全量 schema 快照，与 T7 状态
     无关；本函数只做 O(工具数) 的字符串/集合比较，零网络零 schema 序列化。
     """
-    core, on_demand, disabled, states, code_only = partition_tools(host)
+    core, on_demand, disabled, states, code_only = _partition_tools(host)
     host._core_names = core
     host._on_demand_names = on_demand
     host._disabled_names = disabled
@@ -293,3 +293,34 @@ def tool_availability_text(host) -> str:
     return "\n".join(
         f"- {n}: {'可用' if d.get('available') else '不可用'} —— {d.get('reason', '')}"
         for n, d in sorted(info.items()))
+
+# ── 兼容薄壳（2027-01-01 去服务化后保留）─────────────────────────────────
+
+# 旧模块级名（若外部按 partition_tools 调）保留为别名。
+partition_tools = _partition_tools
+
+
+class ToolFaceService:
+    """**兼容薄壳**：原 295 行类服务已降为模块级函数，本类不承载逻辑。
+
+    仅为未改签名的既有调用方/结构测试（如 tests/test_v17h_tool_connect_20261017.py）
+    保留同名方法；新代码请直接调模块函数（sync_tool_tiers(host) 等）。
+    """
+
+    def __init__(self, host) -> None:
+        self._host = host
+
+    def _partition_tools(self):
+        return _partition_tools(self._host)
+
+    def _sync_tool_tiers(self) -> None:
+        sync_tool_tiers(self._host)
+
+    def reset_run_activation(self) -> None:
+        reset_run_activation(self._host)
+
+    def _code_only_directory_summary(self, **kw):
+        return code_only_directory_summary(self._host, **kw)
+
+    def _tool_availability_text(self) -> str:
+        return tool_availability_text(self._host)

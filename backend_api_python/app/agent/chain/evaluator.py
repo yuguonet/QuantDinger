@@ -167,7 +167,12 @@ def _get_actual_return(
         _ad = domain_adapter()
         if _ad is None:
             return None
-        raw = _ad.get_daily_bars(stock_code, _need)
+        try:
+            # P0-6（2027-01-02）：回评链路显式要不复权（与 universe_stats 裸 close
+            # 基准对齐）；不支持 adjust 的适配器退回旧调用（行为不变）。
+            raw = _ad.get_daily_bars(stock_code, _need, adjust="none")
+        except TypeError:
+            raw = _ad.get_daily_bars(stock_code, _need)
 
         # BUG-8（2026-12-14）：_ts_to_date 内嵌函数删——与 kline_feed._to_date_str
         # 重复实现（时间戳→YYYY-MM-DD 单源）；统一走 kline_feed 避免口径漂移。
@@ -228,6 +233,16 @@ def _get_actual_return(
         # 单窗口计算（内部闭包）：主窗口与附加窗口**共用这一份逻辑**
         # 抽出来是为了让"多窗口"与"单窗口"走**完全相同**的算数口径 ——
         # 若另写一份给 windows 用，两套口径必然漂移（老教训，不重犯）。
+        def _kdate(k) -> Optional[date]:
+            """bar 日期解析（与上面 base_idx 查找同口径：/ 归一、8 位数字切分）。"""
+            try:
+                s = str((k or {}).get("t", ""))[:10].replace("/", "-")
+                if len(s) == 8 and s.isdigit():
+                    s = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+                return date.fromisoformat(s)
+            except (ValueError, TypeError):
+                return None
+
         def _window(hold: int) -> Optional[Dict[str, Any]]:
             """在**已取回的同一份** klines 上算单个 hold 的窗口结果。
 
@@ -236,7 +251,30 @@ def _get_actual_return(
             """
             if hold <= 0:
                 return None
-            ei = min(base_idx + hold, len(klines) - 1)
+            # P0-7（2027-01-02）：退出日按**交易日历**推（停牌时 bar 根数 ≠ 交易日数，
+            # 旧实现 `base_idx + hold` 下标相加会与 `universe_stats` 的
+            # nth_trading_day 口径错位）。日历不可用 ⇒ 退回旧下标逻辑（行为同旧）。
+            truncated = False
+            ei = None
+            try:
+                _target = nth_trading_day(from_date, hold)
+            except Exception:  # noqa: BLE001 —— 日历不可用退回下标（视界门②仍生效）
+                _target = None
+            if _target is not None:
+                for _j in range(base_idx + 1, len(klines)):
+                    _kj = _kdate(klines[_j])
+                    if _kj is not None and _kj >= _target:
+                        ei = _j
+                        break
+                if ei is None:
+                    ei = len(klines) - 1
+                    truncated = True          # 数据未走到目标退出日 ⇒ 窗口不完整
+                else:
+                    # 退出 bar 晚于目标日（停牌导致）⇒ 同样视为窗口不完整
+                    truncated = _kdate(klines[ei]) != _target
+            else:
+                ei = min(base_idx + hold, len(klines) - 1)
+                truncated = bool(ei - base_idx < hold)
             if ei <= base_idx:
                 return None
             ec = klines[ei].get("c", 0) if isinstance(klines[ei], dict) else 0
@@ -247,11 +285,16 @@ def _get_actual_return(
                 "pnl_pct": pct,
                 "hold_days": ei - base_idx,
                 "hold_days_expected": hold,
-                # ★ 视界门②：实际根数 < 应有根数 ⇒ 窗口不完整，**不得定论**
-                "truncated": bool(ei - base_idx < hold),
+                # ★ 视界门②：窗口不完整（数据未走到目标日 / 停牌错位）⇒ **不得定论**
+                "truncated": bool(truncated),
                 "direction": classify_return(pct / 100),
                 "exit_date": (klines[ei].get("t", "")[:10]
                               if isinstance(klines[ei], dict) else ""),
+                # P0-5（2027-01-02）：**最后一根真实 K 线**日期。退市/长期停牌判据②
+                # 必须读它——不能用 exit_date：数据完整时 exit_date 就是**计划退出日**，
+                # 对任何到期已久的 claim 恒 >15 天（会把正常股误判 delisted）。
+                "last_bar_date": (klines[-1].get("t", "")[:10]
+                                  if isinstance(klines[-1], dict) else ""),
             }
             if with_extremes:
                 # 窗口 = (base_idx, ei]，**不含**决策日那根（预测是收盘后做出的）

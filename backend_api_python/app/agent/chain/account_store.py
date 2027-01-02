@@ -242,7 +242,14 @@ def query_due_claims(limit: int = 50, as_of: Optional[date] = None) -> List[Dict
                 "       d.created_at::date AS exec_date"
                 " FROM qd_agent_claims c"
                 " JOIN qd_agent_decisions d ON d.id = c.decision_id"
-                " WHERE c.status = 'pending'"
+                # P0-5 ①（2027-01-02）：放宽为 pending ∪（unresolvable 且无 resolution）。
+                # 旧条件只扫 pending，而 `_advance_claim_status` 在 verify_fail_count 达
+                # 上限的同一条 UPDATE 里就置 unresolvable ⇒「被扫到 且 fail_count≥5」
+                # 是空集 ⇒ 退市/长期停牌分支（resolver 判据①）永远不可达。
+                " WHERE (c.status = 'pending'"
+                "        OR (c.status = 'unresolvable'"
+                "            AND NOT EXISTS (SELECT 1 FROM qd_agent_resolutions r"
+                "                             WHERE r.claim_id = c.id)))"
                 "   AND c.claim_type <> ALL(%s)"
                 "   AND (c.due_date IS NULL OR c.due_date <= %s)"
                 "   AND (c.last_attempt_at IS NULL"

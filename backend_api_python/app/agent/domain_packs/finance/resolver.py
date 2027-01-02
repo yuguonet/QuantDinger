@@ -22,6 +22,7 @@ import os
 from datetime import date
 from typing import Any, Dict, Optional
 
+from ...log import logger
 from ...utils.env_helpers import _warn_once
 
 
@@ -58,27 +59,41 @@ def resolve_finance(claim: Dict[str, Any], exec_date: Optional[date],
     #   等于把最差的尾巴又丢回去了，修了和没修一样。
     _max_retry = int(os.getenv("QD_CLAIM_MAX_RETRY", "5"))
     _stale_days = int(os.getenv("QD_DELISTED_STALE_DAYS", "15"))
+    # 观测开关（2027-01-02）：默认 =1 写入 delisted（既有闭包测试 test_v5_p0_closure /
+    # test_v9_resolution_payload 钉的就是「重试耗尽+数据陈旧 ⇒ 判 delisted」）；
+    # 设 QD_DELISTED_ENFORCE=0 退回观测模式（只 warn 不写库），供上线初期抽查命中票
+    # 是否真退市。判据②已改读 last_bar_date（见下），误判风险已消除。
+    _enforce = (os.getenv("QD_DELISTED_ENFORCE") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
     _fail_n = int(claim.get("verify_fail_count") or 0)
-    # ★  修：旧代码读 `actual.get("exit_date")` —— `fetch_actual` 返回的
-    #   actual **从来没有这个键**（原始 exit_date 只存在于 `_get_actual_return` 的
-    #   返回值里，`_actual_view` 只转存 as_of）⇒ `_last_kline` 恒为空串 ⇒ 本分支
-    #   （G18 退市/长期停牌单列，防幸存者偏差）**永不可达**，功能静默失效。
-    #   改读实际存在的 `as_of`（`_actual_view` 产出，ISO 字符串）。
-    _last_kline = str(actual.get("as_of") or "")[:10]
+    # ★ 判据②（2027-01-02 修）：读**最后一根真实 K 线**日期 `last_bar_date`
+    #   （`evaluator._get_actual_return` 从 klines[-1] 取的）。
+    #   旧实现读 `actual.get("as_of")` —— 它是 `_window` 的 `exit_date`（= 退出 bar 的日期；
+    #   数据完整时就是**计划退出日 T+N**）⇒ 对任何到期已久的 claim 恒 >15 天，
+    #   与退市无关（会把正常股误判 delisted）。`as_of` 仅作旧数据兜底。
+    _last_kline = str(actual.get("last_bar_date") or actual.get("as_of") or "")[:10]
     if _fail_n >= _max_retry and _last_kline:
         try:
             if (date.today() - date.fromisoformat(_last_kline)).days > _stale_days:
-                return {
-                    "actual": {k: (v.isoformat() if isinstance(v, date) else v)
-                               for k, v in actual.items()},
-                    "deviation": {}, "verdict": "delisted", "verdict_score": verdict_score["delisted"],
-                    "attribution": "delisted",
-                    "attribution_note": (
-                        f"重试耗尽（{_fail_n} 次）且最后 K 线 {_last_kline} 距今超过 "
-                        f"{_stale_days} 天：判定退市 / 长期停牌，按最差路径计入"
-                        f"（防幸存者偏差，v4 G18）"),
-                    "resolver_kind": "market_data", "sampled": False,
-                }
+                _note = (
+                    f"重试耗尽（{_fail_n} 次）且最后 K 线 {_last_kline} 距今超过 "
+                    f"{_stale_days} 天：判定退市 / 长期停牌，按最差路径计入"
+                    f"（防幸存者偏差，v4 G18）")
+                if not _enforce:
+                    # 观测期：只告警不写 delisted（按方案先抽查命中票是否真退市）
+                    logger.warning(
+                        "[delisted-would-fire] claim=%s subject=%s last_bar=%s fail_n=%s %s",
+                        claim.get("id"), claim.get("subject"), _last_kline, _fail_n, _note)
+                else:
+                    return {
+                        "actual": {k: (v.isoformat() if isinstance(v, date) else v)
+                                   for k, v in actual.items()},
+                        "deviation": {}, "verdict": "delisted",
+                        "verdict_score": verdict_score["delisted"],
+                        "attribution": "delisted",
+                        "attribution_note": _note,
+                        "resolver_kind": "market_data", "sampled": False,
+                    }
         except (ValueError, TypeError) as _swallowed:  # noqa: BLE001 —— 原静默吞；2027-01-01 改 warn-once
             _warn_once("finance/resolver.py:80", "【finance/resolver.py】原静默吞掉异常: %s: %s", type(_swallowed).__name__, _swallowed)
 

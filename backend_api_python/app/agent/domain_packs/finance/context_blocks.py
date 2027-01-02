@@ -190,10 +190,17 @@ def _market_rules_block(domain: str = "", date: str = "") -> str:
         return ""
 
 
-try:  # 四类概率不可混用规则（真源=chain.probability_semantics；缺席则只发基础契约）
-    from ...chain.probability_semantics import NON_MIXING_RULES as _NON_MIXING_RULES
-except Exception:  # noqa: BLE001 —— 规则缺席不阻断契约文本
-    _NON_MIXING_RULES = ()
+# 四类概率不可混用规则（2027-01-01）。
+# ★ pack 不得反向 import 消费层 chain（pack_lint deps 规则），故此处内联一份文本；
+#   真源在 chain/probability_semantics.NON_MIXING_RULES，一致性由
+#   tests/test_factors_expect_20270101.py 守卫（改了那边忘了这边会红）。
+_NON_MIXING_RULES = (
+    "工具概率 > LLM 研判：同段落同时出现时以工具概率为准，LLM 把握度仅作参考",
+    "尾部概率 ≠ 上涨概率：tail_event 不可当成 direction 用",
+    "条件概率必须带条件：CONDITIONAL 引用必须说明「在 X 条件下」，不得裸用数值",
+    "仅 CALIBRATED 进 Brier：tail_event 暂无评估回路（不进方向 Brier、也不参与胜负判定），"
+    "heuristic_confidence 不计分",
+)
 
 _PROB_CONTRACT_TEXT = (
     "[预测概率契约]\n"

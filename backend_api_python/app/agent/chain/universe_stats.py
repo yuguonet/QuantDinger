@@ -71,6 +71,19 @@ def _percentile(sorted_rets: list, q: float) -> float:
     return sorted_rets[i]
 
 
+def rank_top() -> float:
+    """排序型判定的分位宽度 `top`（env `QD_RANK_TOP`，默认 0.10，夹在 [0.01, 1]）。
+
+    单一真源：`rank_stats` 取分位门槛、`accuracy_baseline` 算零假设基线都读它。
+    两处各写一份 env 解析 + 同样夹逼必然漂移，而 top 一变两种判定的零假设跟着变。
+    """
+    try:
+        top = float(os.getenv("QD_RANK_TOP", "0.10"))
+    except (TypeError, ValueError):
+        top = 0.10
+    return min(1.0, max(0.01, top))
+
+
 def rank_stats(exec_date: date, hold_days: int,
                top: Optional[float] = None) -> Optional[Dict[str, float]]:
     """取 (exec_date, hold_days) 当日全市场横截面收益的分位统计。
@@ -86,10 +99,7 @@ def rank_stats(exec_date: date, hold_days: int,
         任何失败返回 None（调用方回退绝对方向判定）。
     """
     if top is None:
-        try:
-            top = float(os.getenv("QD_RANK_TOP", "0.10"))
-        except (TypeError, ValueError):
-            top = 0.10
+        top = rank_top()
     top = min(1.0, max(0.01, top))
     key = (str(exec_date), int(hold_days), round(top, 4))
     if key in _CACHE:
